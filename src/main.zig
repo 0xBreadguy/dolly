@@ -37,6 +37,8 @@ const USAGE =
     ;
 
 pub fn main() !void {
+    // Before any GL context exists: deterministic shaders on Apple's Software Renderer.
+    gl_mod.preferSyncSoftwareJit();
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

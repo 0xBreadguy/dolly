@@ -218,6 +218,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     try safe_fs.ensureParentUnderProjectNoSymlink(allocator, opts.project_dir, opts.out_path);
 
     // Use Kiln's cross-platform headless EGL/CGL host (16x16 dummy surface; Dolly owns 4K FBOs)
+    gl_mod.preferSyncSoftwareJit();
     var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
     defer egl.deinit();
 

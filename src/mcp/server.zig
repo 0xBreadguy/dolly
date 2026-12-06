@@ -961,6 +961,7 @@ pub const McpServer = struct {
 
     fn ensureGpu(self: *McpServer, w: u32, h: u32) !void {
         if (!self.egl_ready) {
+            gl_mod.preferSyncSoftwareJit();
             self.egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
             self.caps = gl_mod.GlCaps.queryLive();
             self.prog_cache = kiln.gfx.shaders.ProgramCache.init(self.allocator, kiln.gfx.gl.GlCaps.probe());

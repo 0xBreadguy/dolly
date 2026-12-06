@@ -26,6 +26,7 @@ const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
 const vp_bridge = @import("viewport_bridge.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
+const gl_mod = @import("../renderer/gl.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
 const export_job_mod = @import("export_job.zig");
@@ -1209,6 +1210,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     const title = try std.fmt.allocPrintZ(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name});
     defer allocator.free(title);
 
+    gl_mod.preferSyncSoftwareJit();
     var win = try kiln.host.sdl3.DesktopWindow.init(.{
         .title = title,
         .width = 1600,
@@ -1432,6 +1434,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
 
+    gl_mod.preferSyncSoftwareJit();
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
         .width = 1600,
         .height = 960,

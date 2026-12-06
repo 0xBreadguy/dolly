@@ -1463,3 +1463,39 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
     big_stage.audio = .{ .master = .{}, .stems = &stems16 };
     try std.testing.expectError(error.AudioMemoryBudgetExceeded, audio_mixer.bounce(allocator, &big_stage, proj.dir_path, null, null));
 }
+
+test "pipeline clipQuadToNearPlane preserves unclipped quad, clips grazing corners, and culls behind-camera plane" {
+    const plane_w: f32 = 1.6;
+    const plane_h: f32 = 0.9;
+
+    // 1. Unclipped front-facing view: exact 6 vertices matching BASE_PLANE_QUAD fan
+    const front_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 0 }, 0.0);
+    const unclipped = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &front_view);
+    try std.testing.expectEqual(@as(usize, 6), unclipped.count);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[0]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[1], unclipped.verts[1]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[2]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[3]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[4]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[3], unclipped.verts[5]);
+
+    // 2. Grazing macro_reveal t=0 camera (one corner sits behind near plane -> 5-gon -> 3 tris = 9 verts)
+    const s = stage_mod.makePreset("clip-test", .macro_reveal);
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const grazing_view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+    const clipped = pipe_mod.clipQuadToNearPlane(s.stage.plane_width_m, s.stage.plane_width_m / (16.0 / 9.0), &grazing_view);
+    try std.testing.expectEqual(@as(usize, 9), clipped.count);
+    for (clipped.verts[0..clipped.count]) |v| {
+        const wx = v.x * s.stage.plane_width_m;
+        const wy = v.y * (s.stage.plane_width_m / (16.0 / 9.0));
+        const depth = -(grazing_view[2] * wx + grazing_view[6] * wy + grazing_view[14]);
+        try std.testing.expect(depth >= pipe_mod.NEAR_PLANE_M);
+        try std.testing.expectApproxEqAbs(v.x + 0.5, v.u, 1e-5);
+        try std.testing.expectApproxEqAbs(0.5 - v.y, v.v, 1e-5);
+    }
+
+    // 3. Camera looking away from the plane: all 4 corners behind near plane -> 0 verts
+    const away_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 3.0 }, 0.0);
+    const culled = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &away_view);
+    try std.testing.expectEqual(@as(usize, 0), culled.count);
+}

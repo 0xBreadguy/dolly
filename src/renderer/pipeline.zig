@@ -24,6 +24,101 @@ pub const RenderOutput = struct {
     tex: gl.GLuint,
 };
 
+pub const NEAR_PLANE_M: f32 = 0.02;
+pub const FAR_PLANE_M: f32 = 100.0;
+/// Slight inward margin past `NEAR_PLANE_M` so CPU-clipped UI quad vertices stay
+/// strictly inside `gl_Position.z >= -gl_Position.w` after float32 vertex math
+/// (prevents Apple's OpenGL Software Renderer from dropping subsequent draws).
+const NEAR_CLIP_DEPTH_M: f32 = NEAR_PLANE_M + 1e-4;
+
+pub const PlaneVert = extern struct {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+};
+
+/// Base inflated UI quad (+1.5% margin on each edge for full SDF AA ramp under roll),
+/// ordered CCW when viewed from +Z.
+pub const BASE_PLANE_QUAD = blk: {
+    const m: f32 = 0.015;
+    const lo: f32 = -0.5 - m;
+    const hi: f32 = 0.5 + m;
+    const uv_lo: f32 = -m;
+    const uv_hi: f32 = 1.0 + m;
+    break :blk [4]PlaneVert{
+        .{ .x = lo, .y = lo, .u = uv_lo, .v = uv_hi },
+        .{ .x = hi, .y = lo, .u = uv_hi, .v = uv_hi },
+        .{ .x = hi, .y = hi, .u = uv_hi, .v = uv_lo },
+        .{ .x = lo, .y = hi, .u = uv_lo, .v = uv_lo },
+    };
+};
+
+pub const ClippedPlaneTris = struct {
+    verts: [9]PlaneVert = undefined,
+    count: usize = 0,
+};
+
+fn planeVertViewDepth(v: PlaneVert, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4) f32 {
+    const wx = v.x * plane_w;
+    const wy = v.y * plane_h;
+    const view_z = view[2] * wx + view[6] * wy + view[14];
+    return -view_z;
+}
+
+/// Clips the inflated 3D UI quad against `view_depth >= NEAR_CLIP_DEPTH_M` on the CPU
+/// (Sutherland-Hodgman against 1 half-space -> convex 0..5-gon -> fan of 0..3 triangles).
+/// When all 4 corners are in front of the near plane, emits the exact unclipped 2-triangle quad.
+pub fn clipQuadToNearPlane(
+    plane_w: f32,
+    plane_h: f32,
+    view: *const cam_mod.Mat4,
+) ClippedPlaneTris {
+    var poly: [5]PlaneVert = undefined;
+    var poly_len: usize = 0;
+
+    var depths: [4]f32 = undefined;
+    for (BASE_PLANE_QUAD, 0..) |v, i| {
+        depths[i] = planeVertViewDepth(v, plane_w, plane_h, view) - NEAR_CLIP_DEPTH_M;
+    }
+
+    for (0..4) |i| {
+        const curr = BASE_PLANE_QUAD[i];
+        const next = BASE_PLANE_QUAD[(i + 1) % 4];
+        const d_curr = depths[i];
+        const d_next = depths[(i + 1) % 4];
+        const curr_in = d_curr >= 0.0;
+        const next_in = d_next >= 0.0;
+
+        if (curr_in) {
+            poly[poly_len] = curr;
+            poly_len += 1;
+        }
+        if (curr_in != next_in and d_curr != 0.0 and d_next != 0.0) {
+            const denom = d_curr - d_next;
+            const t = if (@abs(denom) > 1e-9) std.math.clamp(d_curr / denom, 0.0, 1.0) else 0.5;
+            poly[poly_len] = .{
+                .x = curr.x + (next.x - curr.x) * t,
+                .y = curr.y + (next.y - curr.y) * t,
+                .u = curr.u + (next.u - curr.u) * t,
+                .v = curr.v + (next.v - curr.v) * t,
+            };
+            poly_len += 1;
+        }
+    }
+
+    var out: ClippedPlaneTris = .{};
+    if (poly_len < 3) return out;
+    var i: usize = 1;
+    while (i + 1 < poly_len) : (i += 1) {
+        out.verts[out.count + 0] = poly[0];
+        out.verts[out.count + 1] = poly[i];
+        out.verts[out.count + 2] = poly[i + 1];
+        out.count += 3;
+    }
+    return out;
+}
+
 /// Fixed multi-pass GLES 3.1/3.2 / OpenGL 4.1 Core HDR Render Graph:
 /// Pass 1:   Scene HDR (RGBA16F RGB + Camera-space depth in Alpha, + R8 coverage MRT)
 /// Pass 2a:  16x16 Tile CoC classification (maxAbsCoc, maxNearCoc, hasPlane)
@@ -84,6 +179,11 @@ pub const Pipeline = struct {
     final_tex: gl.GLuint = 0,
     final_depth_rb: gl.GLuint = 0,
     final_hdr: bool = false,
+    /// Apple's OpenGL Software Renderer (`GLRendererFloat`) compiles an optimized LLVM
+    /// variant of `win_prog` after its first draw, causing a 1-LSB rounding shift between
+    /// frame 1 and frame 2+. One dummy draw on the first frame keeps frame 1 byte-identical
+    /// to every subsequent frame.
+    needs_sw_win_warmup: bool = false,
 
     passes_fbo: gl.GLuint = 0,
     passes_tex: gl.GLuint = 0,
@@ -119,6 +219,8 @@ pub const Pipeline = struct {
 
         var self = Pipeline{
             .final_hdr = high_precision_output,
+            .needs_sw_win_warmup = gl_mod.is_macos and
+                std.mem.indexOf(u8, caps.renderer, "Software") != null,
         };
         errdefer self.teardown(true);
 
@@ -134,29 +236,16 @@ pub const Pipeline = struct {
         self.passes_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.PASSES_FRAG, "passes");
         self.line_prog = try linkProg(program_cache, gizmos_mod.LINE_VERT, gizmos_mod.LINE_FRAG, "gizmo_lines");
 
-        // Inflated quad (+1.5% margin on each edge) so straight edges get full SDF AA ramp under roll
-        const m: f32 = 0.015;
-        const lo: f32 = -0.5 - m;
-        const hi: f32 = 0.5 + m;
-        const uv_lo: f32 = -m;
-        const uv_hi: f32 = 1.0 + m;
-        const quad_verts = [_]f32{
-            lo, lo, uv_lo, uv_hi,
-            hi, lo, uv_hi, uv_hi,
-            hi, hi, uv_hi, uv_lo,
-            lo, lo, uv_lo, uv_hi,
-            hi, hi, uv_hi, uv_lo,
-            lo, hi, uv_lo, uv_lo,
-        };
+        // Dynamic VBO sized for up to 3 near-plane-clipped triangles (9 vertices).
         gl.glGenVertexArrays(1, &self.plane_vao);
         gl.glGenBuffers(1, &self.plane_vbo);
         gl.glBindVertexArray(self.plane_vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(quad_verts)), &quad_verts, gl.GL_STATIC_DRAW);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, 9 * @sizeOf(PlaneVert), null, gl.GL_DYNAMIC_DRAW);
         gl.glEnableVertexAttribArray(0);
-        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 4 * @sizeOf(f32), null);
+        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, @sizeOf(PlaneVert), null);
         gl.glEnableVertexAttribArray(1);
-        gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, 4 * @sizeOf(f32), @ptrFromInt(2 * @sizeOf(f32)));
+        gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, @sizeOf(PlaneVert), @ptrFromInt(2 * @sizeOf(f32)));
 
         gl.glGenVertexArrays(1, &self.empty_vao);
         gl.glBindVertexArray(0);
@@ -370,7 +459,7 @@ pub const Pipeline = struct {
         const fov_y = if (is_stage) (42.0 * std.math.pi / 180.0) else cam_mod.verticalFovRad(eval.focal_length_mm);
         const half_tan_y = @tan(fov_y * 0.5);
         const view = cam_mod.lookAtWithRoll(active_pos, active_target, active_roll);
-        const proj = cam_mod.perspective(fov_y, aspect, 0.02, 100.0);
+        const proj = cam_mod.perspective(fov_y, aspect, NEAR_PLANE_M, FAR_PLANE_M);
         const cam_right = cam_mod.Vec3{ view[0], view[4], view[8] };
         const cam_up = cam_mod.Vec3{ view[1], view[5], view[9] };
         const cam_fwd = cam_mod.Vec3{ -view[2], -view[6], -view[10] };
@@ -393,12 +482,18 @@ pub const Pipeline = struct {
         const corner_m = corner_norm * plane_h;
         const bezel_norm = (s.stage.bezel_mm * 0.001) / @max(0.05, plane_h);
 
-        // Defensive GL state reset (Kiln M2 safe)
+        // Defensive GL state reset (Kiln M2 safe; also clears prior-frame FBO texture bindings
+        // on units 0..3 so no render target remains bound as a sampler during feedback passes).
         gl.glDisable(gl.GL_SCISSOR_TEST);
         gl.glDisable(gl.GL_BLEND);
         gl.glDisable(gl.GL_CULL_FACE);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         gl.glDepthMask(gl.GL_TRUE);
+        for (0..4) |unit| {
+            gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+        }
+        gl.glActiveTexture(gl.GL_TEXTURE0);
 
         // -------------------------------------------------------------------
         // PASS 1: Scene HDR + World-Space Backdrop + Camera-Space Depth in Alpha
@@ -479,8 +574,22 @@ pub const Pipeline = struct {
         setVec3(self.win_prog, "uCycOuter", s.stage.cyclorama_outer);
         setVec2(self.win_prog, "uViewportRes", .{ w_f, h_f });
 
-        gl.glBindVertexArray(self.plane_vao);
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        const clipped_quad = clipQuadToNearPlane(plane_w, plane_h, &view);
+        if (clipped_quad.count >= 3) {
+            gl.glBindVertexArray(self.plane_vao);
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
+            gl.glBufferSubData(
+                gl.GL_ARRAY_BUFFER,
+                0,
+                @intCast(clipped_quad.count * @sizeOf(PlaneVert)),
+                &clipped_quad.verts,
+            );
+            if (self.needs_sw_win_warmup) {
+                self.needs_sw_win_warmup = false;
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(clipped_quad.count));
+            }
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(clipped_quad.count));
+        }
         gl.glDepthFunc(gl.GL_LESS);
         gl.glDisable(gl.GL_DEPTH_TEST);
 

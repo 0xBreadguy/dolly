@@ -21,7 +21,7 @@ dolly/
 │   └── stage.v0.2.schema.json     # stage.json v0.2 (multi-stem audio, labelled cues)
 └── src/
     ├── main.zig                   # CLI dispatcher (init, capture, open, render, bounce, audio, verify-cues, mcp, inspect)
-    ├── tests.zig                  # All unit + headless EGL/studio/audio tests (`zig build test`)
+    ├── tests.zig                  # Whole test suite (`zig build test`); GPU/ffmpeg tests skip unless DOLLY_TEST_STRICT=1
     ├── project/
     │   ├── stage.zig              # stage.json model, v0.1/v0.2 load + upgrade, validation, presets, saveAtomic
     │   ├── timeline.zig           # Keyframe interpolation, state lookup, camera/lens telemetry at continuous t

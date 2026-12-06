@@ -19,7 +19,9 @@ Linux only for now (EGL + GLES 3.x).
 ## Commands
 
 ```bash
-zig build test                    # all tests (src/tests.zig); needs EGL + ffmpeg, no display
+zig build test                    # all tests (src/tests.zig), no display needed
+zig build test -Dtest-filter=M4a  # only tests whose names contain "M4a"
+DOLLY_TEST_STRICT=1 zig build test --summary all   # what CI runs: missing EGL/ffmpeg fails instead of skipping
 zig build -Doptimize=ReleaseFast  # desktop binary at zig-out/bin/dolly (needs SDL3)
 zig fmt --check build.zig build.zig.zon src   # CI fails on unformatted code
 ```
@@ -51,7 +53,7 @@ Quick end-to-end smoke after building:
 | `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
 | `src/capture/` | Embedded Node CDP script for `dolly capture` |
 | `src/mcp/server.zig` | The stdio MCP server; tool schemas are the JSON strings at the top of the file |
-| `src/tests.zig` | Every test. There are no separate test files or golden-image directories |
+| `src/tests.zig` | Every test, plus the `TestProject` temp-dir helper. There are no separate test files or golden-image directories |
 | `schemas/` | JSON Schemas for `stage.json` v0.1 and v0.2 |
 
 ## Rules that matter
@@ -81,12 +83,13 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 ## Commits and PRs
 
 - Conventional commits, scoped by milestone or area: `feat(m4b): ...`, `fix(render): ...`, `docs(roadmap): ...`, `chore(kiln): ...`.
-- Keep `zig build test` and `zig fmt --check` green; CI runs both, plus a release build and smoke render.
+- Keep `zig build test` (in strict mode) and `zig fmt --check` green; CI runs both, plus a release build and smoke render.
 - Fill in the PR template's checklist, and attach stills, sound sheets or reports when output changes.
 - Update `README.md` when you add or change a CLI flag, and `docs/mcp.md` when you change an MCP tool.
 
 ## Gotchas
 
+- GPU and ffmpeg tests **skip** when EGL or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
 - The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
 - Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.

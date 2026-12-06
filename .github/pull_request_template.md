@@ -4,7 +4,7 @@
 
 ## How it was checked
 
-- [ ] `zig build test` passes
+- [ ] `DOLLY_TEST_STRICT=1 zig build test` passes (strict, so GPU/ffmpeg tests can't silently skip)
 - [ ] `zig build -Doptimize=ReleaseFast` builds
 - [ ] Smoke render looks right (`dolly render <dir> --still 0.0 ...`), stills attached below if the image changed
 

@@ -74,12 +74,14 @@ Run `dolly` with no arguments for the full flag list.
 ## Contributing
 
 ```bash
-zig build test                          # unit + headless EGL/studio tests (needs ffmpeg)
+zig build test                          # whole suite (src/tests.zig)
+zig build test -Dtest-filter=M4a        # only tests whose names contain "M4a"
+DOLLY_TEST_STRICT=1 zig build test      # fail, don't skip, when EGL or ffmpeg is missing
 zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
 zig fmt --check build.zig build.zig.zon src
 ```
 
-CI runs all three on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
+GPU tests skip without a headless EGL/GLES stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Mesa llvmpipe, checks formatting, then builds the release binary and smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 

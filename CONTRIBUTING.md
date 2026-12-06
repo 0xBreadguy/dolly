@@ -27,12 +27,14 @@ SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubunt
 ## Build, test, format
 
 ```bash
-zig build test                                # needs EGL + ffmpeg, no display
+zig build test                                # no display needed
+zig build test -Dtest-filter=M4a              # just the tests whose names match
+DOLLY_TEST_STRICT=1 zig build test            # fail instead of skipping GPU/ffmpeg tests
 zig build -Doptimize=ReleaseFast              # desktop binary
 zig fmt build.zig build.zig.zon src           # CI checks formatting
 ```
 
-No GPU? `export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless` runs everything on Mesa's software renderer, which is what CI does.
+GPU tests skip when there's no EGL/GLES stack and ffmpeg tests skip without `ffmpeg` on `PATH`, so use strict mode when you change rendering or audio. No GPU? `export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless` runs everything on Mesa's software renderer, which is what CI does.
 
 ## Making a change
 

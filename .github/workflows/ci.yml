@@ -3,12 +3,15 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**', 'licenses/**']
   pull_request:
+    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**', 'licenses/**']
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push cancels an older PR run; master runs always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,8 +27,12 @@ env:
 
 jobs:
   test:
-    name: Tests (Linux, Mesa llvmpipe)
+    # One Debug run on Linux. Kiln's own CI already covers its backends, optimize
+    # modes, and macOS/Android/wasm; Dolly's test step never runs Kiln's suite.
+    # Kiln is fetched by `zig build` from the URL+hash pin in build.zig.zon.
+    name: Linux (Mesa llvmpipe EGL, ffmpeg)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -43,12 +50,18 @@ jobs:
       - name: zig fmt --check
         run: zig fmt --check build.zig build.zig.zon src
 
-      - name: zig build test
-        run: zig build test
+      - name: Unit, audio, and headless EGL/Studio/ffmpeg tests
+        env:
+          # Fail (don't skip) GPU/ffmpeg tests if the runner lacks them
+          DOLLY_TEST_STRICT: "1"
+        run: zig build test --summary all
 
   build:
+    # The test step never links SDL3 or runs the CLI, so this job builds the
+    # binary people actually ship and drives it end to end.
     name: Build + smoke (Linux, SDL3 desktop binary)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 

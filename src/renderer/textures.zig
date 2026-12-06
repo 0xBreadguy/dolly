@@ -43,8 +43,9 @@ pub const UiTexture = struct {
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
 
-        // Immutable uncompressed RGBA8 storage (zero ETC2/BCn ringing)
-        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), gl.GL_RGBA8, @intCast(width), @intCast(height));
+        // Immutable uncompressed SRGB8_ALPHA8 storage (zero ETC2/BCn ringing + hardware linear
+        // filtering across bilinear, trilinear, and 16x anisotropic taps).
+        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
 
         // Level 0 upload (top-down: v=0 is top of UI window)
         gl.glTexSubImage2D(

@@ -36,7 +36,6 @@ pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
         .spring => blk: {
             if (u <= 0.0) break :blk 0.0;
             if (u >= 1.0) break :blk 1.0;
-            // Critically-damped-adjacent cinema settle curve
             const decay = @exp(-7.5 * u);
             break :blk 1.0 - decay * (@cos(9.0 * u) + 0.35 * @sin(9.0 * u));
         },
@@ -44,10 +43,10 @@ pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
 }
 
 fn evalCubicBezier(x1: f32, y1: f32, x2: f32, y2: f32, x_target: f64) f64 {
-    // Solve B_x(t) = x_target via Newton-Raphson with bisection fallback
-    const cx1: f64 = x1;
+    // Clamp X handles to [0, 1] so B_x(t) stays monotonic and Newton/bisection always converges.
+    const cx1: f64 = std.math.clamp(@as(f64, x1), 0.0, 1.0);
     const cy1: f64 = y1;
-    const cx2: f64 = x2;
+    const cx2: f64 = std.math.clamp(@as(f64, x2), 0.0, 1.0);
     const cy2: f64 = y2;
 
     var lo: f64 = 0.0;
@@ -84,22 +83,41 @@ fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
     };
 }
 
-fn resolveFocusDistance(
-    pos: [3]f32,
-    target: [3]f32,
-    plane_w: f32,
-    plane_h: f32,
-    explicit_dist: ?f32,
-    focus_uv: ?[2]f32,
-    default_dist: f32,
-    default_uv: ?[2]f32,
-) f32 {
-    if (explicit_dist) |d| return d;
-    const uv = focus_uv orelse default_uv orelse return default_dist;
+fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, plane_h: f32) f32 {
     const pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
     const fwd = cam_mod.normalize(cam_mod.sub(target, pos));
     const view_z = cam_mod.dot(cam_mod.sub(pt, pos), fwd);
     return @max(0.05, view_z);
+}
+
+const ResolvedFocus = union(enum) {
+    uv: [2]f32,
+    dist: f32,
+};
+
+/// Resolve the carried-forward focus spec at keyframe `idx` so segment boundaries never pop
+/// when keyframes mix `focus_point_uv`, `focus_distance_m`, and omitted overrides.
+fn resolveKeyframeFocus(s: *const stage_mod.Stage, idx: usize) ResolvedFocus {
+    var cur: ResolvedFocus = if (s.lens.focus_point_uv) |uv| .{ .uv = uv } else .{ .dist = s.lens.focus_distance_m };
+    for (0..idx + 1) |k| {
+        if (s.keyframes[k].overrides) |ov| {
+            if (ov.focus_distance_m) |d| {
+                cur = .{ .dist = d };
+            } else if (ov.focus_point_uv) |uv| {
+                cur = .{ .uv = uv };
+            }
+        }
+    }
+    return cur;
+}
+
+fn focalLengthForKeyframe(s: *const stage_mod.Stage, kf: stage_mod.Keyframe) f32 {
+    if (kf.camera.fov_deg) |fov_deg| {
+        const clamped = std.math.clamp(fov_deg, 8.0, 110.0);
+        const rad = clamped * (std.math.pi / 180.0);
+        return cam_mod.SENSOR_HEIGHT_MM / (2.0 * @tan(rad * 0.5));
+    }
+    return s.lens.focal_length_mm;
 }
 
 pub fn evaluate(
@@ -141,6 +159,7 @@ pub fn evaluate(
     const pos = lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);
     const roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
+    const focal_mm = lerpF32(focalLengthForKeyframe(s, kf0), focalLengthForKeyframe(s, kf1), w);
 
     const ov0 = kf0.overrides orelse stage_mod.KeyframeOverrides{};
     const ov1 = kf1.overrides orelse stage_mod.KeyframeOverrides{};
@@ -161,18 +180,18 @@ pub fn evaluate(
     const lp_pos1 = ov1.light_pool_pos orelse s.surface.light_pool_pos;
     const lp_pos = lerpVec3(lp_pos0, lp_pos1, w);
 
-    // Focus distance: if either keyframe uses focus_point_uv, interpolate UV on the UI plane
-    // so rack focuses glide smoothly across the display surface.
-    const focus_dist: f32 = blk: {
-        if (ov0.focus_point_uv != null or ov1.focus_point_uv != null) {
-            const uv0 = ov0.focus_point_uv orelse s.lens.focus_point_uv orelse [2]f32{ 0.5, 0.5 };
-            const uv1 = ov1.focus_point_uv orelse s.lens.focus_point_uv orelse uv0;
-            const uv = [2]f32{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) };
-            break :blk resolveFocusDistance(pos, target, plane_w, plane_h, null, uv, s.lens.focus_distance_m, null);
-        }
-        const fd0 = resolveFocusDistance(kf0.camera.position, kf0.camera.target, plane_w, plane_h, ov0.focus_distance_m, null, s.lens.focus_distance_m, s.lens.focus_point_uv);
-        const fd1 = resolveFocusDistance(kf1.camera.position, kf1.camera.target, plane_w, plane_h, ov1.focus_distance_m, null, s.lens.focus_distance_m, s.lens.focus_point_uv);
-        break :blk lerpF32(fd0, fd1, w);
+    // Continuous carried-forward focus resolution (zero pops across mixed uv/dist/default keyframes)
+    const rf0 = resolveKeyframeFocus(s, k0_idx);
+    const rf1 = resolveKeyframeFocus(s, k1_idx);
+    const focus_dist: f32 = switch (rf0) {
+        .uv => |uv0| switch (rf1) {
+            .uv => |uv1| viewDepthToPlaneUv(pos, target, .{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) }, plane_w, plane_h),
+            .dist => |d1| lerpF32(viewDepthToPlaneUv(kf0.camera.position, kf0.camera.target, uv0, plane_w, plane_h), d1, w),
+        },
+        .dist => |d0| switch (rf1) {
+            .uv => |uv1| lerpF32(d0, viewDepthToPlaneUv(kf1.camera.position, kf1.camera.target, uv1, plane_w, plane_h), w),
+            .dist => |d1| lerpF32(d0, d1, w),
+        },
     };
 
     // 2. Active UI state & crossfade transition
@@ -192,7 +211,6 @@ pub fn evaluate(
             const elapsed = time_sec - st.t_sec;
             if (elapsed >= 0.0 and elapsed < st.transition.duration_sec) {
                 const frac = std.math.clamp(elapsed / st.transition.duration_sec, 0.0, 1.0);
-                // Smoothstep transition curve
                 const smooth = frac * frac * (3.0 - 2.0 * frac);
                 next_idx = curr_idx;
                 curr_idx = curr_idx - 1;
@@ -207,7 +225,7 @@ pub fn evaluate(
         .camera_pos = pos,
         .camera_target = target,
         .roll_deg = roll,
-        .focal_length_mm = s.lens.focal_length_mm,
+        .focal_length_mm = focal_mm,
         .aperture_fstop = aperture,
         .focus_distance_m = focus_dist,
         .exposure_ev = exposure,

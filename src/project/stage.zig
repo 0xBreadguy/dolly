@@ -111,11 +111,11 @@ pub const Meta = struct {
 pub const StageSettings = struct {
     background_mode: []const u8 = "cyclorama",
     background_color: [3]f32 = .{ 0.01, 0.01, 0.012 },
-    cyclorama_inner: [3]f32 = .{ 0.055, 0.058, 0.070 },
-    cyclorama_outer: [3]f32 = .{ 0.008, 0.009, 0.012 },
+    cyclorama_inner: [3]f32 = .{ 0.072, 0.076, 0.092 },
+    cyclorama_outer: [3]f32 = .{ 0.008, 0.009, 0.013 },
     plane_width_m: f32 = 1.6,
     corner_radius_px: f32 = 24.0,
-    bezel_mm: f32 = 2.0,
+    bezel_mm: f32 = 6.0,
 };
 
 pub const LensSettings = struct {
@@ -123,13 +123,17 @@ pub const LensSettings = struct {
     aperture_fstop: f32 = 1.8,
     focus_distance_m: f32 = 0.72,
     focus_point_uv: ?[2]f32 = null,
-    max_coc_px: f32 = 30.0,
+    max_coc_px: f32 = 46.0,
 };
 
 pub const SurfaceSettings = struct {
     virtual_resolution: [2]u32 = .{ 1280, 720 },
     subpixel_layout: []const u8 = "rgb_stripe",
     subpixel_strength: f32 = 0.90,
+    /// Artistic peak clamp (in linear UI units) for energy-conserving subpixel pedestal.
+    /// Values >= 3.4 let raw subpixels peak freely; ~1.25–1.45 keeps bright whites seam-free.
+    subpixel_peak: f32 = 1.28,
+    /// Legacy/calibrated multiplier kept for backward-compat with stage.json v0.1 files.
     subpixel_gain: f32 = 3.4,
     pixel_gap: f32 = 0.14,
     glass_reflectivity: f32 = 0.24,
@@ -143,13 +147,14 @@ pub const SurfaceSettings = struct {
 pub const FilmSettings = struct {
     bloom_intensity: f32 = 0.20,
     bloom_threshold: f32 = 0.88,
-    bloom_radius: f32 = 1.35,
+    bloom_radius: f32 = 1.25,
     exposure_ev: f32 = 0.05,
     highlight_shoulder: f32 = 0.85,
     vignette: f32 = 0.28,
     grain_amount: f32 = 0.022,
     grain_size: f32 = 1.0,
     chromatic_aberration: f32 = 0.12,
+    axial_ca: f32 = 0.06,
 };
 
 pub const Transition = struct {
@@ -240,13 +245,15 @@ pub const Stage = struct {
         _ = try SubpixelLayout.fromString(self.surface.subpixel_layout);
         if (self.states.len == 0) return error.NoStates;
         if (self.keyframes.len == 0) return error.NoKeyframes;
-        for (self.states) |st| {
+        for (self.states, 0..) |st, i| {
             _ = try TransitionKind.fromString(st.transition.type);
             if (st.t_sec < 0.0) return error.NegativeTimestamp;
+            if (i > 0 and st.t_sec < self.states[i - 1].t_sec) return error.UnsortedStates;
         }
-        for (self.keyframes) |kf| {
+        for (self.keyframes, 0..) |kf, i| {
             _ = try EasingKind.fromString(kf.easing);
             if (kf.t_sec < 0.0) return error.NegativeTimestamp;
+            if (i > 0 and kf.t_sec < self.keyframes[i - 1].t_sec) return error.UnsortedKeyframes;
         }
     }
 

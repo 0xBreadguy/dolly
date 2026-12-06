@@ -17,25 +17,59 @@ pub const BG_FRAG =
     \\#version 300 es
     \\precision highp float;
     \\in vec2 vUv;
+    \\
     \\uniform int uBgMode;          // 0=void, 1=cyclorama, 2=transparent
     \\uniform vec3 uBgColor;
     \\uniform vec3 uCycInner;
     \\uniform vec3 uCycOuter;
     \\uniform float uAspect;
+    \\uniform float uHalfTanY;
+    \\uniform vec3 uCamPos;
+    \\uniform vec3 uCamRight;
+    \\uniform vec3 uCamUp;
+    \\uniform vec3 uCamFwd;
+    \\uniform vec2 uPlaneSize;
+    \\uniform float uCornerRadiusM;
+    \\uniform vec3 uLightPoolPos;
+    \\
     \\layout(location = 0) out vec4 outScene;
     \\layout(location = 1) out float outCoverage;
+    \\
+    \\const float WALL_Z = -0.35;
+    \\
+    \\float sdRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + vec2(r);
+    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\
     \\void main() {
-    \\    vec3 col = uBgColor;
-    \\    if (uBgMode == 1) {
-    \\        vec2 p = (vUv - vec2(0.5, 0.44)) * vec2(uAspect, 1.0);
-    \\        float r = length(p);
-    \\        float t = smoothstep(0.0, 1.05, r);
-    \\        col = mix(uCycInner, uCycOuter, t);
-    \\    } else if (uBgMode == 2) {
-    \\        col = vec3(0.0);
+    \\    if (uBgMode == 2) {
+    \\        outScene = vec4(0.0, 0.0, 0.0, 100.0);
+    \\        outCoverage = 0.0;
+    \\        return;
     \\    }
-    \\    // Alpha stores camera-space linear depth in meters (far sentinel for backdrop)
-    \\    outScene = vec4(col, 1000.0);
+    \\    vec2 ndc = vUv * 2.0 - 1.0;
+    \\    vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * uHalfTanY * uAspect) + uCamUp * (ndc.y * uHalfTanY));
+    \\
+    \\    vec3 col = (uBgMode == 0) ? uBgColor : uCycOuter;
+    \\    float wallDepth = 20.0;
+    \\    if (rd.z < -1e-4) {
+    \\        float t = (WALL_Z - uCamPos.z) / rd.z;
+    \\        if (t > 0.05) {
+    \\            vec3 hit = uCamPos + rd * t;
+    \\            wallDepth = max(0.05, dot(hit - uCamPos, uCamFwd));
+    \\            if (uBgMode == 1) {
+    \\                // World-space studio cyclorama + 3D parallax soft drop shadow behind the glass plane
+    \\                vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
+    \\                float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
+    \\                float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
+    \\                float wallRad = length(hit.xy - vec2(0.0, 0.08));
+    \\                col = mix(uCycInner, uCycOuter, smoothstep(0.0, 1.85, wallRad));
+    \\                col *= (1.0 - 0.62 * shadow);
+    \\            }
+    \\        }
+    \\    }
+    \\    outScene = vec4(col, wallDepth);
     \\    outCoverage = 0.0;
     \\}
 ;
@@ -43,8 +77,8 @@ pub const BG_FRAG =
 pub const WINDOW_VERT =
     \\#version 300 es
     \\precision highp float;
-    \\layout(location = 0) in vec2 aPos; // [-0.5 .. +0.5]
-    \\layout(location = 1) in vec2 aUv;  // [0..1], v=0 top
+    \\layout(location = 0) in vec2 aPos; // Inflated [-0.515 .. +0.515] so straight edges get full AA ramp
+    \\layout(location = 1) in vec2 aUv;  // [-0.015 .. +1.015], v=0 top
     \\uniform vec2 uPlaneSize;           // world width, height in meters
     \\uniform mat4 uView;
     \\uniform mat4 uProj;
@@ -68,26 +102,31 @@ pub const WINDOW_FRAG =
     \\in vec3 vWorldPos;
     \\in float vViewDepth;
     \\
-    \\uniform sampler2D uFrameCurr;
+    \\uniform sampler2D uFrameCurr;     // GL_SRGB8_ALPHA8 -> hardware linear filtering!
     \\uniform sampler2D uFrameNext;
     \\uniform float uTransitionMix;
     \\
     \\uniform vec2 uPlaneSize;
     \\uniform vec2 uVirtualRes;
-    \\uniform int uSubpixelLayout;    // 0=none, 1=rgb, 2=bgr, 3=oled
+    \\uniform int uSubpixelLayout;      // 0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_pentile
     \\uniform float uSubpixelStrength;
-    \\uniform float uSubpixelGain;
+    \\uniform float uSubpixelPeak;      // Energy-preserving peak pedestal (linear units, default 1.28)
     \\uniform float uPixelGap;
     \\
-    \\uniform vec3 uCameraPos;
+    \\uniform vec3 uCamPos;
+    \\uniform vec3 uCamRight;
+    \\uniform vec3 uCamUp;
+    \\uniform vec3 uCamFwd;
+    \\uniform float uHalfTanY;
     \\uniform float uGlassReflectivity;
     \\uniform float uGlassRoughness;
     \\uniform float uLightPoolIntensity;
     \\uniform vec3 uLightPoolPos;
     \\uniform vec2 uLightPoolSpread;
     \\uniform vec3 uLightPoolColor;
-    \\uniform float uCornerRadiusNorm; // radius relative to plane height
-    \\uniform float uBezelNorm;        // anodized rim width relative to plane height
+    \\uniform float uCornerRadiusNorm;
+    \\uniform float uCornerRadiusM;
+    \\uniform float uBezelNorm;
     \\
     \\uniform int uBgMode;
     \\uniform vec3 uBgColor;
@@ -98,62 +137,85 @@ pub const WINDOW_FRAG =
     \\layout(location = 0) out vec4 outScene;
     \\layout(location = 1) out float outCoverage;
     \\
-    \\vec3 srgbToLinear(vec3 s) {
-    \\    vec3 lo = s / 12.92;
-    \\    vec3 hi = pow((s + 0.055) / 1.055, vec3(2.4));
-    \\    return mix(lo, hi, step(vec3(0.04045), s));
-    \\}
+    \\const float WALL_Z = -0.35;
+    \\const float PI = 3.14159265359;
     \\
     \\float sdRoundedBox(vec2 p, vec2 b, float r) {
     \\    vec2 q = abs(p) - b + vec2(r);
     \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\
-    \\float pulseIntegral(float x, float lo, float hi) {
-    \\    float n = floor(x);
-    \\    float f = fract(x);
-    \\    return n * (hi - lo) + clamp(f - lo, 0.0, hi - lo);
+    \\// Precision-safe periodic box-pulse integral (works in local fract() space to prevent
+    \\// high-coordinate cancellation even at 3840+ virtual resolution).
+    \\float pulseIntegralLocal(float f, float lo, float hi) {
+    \\    float n = floor(f);
+    \\    float fr = f - n;
+    \\    return n * (hi - lo) + clamp(fr - lo, 0.0, hi - lo);
     \\}
     \\
-    \\// Exact 1D box-filtered periodic pulse integral: zero Moire aliasing at any zoom level.
     \\float filteredPulse(float x, float fw, float lo, float hi) {
+    \\    float f = fract(x);
     \\    float halfW = clamp(fw * 0.5, 0.002, 0.5);
-    \\    return (pulseIntegral(x + halfW, lo, hi) - pulseIntegral(x - halfW, lo, hi)) / (2.0 * halfW);
+    \\    return (pulseIntegralLocal(f + halfW, lo, hi) - pulseIntegralLocal(f - halfW, lo, hi)) / (2.0 * halfW);
     \\}
     \\
-    \\vec3 evalSubpixelMask(vec2 px, vec2 fw, int layoutMode, float gap) {
-    \\    if (layoutMode == 0) return vec3(1.0);
+    \\// Evaluates subpixel mask AND outputs exact analytical per-channel mean duty cycle.
+    \\vec3 evalSubpixelMask(vec2 px, vec2 fw, int layoutMode, float gap, out vec3 meanMask) {
+    \\    if (layoutMode == 0) {
+    \\        meanMask = vec3(1.0);
+    \\        return vec3(1.0);
+    \\    }
+    \\    if (layoutMode == 3) {
+    \\        // True Diamond PenTile OLED: green ovals centered in cell, alternating R/B diamonds at corners
+    \\        float aa = clamp(max(fw.x, fw.y) * 0.65, 0.015, 0.22);
+    \\        vec2 c = fract(px) - 0.5;
+    \\        float g = 1.0 - smoothstep(-aa, aa, length(c * vec2(1.0, 0.72)) - 0.19);
+    \\        vec2 k = fract(px + 0.5) - 0.5;
+    \\        float rb = 1.0 - smoothstep(-aa, aa, abs(k.x) + abs(k.y) - 0.27);
+    \\        float par = mod(floor(px.x + 0.5) + floor(px.y + 0.5), 2.0);
+    \\        // Exact analytical per-channel areas (eliminates OLED green tint completely)
+    \\        float meanG = PI * 0.19 * 0.19 / 0.72;
+    \\        float meanRB = 0.27 * 0.27;
+    \\        meanMask = vec3(meanRB, meanG, meanRB);
+    \\        return vec3(rb * (1.0 - par), g, rb * par);
+    \\    }
+    \\
     \\    float gY = clamp(gap * 0.5, 0.0, 0.35);
     \\    float yMask = filteredPulse(px.y, fw.y, gY, 1.0 - gY);
+    \\    float yDuty = max(0.05, 1.0 - 2.0 * gY);
     \\
     \\    float gX = clamp(gap * 0.22, 0.0, 0.10);
+    \\    float xDuty = max(0.05, (1.0 / 3.0) - 2.0 * gX);
     \\    float s0 = filteredPulse(px.x, fw.x, 0.0000 + gX, 0.3333 - gX);
     \\    float s1 = filteredPulse(px.x, fw.x, 0.3333 + gX, 0.6667 - gX);
     \\    float s2 = filteredPulse(px.x, fw.x, 0.6667 + gX, 1.0000 - gX);
     \\
+    \\    meanMask = vec3(xDuty * yDuty);
     \\    if (layoutMode == 1) {
-    \\        // LCD RGB vertical stripes
     \\        return vec3(s0, s1, s2) * yMask;
-    \\    } else if (layoutMode == 2) {
-    \\        // LCD BGR vertical stripes
-    \\        return vec3(s2, s1, s0) * yMask;
     \\    } else {
-    \\        // OLED subpixels: deeper black matrix & slightly wider green emitter aperture
-    \\        float oy = clamp(gap * 0.72 + 0.06, 0.06, 0.38);
-    \\        float oR = filteredPulse(px.x, fw.x, 0.04, 0.28) * filteredPulse(px.y, fw.y, oy, 1.0 - oy);
-    \\        float oG = filteredPulse(px.x, fw.x, 0.36, 0.64) * filteredPulse(px.y, fw.y, oy * 0.85, 1.0 - oy * 0.85) * 1.06;
-    \\        float oB = filteredPulse(px.x, fw.x, 0.72, 0.96) * filteredPulse(px.y, fw.y, oy, 1.0 - oy);
-    \\        return vec3(oR, oG, oB);
+    \\        return vec3(s2, s1, s0) * yMask;
     \\    }
     \\}
     \\
+    \\// View-dependent ray-intersected overhead studio softbox reflection:
+    \\// glides smoothly across the glass as the camera orbits without lifting UI blacks into haze.
+    \\vec3 softboxRefl(vec3 P, vec3 R, float rough) {
+    \\    if (R.z <= 0.001) return vec3(0.0);
+    \\    float t = (uLightPoolPos.z - P.z) / R.z;
+    \\    if (t <= 0.0) return vec3(0.0);
+    \\    vec2 hit = (P + R * t).xy;
+    \\    vec2 q = abs(hit - uLightPoolPos.xy) - uLightPoolSpread * 0.5;
+    \\    float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    \\    float pen = mix(0.05, 0.45, rough) * t;
+    \\    return uLightPoolColor * (1.0 - smoothstep(-pen, pen, sd));
+    \\}
+    \\
     \\vec3 sampleStudioEnv(vec3 R, float roughness) {
-    \\    // Analytic darkroom softbox reflection: soft overhead strip + cool side falloff
-    \\    float overhead = smoothstep(0.10 - roughness * 0.25, 0.85, R.y);
-    \\    float softboxX = exp(-pow(R.x * (2.2 - roughness * 1.1), 2.0));
-    \\    float softbox = overhead * (0.28 + 0.72 * softboxX);
-    \\    vec3 keyCol = vec3(0.95, 0.97, 1.04) * softbox * 0.75;
-    \\    vec3 horizon = vec3(0.06, 0.07, 0.09) * exp(-abs(R.y) * 4.0);
+    \\    float overhead = smoothstep(0.05 - roughness * 0.2, 0.85, R.y);
+    \\    float softboxX = exp(-pow(R.x * (2.0 - roughness * 0.9), 2.0));
+    \\    vec3 keyCol = vec3(0.95, 0.97, 1.04) * overhead * (0.25 + 0.75 * softboxX) * 0.45;
+    \\    vec3 horizon = vec3(0.04, 0.05, 0.065) * exp(-abs(R.y) * 4.5);
     \\    return keyCol + horizon;
     \\}
     \\
@@ -161,12 +223,23 @@ pub const WINDOW_FRAG =
     \\    if (uBgMode == 2) return vec3(0.0);
     \\    if (uBgMode == 0) return uBgColor;
     \\    float asp = uViewportRes.x / max(1.0, uViewportRes.y);
-    \\    vec2 p = (screenUv - vec2(0.5, 0.44)) * vec2(asp, 1.0);
-    \\    return mix(uCycInner, uCycOuter, smoothstep(0.0, 1.05, length(p)));
+    \\    vec2 ndc = screenUv * 2.0 - 1.0;
+    \\    vec3 rd = normalize(uCamFwd + uCamRight * (ndc.x * uHalfTanY * asp) + uCamUp * (ndc.y * uHalfTanY));
+    \\    if (rd.z < -1e-4) {
+    \\        float t = (WALL_Z - uCamPos.z) / rd.z;
+    \\        if (t > 0.05) {
+    \\            vec3 hit = uCamPos + rd * t;
+    \\            vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
+    \\            float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
+    \\            float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
+    \\            float wallRad = length(hit.xy - vec2(0.0, 0.08));
+    \\            return mix(uCycInner, uCycOuter, smoothstep(0.0, 1.85, wallRad)) * (1.0 - 0.62 * shadow);
+    \\        }
+    \\    }
+    \\    return uCycOuter;
     \\}
     \\
     \\void main() {
-    \\    // Rounded-corner SDF in aspect-corrected plane space (height = 1.0)
     \\    float planeAspect = uPlaneSize.x / max(0.001, uPlaneSize.y);
     \\    vec2 boxP = vec2((vUv.x - 0.5) * planeAspect, vUv.y - 0.5);
     \\    vec2 halfExt = vec2(0.5 * planeAspect, 0.5);
@@ -175,53 +248,59 @@ pub const WINDOW_FRAG =
     \\    float edgeAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\    if (edgeAlpha <= 0.002) discard;
     \\
-    \\    // Sample @4x uncompressed UI frame(s) and decode to linear light
-    \\    vec3 s0 = texture(uFrameCurr, vUv).rgb;
-    \\    vec3 s1 = (uTransitionMix > 0.001) ? texture(uFrameNext, vUv).rgb : s0;
-    \\    vec3 rawLin = mix(srgbToLinear(s0), srgbToLinear(s1), uTransitionMix);
-    \\
-    \\    // Virtual display pixel grid + analytically box-filtered RGB/OLED subpixel mask
+    \\    // Virtual display pixel grid + anti-shimmer pullback fade
     \\    vec2 px = vUv * uVirtualRes;
     \\    vec2 fw = max(fwidth(px), vec2(0.0005));
     \\    float pxFootprint = max(fw.x, fw.y);
-    \\    // Anti-shimmer fade on pullback (zero Moire shimmer at every distance)
     \\    float subpixelVis = 1.0 - smoothstep(0.10, 0.30, pxFootprint);
     \\
-    \\    vec3 mask = evalSubpixelMask(px, fw, uSubpixelLayout, uPixelGap);
-    \\    vec3 maskedLin = rawLin * mask * uSubpixelGain;
+    \\    // Snap sampling toward virtual pixel centers when magnified so each emitter cell is crisp
+    \\    // while keeping continuous derivatives for clean hardware trilinear + anisotropic mip selection.
+    \\    vec2 dUdx = dFdx(vUv);
+    \\    vec2 dUdy = dFdy(vUv);
+    \\    vec2 snappedUv = (floor(px) + 0.5) / uVirtualRes;
+    \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
+    \\
+    \\    vec3 lin0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy).rgb;
+    \\    vec3 lin1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy).rgb : lin0;
+    \\    vec3 rawLin = mix(lin0, lin1, uTransitionMix);
+    \\
+    \\    // Per-channel energy-conserving subpixel mask + peak pedestal:
+    \\    // mean(maskedLin) == rawLin at every brightness & zoom level (zero focal seam, zero OLED tint).
+    \\    vec3 meanMask;
+    \\    vec3 mask = evalSubpixelMask(px, fw, uSubpixelLayout, uPixelGap, meanMask);
+    \\    vec3 unit = mask / max(meanMask, vec3(1e-4));
+    \\    vec3 peak = rawLin / max(meanMask, vec3(1e-4));
+    \\    vec3 ped = clamp((peak - vec3(uSubpixelPeak)) / max(peak - rawLin, vec3(1e-4)), 0.0, 1.0);
+    \\    vec3 maskedLin = rawLin * mix(unit, vec3(1.0), ped);
     \\    vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
     \\
-    \\    // Crisp anodized glass bezel + directional overhead chamfer catchlight
+    \\    // Anodized glass bezel + overhead directional chamfer catchlight (strictly ascending smoothstep)
     \\    if (uBezelNorm > 0.0001) {
     \\        float bezelMask = smoothstep(-uBezelNorm - aa, -uBezelNorm + aa, d);
-    \\        float innerRim = exp(-pow((d + uBezelNorm * 0.45) / max(aa * 1.4, uBezelNorm * 0.22), 2.0));
-    \\        float topCatch = smoothstep(0.35, -0.45, boxP.y) * 0.14 + 0.04;
-    \\        vec3 bezelCol = vec3(0.032, 0.036, 0.044) + vec3(innerRim * topCatch) * uLightPoolColor;
-    \\        panelLin = mix(panelLin, bezelCol, bezelMask * 0.90);
+    \\        float innerRim = exp(-pow((d + uBezelNorm * 0.42) / max(aa * 1.4, uBezelNorm * 0.22), 2.0));
+    \\        float topCatch = (1.0 - smoothstep(-0.45, 0.35, boxP.y)) * 0.16 + 0.04;
+    \\        vec3 bezelCol = vec3(0.026, 0.029, 0.036) + vec3(innerRim * topCatch) * uLightPoolColor;
+    \\        panelLin = mix(panelLin, bezelCol, bezelMask * 0.92);
     \\    }
     \\
-    \\    // Glass surface shading: Gaussian overhead light pool + Schlick Fresnel sheen
+    \\    // View-dependent studio softbox reflection + Schlick Fresnel glass sheen
     \\    vec3 N = vec3(0.0, 0.0, 1.0);
-    \\    vec3 V = normalize(uCameraPos - vWorldPos);
+    \\    vec3 V = normalize(uCamPos - vWorldPos);
     \\    float ndotv = max(dot(N, V), 0.0);
     \\    float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
     \\    vec3 R = reflect(-V, N);
     \\
-    \\    // Analytic Gaussian overhead light pool projected onto the display glass
     \\    vec2 poolDelta = (vWorldPos.xy - uLightPoolPos.xy) / max(vec2(0.05), uLightPoolSpread);
     \\    float lightPool = exp(-dot(poolDelta, poolDelta));
-    \\    // Specular highlight component from overhead light position
-    \\    vec3 L = normalize(uLightPoolPos - vWorldPos);
-    \\    vec3 H = normalize(L + V);
-    \\    float specPow = mix(96.0, 14.0, uGlassRoughness);
-    \\    float spec = pow(max(dot(N, H), 0.0), specPow) * (0.25 + 0.75 * fresnel);
-    \\
+    \\    vec3 sbox = softboxRefl(vWorldPos, R, uGlassRoughness);
     \\    vec3 envRefl = sampleStudioEnv(R, uGlassRoughness) * uGlassReflectivity * fresnel;
-    \\    vec3 overheadGlow = uLightPoolColor * uLightPoolIntensity * (lightPool * (0.045 + 0.28 * fresnel) + spec * 0.35);
+    \\    // Crisp view-dependent softbox reflection + whisper-quiet diffuse ambient (keeps blacks deep!)
+    \\    vec3 glassGlow = sbox * uLightPoolIntensity * 1.85 * fresnel +
+    \\                     uLightPoolColor * uLightPoolIntensity * lightPool * (0.008 + 0.12 * fresnel);
     \\
-    \\    vec3 radiance = panelLin + envRefl + overheadGlow;
+    \\    vec3 radiance = panelLin + envRefl + glassGlow;
     \\
-    \\    // Anti-alias rounded outer corners cleanly against backdrop without corrupting depth alpha
     \\    if (edgeAlpha < 0.998 && uBgMode != 2) {
     \\        vec3 bg = evalBackdrop(gl_FragCoord.xy / uViewportRes);
     \\        radiance = mix(bg, radiance, edgeAlpha);
@@ -234,6 +313,84 @@ pub const WINDOW_FRAG =
     \\}
 ;
 
+// Pass 2a: Classify each 16x16 tile -> { maxAbsCoc, maxNearCoc, minDepth, hasPlane }
+pub const DOF_TILE_BUILD_FRAG =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform sampler2D uSceneTex;
+    \\uniform sampler2D uCoverageTex;
+    \\uniform ivec2 uSceneSize;
+    \\uniform float uViewportHeight;
+    \\uniform float uFocalLengthM;
+    \\uniform float uApertureFstop;
+    \\uniform float uFocusDistanceM;
+    \\uniform float uMaxCocPx;
+    \\out vec4 outTile;
+    \\
+    \\const float SENSOR_HEIGHT_M = 0.024;
+    \\
+    \\float computeSignedCocRadiusPx(float depthM) {
+    \\    float d = max(0.05, depthM);
+    \\    float denom = max(0.01, uApertureFstop * max(0.02, uFocusDistanceM - uFocalLengthM));
+    \\    float cocDiamM = (uFocalLengthM * uFocalLengthM / denom) * ((d - uFocusDistanceM) / d);
+    \\    // Physical radius = 0.5 * thin-lens diameter
+    \\    float cocRadPx = 0.5 * cocDiamM * (uViewportHeight / SENSOR_HEIGHT_M);
+    \\    return clamp(cocRadPx, -uMaxCocPx, uMaxCocPx);
+    \\}
+    \\
+    \\void main() {
+    \\    ivec2 tileCoord = ivec2(gl_FragCoord.xy);
+    \\    ivec2 base = tileCoord * 16;
+    \\    float maxAbs = 0.0;
+    \\    float maxNear = 0.0;
+    \\    float hasPlane = 0.0;
+    \\    for (int y = 0; y < 16; ++y) {
+    \\        int py = min(base.y + y, uSceneSize.y - 1);
+    \\        for (int x = 0; x < 16; ++x) {
+    \\            int px = min(base.x + x, uSceneSize.x - 1);
+    \\            float depth = texelFetch(uSceneTex, ivec2(px, py), 0).a;
+    \\            float cov = texelFetch(uCoverageTex, ivec2(px, py), 0).r;
+    \\            float coc = computeSignedCocRadiusPx(depth);
+    \\            maxAbs = max(maxAbs, abs(coc));
+    \\            if (coc < 0.0) maxNear = max(maxNear, -coc);
+    \\            if (cov > 0.001) hasPlane = 1.0;
+    \\        }
+    \\    }
+    \\    outTile = vec4(maxAbs, maxNear, 0.0, hasPlane);
+    \\}
+;
+
+// Pass 2b: Dilate tile bounds by ceil(maxCoc / 16) so foreground bokeh bleed is never clipped
+pub const DOF_TILE_DILATE_FRAG =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform sampler2D uTileSrc;
+    \\uniform ivec2 uTileSize;
+    \\uniform int uTileRadius;
+    \\out vec4 outTile;
+    \\void main() {
+    \\    ivec2 tc = ivec2(gl_FragCoord.xy);
+    \\    float maxAbs = 0.0;
+    \\    float maxNear = 0.0;
+    \\    float hasPlane = 0.0;
+    \\    int r = min(uTileRadius, 8);
+    \\    for (int dy = -8; dy <= 8; ++dy) {
+    \\        if (dy < -r || dy > r) continue;
+    \\        int ty = clamp(tc.y + dy, 0, uTileSize.y - 1);
+    \\        for (int dx = -8; dx <= 8; ++dx) {
+    \\            if (dx < -r || dx > r) continue;
+    \\            int tx = clamp(tc.x + dx, 0, uTileSize.x - 1);
+    \\            vec4 t = texelFetch(uTileSrc, ivec2(tx, ty), 0);
+    \\            maxAbs = max(maxAbs, t.x);
+    \\            maxNear = max(maxNear, t.y);
+    \\            hasPlane = max(hasPlane, t.w);
+    \\        }
+    \\    }
+    \\    outTile = vec4(maxAbs, maxNear, 0.0, hasPlane);
+    \\}
+;
+
+// Pass 2c: Tile-accelerated golden-angle spiral DoF with IGN angle+radius jitter & axial CA
 pub const DOF_FRAG =
     \\#version 300 es
     \\precision highp float;
@@ -241,13 +398,17 @@ pub const DOF_FRAG =
     \\
     \\uniform sampler2D uSceneTex;     // RGB = linear HDR, A = view depth (m)
     \\uniform sampler2D uCoverageTex;  // R = plane coverage
-    \\uniform vec2 uTexelSize;         // 1.0 / resolution
+    \\uniform sampler2D uTileTex;      // dilated 16x16 tile { maxAbs, maxNear, 0, hasPlane }
+    \\uniform ivec2 uTileSize;
+    \\uniform vec2 uTexelSize;
     \\uniform float uViewportHeight;
-    \\uniform float uFocalLengthM;     // focal_length_mm * 0.001
+    \\uniform float uFocalLengthM;
     \\uniform float uApertureFstop;
     \\uniform float uFocusDistanceM;
-    \\uniform float uMaxCocPx;         // scaled to current output height
-    \\uniform int uTapCount;           // 48-64 interactive, 256 final 4K
+    \\uniform float uMaxCocPx;
+    \\uniform int uTapCount;
+    \\uniform float uAxialCA;
+    \\uniform int uTransparentBg;
     \\
     \\layout(location = 0) out vec4 outDof; // RGB = DoF HDR, A = normalized signed CoC [-1..1]
     \\layout(location = 1) out float outDofCov;
@@ -255,72 +416,94 @@ pub const DOF_FRAG =
     \\const float GOLDEN_ANGLE = 2.399963229728653;
     \\const float SENSOR_HEIGHT_M = 0.024;
     \\
-    \\float computeSignedCocPx(float depthM) {
-    \\    // Background sentinel gets gentle far blur instead of extreme infinity spike
-    \\    float d = (depthM > 500.0) ? (uFocusDistanceM * 4.0) : max(0.05, depthM);
+    \\float computeSignedCocRadiusPx(float depthM) {
+    \\    float d = max(0.05, depthM);
     \\    float denom = max(0.01, uApertureFstop * max(0.02, uFocusDistanceM - uFocalLengthM));
-    \\    float cocMeters = (uFocalLengthM * uFocalLengthM / denom) * ((d - uFocusDistanceM) / d);
-    \\    float cocPx = cocMeters * (uViewportHeight / SENSOR_HEIGHT_M);
-    \\    return clamp(cocPx, -uMaxCocPx, uMaxCocPx);
+    \\    float cocDiamM = (uFocalLengthM * uFocalLengthM / denom) * ((d - uFocusDistanceM) / d);
+    \\    float cocRadPx = 0.5 * cocDiamM * (uViewportHeight / SENSOR_HEIGHT_M);
+    \\    return clamp(cocRadPx, -uMaxCocPx, uMaxCocPx);
     \\}
     \\
-    \\// Deterministic Interleaved Gradient Noise (Jimenez) for artifact-free bokeh disc rotation
+    \\// Deterministic Interleaved Gradient Noise (Jimenez)
     \\float ign(vec2 p) {
     \\    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
     \\}
     \\
     \\void main() {
     \\    vec4 center = texture(uSceneTex, vUv);
-    \\    float centerCov = texture(uCoverageTex, vUv).r;
-    \\    float centerCoc = computeSignedCocPx(center.a);
+    \\    float centerCov = (uTransparentBg != 0) ? texture(uCoverageTex, vUv).r : 1.0;
+    \\    float centerCoc = computeSignedCocRadiusPx(center.a);
     \\    float absCenterCoc = abs(centerCoc);
     \\    float normCoc = (uMaxCocPx > 0.001) ? (centerCoc / uMaxCocPx) : 0.0;
     \\
-    \\    if (uMaxCocPx < 0.25 || uTapCount <= 1) {
+    \\    ivec2 tileCoord = clamp(ivec2(gl_FragCoord.xy) / 16, ivec2(0), uTileSize - ivec2(1));
+    \\    vec4 tile = texelFetch(uTileTex, tileCoord, 0);
+    \\    float tileMaxNear = tile.y;
+    \\    float tileHasPlane = tile.w;
+    \\
+    \\    // Tile-safe early-out:
+    \\    // 1. Pure smooth cyclorama background with zero UI plane inside blur radius
+    \\    // 2. Sharp region with zero near-field bokeh bleed possible
+    \\    float maxRadius = max(absCenterCoc * (1.0 + uAxialCA), tileMaxNear);
+    \\    if (uMaxCocPx < 0.25 || uTapCount <= 1 || maxRadius < 0.35 || (tileHasPlane < 0.5 && uTransparentBg == 0)) {
     \\        outDof = vec4(center.rgb, normCoc);
     \\        outDofCov = centerCov;
     \\        return;
     \\    }
     \\
-    \\    vec3 acc = center.rgb;
-    \\    float accCov = centerCov;
-    \\    float totalW = 1.0;
+    \\    // Adaptive tap count proportional to actual search radius (eliminates transition-band
+    \\    // undersampling while accelerating tight-blur tiles).
+    \\    float radFrac = clamp(maxRadius / max(1.0, uMaxCocPx * 0.45), 0.14, 1.0);
+    \\    int localTaps = clamp(int(ceil(float(uTapCount) * radFrac)), min(24, uTapCount), uTapCount);
+    \\    float fTaps = float(localTaps);
     \\
-    \\    float fTaps = float(uTapCount);
-    \\    float maxRadius = max(absCenterCoc, uMaxCocPx * 0.45);
+    \\    // Jitter BOTH angle and radial step deterministically to eliminate pixel-grid crawling
     \\    float angleJitter = ign(gl_FragCoord.xy) * 6.2831853;
+    \\    float radJitter = ign(gl_FragCoord.xy + vec2(17.3, 9.1));
+    \\
+    \\    // Fast macro lens axial CA: magenta in front of focus, subtle green behind focus
+    \\    vec3 caScale = 1.0 + uAxialCA * vec3(-1.0, 1.0, -1.0) * sign(centerCoc);
+    \\    vec3 absCenter3 = vec3(absCenterCoc) * caScale;
+    \\
+    \\    vec3 acc = center.rgb;
+    \\    vec3 totalW = vec3(1.0);
+    \\    float accCov = centerCov;
+    \\    float totalCovW = 1.0;
     \\
     \\    for (int i = 0; i < 256; ++i) {
-    \\        if (i >= uTapCount) break;
-    \\        float fi = float(i) + 0.5;
-    \\        float rNorm = sqrt(fi / fTaps);
+    \\        if (i >= localTaps) break;
+    \\        float fi = float(i);
+    \\        float rNorm = sqrt((fi + radJitter) / fTaps);
     \\        float rPx = rNorm * maxRadius;
-    \\        float theta = fi * GOLDEN_ANGLE + angleJitter;
+    \\        float theta = (fi + 0.5) * GOLDEN_ANGLE + angleJitter;
     \\        vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
     \\        vec2 sampleUv = clamp(vUv + offset, vec2(0.0005), vec2(0.9995));
     \\
     \\        vec4 s = texture(uSceneTex, sampleUv);
-    \\        float sCov = texture(uCoverageTex, sampleUv).r;
-    \\        float sCoc = computeSignedCocPx(s.a);
+    \\        float sCoc = computeSignedCocRadiusPx(s.a);
     \\        float absSCoc = abs(sCoc);
     \\
-    \\        // Smooth optical disc inclusion (soft Gaussian-edged aperture avoids ring aliasing)
-    \\        float sampleReaches = smoothstep(rPx - 1.5, rPx + 1.5, absSCoc);
-    \\        float centerReaches = smoothstep(rPx - 1.5, rPx + 1.5, absCenterCoc);
-    \\        // Prevent sharp foreground from leaking onto blurred background;
-    \\        // only defocused foreground (sCoc < -0.5 && s.a < center.a) bleeds over sharper planes.
-    \\        float fgReject = (s.a < center.a - 0.015) ? sampleReaches : 1.0;
-    \\        float w = (sCoc < -0.5 && s.a < center.a - 0.005) ? sampleReaches : (centerReaches * fgReject);
+    \\        vec3 sCaScale = 1.0 + uAxialCA * vec3(-1.0, 1.0, -1.0) * sign(sCoc);
+    \\        vec3 sampleReach3 = smoothstep(vec3(rPx - 1.5), vec3(rPx + 1.5), vec3(absSCoc) * sCaScale);
+    \\        vec3 centerReach3 = smoothstep(vec3(rPx - 1.5), vec3(rPx + 1.5), absCenter3);
     \\
-    \\        if (w > 0.0001) {
-    \\            acc += s.rgb * w;
-    \\            accCov += sCov * w;
-    \\            totalW += w;
+    \\        vec3 fgReject3 = (s.a < center.a - 0.015) ? sampleReach3 : vec3(1.0);
+    \\        vec3 w3 = (sCoc < -0.5 && s.a < center.a - 0.005) ? sampleReach3 : (centerReach3 * fgReject3);
+    \\
+    \\        acc += s.rgb * w3;
+    \\        totalW += w3;
+    \\
+    \\        if (uTransparentBg != 0) {
+    \\            float wg = w3.g;
+    \\            if (wg > 0.0001) {
+    \\                accCov += texture(uCoverageTex, sampleUv).r * wg;
+    \\                totalCovW += wg;
+    \\            }
     \\        }
     \\    }
     \\
     \\    outDof = vec4(acc / totalW, normCoc);
-    \\    outDofCov = accCov / totalW;
+    \\    outDofCov = (uTransparentBg != 0) ? (accCov / totalCovW) : 1.0;
     \\}
 ;
 
@@ -337,7 +520,7 @@ pub const BLOOM_PREFILTER_FRAG =
     \\
     \\vec3 softThreshold(vec3 c, float thresh) {
     \\    float br = max(c.r, max(c.g, c.b));
-    \\    float knee = max(0.001, thresh * 0.5);
+    \\    float knee = max(0.001, thresh * 0.38);
     \\    float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     \\    soft = (soft * soft) / (4.0 * knee);
     \\    float contrib = max(soft, br - thresh) / max(br, 0.0001);
@@ -345,7 +528,6 @@ pub const BLOOM_PREFILTER_FRAG =
     \\}
     \\
     \\void main() {
-    \\    // 4-tap Karis-averaged box downsample eliminates 1px bright text fireflies
     \\    vec2 o = uSrcTexelSize;
     \\    vec3 c0 = texture(uDofTex, vUv + vec2(-o.x, -o.y)).rgb;
     \\    vec3 c1 = texture(uDofTex, vUv + vec2( o.x, -o.y)).rgb;
@@ -362,15 +544,34 @@ pub const BLOOM_PREFILTER_FRAG =
     \\}
 ;
 
+pub const BLOOM_DOWN_FRAG =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 vUv;
+    \\uniform sampler2D uSrcTex;
+    \\uniform vec2 uSrcTexelSize;
+    \\out vec4 outColor;
+    \\void main() {
+    \\    vec2 o = uSrcTexelSize * 0.5;
+    \\    vec3 s = 0.25 * (
+    \\        texture(uSrcTex, vUv + vec2(-o.x, -o.y)).rgb +
+    \\        texture(uSrcTex, vUv + vec2( o.x, -o.y)).rgb +
+    \\        texture(uSrcTex, vUv + vec2(-o.x,  o.y)).rgb +
+    \\        texture(uSrcTex, vUv + vec2( o.x,  o.y)).rgb
+    \\    );
+    \\    outColor = vec4(s, 1.0);
+    \\}
+;
+
 pub const BLOOM_BLUR_FRAG =
     \\#version 300 es
     \\precision highp float;
     \\in vec2 vUv;
     \\uniform sampler2D uSrcTex;
-    \\uniform vec2 uDirection; // (radius / w, 0) or (0, radius / h)
+    \\uniform vec2 uDirection;
     \\out vec4 outColor;
     \\void main() {
-    \\    // 9-tap bilinear-optimized Gaussian kernel
+    \\    // 9-tap bilinear-optimized Gaussian kernel (kept <= 1.6 texels/step to prevent ghosting)
     \\    vec3 sum = texture(uSrcTex, vUv).rgb * 0.2270270270;
     \\    sum += texture(uSrcTex, vUv + uDirection * 1.3846153846).rgb * 0.3162162162;
     \\    sum += texture(uSrcTex, vUv - uDirection * 1.3846153846).rgb * 0.3162162162;
@@ -387,7 +588,8 @@ pub const COMPOSITE_FRAG =
     \\
     \\uniform sampler2D uDofTex;
     \\uniform sampler2D uDofCovTex;
-    \\uniform sampler2D uBloomTex;
+    \\uniform sampler2D uBloomTightTex; // 1/4 res crisp UI glow
+    \\uniform sampler2D uBloomWideTex;  // 1/8 res wide emissive halation
     \\uniform float uBloomIntensity;
     \\uniform float uExposureEv;
     \\uniform float uHighlightShoulder;
@@ -403,7 +605,6 @@ pub const COMPOSITE_FRAG =
     \\out vec4 outColor;
     \\
     \\vec3 uiHighlightShoulder(vec3 x, float knee) {
-    \\    // Linear 1:1 below knee so UI brand colors stay accurate; smooth hyperbolic shoulder above
     \\    vec3 over = max(x - vec3(knee), vec3(0.0));
     \\    float headroom = max(0.05, 1.0 - knee);
     \\    vec3 compressed = vec3(knee) + headroom * (over / (over + vec3(headroom)));
@@ -417,18 +618,32 @@ pub const COMPOSITE_FRAG =
     \\    return mix(lo, hi, step(vec3(0.0031308), c));
     \\}
     \\
-    \\// Deterministic integer PCG hash (zero wall-clock dependence)
-    \\float filmNoise(uvec2 p, uint frameIdx, uint seed) {
+    \\float pcgHash(uvec2 p, uint frameIdx, uint seed) {
     \\    uint h = p.x * 374761393u + p.y * 668265263u + frameIdx * 2246822519u + seed * 3266489917u;
     \\    h = (h ^ (h >> 13u)) * 1274126177u;
     \\    h = h ^ (h >> 16u);
-    \\    return float(h) * (1.0 / 4294967295.0) - 0.5;
+    \\    return float(h) * (1.0 / 4294967295.0);
+    \\}
+    \\
+    \\// Smooth triangular-distributed value noise (non-blocky above grain_size 1.0)
+    \\float filmGrain(vec2 fragCoord, float grainSize, uint frameIdx, uint seed) {
+    \\    vec2 p = fragCoord / max(0.5, grainSize);
+    \\    vec2 ip = floor(p);
+    \\    vec2 fp = fract(p);
+    \\    fp = fp * fp * (3.0 - 2.0 * fp);
+    \\    uvec2 u0 = uvec2(max(ip, vec2(0.0)));
+    \\    float n00 = pcgHash(u0, frameIdx, seed);
+    \\    float n10 = pcgHash(u0 + uvec2(1u, 0u), frameIdx, seed);
+    \\    float n01 = pcgHash(u0 + uvec2(0u, 1u), frameIdx, seed);
+    \\    float n11 = pcgHash(u0 + uvec2(1u, 1u), frameIdx, seed);
+    \\    float v1 = mix(mix(n00, n10, fp.x), mix(n01, n11, fp.x), fp.y);
+    \\    float v2 = pcgHash(u0 + uvec2(31u, 17u), frameIdx ^ 0x9e3779b9u, seed);
+    \\    return (v1 + v2) - 1.0; // triangular [-1..+1], zero mean
     \\}
     \\
     \\void main() {
     \\    vec3 dof;
     \\    if (uChromaticAberration > 0.0005) {
-    \\        // Subtle radial lateral CA: zero at optical center, gentle R/B fringe toward corners
     \\        vec2 radial = vUv - 0.5;
     \\        float r2 = dot(radial, radial);
     \\        vec2 caShift = radial * r2 * uChromaticAberration * 0.012;
@@ -438,31 +653,39 @@ pub const COMPOSITE_FRAG =
     \\    } else {
     \\        dof = texture(uDofTex, vUv).rgb;
     \\    }
-    \\    vec3 bloom = texture(uBloomTex, vUv).rgb;
-    \\    vec3 hdr = (dof + bloom * uBloomIntensity) * exp2(uExposureEv);
     \\
-    \\    // Subtle cinema lens vignette
-    \\    vec2 centered = (vUv - 0.5) * vec2(min(uAspect, 1.8) * 0.78, 1.0);
-    \\    float vig = 1.0 - uVignette * clamp(dot(centered, centered) * 1.45, 0.0, 0.92);
-    \\    hdr *= vig;
+    \\    vec3 bloomTight = texture(uBloomTightTex, vUv).rgb;
+    \\    vec3 bloomWide = texture(uBloomWideTex, vUv).rgb;
+    \\    vec3 bloom = (bloomTight * 0.65 + bloomWide * 0.55) * uBloomIntensity;
+    \\
+    \\    float alpha = 1.0;
+    \\    vec3 hdr;
+    \\    if (uTransparentBg != 0) {
+    \\        // Un-premultiply before shoulder & sRGB encode -> true straight RGBA for PNG/ProRes 4444
+    \\        float cov = texture(uDofCovTex, vUv).r;
+    \\        float bloomAlpha = clamp(max(bloom.r, max(bloom.g, bloom.b)) * 0.85, 0.0, 1.0);
+    \\        alpha = clamp(cov + bloomAlpha * (1.0 - cov), 0.0, 1.0);
+    \\        hdr = (alpha > 1e-4) ? ((dof + bloom) / alpha) * exp2(uExposureEv) : vec3(0.0);
+    \\    } else {
+    \\        hdr = (dof + bloom) * exp2(uExposureEv);
+    \\        vec2 centered = (vUv - 0.5) * vec2(min(uAspect, 1.8) * 0.78, 1.0);
+    \\        float vig = 1.0 - uVignette * clamp(dot(centered, centered) * 1.45, 0.0, 0.92);
+    \\        hdr *= vig;
+    \\    }
     \\
     \\    vec3 graded = uiHighlightShoulder(max(hdr, vec3(0.0)), uHighlightShoulder);
     \\    vec3 srgb = linearToSrgb(graded);
     \\
-    \\    // Subtle midtone-weighted animated film grain
     \\    if (uGrainAmount > 0.0001) {
-    \\        uvec2 gp = uvec2(floor(gl_FragCoord.xy / max(0.5, uGrainSize)));
-    \\        float n = filmNoise(gp, uFrameIndex, uSeed);
+    \\        float g = filmGrain(gl_FragCoord.xy, max(1.0, uGrainSize), uFrameIndex, uSeed);
     \\        float luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
-    \\        float midWeight = 0.35 + 0.65 * (1.0 - abs(luma * 2.0 - 1.0));
-    \\        srgb = clamp(srgb + vec3(n * uGrainAmount * midWeight), 0.0, 1.0);
-    \\    }
-    \\
-    \\    float alpha = 1.0;
-    \\    if (uTransparentBg != 0) {
-    \\        float cov = texture(uDofCovTex, vUv).r;
-    \\        float bloomLum = max(bloom.r, max(bloom.g, bloom.b)) * uBloomIntensity;
-    \\        alpha = clamp(cov + bloomLum * 0.65, 0.0, 1.0);
+    \\        // Film grain reads strongest in shadows/midtones, cleanly disappears in peak whites
+    \\        float weight = mix(0.85, 0.25, smoothstep(0.2, 0.95, luma));
+    \\        srgb = clamp(srgb + vec3(g * uGrainAmount * 0.55 * weight), 0.0, 1.0);
+    \\    } else {
+    \\        // Subtle +/-0.5 LSB dither prevents 8-bit cyclorama banding when grain is disabled
+    \\        float d = (pcgHash(uvec2(gl_FragCoord.xy), uFrameIndex, uSeed) - 0.5) / 255.0;
+    \\        srgb = clamp(srgb + vec3(d), 0.0, 1.0);
     \\    }
     \\
     \\    outColor = vec4(srgb, alpha);
@@ -495,18 +718,13 @@ pub const PASSES_FRAG =
     \\}
     \\
     \\void main() {
-    \\    // 3x2 breakdown grid:
-    \\    // Top row:    [0] Scene   | [1] Depth | [2] Circle of Confusion
-    \\    // Bottom row: [3] DoF     | [4] Bloom | [5] Final
     \\    vec2 grid = vec2(3.0, 2.0);
-    \\    // Flip row index so row 0 is top of image (vUv.y in [0.5..1.0])
     \\    float colF = floor(vUv.x * 3.0);
     \\    float rowF = (vUv.y >= 0.5) ? 0.0 : 1.0;
     \\    int cellIdx = int(rowF) * 3 + int(colF);
     \\
     \\    vec2 cellUv = vec2(fract(vUv.x * 3.0), fract(vUv.y * 2.0));
     \\
-    \\    // Crisp 2px hairline grid dividers
     \\    vec2 pxInCell = cellUv * (uViewportRes / grid);
     \\    vec2 cellSize = uViewportRes / grid;
     \\    if (pxInCell.x < 1.5 || pxInCell.x > cellSize.x - 1.5 ||
@@ -517,21 +735,14 @@ pub const PASSES_FRAG =
     \\
     \\    vec3 rgb = vec3(0.0);
     \\    if (cellIdx == 0) {
-    \\        // 1. Scene HDR (pre-DoF)
     \\        rgb = tonemapQuick(texture(uSceneTex, cellUv).rgb);
     \\    } else if (cellIdx == 1) {
-    \\        // 2. Depth (camera-space meters around focus plane)
     \\        float depth = texture(uSceneTex, cellUv).a;
-    \\        if (depth > 500.0) {
-    \\            rgb = vec3(0.03, 0.035, 0.045);
-    \\        } else {
-    \\            float dNear = max(0.05, uFocusDistanceM * 0.45);
-    \\            float dFar  = uFocusDistanceM * 1.85;
-    \\            float v = 1.0 - clamp((depth - dNear) / max(0.05, dFar - dNear), 0.0, 1.0);
-    \\            rgb = vec3(v * 0.92, v * 0.95, v);
-    \\        }
+    \\        float dNear = max(0.05, uFocusDistanceM * 0.45);
+    \\        float dFar  = uFocusDistanceM * 1.95;
+    \\        float v = 1.0 - clamp((depth - dNear) / max(0.05, dFar - dNear), 0.0, 1.0);
+    \\        rgb = vec3(v * 0.92, v * 0.95, v);
     \\    } else if (cellIdx == 2) {
-    \\        // 3. Signed Circle of Confusion: cyan=near foreground, obsidian=in-focus plane, amber=far
     \\        float coc = texture(uDofTex, cellUv).a;
     \\        float nearAmt = clamp(-coc, 0.0, 1.0);
     \\        float farAmt  = clamp( coc, 0.0, 1.0);
@@ -540,13 +751,10 @@ pub const PASSES_FRAG =
     \\              vec3(0.98, 0.54, 0.14) * farAmt +
     \\              vec3(0.16, 0.92, 0.56) * sharpRing * 0.55;
     \\    } else if (cellIdx == 3) {
-    \\        // 4. DoF (pre-bloom)
     \\        rgb = tonemapQuick(texture(uDofTex, cellUv).rgb);
     \\    } else if (cellIdx == 4) {
-    \\        // 5. Isolated Bloom (boosted 2.5x for inspection visibility)
     \\        rgb = linearToSrgb(texture(uBloomTex, cellUv).rgb * 2.5);
     \\    } else {
-    \\        // 6. Final graded composite
     \\        rgb = texture(uFinalTex, cellUv).rgb;
     \\    }
     \\

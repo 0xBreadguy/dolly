@@ -10,16 +10,19 @@ pub const egl = @cImport({
     @cInclude("EGL/eglext.h");
 });
 
-// Extension constants not always exposed in base gl31.h
+// Extension & format constants not always exposed in base gl31.h
 pub const GL_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FE;
 pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FF;
 pub const GL_RGBA16F: c.GLint = 0x881A;
 pub const GL_R8: c.GLint = 0x8229;
+pub const GL_SRGB8_ALPHA8: c.GLint = 0x8C43;
 
 pub const GlCaps = struct {
     vendor: []const u8,
     renderer: []const u8,
     version: []const u8,
+    gl_major: i32,
+    gl_minor: i32,
     has_color_buffer_float: bool,
     has_anisotropy: bool,
     max_anisotropy: f32,
@@ -33,6 +36,11 @@ pub const GlCaps = struct {
         const vendor = if (vendor_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(vendor_ptr))) else "unknown";
         const renderer = if (renderer_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(renderer_ptr))) else "unknown";
         const version = if (version_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(version_ptr))) else "unknown";
+
+        var major: c.GLint = 3;
+        var minor: c.GLint = 0;
+        c.glGetIntegerv(c.GL_MAJOR_VERSION, &major);
+        c.glGetIntegerv(c.GL_MINOR_VERSION, &minor);
 
         var num_exts: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_EXTENSIONS, &num_exts);
@@ -53,8 +61,8 @@ pub const GlCaps = struct {
             }
         }
 
-        // GLES 3.2 guarantees EXT_color_buffer_float or equivalent half-float renderability on desktop Mesa
-        if (!has_cbf and std.mem.indexOf(u8, version, "3.2") != null) {
+        // GLES 3.2 guarantees RGBA16F color-renderability cleanly via major/minor integers
+        if (!has_cbf and (major > 3 or (major == 3 and minor >= 2))) {
             has_cbf = true;
         }
 
@@ -70,6 +78,8 @@ pub const GlCaps = struct {
             .vendor = vendor,
             .renderer = renderer,
             .version = version,
+            .gl_major = major,
+            .gl_minor = minor,
             .has_color_buffer_float = has_cbf,
             .has_anisotropy = has_aniso,
             .max_anisotropy = @min(max_aniso, 16.0),

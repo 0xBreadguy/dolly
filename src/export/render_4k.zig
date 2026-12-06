@@ -60,8 +60,15 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
     const width = opts.width orelse s.meta.resolution[0];
     const height = opts.height orelse s.meta.resolution[1];
+    if (width < 64 or height < 64 or width > 7680 or height > 4320) {
+        return error.InvalidOutputResolution;
+    }
+    const is_still = opts.still_sec != null or opts.still_frame != null;
+    if (!is_still and opts.codec == .h264 and ((width & 1) != 0 or (height & 1) != 0)) {
+        std.log.err("H.264 yuv420p requires even output dimensions (got {d}x{d}).", .{ width, height });
+        return error.OddVideoDimensions;
+    }
 
-    // Ensure parent output directory exists
     if (std.fs.path.dirname(opts.out_path)) |dir| {
         if (dir.len > 0) try std.fs.cwd().makePath(dir);
     }
@@ -72,7 +79,6 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var pipeline = try pipe_mod.Pipeline.init(egl.caps, width, height);
     defer pipeline.deinit();
 
-    // Load all UI state textures uncompressed with linear-light mips
     var state_textures = try allocator.alloc(tex_mod.UiTexture, s.states.len);
     var uploaded_count: usize = 0;
     defer {
@@ -85,6 +91,16 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         defer allocator.free(img_path);
         state_textures[i] = try tex_mod.UiTexture.uploadFromPng(allocator, img_path, egl.caps);
         uploaded_count += 1;
+        if (i > 0 and (state_textures[i].width != state_textures[0].width or state_textures[i].height != state_textures[0].height)) {
+            std.log.err("State '{s}' dimensions ({d}x{d}) do not match state 0 ({d}x{d}).", .{
+                st.id,
+                state_textures[i].width,
+                state_textures[i].height,
+                state_textures[0].width,
+                state_textures[0].height,
+            });
+            return error.MismatchedStateDimensions;
+        }
     }
 
     const plane_aspect: f32 = @as(f32, @floatFromInt(state_textures[0].width)) /
@@ -96,13 +112,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
     const quality = pipe_mod.RenderQuality{
         .dof_taps = opts.dof_taps,
-        .bloom_passes = 3,
     };
 
     var timer = try std.time.Timer.start();
 
     // Still PNG export path
-    if (opts.still_sec != null or opts.still_frame != null) {
+    if (is_still) {
         const frame_idx: u64 = if (opts.still_frame) |f|
             f
         else
@@ -110,9 +125,8 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         const time_sec: f64 = opts.still_sec orelse timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
 
         const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
-        const fbo = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
-        pipeline.readbackRgba8(fbo, rgba_buf);
-        // GL FBO readback is bottom-up -> flip_y = true writes standard top-down PNG
+        const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
+        pipeline.readbackRgba8(out.fbo, rgba_buf);
         try png_io.savePng(allocator, opts.out_path, width, height, rgba_buf, true);
 
         return RenderSummary.init(
@@ -124,7 +138,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         );
     }
 
-    // Full deterministic video export piped straight into native ffmpeg
+    // Full deterministic video export piped straight into native ffmpeg with exact BT.709 color tags
     const total_frames = s.totalFrames();
     const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
     defer allocator.free(size_str);
@@ -158,7 +172,19 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         try argv.appendSlice(&.{ "-i", audio_full_path.? });
     }
 
-    try argv.appendSlice(&.{ "-vf", "vflip" });
+    // Explicit BT.709 RGB->YUV conversion + VUI/container color tags so UI brand colors never shift
+    try argv.appendSlice(&.{
+        "-vf",
+        "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    });
 
     switch (opts.codec) {
         .h264 => {
@@ -201,8 +227,8 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     while (frame_idx < total_frames) : (frame_idx += 1) {
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        const fbo = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
-        pipeline.readbackRgba8(fbo, rgba_buf);
+        const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
+        pipeline.readbackRgba8(out.fbo, rgba_buf);
         try stdin_file.writeAll(rgba_buf);
     }
 

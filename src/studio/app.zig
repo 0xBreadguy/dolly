@@ -1,122 +1,169 @@
+//! Dolly Studio (`dolly open <dir>`): one window with the picture, a settings panel on the
+//! right, and one timeline along the bottom.
+//!
+//! The layout and behaviour follow `design/mockups/consensus/DECISION.md`. In short:
+//! - The right panel shows whatever is selected: the look of the film, a keyframe, or a sound.
+//! - Sound lives in the timeline as rows under the picture's rows; there is no separate screen.
+//! - A setting that changes over time carries an amber diamond. Changing it records the new
+//!   value at the playhead: on the keyframe there, or on a new keyframe added for it.
+//! - Every change can be undone (Ctrl+Z). Presets apply on one click and offer Undo.
+//! - Export runs in the background (`export_job.zig`) and ends with the film's sync checks.
+//!
+//! Interaction model: the layout pass records a list of clickable regions (`ui.HitList`); the
+//! event handler looks the pointer up in that list and runs the region's `ui.Action`.
 const std = @import("std");
 const kiln = @import("kiln");
 const clay_mod = kiln.layout.clay;
 const clay = clay_mod.c;
 const custom = kiln.layout.custom;
 const semantics_mod = kiln.layout.semantics;
-const viewport_mod = kiln.gfx.viewport;
 const host_types = kiln.host.types;
 
 const stage_mod = @import("../project/stage.zig");
+const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
+const edit_mod = @import("../project/edit.zig");
 const vp_bridge = @import("viewport_bridge.zig");
-const sound_view_mod = @import("sound_view.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
-const render_4k = @import("../export/render_4k.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
+const export_job_mod = @import("export_job.zig");
+const params = @import("params.zig");
+const ui_mod = @import("ui.zig");
+const inspector = @import("inspector.zig");
+const dock = @import("dock.zig");
+const overlays = @import("overlays.zig");
 
 const STUDIO_ATLAS = @embedFile("studio_atlas");
 
-// Studio darkroom palette (mineral obsidian + elevated slate + crisp hairline + warm cinema accents)
-const COL_BG = clay_mod.rgba(11, 12, 16, 255);
-const COL_SURFACE = clay_mod.rgba(18, 20, 26, 255);
-const COL_SURFACE_ALT = clay_mod.rgba(24, 27, 35, 255);
-const COL_BORDER = clay_mod.rgba(40, 44, 56, 255);
-const COL_BORDER_HI = clay_mod.rgba(72, 148, 240, 255);
-const COL_TEXT = clay_mod.rgba(238, 241, 247, 255);
-const COL_TEXT_MUTED = clay_mod.rgba(148, 156, 174, 255);
-const COL_TEXT_DIM = clay_mod.rgba(104, 112, 130, 255);
-const COL_ACCENT_BLUE = clay_mod.rgba(58, 152, 248, 255);
-const COL_ACCENT_AMBER = clay_mod.rgba(242, 176, 62, 255);
-const COL_ACCENT_EMERALD = clay_mod.rgba(50, 208, 144, 255);
-const COL_ACCENT_ROSE = clay_mod.rgba(238, 108, 168, 255);
+const Ui = ui_mod.Ui;
+const Action = ui_mod.Action;
+const Param = ui_mod.Param;
+const col = ui_mod.col;
 
-const SliderId = enum(usize) {
-    focal_length = 0,
-    aperture = 1,
-    focus_dist = 2,
-    max_coc = 3,
-    subpixel_str = 4,
-    subpixel_peak = 5,
-    glass_sheen = 6,
-    light_pool = 7,
-    bloom = 8,
-    exposure = 9,
-    vignette = 10,
-    grain = 11,
-};
+pub const TOPBAR_H: f32 = 44;
+pub const INSPECTOR_W: f32 = 312;
+pub const LEVELS_W: f32 = 296;
+/// Width of the label column at the left of every timeline row.
+pub const GUT: f32 = 224;
+/// Space kept clear at both ends of a timeline lane so the first and last keyframes are whole.
+pub const INSET: f32 = 14;
+pub const EXPORT_FILE = "film-4k.mp4";
 
-const SliderSpec = struct {
-    id: SliderId,
-    sem_id: []const u8,
-    label: []const u8,
-    unit: []const u8,
-    min: f32,
-    max: f32,
-    color: clay.Clay_Color,
-};
+pub const Menu = enum { none, presets, easing };
 
-const SLIDERS = [_]SliderSpec{
-    // Lens & Focus (4)
-    .{ .id = .focal_length, .sem_id = "lens.focal_length", .label = "Focal Length", .unit = "mm", .min = 24.0, .max = 150.0, .color = COL_ACCENT_BLUE },
-    .{ .id = .aperture, .sem_id = "lens.aperture", .label = "Aperture", .unit = "f/", .min = 1.0, .max = 8.0, .color = COL_ACCENT_BLUE },
-    .{ .id = .focus_dist, .sem_id = "lens.focus_dist", .label = "Focus Dist", .unit = "m", .min = 0.20, .max = 5.0, .color = COL_ACCENT_EMERALD },
-    .{ .id = .max_coc, .sem_id = "lens.max_coc", .label = "Max Bokeh", .unit = "px", .min = 0.0, .max = 72.0, .color = COL_ACCENT_BLUE },
-    // Display Surface (4)
-    .{ .id = .subpixel_str, .sem_id = "surface.subpixel_strength", .label = "Subpixel Str", .unit = "%", .min = 0.0, .max = 1.0, .color = COL_ACCENT_EMERALD },
-    .{ .id = .subpixel_peak, .sem_id = "surface.subpixel_peak", .label = "Subpixel Peak", .unit = "x", .min = 1.05, .max = 3.5, .color = COL_ACCENT_EMERALD },
-    .{ .id = .glass_sheen, .sem_id = "surface.glass_reflectivity", .label = "Glass Sheen", .unit = "%", .min = 0.0, .max = 0.8, .color = COL_ACCENT_AMBER },
-    .{ .id = .light_pool, .sem_id = "surface.light_pool_intensity", .label = "Light Pool", .unit = "", .min = 0.0, .max = 1.8, .color = COL_ACCENT_AMBER },
-    // Film (4)
-    .{ .id = .bloom, .sem_id = "film.bloom_intensity", .label = "Bloom", .unit = "", .min = 0.0, .max = 0.8, .color = COL_ACCENT_ROSE },
-    .{ .id = .exposure, .sem_id = "film.exposure_ev", .label = "Exposure", .unit = "EV", .min = -2.0, .max = 2.0, .color = COL_ACCENT_ROSE },
-    .{ .id = .vignette, .sem_id = "film.vignette", .label = "Vignette", .unit = "%", .min = 0.0, .max = 0.8, .color = COL_ACCENT_ROSE },
-    .{ .id = .grain, .sem_id = "film.grain_amount", .label = "Film Grain", .unit = "%", .min = 0.0, .max = 0.12, .color = COL_ACCENT_ROSE },
-};
+pub const Notice = struct {
+    buf: [200]u8 = undefined,
+    len: usize = 0,
+    /// Offer an Undo link next to the message.
+    undo: bool = false,
+    shown_ns: i128 = 0,
+    life_sec: f32 = 7.0,
 
-const HitRect = struct {
-    rect: viewport_mod.LogicalRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
-    valid: bool = false,
-
-    fn contains(self: HitRect, x: f32, y: f32) bool {
-        return self.valid and viewport_mod.mapPointerToViewport(self.rect, x, y) != null;
-    }
-
-    fn fracX(self: HitRect, x: f32) f32 {
-        if (!self.valid or self.rect.w <= 1.0) return 0.0;
-        return std.math.clamp((x - self.rect.x) / self.rect.w, 0.0, 1.0);
+    pub fn text(self: *const Notice) []const u8 {
+        return self.buf[0..self.len];
     }
 };
+
+pub const TextEdit = struct {
+    param: Param,
+    buf: [24]u8 = undefined,
+    len: usize = 0,
+    /// The field still shows its starting value; the first keystroke replaces it.
+    fresh: bool = true,
+
+    pub fn text(self: *const TextEdit) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+const Drag = union(enum) {
+    none,
+    slider: struct { param: Param, frac: f32, last_x: f32, width: f32 },
+    number: struct { param: Param, start_x: f32, last_x: f32, value: f32, moved: bool = false },
+    scrub,
+    key_move: struct { idx: usize, start_x: f32, moved: bool = false },
+};
+
+/// Sizes worked out once per frame from the window size and what is open.
+pub const Metrics = struct {
+    w: f32,
+    h: f32,
+    dock_h: f32,
+    levels_w: f32,
+    viewer_w: f32,
+    viewer_h: f32,
+    /// The 16:9 picture inside the viewer, relative to the viewer's top-left corner.
+    pic_x: f32,
+    pic_y: f32,
+    pic_w: f32,
+    pic_h: f32,
+    /// Width of a timeline lane (the window minus the label column).
+    lane_w: f32,
+};
+
+pub const PresetInfo = struct {
+    kind: stage_mod.PresetKind,
+    name: []const u8,
+    about: []const u8,
+    keys: usize,
+};
+
+pub const PRESETS = [_]PresetInfo{
+    .{ .kind = .macro_reveal, .name = "Macro", .about = "Starts very close on a detail, then pulls back to show the whole screen.", .keys = 3 },
+    .{ .kind = .cinematic_orbit, .name = "Orbit", .about = "Swings around the screen from left to right.", .keys = 3 },
+    .{ .kind = .focus_rack, .name = "Rack", .about = "Stays close and shifts focus from the left side to the right.", .keys = 2 },
+    .{ .kind = .hero_tilt, .name = "Tilt", .about = "Starts low looking up, then rises to face the screen.", .keys = 2 },
+};
+
+pub fn easingName(kind: stage_mod.EasingKind) []const u8 {
+    return switch (kind) {
+        .linear => "Steady",
+        .ease_in_out => "Ease in and out",
+        .cubic_out => "Slow to a stop",
+        .expo_out => "Fast, then settle",
+        .spring => "Spring",
+    };
+}
+
+pub const EASINGS = [_]stage_mod.EasingKind{ .linear, .ease_in_out, .cubic_out, .expo_out, .spring };
 
 pub const StudioApp = struct {
     allocator: std.mem.Allocator,
     session: watcher_mod.StageSession,
     vp: vp_bridge.DollyViewport,
     live_mix: live_mix_mod.LiveMix,
-    sound_view: sound_view_mod.SoundViewState = .{},
-    sound_mode: bool = false,
+    export_job: export_job_mod.ExportJob,
+
+    // What is selected and what is open.
+    selected_key: ?usize = null,
+    selected_stem: ?usize = null,
+    camera_open: bool = false,
+    audio_open: bool = false,
+    export_open: bool = false,
+    menu: Menu = .none,
+    /// Sections the user folded or unfolded by hand; null means "follow the selection".
+    section_user: [3]?bool = .{ null, null, null },
+    inspector_scroll: f32 = 0.0,
+
+    muted: bool = false,
     audio_seek_requested: bool = false,
 
-    active_preset: ?stage_mod.PresetKind = null,
-    active_slider: ?SliderId = null,
-    scrubbing_timeline: bool = false,
-    export_status: []const u8 = "EXPORT 4K",
-    export_requested: bool = false,
+    // Pointer and keyboard state.
+    drag: Drag = .none,
+    shift_down: bool = false,
+    edit: ?TextEdit = null,
+    /// True in the desktop window, where typed characters arrive through SDL directly.
+    text_from_watch: bool = false,
+    last_down_ns: i128 = 0,
+    last_down_id: u32 = 0,
+    notice: ?Notice = null,
 
-    // Cached layout hit rects from previous frame
-    btn_mode_film: HitRect = .{},
-    btn_mode_stage: HitRect = .{},
-    btn_mode_passes: HitRect = .{},
-    btn_mode_sound: HitRect = .{},
-    btn_preset: [4]HitRect = [_]HitRect{.{}} ** 4,
-    btn_play: HitRect = .{},
-    btn_export: HitRect = .{},
-    btn_subpixel_mode: [3]HitRect = [_]HitRect{.{}} ** 3,
-    slider_rects: [SLIDERS.len]HitRect = [_]HitRect{.{}} ** SLIDERS.len,
-    timeline_bar: HitRect = .{},
-    state_rects: [16]HitRect = [_]HitRect{.{}} ** 16,
-    kf_rects: [16]HitRect = [_]HitRect{.{}} ** 16,
+    // Rebuilt by every layout pass.
+    hits: ui_mod.HitList = .{},
+    layout_ptr: ?*clay_mod.LayoutContext = null,
+    eval: timeline_mod.EvaluatedFrame = undefined,
+    metrics: Metrics = undefined,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !*StudioApp {
         const self = try allocator.create(StudioApp);
@@ -128,8 +175,10 @@ pub const StudioApp = struct {
             .session = session,
             .vp = undefined,
             .live_mix = live_mix_mod.LiveMix.init(allocator),
+            .export_job = export_job_mod.ExportJob.init(allocator),
         };
         self.vp = vp_bridge.DollyViewport.init(allocator, &self.session);
+        self.eval = self.vp.currentEval();
         if (self.session.current.audio != null) {
             _ = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, true);
         }
@@ -137,6 +186,7 @@ pub const StudioApp = struct {
     }
 
     pub fn deinit(self: *StudioApp) void {
+        self.export_job.deinit();
         self.live_mix.deinit();
         self.vp.deinit();
         self.session.deinit();
@@ -152,957 +202,1007 @@ pub const StudioApp = struct {
         };
     }
 
-    fn getSliderVal(self: *const StudioApp, id: SliderId) f32 {
+    // -----------------------------------------------------------------------
+    // Values
+    // -----------------------------------------------------------------------
+
+    pub fn stage(self: *StudioApp) *stage_mod.Stage {
+        return &self.session.current;
+    }
+
+    pub fn duration(self: *const StudioApp) f64 {
+        return self.session.current.meta.duration_sec;
+    }
+
+    /// The selected keyframe, or null when the selection no longer exists.
+    pub fn selectedKey(self: *const StudioApp) ?stage_mod.Keyframe {
+        const i = self.selected_key orelse return null;
+        if (i >= self.session.current.keyframes.len) return null;
+        return self.session.current.keyframes[i];
+    }
+
+    pub fn spec(self: *const StudioApp, p: Param) params.Spec {
+        var s = params.spec(p);
+        if (p == .key_time) s.max = @floatCast(self.duration());
+        return s;
+    }
+
+    /// True when the setting changes over time (at least one keyframe carries a value for it).
+    pub fn isAnimated(self: *const StudioApp, p: Param) bool {
+        const field = params.spec(p).anim orelse return false;
+        return edit_mod.isAnimated(&self.session.current, field);
+    }
+
+    pub fn paramGet(self: *const StudioApp, p: Param) f32 {
         const s = &self.session.current;
-        return switch (id) {
-            .focal_length => s.lens.focal_length_mm,
-            .aperture => if (self.vp.has_eval) self.vp.last_eval.aperture_fstop else s.lens.aperture_fstop,
-            .focus_dist => if (self.vp.focus_override_active) self.vp.focus_spring.value else if (self.vp.has_eval) self.vp.last_eval.focus_distance_m else s.lens.focus_distance_m,
-            .max_coc => s.lens.max_coc_px,
-            .subpixel_str => s.surface.subpixel_strength,
-            .subpixel_peak => s.surface.subpixel_peak,
-            .glass_sheen => s.surface.glass_reflectivity,
-            .light_pool => s.surface.light_pool_intensity,
-            .bloom => s.film.bloom_intensity,
-            .exposure => s.film.exposure_ev,
-            .vignette => s.film.vignette,
-            .grain => s.film.grain_amount,
+        switch (p) {
+            .look => |id| return switch (id) {
+                .focal => s.lens.focal_length_mm,
+                .aperture => self.eval.aperture_fstop,
+                .focus_dist => if (self.vp.focus_override_active) self.vp.focus_spring.value else self.eval.focus_distance_m,
+                .max_coc => s.lens.max_coc_px,
+                .subpixel_str => s.surface.subpixel_strength,
+                .subpixel_peak => s.surface.subpixel_peak,
+                .glass_sheen => s.surface.glass_reflectivity,
+                .light_pool => self.eval.light_pool_intensity,
+                .bloom => s.film.bloom_intensity,
+                .exposure => self.eval.exposure_ev,
+                .vignette => s.film.vignette,
+                .grain => s.film.grain_amount,
+            },
+            .stem => |id| return params.stemValue(s, self.selected_stem orelse 0, id),
+            else => {},
+        }
+        const kf = self.selectedKey() orelse return 0.0;
+        return switch (p) {
+            .key_time => @floatCast(kf.t_sec),
+            .key_pos => |axis| kf.camera.position[@min(axis, 2)],
+            .key_target => |axis| kf.camera.target[@min(axis, 2)],
+            .key_roll => kf.camera.roll_deg,
+            .key_focus_u, .key_focus_v => blk: {
+                const ov = kf.overrides orelse stage_mod.KeyframeOverrides{};
+                const uv = ov.focus_point_uv orelse s.lens.focus_point_uv orelse [2]f32{ 0.5, 0.5 };
+                break :blk uv[if (p == .key_focus_u) 0 else 1];
+            },
+            else => 0.0,
         };
     }
 
-    fn sliderValToFrac(spec: SliderSpec, val: f32) f32 {
-        if (spec.id == .aperture) {
-            const lo = @log2(@max(0.5, spec.min));
-            const hi = @log2(@max(spec.min + 0.1, spec.max));
-            return std.math.clamp((@log2(@max(0.5, val)) - lo) / @max(1e-5, hi - lo), 0.0, 1.0);
-        }
-        return std.math.clamp((val - spec.min) / @max(1e-5, spec.max - spec.min), 0.0, 1.0);
-    }
-
-    fn sliderFracToVal(spec: SliderSpec, frac: f32) f32 {
-        const f = std.math.clamp(frac, 0.0, 1.0);
-        if (spec.id == .aperture) {
-            const lo = @log2(@max(0.5, spec.min));
-            const hi = @log2(@max(spec.min + 0.1, spec.max));
-            return std.math.pow(f32, 2.0, lo + (hi - lo) * f);
-        }
-        return spec.min + (spec.max - spec.min) * f;
-    }
-
-    fn setSliderVal(self: *StudioApp, id: SliderId, v: f32) void {
+    /// Writes a value. For a setting that changes over time this records it at the playhead.
+    /// Returns true when a keyframe had to be added to hold it.
+    pub fn paramSet(self: *StudioApp, p: Param, v_in: f32) bool {
+        const sp = self.spec(p);
+        const v = std.math.clamp(v_in, sp.min, sp.max);
         const s = &self.session.current;
-        switch (id) {
-            .focal_length => s.lens.focal_length_mm = v,
-            .aperture => s.lens.aperture_fstop = v,
-            .focus_dist => {
-                s.lens.focus_distance_m = v;
-                s.lens.focus_point_uv = null;
-                self.vp.focus_spring = kiln.motion.Spring.init(v);
-                self.vp.focus_override_active = true;
+        switch (p) {
+            .look => |id| {
+                if (sp.anim) |field| {
+                    if (edit_mod.isAnimated(s, field)) {
+                        const res = edit_mod.setAnimatedValue(&self.session, field, self.vp.playhead_sec, v) catch return false;
+                        if (field == .focus) self.vp.focus_override_active = false;
+                        if (res.inserted) self.selected_key = res.key_index;
+                        return res.inserted;
+                    }
+                }
+                switch (id) {
+                    .focal => s.lens.focal_length_mm = v,
+                    .aperture => s.lens.aperture_fstop = v,
+                    .focus_dist => {
+                        s.lens.focus_distance_m = v;
+                        s.lens.focus_point_uv = null;
+                        self.vp.focus_override_active = false;
+                    },
+                    .max_coc => s.lens.max_coc_px = v,
+                    .subpixel_str => s.surface.subpixel_strength = v,
+                    .subpixel_peak => s.surface.subpixel_peak = v,
+                    .glass_sheen => s.surface.glass_reflectivity = v,
+                    .light_pool => s.surface.light_pool_intensity = v,
+                    .bloom => s.film.bloom_intensity = v,
+                    .exposure => s.film.exposure_ev = v,
+                    .vignette => s.film.vignette = v,
+                    .grain => s.film.grain_amount = v,
+                }
+                self.session.markDirty();
             },
-            .max_coc => s.lens.max_coc_px = v,
-            .subpixel_str => s.surface.subpixel_strength = v,
-            .subpixel_peak => s.surface.subpixel_peak = v,
-            .glass_sheen => s.surface.glass_reflectivity = v,
-            .light_pool => s.surface.light_pool_intensity = v,
-            .bloom => s.film.bloom_intensity = v,
-            .exposure => s.film.exposure_ev = v,
-            .vignette => s.film.vignette = v,
-            .grain => s.film.grain_amount = v,
+            .stem => |id| params.setStemValue(&self.session, self.selected_stem orelse 0, id, v) catch {},
+            .key_time => if (self.selected_key) |i| {
+                edit_mod.moveKey(&self.session, i, v) catch {};
+                if (self.selectedKey()) |kf| self.seek(kf.t_sec);
+            },
+            .key_pos => |axis| self.patchSelected(.{ .position = .{ .axis = axis, .value = v } }),
+            .key_target => |axis| self.patchSelected(.{ .target = .{ .axis = axis, .value = v } }),
+            .key_roll => self.patchSelected(.{ .roll_deg = v }),
+            .key_focus_u => self.patchSelected(.{ .focus_uv = .{ .axis = 0, .value = v } }),
+            .key_focus_v => self.patchSelected(.{ .focus_uv = .{ .axis = 1, .value = v } }),
         }
-        self.session.markDirty();
+        return false;
     }
 
-    fn updateSliderFromX(self: *StudioApp, id: SliderId, x: f32) void {
-        const idx = @intFromEnum(id);
-        const spec = SLIDERS[idx];
-        const frac = self.slider_rects[idx].fracX(x);
-        const v = sliderFracToVal(spec, frac);
-        self.setSliderVal(id, v);
+    fn patchSelected(self: *StudioApp, patch: edit_mod.KeyPatch) void {
+        const i = self.selected_key orelse return;
+        edit_mod.patchKey(&self.session, i, patch) catch {};
     }
 
-    fn updateCb(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
-        const self: *StudioApp = @ptrCast(@alignCast(raw));
-        const reloaded = self.session.tick(false);
-        const bounced = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, false);
-        if (bounced) self.audio_seek_requested = true;
-        const moving = self.vp.update(dt);
-        return moving or reloaded or bounced or self.live_mix.dirty_bounce or self.active_slider != null or self.scrubbing_timeline or self.vp.dragging_orbit or self.sound_view.active_slider != null or self.sound_view.scrubbing_wave;
+    // -----------------------------------------------------------------------
+    // Actions
+    // -----------------------------------------------------------------------
+
+    pub fn setNotice(self: *StudioApp, undo: bool, comptime format: []const u8, args: anytype) void {
+        var n = Notice{ .undo = undo, .shown_ns = std.time.nanoTimestamp(), .life_sec = if (undo) 9.0 else 4.0 };
+        const out = std.fmt.bufPrint(&n.buf, format, args) catch n.buf[0..0];
+        n.len = out.len;
+        self.notice = n;
+    }
+
+    pub fn seek(self: *StudioApp, t_sec: f64) void {
+        self.vp.seekTo(t_sec);
+        self.audio_seek_requested = true;
+    }
+
+    fn snappedTime(self: *const StudioApp, t_sec: f64) f64 {
+        return edit_mod.snapToFrame(&self.session.current, t_sec);
+    }
+
+    fn stepFrames(self: *StudioApp, frames: i32) void {
+        const fps: f64 = @floatFromInt(@max(@as(u32, 1), self.session.current.meta.fps));
+        self.vp.playing = false;
+        self.seek(self.snappedTime(self.vp.playhead_sec + @as(f64, @floatFromInt(frames)) / fps));
+    }
+
+    fn afterHistory(self: *StudioApp) void {
+        const s = &self.session.current;
+        if (self.selected_key) |i| {
+            if (i >= s.keyframes.len) self.selected_key = null;
+        }
+        if (self.selected_stem) |i| {
+            const n = if (s.audio) |a| (if (a.stems) |st| st.len else 0) else 0;
+            if (i >= n) self.selected_stem = null;
+        }
+        self.vp.focus_override_active = false;
+        self.vp.seekTo(@min(self.vp.playhead_sec, s.meta.duration_sec));
+        self.audio_seek_requested = true;
+        self.edit = null;
+    }
+
+    fn doUndo(self: *StudioApp) void {
+        if (self.session.undo()) |what| {
+            self.afterHistory();
+            self.setNotice(false, "Undid: {s}", .{what});
+        }
+    }
+
+    fn doRedo(self: *StudioApp) void {
+        if (self.session.redo()) |what| {
+            self.afterHistory();
+            self.setNotice(false, "Redid: {s}", .{what});
+        }
+    }
+
+    fn applyPreset(self: *StudioApp, kind: stage_mod.PresetKind) void {
+        var info = PRESETS[0];
+        for (PRESETS) |p| {
+            if (p.kind == kind) info = p;
+        }
+        const replaced = self.session.current.keyframes.len;
+        self.session.checkpoint(switch (kind) {
+            .macro_reveal => "Apply Macro",
+            .cinematic_orbit => "Apply Orbit",
+            .focus_rack => "Apply Rack",
+            .hero_tilt => "Apply Tilt",
+        });
+        self.session.applyPreset(kind);
+        self.menu = .none;
+        self.selected_key = null;
+        self.vp.playing = false;
+        self.seek(0.0);
+        self.setNotice(true, "{s} applied \u{00B7} replaced {d} keyframe{s} and the lens, kept frames and sound", .{
+            info.name,
+            replaced,
+            if (replaced == 1) "" else "s",
+        });
+    }
+
+    fn addKey(self: *StudioApp) void {
+        const before = self.session.current.keyframes.len;
+        self.session.checkpoint("Add keyframe");
+        const idx = edit_mod.insertKeyAt(&self.session, self.vp.playhead_sec) catch {
+            self.session.discardCheckpoint();
+            return;
+        };
+        if (self.session.current.keyframes.len == before) self.session.discardCheckpoint();
+        self.selected_key = idx;
+        self.selected_stem = null;
+        self.seek(self.session.current.keyframes[idx].t_sec);
+    }
+
+    fn selectKey(self: *StudioApp, idx: usize) void {
+        if (idx >= self.session.current.keyframes.len) return;
+        self.selected_key = idx;
+        self.selected_stem = null;
+        self.vp.playing = false;
+        self.seek(self.session.current.keyframes[idx].t_sec);
+    }
+
+    fn revealExport(self: *StudioApp) void {
+        const out_dir = std.fs.path.join(self.allocator, &.{ self.session.project_dir, "out" }) catch return;
+        defer self.allocator.free(out_dir);
+        var child = std.process.Child.init(&.{ "xdg-open", out_dir }, self.allocator);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Ignore;
+        child.spawn() catch {
+            self.setNotice(false, "The film is in {s}", .{out_dir});
+            return;
+        };
+        // Not waited on: the file manager outlives this click.
+    }
+
+    fn startExport(self: *StudioApp) void {
+        self.session.current.validate() catch {
+            self.setNotice(false, "This project has a problem and cannot be exported yet.", .{});
+            return;
+        };
+        const bytes = stage_mod.serializeAlloc(self.allocator, &self.session.current) catch return;
+        defer self.allocator.free(bytes);
+        self.export_job.start(self.session.project_dir, EXPORT_FILE, bytes) catch {
+            self.setNotice(false, "Could not start the export.", .{});
+        };
+    }
+
+    /// Runs one discrete action. Drags (sliders, numbers, scrubbing) start in `pointerDown`.
+    pub fn perform(self: *StudioApp, action: Action) void {
+        const s = &self.session.current;
+        switch (action) {
+            .none, .block, .scrub, .slider, .number => {},
+            .set_view => |m| self.vp.mode = m,
+            .undo => self.doUndo(),
+            .redo => self.doRedo(),
+            .play_toggle => {
+                self.vp.playing = !self.vp.playing;
+                // Play from the top when the playhead is parked on the last frame.
+                if (self.vp.playing and self.vp.playhead_sec >= s.meta.duration_sec - 1e-6) self.vp.seekTo(0.0);
+                self.audio_seek_requested = true;
+            },
+            .to_start => {
+                self.vp.playing = false;
+                self.seek(0.0);
+            },
+            .step => |d| self.stepFrames(d),
+            .loop_toggle => self.vp.loop = !self.vp.loop,
+            .mute_toggle => self.muted = !self.muted,
+            .select_key => |i| self.selectKey(i),
+            .deselect => {
+                self.selected_key = null;
+                self.selected_stem = null;
+            },
+            .camera_toggle => self.camera_open = !self.camera_open,
+            .audio_toggle => {
+                self.audio_open = !self.audio_open;
+                if (!self.audio_open) self.selected_stem = null;
+            },
+            .presets_toggle => self.menu = if (self.menu == .presets) .none else .presets,
+            .preset_apply => |k| self.applyPreset(k),
+            .add_key => self.addKey(),
+            .key_duplicate => if (self.selected_key) |i| {
+                self.session.checkpoint("Duplicate keyframe");
+                if (edit_mod.duplicateKey(&self.session, i)) |copy| {
+                    self.selectKey(copy);
+                } else |_| {
+                    self.session.discardCheckpoint();
+                    self.setNotice(false, "There is no room for another keyframe after this one.", .{});
+                }
+            },
+            .key_delete => if (self.selected_key) |i| {
+                self.session.checkpoint("Delete keyframe");
+                if (edit_mod.deleteKey(&self.session, i)) |_| {
+                    self.selected_key = null;
+                } else |_| {
+                    self.session.discardCheckpoint();
+                    self.setNotice(false, "A film needs at least one keyframe.", .{});
+                }
+            },
+            .easing_menu_toggle => self.menu = if (self.menu == .easing) .none else .easing,
+            .easing_pick => |kind| {
+                self.menu = .none;
+                if (self.selected_key != null) {
+                    self.session.checkpoint("Change how the camera arrives");
+                    self.patchSelected(.{ .easing = kind.toString() });
+                }
+            },
+            .key_jump => |d| if (edit_mod.neighbourKey(s, self.vp.playhead_sec, d)) |i| {
+                self.vp.playing = false;
+                self.seek(s.keyframes[i].t_sec);
+                if (self.selected_key != null) self.selected_key = i;
+            },
+            .reset => |p| {
+                self.session.checkpoint("Reset to default");
+                _ = self.paramSet(p, self.spec(p).default);
+            },
+            .anim_key => |p| if (params.spec(p).anim) |field| {
+                const was_animated = edit_mod.isAnimated(s, field);
+                self.session.checkpoint("Store a value on a keyframe");
+                if (edit_mod.setAnimatedValue(&self.session, field, self.vp.playhead_sec, self.paramGet(p))) |res| {
+                    self.selected_key = res.key_index;
+                    self.selected_stem = null;
+                    if (!was_animated) {
+                        self.setNotice(true, "{s} now changes over time. Each keyframe can hold its own value", .{params.spec(p).label});
+                    } else if (res.inserted) {
+                        self.noticeKeyAdded();
+                    }
+                } else |_| {
+                    self.session.discardCheckpoint();
+                }
+            },
+            .section_toggle => |sec| {
+                const i = @intFromEnum(sec);
+                self.section_user[i] = !self.sectionOpen(sec);
+            },
+            .subpixel => |which| {
+                const name: []const u8 = switch (which) {
+                    0 => "rgb_stripe",
+                    1 => "oled_stripe",
+                    else => "none",
+                };
+                if (!std.mem.eql(u8, s.surface.subpixel_layout, name)) {
+                    self.session.checkpoint("Change pixel layout");
+                    s.surface.subpixel_layout = name;
+                    self.session.markDirty();
+                }
+            },
+            .stem_select => |i| {
+                self.selected_stem = i;
+                self.selected_key = null;
+            },
+            .stem_mute => |i| {
+                self.session.checkpoint("Mute or unmute a sound");
+                params.toggleStemMute(&self.session, i) catch self.session.discardCheckpoint();
+            },
+            .stem_solo => |i| {
+                // Solo is for listening only. It is never saved and never reaches the export.
+                self.live_mix.toggleSolo(i);
+                self.audio_seek_requested = true;
+            },
+            .ride_toggle => if (self.selected_stem) |i| {
+                self.session.checkpoint("Turn camera ride on or off");
+                params.toggleRide(&self.session, i) catch self.session.discardCheckpoint();
+            },
+            .add_score => {
+                self.session.checkpoint("Add a soundtrack");
+                const scored = stage_mod.makeScoredPreset(s.meta.name, .macro_reveal);
+                s.schema_version = stage_mod.SCHEMA_VERSION_V2;
+                s.audio = scored.audio;
+                self.session.rebuild() catch {};
+                self.session.markDirty();
+                _ = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, true);
+                self.audio_open = true;
+                self.audio_seek_requested = true;
+            },
+            .export_toggle => {
+                self.export_open = !self.export_open;
+                self.menu = .none;
+            },
+            .export_start => self.startExport(),
+            .export_cancel => self.export_job.cancel(),
+            .export_close => {
+                self.export_open = false;
+                self.export_job.reset();
+            },
+            .export_reveal => self.revealExport(),
+            .notice_undo => {
+                self.notice = null;
+                self.doUndo();
+            },
+            .notice_dismiss => self.notice = null,
+        }
+    }
+
+    /// Whether an inspector section is unfolded. A keyframe or a sound takes the top of the
+    /// panel when selected, so the sections it pushes down fold unless opened by hand.
+    pub fn sectionOpen(self: *const StudioApp, sec: ui_mod.Section) bool {
+        if (self.section_user[@intFromEnum(sec)]) |v| return v;
+        if (self.selected_stem != null and self.audio_open) return false;
+        if (self.selected_key != null) return sec == .lens;
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Typing a number
+    // -----------------------------------------------------------------------
+
+    fn beginEdit(self: *StudioApp, p: Param) void {
+        var e = TextEdit{ .param = p };
+        const txt = params.formatForEdit(&e.buf, self.spec(p), self.paramGet(p));
+        e.len = txt.len;
+        self.edit = e;
+    }
+
+    fn commitEdit(self: *StudioApp) void {
+        const e = self.edit orelse return;
+        self.edit = null;
+        const sp = self.spec(e.param);
+        const v = params.parseTyped(sp, e.text()) orelse return;
+        if (@abs(v - self.paramGet(e.param)) < 1e-6) return;
+        self.session.checkpoint("Type a value");
+        const inserted = self.paramSet(e.param, v);
+        if (inserted) self.noticeKeyAdded();
+    }
+
+    /// One typed character for the open number field. Called from the window's key watcher.
+    pub fn typeChar(self: *StudioApp, ch: u8) void {
+        const e = &(self.edit orelse return);
+        if (e.fresh) {
+            e.len = 0;
+            e.fresh = false;
+        }
+        if (e.len < e.buf.len) {
+            e.buf[e.len] = ch;
+            e.len += 1;
+        }
+    }
+
+    fn noticeKeyAdded(self: *StudioApp) void {
+        const t = self.snappedTime(self.vp.playhead_sec);
+        self.setNotice(true, "Added a keyframe at {d:.2} s to hold that change", .{t});
+    }
+
+    // -----------------------------------------------------------------------
+    // Pointer and keyboard
+    // -----------------------------------------------------------------------
+
+    const Found = struct { hit: ui_mod.Hit, rect: ui_mod.Rect };
+
+    /// The topmost clickable region under the pointer. Floating layers win, then later-drawn
+    /// regions win over earlier ones.
+    pub fn hitAt(self: *StudioApp, x: f32, y: f32) ?Found {
+        const layout = self.layout_ptr orelse return null;
+        for ([_]bool{ true, false }) |want_overlay| {
+            var i = self.hits.len;
+            while (i > 0) {
+                i -= 1;
+                const h = self.hits.items[i];
+                if (h.overlay != want_overlay) continue;
+                const r = ui_mod.rectOf(layout, h.id) orelse continue;
+                if (!r.contains(x, y)) continue;
+                if (h.clip) |clip_id| {
+                    const cr = ui_mod.rectOf(layout, clip_id) orelse continue;
+                    if (!cr.contains(x, y)) continue;
+                }
+                return .{ .hit = h, .rect = r };
+            }
+        }
+        return null;
+    }
+
+    /// True when the studio's own controls should get this pointer press, rather than the
+    /// picture underneath (click to focus, orbit).
+    pub fn wantsPointer(self: *StudioApp, x: f32, y: f32) bool {
+        if (self.menu != .none or self.edit != null) return true;
+        return self.hitAt(x, y) != null;
+    }
+
+    pub fn isDragging(self: *const StudioApp) bool {
+        return self.drag != .none;
+    }
+
+    fn timeAtX(self: *StudioApp, x: f32) f64 {
+        const layout = self.layout_ptr orelse return 0.0;
+        const lane = ui_mod.rectOf(layout, clay_mod.id("tl.ruler.lane")) orelse return 0.0;
+        const span = @max(1.0, lane.w - INSET * 2.0);
+        const frac = std.math.clamp((x - lane.x - INSET) / span, 0.0, 1.0);
+        return @as(f64, frac) * self.duration();
+    }
+
+    /// Moves the playhead to the pointer. It lands on whole frames, and on a keyframe when
+    /// the pointer is within a few pixels of one, so "on a keyframe" is easy to hit.
+    fn scrubTo(self: *StudioApp, x: f32) void {
+        var t = self.snappedTime(self.timeAtX(x));
+        const layout = self.layout_ptr orelse return;
+        if (ui_mod.rectOf(layout, clay_mod.id("tl.ruler.lane"))) |lane| {
+            const span = @max(1.0, lane.w - INSET * 2.0);
+            const px_per_sec = span / @as(f32, @floatCast(@max(1e-6, self.duration())));
+            for (self.session.current.keyframes) |kf| {
+                const dx = @abs(@as(f32, @floatCast(kf.t_sec - self.timeAtX(x))) * px_per_sec);
+                if (dx <= 5.0) t = kf.t_sec;
+            }
+        }
+        self.vp.playing = false;
+        self.seek(t);
+    }
+
+    fn pointerDown(self: *StudioApp, x: f32, y: f32, mods: host_types.Modifiers) void {
+        self.shift_down = mods.shift;
+        const found = self.hitAt(x, y);
+
+        // A click anywhere else finishes typing.
+        if (self.edit) |e| {
+            const same_field = if (found) |f| (f.hit.action == .number and f.hit.action.number.eql(e.param)) else false;
+            if (same_field) return;
+            self.commitEdit();
+        }
+
+        // An open menu closes on any click outside it, and that click does nothing else.
+        if (self.menu != .none) {
+            const inside = if (found) |f| f.hit.overlay else false;
+            if (!inside) {
+                self.menu = .none;
+                return;
+            }
+        }
+        // The export panel is not modal: a click outside closes it and still lands.
+        if (self.export_open) {
+            const inside = if (found) |f| f.hit.overlay else false;
+            if (!inside) self.export_open = false;
+        }
+
+        const f = found orelse return;
+        const now = std.time.nanoTimestamp();
+        const double = f.hit.id.id == self.last_down_id and (now - self.last_down_ns) < 400 * std.time.ns_per_ms;
+        self.last_down_id = f.hit.id.id;
+        self.last_down_ns = now;
+
+        switch (f.hit.action) {
+            .slider => |p| {
+                self.session.checkpoint("Change a setting");
+                const frac = f.rect.fracX(x);
+                const inserted = self.paramSet(p, params.fromFrac(self.spec(p), frac));
+                if (inserted) self.noticeKeyAdded();
+                self.drag = .{ .slider = .{ .param = p, .frac = frac, .last_x = x, .width = @max(1.0, f.rect.w) } };
+            },
+            .number => |p| {
+                self.drag = .{ .number = .{ .param = p, .start_x = x, .last_x = x, .value = self.paramGet(p) } };
+            },
+            .reset => |p| if (double) self.perform(.{ .reset = p }),
+            .scrub => {
+                self.drag = .scrub;
+                self.scrubTo(x);
+            },
+            .select_key => |i| {
+                self.selectKey(i);
+                self.drag = .{ .key_move = .{ .idx = i, .start_x = x } };
+            },
+            .stem_select => |i| {
+                self.perform(.{ .stem_select = i });
+                // The sound rows share the timeline, so a press on one also moves the playhead.
+                self.drag = .scrub;
+                self.scrubTo(x);
+            },
+            else => |a| self.perform(a),
+        }
+    }
+
+    fn pointerMove(self: *StudioApp, x: f32) void {
+        switch (self.drag) {
+            .none => {},
+            .slider => |*d| {
+                // Hold Shift for fine steps: the value moves a tenth as far as the pointer.
+                const gear: f32 = if (self.shift_down) 0.1 else 1.0;
+                d.frac = std.math.clamp(d.frac + (x - d.last_x) / d.width * gear, 0.0, 1.0);
+                d.last_x = x;
+                const inserted = self.paramSet(d.param, params.fromFrac(self.spec(d.param), d.frac));
+                if (inserted) self.noticeKeyAdded();
+            },
+            .number => |*d| {
+                if (!d.moved and @abs(x - d.start_x) < 3.0) return;
+                if (!d.moved) {
+                    d.moved = true;
+                    d.last_x = x;
+                    self.session.checkpoint("Change a setting");
+                }
+                const sp = self.spec(d.param);
+                const gear: f32 = if (self.shift_down) 0.1 else 1.0;
+                d.value = std.math.clamp(d.value + (x - d.last_x) * params.dragStep(sp) * gear, sp.min, sp.max);
+                d.last_x = x;
+                const inserted = self.paramSet(d.param, d.value);
+                if (inserted) self.noticeKeyAdded();
+            },
+            .scrub => self.scrubTo(x),
+            .key_move => |*d| {
+                if (!d.moved and @abs(x - d.start_x) < 4.0) return;
+                if (!d.moved) {
+                    d.moved = true;
+                    self.session.checkpoint("Move keyframe");
+                }
+                edit_mod.moveKey(&self.session, d.idx, self.timeAtX(x)) catch {};
+                if (d.idx < self.session.current.keyframes.len) self.seek(self.session.current.keyframes[d.idx].t_sec);
+            },
+        }
+    }
+
+    fn pointerUp(self: *StudioApp) void {
+        const was = self.drag;
+        self.drag = .none;
+        switch (was) {
+            // A click on a number without dragging opens it for typing.
+            .number => |d| if (!d.moved) self.beginEdit(d.param),
+            else => {},
+        }
+    }
+
+    fn escape(self: *StudioApp) void {
+        if (self.menu != .none) {
+            self.menu = .none;
+        } else if (self.export_open) {
+            self.export_open = false;
+        } else if (self.notice != null) {
+            self.notice = null;
+        } else {
+            self.selected_key = null;
+            self.selected_stem = null;
+        }
+    }
+
+    fn keyDown(self: *StudioApp, key: host_types.Key, mods: host_types.Modifiers) void {
+        self.shift_down = mods.shift;
+
+        if (self.edit) |*e| {
+            switch (key) {
+                .enter, .tab => self.commitEdit(),
+                .escape => self.edit = null,
+                .backspace, .delete => {
+                    if (e.fresh) {
+                        e.len = 0;
+                        e.fresh = false;
+                    } else if (e.len > 0) {
+                        e.len -= 1;
+                    }
+                },
+                .num0, .num1, .num2, .num3, .num4, .num5, .num6, .num7, .num8, .num9 => {
+                    // In the desktop window digits come from the key watcher, with "." and "-".
+                    if (!self.text_from_watch) {
+                        const digit: u8 = @intCast(@intFromEnum(key) - @intFromEnum(host_types.Key.num0));
+                        self.typeChar('0' + digit);
+                    }
+                },
+                else => {},
+            }
+            return;
+        }
+
+        if (mods.ctrl or mods.super) {
+            switch (key) {
+                .z => if (mods.shift) self.doRedo() else self.doUndo(),
+                .y => self.doRedo(),
+                .e => self.perform(.export_toggle),
+                else => {},
+            }
+            return;
+        }
+
+        switch (key) {
+            .escape => self.escape(),
+            .space => self.perform(.play_toggle),
+            .num1 => self.vp.mode = .film,
+            .num2 => self.vp.mode = .stage,
+            .num3 => self.vp.mode = .passes,
+            .num4 => self.perform(.audio_toggle),
+            .left => self.stepFrames(if (mods.shift) -10 else -1),
+            .right => self.stepFrames(if (mods.shift) 10 else 1),
+            .home => self.perform(.to_start),
+            .end => {
+                self.vp.playing = false;
+                self.seek(self.duration());
+            },
+            .up, .page_up => self.perform(.{ .key_jump = -1 }),
+            .down, .page_down => self.perform(.{ .key_jump = 1 }),
+            .delete, .backspace => self.perform(.key_delete),
+            .k => self.perform(.add_key),
+            .l => self.perform(.loop_toggle),
+            .m => self.perform(.mute_toggle),
+            .enter => if (self.export_open and !self.export_job.isRunning()) self.perform(.export_start),
+            else => {},
+        }
+    }
+
+    /// Wheel over the settings panel scrolls it. Returns false when the wheel is not ours.
+    pub fn wheel(self: *StudioApp, x: f32, y: f32, dy: f32) bool {
+        const layout = self.layout_ptr orelse return false;
+        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return false;
+        if (!panel.contains(x, y)) return false;
+        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return true;
+        const max_scroll = @max(0.0, content.h - panel.h);
+        self.inspector_scroll = std.math.clamp(self.inspector_scroll - dy * 36.0, 0.0, max_scroll);
+        return true;
     }
 
     fn onEventCb(raw: *anyopaque, ev: host_types.Event) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         switch (ev) {
-            .pointer_down => |p| {
-                // Mode buttons
-                if (self.btn_mode_film.contains(p.x, p.y)) {
-                    self.sound_mode = false;
-                    self.vp.mode = .film;
-                    return;
-                }
-                if (self.btn_mode_stage.contains(p.x, p.y)) {
-                    self.sound_mode = false;
-                    self.vp.mode = .stage;
-                    return;
-                }
-                if (self.btn_mode_passes.contains(p.x, p.y)) {
-                    self.sound_mode = false;
-                    self.vp.mode = .passes;
-                    return;
-                }
-                if (self.btn_mode_sound.contains(p.x, p.y)) {
-                    self.sound_mode = true;
-                    return;
-                }
-
-                // Preset buttons
-                const presets = [_]stage_mod.PresetKind{ .macro_reveal, .cinematic_orbit, .focus_rack, .hero_tilt };
-                for (presets, 0..) |pr, i| {
-                    if (self.btn_preset[i].contains(p.x, p.y)) {
-                        self.session.applyPreset(pr);
-                        self.active_preset = pr;
-                        self.vp.seekTo(0.0);
-                        self.audio_seek_requested = true;
-                        return;
-                    }
-                }
-
-                // Play / Pause & Export
-                if (self.btn_play.contains(p.x, p.y)) {
-                    self.vp.playing = !self.vp.playing;
-                    return;
-                }
-                if (self.btn_export.contains(p.x, p.y)) {
-                    self.export_requested = true;
-                    self.export_status = "EXPORTING...";
-                    return;
-                }
-
-                if (self.sound_mode) {
-                    if (self.sound_view.handlePointerDown(
-                        p.x,
-                        p.y,
-                        &self.session,
-                        &self.live_mix,
-                        &self.vp.playhead_sec,
-                        &self.vp.playing,
-                        &self.audio_seek_requested,
-                    )) return;
-                } else {
-                    // Subpixel layout toggles (LCD / OLED / OFF)
-                    const sub_modes = [_][]const u8{ "rgb_stripe", "oled_stripe", "none" };
-                    for (sub_modes, 0..) |sm, i| {
-                        if (self.btn_subpixel_mode[i].contains(p.x, p.y)) {
-                            self.session.current.surface.subpixel_layout = sm;
-                            self.session.markDirty();
-                            return;
-                        }
-                    }
-
-                    // 12 Inspector sliders
-                    for (SLIDERS, 0..) |spec, i| {
-                        if (self.slider_rects[i].contains(p.x, p.y)) {
-                            self.active_slider = spec.id;
-                            self.updateSliderFromX(spec.id, p.x);
-                            return;
-                        }
-                    }
-                }
-
-                // Timeline ruler scrub
-                if (self.timeline_bar.contains(p.x, p.y)) {
-                    self.scrubbing_timeline = true;
-                    self.vp.playing = false;
-                    const frac = self.timeline_bar.fracX(p.x);
-                    self.vp.seekTo(frac * self.session.current.meta.duration_sec);
-                    self.audio_seek_requested = true;
-                    return;
-                }
-
-                // State clip jump
-                const s_count = @min(self.session.current.states.len, self.state_rects.len);
-                for (0..s_count) |i| {
-                    if (self.state_rects[i].contains(p.x, p.y)) {
-                        self.vp.playing = false;
-                        self.vp.seekTo(self.session.current.states[i].t_sec);
-                        self.audio_seek_requested = true;
-                        return;
-                    }
-                }
-
-                // Keyframe jump
-                const k_count = @min(self.session.current.keyframes.len, self.kf_rects.len);
-                for (0..k_count) |i| {
-                    if (self.kf_rects[i].contains(p.x, p.y)) {
-                        self.vp.playing = false;
-                        self.vp.seekTo(self.session.current.keyframes[i].t_sec);
-                        self.audio_seek_requested = true;
-                        return;
-                    }
-                }
-            },
-            .pointer_move => |p| {
-                if (self.sound_mode and self.sound_view.handlePointerMove(p.x, &self.session, &self.vp.playhead_sec, &self.audio_seek_requested)) {
-                    return;
-                }
-                if (self.active_slider) |sid| {
-                    self.updateSliderFromX(sid, p.x);
-                } else if (self.scrubbing_timeline) {
-                    const frac = self.timeline_bar.fracX(p.x);
-                    self.vp.seekTo(frac * self.session.current.meta.duration_sec);
-                    self.audio_seek_requested = true;
-                }
-            },
-            .pointer_up => {
-                self.active_slider = null;
-                self.scrubbing_timeline = false;
-                self.vp.dragging_orbit = false;
-                self.sound_view.handlePointerUp();
-            },
-            .key_down => |k| {
-                switch (k.key) {
-                    .space => self.vp.playing = !self.vp.playing,
-                    .num1 => {
-                        self.sound_mode = false;
-                        self.vp.mode = .film;
-                    },
-                    .num2 => {
-                        self.sound_mode = false;
-                        self.vp.mode = .stage;
-                    },
-                    .num3 => {
-                        self.sound_mode = false;
-                        self.vp.mode = .passes;
-                    },
-                    .num4 => self.sound_mode = true,
-                    .left => {
-                        self.vp.playing = false;
-                        self.vp.seekTo(self.vp.playhead_sec - (1.0 / @as(f64, @floatFromInt(self.session.current.meta.fps))));
-                        self.audio_seek_requested = true;
-                    },
-                    .right => {
-                        self.vp.playing = false;
-                        self.vp.seekTo(self.vp.playhead_sec + (1.0 / @as(f64, @floatFromInt(self.session.current.meta.fps))));
-                        self.audio_seek_requested = true;
-                    },
-                    .home => {
-                        self.vp.playing = false;
-                        self.vp.seekTo(0.0);
-                        self.audio_seek_requested = true;
-                    },
-                    else => {},
-                }
-            },
+            .pointer_down => |p| self.pointerDown(p.x, p.y, p.mods),
+            .pointer_move => |p| self.pointerMove(p.x),
+            .pointer_up => self.pointerUp(),
+            .key_down => |k| self.keyDown(k.key, k.mods),
+            .key_up => |k| self.shift_down = k.mods.shift,
+            .wheel => |w| _ = self.wheel(w.x, w.y, w.dy),
             else => {},
         }
     }
 
-    fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+    // -----------------------------------------------------------------------
+    // Per-frame update
+    // -----------------------------------------------------------------------
+
+    fn updateCb(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
-        const s = &self.session.current;
-        const eval = self.vp.currentEval();
+        const reloaded = self.session.tick(false);
+        if (reloaded) self.afterHistory();
+        const bounced = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, false);
+        if (bounced) self.audio_seek_requested = true;
+        const moving = self.vp.update(dt);
 
-        // Root column: Top Bar | Center (Viewport + Right Inspector) | Bottom Timeline
-        clay_mod.openElement(.{
-            .id = clay_mod.id("studio.root"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .padding = clay_mod.paddingAll(12),
-                .childGap = 10,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            },
-            .backgroundColor = COL_BG,
-        });
-
-        // -------------------------------------------------------------------
-        // 1. TOP STUDIO BAR (50px)
-        // -------------------------------------------------------------------
-        clay_mod.openElement(.{
-            .id = clay_mod.id("studio.topbar"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(48) },
-                .padding = .{ .left = 14, .right = 14, .top = 6, .bottom = 6 },
-                .childGap = 12,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = COL_SURFACE,
-            .cornerRadius = clay_mod.cornerRadius(10),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-        });
-
-        // Brand + project name + sync pill
-        clay_mod.text("DOLLY", .{ .textColor = COL_TEXT, .fontId = 1, .fontSize = 16 });
-        clay_mod.text(layout.fmt("/ {s}", .{s.meta.name}), .{ .textColor = COL_TEXT_MUTED, .fontId = 0, .fontSize = 14 });
-        const sync_bg = if (self.session.dirty) clay_mod.rgba(66, 52, 20, 255) else clay_mod.rgba(18, 52, 38, 255);
-        const sync_fg = if (self.session.dirty) COL_ACCENT_AMBER else COL_ACCENT_EMERALD;
-        clay_mod.openElement(.{
-            .id = clay_mod.id("topbar.sync"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingFit(), .height = clay_mod.sizingFixed(24) },
-                .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 },
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = sync_bg,
-            .cornerRadius = clay_mod.cornerRadius(6),
-        });
-        clay_mod.text(self.session.status_label, .{ .textColor = sync_fg, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-
-        // Flexible spacer
-        clay_mod.openElement(.{
-            .id = clay_mod.id("topbar.sp1"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(1) } },
-        });
-        clay_mod.closeElement();
-
-        // Segmented Viewport Mode Switcher: Film | Stage | Passes | Sound
-        clay_mod.openElement(.{
-            .id = clay_mod.id("topbar.modes"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingFit(), .height = clay_mod.sizingFixed(32) },
-                .padding = clay_mod.paddingAll(3),
-                .childGap = 4,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = COL_BG,
-            .cornerRadius = clay_mod.cornerRadius(8),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-        });
-        const mode_active_col = clay_mod.rgba(46, 54, 70, 255);
-        const id_mode_film = drawPillButton(sem, "mode.film", "Film", !self.sound_mode and self.vp.mode == .film, mode_active_col);
-        const id_mode_stage = drawPillButton(sem, "mode.stage", "Stage", !self.sound_mode and self.vp.mode == .stage, mode_active_col);
-        const id_mode_passes = drawPillButton(sem, "mode.passes", "Passes", !self.sound_mode and self.vp.mode == .passes, mode_active_col);
-        const id_mode_sound = drawPillButton(sem, "mode.sound", "Sound", self.sound_mode, clay_mod.rgba(128, 66, 32, 255));
-        clay_mod.closeElement();
-
-        // Flexible spacer
-        clay_mod.openElement(.{
-            .id = clay_mod.id("topbar.sp2"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(1) } },
-        });
-        clay_mod.closeElement();
-
-        // 4 Shot Preset Pills
-        const preset_ids = [_][]const u8{ "preset.macro", "preset.orbit", "preset.rack", "preset.tilt" };
-        const preset_labels = [_][]const u8{ "Macro", "Orbit", "Rack", "Tilt" };
-        const preset_kinds = [_]stage_mod.PresetKind{ .macro_reveal, .cinematic_orbit, .focus_rack, .hero_tilt };
-        var id_presets: [4]clay.Clay_ElementId = undefined;
-        for (0..4) |i| {
-            id_presets[i] = drawPillButton(sem, preset_ids[i], preset_labels[i], self.active_preset == preset_kinds[i], COL_SURFACE_ALT);
-        }
-
-        // Play/Pause + SMPTE Timecode + optional live LUFS pill + Export 4K
-        const play_bg = if (self.vp.playing) COL_ACCENT_EMERALD else clay_mod.rgba(22, 46, 40, 255);
-        const id_play = drawPillButton(sem, "transport.play", if (self.vp.playing) "Pause" else "Play", true, play_bg);
-        const total_f: u64 = @intFromFloat(@round(@max(0.0, self.vp.playhead_sec) * @as(f64, @floatFromInt(s.meta.fps))));
-        const tc_ff: u64 = total_f % @as(u64, s.meta.fps);
-        const tc_sec: u64 = (total_f / @as(u64, s.meta.fps)) % 60;
-        const tc_min: u64 = (total_f / (@as(u64, s.meta.fps) * 60)) % 60;
-        var tc_buf: [32]u8 = undefined;
-        const tc_str = std.fmt.bufPrint(&tc_buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ tc_min, tc_sec, tc_ff }) catch "00:00:00";
-        clay_mod.text(
-            layout.fmt("{s} · F{d}", .{ tc_str, total_f }),
-            .{ .textColor = COL_TEXT, .fontId = 2, .fontSize = 13 },
-        );
-        if (self.live_mix.bounced) |*b| {
-            clay_mod.text(
-                layout.fmt("{d:.1} LUFS", .{b.report.master.integrated_lufs}),
-                .{ .textColor = clay_mod.rgba(224, 122, 61, 255), .fontId = 2, .fontSize = 12 },
-            );
-        }
-        const id_export = drawPillButton(sem, "export.render_4k", self.export_status, true, COL_ACCENT_BLUE);
-
-        clay_mod.closeElement(); // topbar
-
-        // -------------------------------------------------------------------
-        // 2. MAIN WORKSPACE ROW (Visual Viewport+Inspector OR Sound View)
-        // -------------------------------------------------------------------
-        var slider_ids: [SLIDERS.len]?clay.Clay_ElementId = .{null} ** SLIDERS.len;
-        var id_sub_lcd: ?clay.Clay_ElementId = null;
-        var id_sub_oled: ?clay.Clay_ElementId = null;
-        var id_sub_off: ?clay.Clay_ElementId = null;
-
-        if (self.sound_mode) {
-            self.sound_view.layoutWorkspace(layout, sem, &self.session, &self.live_mix, self.vp.playhead_sec);
-        } else {
-            clay_mod.openElement(.{
-                .id = clay_mod.id("studio.main"),
-                .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                    .childGap = 10,
-                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                },
-            });
-
-            // Center Live GPU Viewport Container
-            clay_mod.openElement(.{
-                .id = clay_mod.id("viewport.frame"),
-                .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                    .padding = clay_mod.paddingAll(4),
-                    .childGap = 6,
-                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-                },
-                .backgroundColor = COL_SURFACE,
-                .cornerRadius = clay_mod.cornerRadius(12),
-                .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-            });
-
-            const vp_id = clay_mod.id("stage.viewport");
-            const is_animating = self.vp.playing or self.vp.dragging_orbit or !self.vp.focus_spring.isSettled();
-            const vp_elem = layout.allocCustom(custom.CustomElement.gpuViewport(.{
-                .id = 1,
-                .hooks = self.vp.hooks(),
-                .retention = if (is_animating) .dynamic else .{ .keyed = self.vp.contentKey() },
-            }));
-            clay_mod.openElement(.{
-                .id = vp_id,
-                .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } },
-                .custom = .{ .customData = vp_elem },
-            });
-            sem.annotate(vp_id, .{
-                .id = "stage.viewport",
-                .role = .viewport,
-                .label = "Dolly 3D Cinema Viewport",
-                .value = @tagName(self.vp.mode),
-                .actions = .{ .click = true, .drag = true },
-            });
-            clay_mod.closeElement();
-
-            // Crisp HUD strip beneath viewport (camera lens readout + interaction hint)
-            clay_mod.openElement(.{
-                .id = clay_mod.id("viewport.hud"),
-                .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(26) },
-                    .padding = .{ .left = 10, .right = 10, .top = 2, .bottom = 2 },
-                    .childGap = 14,
-                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-                },
-            });
-            clay_mod.text(
-                layout.fmt("{d}mm  f/{d:.1}  focus {d:.2}m  {s}", .{
-                    @as(i32, @intFromFloat(@round(eval.focal_length_mm))),
-                    eval.aperture_fstop,
-                    eval.focus_distance_m,
-                    s.surface.subpixel_layout,
-                }),
-                .{ .textColor = COL_TEXT_MUTED, .fontId = 2, .fontSize = 12 },
-            );
-            clay_mod.openElement(.{
-                .id = clay_mod.id("hud.sp"),
-                .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(1) } },
-            });
-            clay_mod.closeElement();
-            const hint = switch (self.vp.mode) {
-                .film => "Click UI plane to focus  |  Keys 1-4 switch mode  |  Space play",
-                .stage => "Drag orbit  |  Scroll zoom  |  Cyan=Frustum  Green=Focus  Amber=Track  White=Softbox",
-                .passes => "Top: Scene / Depth / CoC (cyan near · green sharp · orange far)    Bottom: DoF / Bloom / Final",
-            };
-            clay_mod.text(hint, .{ .textColor = COL_TEXT_DIM, .fontId = 0, .fontSize = 13 });
-            clay_mod.closeElement(); // viewport.hud
-
-            clay_mod.closeElement(); // viewport.frame
-
-            // Right-Hand 12-Slider Inspector (312px)
-            clay_mod.openElement(.{
-                .id = clay_mod.id("studio.inspector"),
-                .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingFixed(312), .height = clay_mod.sizingGrow() },
-                    .padding = .{ .left = 14, .right = 14, .top = 12, .bottom = 12 },
-                    .childGap = 8,
-                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-                },
-                .backgroundColor = COL_SURFACE,
-                .cornerRadius = clay_mod.cornerRadius(12),
-                .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-            });
-
-            drawSectionHeader("LENS & FOCUS");
-            for (0..4) |i| {
-                slider_ids[i] = self.drawSlider(layout, sem, SLIDERS[i]);
+        if (self.vp.focus_edit) |res| {
+            self.vp.focus_edit = null;
+            if (res.inserted) {
+                self.selected_key = res.key_index;
+                self.noticeKeyAdded();
             }
-
-            drawSectionHeader("DISPLAY SURFACE");
-            // Compact LCD / OLED / OFF subpixel toggle row
-            clay_mod.openElement(.{
-                .id = clay_mod.id("surface.layout_row"),
-                .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(26) },
-                    .childGap = 6,
-                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                },
-            });
-            id_sub_lcd = drawPillButton(sem, "surface.lcd", "RGB LCD", std.mem.eql(u8, s.surface.subpixel_layout, "rgb_stripe"), COL_ACCENT_EMERALD);
-            id_sub_oled = drawPillButton(sem, "surface.oled", "OLED PenTile", std.mem.eql(u8, s.surface.subpixel_layout, "oled_stripe"), COL_ACCENT_EMERALD);
-            id_sub_off = drawPillButton(sem, "surface.off", "Off", std.mem.eql(u8, s.surface.subpixel_layout, "none"), COL_SURFACE_ALT);
-            clay_mod.closeElement();
-
-            for (4..8) |i| {
-                slider_ids[i] = self.drawSlider(layout, sem, SLIDERS[i]);
-            }
-
-            drawSectionHeader("FILM");
-            for (8..12) |i| {
-                slider_ids[i] = self.drawSlider(layout, sem, SLIDERS[i]);
-            }
-
-            clay_mod.closeElement(); // inspector
-            clay_mod.closeElement(); // main
         }
 
-        // -------------------------------------------------------------------
-        // 3. BOTTOM TIMELINE DOCK (148px: Ruler, States, Camera Keyframes, Audio/Cues)
-        // -------------------------------------------------------------------
-        clay_mod.openElement(.{
-            .id = clay_mod.id("studio.timeline"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(148) },
-                .padding = .{ .left = 14, .right = 14, .top = 10, .bottom = 10 },
-                .childGap = 7,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            },
-            .backgroundColor = COL_SURFACE,
-            .cornerRadius = clay_mod.cornerRadius(12),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-        });
+        const export_ended = self.export_job.poll();
+        if (export_ended and self.export_job.getPhase() != .cancelled) self.export_open = true;
 
-        // Scrubbable playhead bar aligned to the exact same 78px label gutter as all tracks below
-        const id_ruler = clay_mod.id("timeline.ruler");
-        const dur_safe = @max(0.01, s.meta.duration_sec);
-        const play_frac: f32 = @floatCast(std.math.clamp(self.vp.playhead_sec / dur_safe, 0.0, 1.0));
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.ruler_row"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(22) },
-                .childGap = 6,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-        });
-        clay_mod.openElement(.{
-            .id = clay_mod.id("lbl.time"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(78), .height = clay_mod.sizingGrow() }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER } },
-        });
-        clay_mod.text(layout.fmt("{d:.2}s", .{self.vp.playhead_sec}), .{ .textColor = COL_ACCENT_BLUE, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-
-        clay_mod.openElement(.{
-            .id = id_ruler,
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .padding = clay_mod.paddingAll(2),
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = COL_BG,
-            .cornerRadius = clay_mod.cornerRadius(6),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-        });
-        if (play_frac > 0.002) {
-            clay_mod.openElement(.{
-                .id = clay_mod.id("timeline.progress"),
-                .layout = .{ .sizing = .{ .width = clay_mod.sizingPercent(play_frac), .height = clay_mod.sizingGrow() } },
-                .backgroundColor = clay_mod.rgba(46, 118, 224, 155),
-                .cornerRadius = clay_mod.cornerRadius(3),
-            });
-            clay_mod.closeElement();
+        var notice_live = false;
+        if (self.notice) |n| {
+            const age = @as(f64, @floatFromInt(std.time.nanoTimestamp() - n.shown_ns)) / 1e9;
+            if (age > n.life_sec) self.notice = null else notice_live = true;
         }
-        // Always-visible 3px playhead marker (even at t = 0.00s)
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.playhead"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(3), .height = clay_mod.sizingGrow() } },
-            .backgroundColor = clay_mod.rgba(148, 210, 255, 255),
-            .cornerRadius = clay_mod.cornerRadius(2),
-        });
-        clay_mod.closeElement();
-        // Remaining ruler space with subtle end-duration label
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.ruler_rem"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .padding = .{ .left = 6, .right = 6, .top = 0, .bottom = 0 },
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-        });
-        clay_mod.text(layout.fmt("{d:.1}s", .{s.meta.duration_sec}), .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 11 });
-        clay_mod.closeElement();
 
-        sem.annotate(id_ruler, .{
-            .id = "timeline.ruler",
-            .role = .slider,
-            .label = "Playhead Scrubber",
-            .value = layout.fmt("{d:.2}s", .{self.vp.playhead_sec}),
-            .actions = .{ .click = true, .drag = true },
-        });
-        clay_mod.closeElement(); // id_ruler
-        clay_mod.closeElement(); // ruler_row
-
-        // Track 1: UI STATES (time-proportional widths)
-        var state_ids: [16]clay.Clay_ElementId = undefined;
-        const s_count = @min(s.states.len, state_ids.len);
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.states"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(30) },
-                .childGap = 6,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-        });
-        clay_mod.openElement(.{
-            .id = clay_mod.id("lbl.states"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(78), .height = clay_mod.sizingGrow() }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER } },
-        });
-        clay_mod.text("STATES", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.states_lane"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .childGap = 4,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            },
-        });
-        var state_w: [16]f32 = undefined;
-        var state_w_sum: f32 = 0.0;
-        for (0..s_count) |i| {
-            const st = s.states[i];
-            const next_t = if (i + 1 < s_count) s.states[i + 1].t_sec else s.meta.duration_sec;
-            state_w[i] = @floatCast(@max(0.08, (next_t - st.t_sec) / dur_safe));
-            state_w_sum += state_w[i];
-        }
-        for (0..s_count) |i| {
-            const st = s.states[i];
-            const span_frac = state_w[i] / @max(0.01, state_w_sum);
-            const active = (eval.curr_state_idx == i);
-            state_ids[i] = clay_mod.idIndexed("state.clip", @intCast(i));
-            clay_mod.openElement(.{
-                .id = state_ids[i],
-                .layout = .{
-                    .sizing = .{ .width = if (i + 1 == s_count) clay_mod.sizingGrow() else clay_mod.sizingPercent(span_frac), .height = clay_mod.sizingGrow() },
-                    .padding = .{ .left = 10, .right = 10, .top = 4, .bottom = 4 },
-                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-                },
-                .backgroundColor = if (active) clay_mod.rgba(28, 52, 86, 255) else COL_SURFACE_ALT,
-                .cornerRadius = clay_mod.cornerRadius(6),
-                .border = .{ .color = if (active) COL_BORDER_HI else COL_BORDER, .width = clay_mod.borderAll(1) },
-            });
-            clay_mod.text(
-                layout.fmt("{s} ({d:.1}s)", .{ st.label orelse st.id, st.t_sec }),
-                .{ .textColor = if (active) COL_TEXT else COL_TEXT_MUTED, .fontId = 2, .fontSize = 12 },
-            );
-            clay_mod.closeElement();
-        }
-        clay_mod.closeElement(); // states_lane
-        clay_mod.closeElement();
-
-        // Track 2: CAMERA KEYFRAMES (normalized time-proportional segment widths)
-        var kf_ids: [16]clay.Clay_ElementId = undefined;
-        const k_count = @min(s.keyframes.len, kf_ids.len);
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.keyframes"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(28) },
-                .childGap = 6,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-        });
-        clay_mod.openElement(.{
-            .id = clay_mod.id("lbl.kfs"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(78), .height = clay_mod.sizingGrow() }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER } },
-        });
-        clay_mod.text("CAMERA", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.kfs_lane"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .childGap = 4,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            },
-        });
-        var kf_w: [16]f32 = undefined;
-        var kf_w_sum: f32 = 0.0;
-        for (0..k_count) |i| {
-            const kf = s.keyframes[i];
-            const next_t = if (i + 1 < k_count) s.keyframes[i + 1].t_sec else s.meta.duration_sec;
-            const raw_span = @max(0.0, next_t - kf.t_sec) / dur_safe;
-            kf_w[i] = @floatCast(if (raw_span < 0.02) 0.16 else std.math.clamp(raw_span, 0.14, 0.84));
-            kf_w_sum += kf_w[i];
-        }
-        for (0..k_count) |i| {
-            const kf = s.keyframes[i];
-            const span_frac = kf_w[i] / @max(0.01, kf_w_sum);
-            const near = @abs(self.vp.playhead_sec - kf.t_sec) < 0.08;
-            kf_ids[i] = clay_mod.idIndexed("kf.item", @intCast(i));
-            clay_mod.openElement(.{
-                .id = kf_ids[i],
-                .layout = .{
-                    .sizing = .{ .width = if (i + 1 == k_count) clay_mod.sizingGrow() else clay_mod.sizingPercent(span_frac), .height = clay_mod.sizingGrow() },
-                    .padding = .{ .left = 8, .right = 8, .top = 3, .bottom = 3 },
-                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-                },
-                .backgroundColor = if (near) clay_mod.rgba(68, 52, 22, 255) else COL_BG,
-                .cornerRadius = clay_mod.cornerRadius(6),
-                .border = .{ .color = if (near) COL_ACCENT_AMBER else COL_BORDER, .width = clay_mod.borderAll(1) },
-            });
-            clay_mod.text(
-                layout.fmt("{s} · {d:.1}s", .{ kf.id, kf.t_sec }),
-                .{ .textColor = if (near) COL_ACCENT_AMBER else COL_TEXT_MUTED, .fontId = 2, .fontSize = 12 },
-            );
-            clay_mod.closeElement();
-        }
-        clay_mod.closeElement(); // kfs_lane
-        clay_mod.closeElement();
-
-        // Track 3: CUES & AUDIO WAVEFORM
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.audio_cues"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(26) },
-                .childGap = 6,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-        });
-        clay_mod.openElement(.{
-            .id = clay_mod.id("lbl.cues"),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(78), .height = clay_mod.sizingGrow() }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER } },
-        });
-        clay_mod.text("AUDIO/CUE", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-
-        clay_mod.openElement(.{
-            .id = clay_mod.id("timeline.wave_box"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .padding = .{ .left = 8, .right = 8, .top = 2, .bottom = 2 },
-                .childGap = 8,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
-            .backgroundColor = COL_BG,
-            .cornerRadius = clay_mod.cornerRadius(6),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
-        });
-        if (self.live_mix.hasAudio()) {
-            const play_bin: usize = @min(live_mix_mod.WAVE_BINS - 1, @as(usize, @intFromFloat(@round(play_frac * @as(f32, @floatFromInt(live_mix_mod.WAVE_BINS - 1))))));
-            for (0..live_mix_mod.WAVE_BINS) |b| {
-                const amp = self.live_mix.master_peaks[b];
-                const bar_h = @max(@as(f32, 3.0), amp * 18.0);
-                clay_mod.openElement(.{
-                    .id = clay_mod.idIndexed("wave.bar", @intCast(b)),
-                    .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(if (b == play_bin) 18.0 else bar_h) } },
-                    .backgroundColor = if (b == play_bin) clay_mod.rgba(224, 122, 61, 255) else COL_ACCENT_EMERALD,
-                    .cornerRadius = clay_mod.cornerRadius(1),
-                });
-                clay_mod.closeElement();
-            }
-        } else if (self.session.has_audio_peaks) {
-            for (0..48) |b| {
-                const amp = self.session.audio_peaks[b * 2];
-                const bar_h = @max(@as(f32, 3.0), amp * 18.0);
-                clay_mod.openElement(.{
-                    .id = clay_mod.idIndexed("wave.bar", @intCast(b)),
-                    .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(bar_h) } },
-                    .backgroundColor = COL_ACCENT_EMERALD,
-                    .cornerRadius = clay_mod.cornerRadius(1),
-                });
-                clay_mod.closeElement();
-            }
-        } else if (s.cues.len > 0) {
-            for (s.cues, 0..) |cue, ci| {
-                clay_mod.text(
-                    layout.fmt("[{s} @ {d:.2}s]", .{ cue.label orelse cue.id, cue.t_sec }),
-                    .{ .textColor = COL_ACCENT_EMERALD, .fontId = 2, .fontSize = 12 },
-                );
-                if (ci >= 4) break;
-            }
-        } else {
-            clay_mod.text("No audio track or cues configured in stage.json", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
-        }
-        clay_mod.closeElement(); // wave_box
-        clay_mod.closeElement(); // audio_cues
-
-        clay_mod.closeElement(); // timeline
-        clay_mod.closeElement(); // root
-
-        // Snapshot hit-test bounding boxes from layout
-        self.btn_mode_film = fetchRect(layout, id_mode_film);
-        self.btn_mode_stage = fetchRect(layout, id_mode_stage);
-        self.btn_mode_passes = fetchRect(layout, id_mode_passes);
-        self.btn_mode_sound = fetchRect(layout, id_mode_sound);
-        for (0..4) |i| self.btn_preset[i] = fetchRect(layout, id_presets[i]);
-        self.btn_play = fetchRect(layout, id_play);
-        self.btn_export = fetchRect(layout, id_export);
-        self.btn_subpixel_mode[0] = if (id_sub_lcd) |id| fetchRect(layout, id) else .{};
-        self.btn_subpixel_mode[1] = if (id_sub_oled) |id| fetchRect(layout, id) else .{};
-        self.btn_subpixel_mode[2] = if (id_sub_off) |id| fetchRect(layout, id) else .{};
-        for (0..SLIDERS.len) |i| {
-            self.slider_rects[i] = if (slider_ids[i]) |id| fetchRect(layout, id) else .{};
-        }
-        self.timeline_bar = fetchRect(layout, id_ruler);
-        for (0..s_count) |i| self.state_rects[i] = fetchRect(layout, state_ids[i]);
-        for (0..k_count) |i| self.kf_rects[i] = fetchRect(layout, kf_ids[i]);
+        return moving or reloaded or bounced or self.live_mix.dirty_bounce or self.drag != .none or
+            self.vp.dragging_orbit or self.export_job.isRunning() or export_ended or notice_live or self.edit != null;
     }
 
-    fn drawSlider(self: *const StudioApp, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree, spec: SliderSpec) clay.Clay_ElementId {
-        const val = self.getSliderVal(spec.id);
-        const frac = sliderValToFrac(spec, val);
-        const row_id = clay_mod.id(spec.sem_id);
+    // -----------------------------------------------------------------------
+    // Layout
+    // -----------------------------------------------------------------------
 
-        clay_mod.openElement(.{
-            .id = row_id,
+    fn computeMetrics(self: *StudioApp, w: f32, h: f32) Metrics {
+        const want_dock = dock.height(self);
+        // The picture always keeps at least 240 px of height; a very tall timeline is clipped.
+        const dock_h = @min(want_dock, @max(120.0, h - TOPBAR_H - 1.0 - 240.0));
+        const show_levels = self.audio_open and self.live_mix.hasAudio() and w >= 1200.0;
+        const levels_w: f32 = if (show_levels) LEVELS_W else 0.0;
+        const viewer_w = @max(64.0, w - INSPECTOR_W - 1.0 - levels_w);
+        const viewer_h = @max(64.0, h - TOPBAR_H - 1.0 - dock_h);
+
+        // Fit a 16:9 picture: the export is 16:9, so the preview shows the same framing.
+        var pic_w = viewer_w;
+        var pic_h = @floor(pic_w * 9.0 / 16.0);
+        if (pic_h > viewer_h) {
+            pic_h = viewer_h;
+            pic_w = @floor(pic_h * 16.0 / 9.0);
+        }
+        return .{
+            .w = w,
+            .h = h,
+            .dock_h = dock_h,
+            .levels_w = levels_w,
+            .viewer_w = viewer_w,
+            .viewer_h = viewer_h,
+            .pic_x = @floor((viewer_w - pic_w) * 0.5),
+            .pic_y = @floor((viewer_h - pic_h) * 0.5),
+            .pic_w = pic_w,
+            .pic_h = pic_h,
+            .lane_w = @max(64.0, w - GUT),
+        };
+    }
+
+    fn statusLine(self: *const StudioApp) struct { text: []const u8, color: ui_mod.Color } {
+        const st = self.session.status_label;
+        if (std.mem.eql(u8, st, "SYNCED")) return .{ .text = "Saved", .color = col.positive };
+        if (std.mem.eql(u8, st, "EDITING")) return .{ .text = "Saving\u{2026}", .color = col.faint };
+        if (std.mem.eql(u8, st, "RELOADED")) return .{ .text = "Reloaded: the file changed on disk", .color = col.positive };
+        if (std.mem.eql(u8, st, "CONFLICT")) return .{ .text = "The file changed on disk, so that version was loaded", .color = col.anim };
+        if (std.mem.eql(u8, st, "JSON ERR")) return .{ .text = "stage.json has a mistake in it. Showing the last good version", .color = col.negative };
+        if (std.mem.eql(u8, st, "SAVE ERR")) return .{ .text = "Could not save", .color = col.negative };
+        return .{ .text = st, .color = col.faint };
+    }
+
+    fn drawTopBar(self: *StudioApp, ui: *Ui) void {
+        const s = &self.session.current;
+        ui_mod.open(.{
+            .id = clay_mod.id("topbar"),
             .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(32) },
-                .childGap = 4,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            },
-        });
-
-        const sid_u32: u32 = @intCast(@intFromEnum(spec.id));
-        // Label + right-aligned monospace value readout (bottom-aligned baselines)
-        clay_mod.openElement(.{
-            .id = clay_mod.idIndexed("sl.hdr", sid_u32),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(16) },
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_BOTTOM },
-            },
-        });
-        clay_mod.text(spec.label, .{ .textColor = COL_TEXT_MUTED, .fontId = 0, .fontSize = 13 });
-        clay_mod.openElement(.{
-            .id = clay_mod.idIndexed("sl.sp", sid_u32),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(1) } },
-        });
-        clay_mod.closeElement();
-
-        const val_str = if (std.mem.eql(u8, spec.unit, "%"))
-            layout.fmt("{d}%", .{@as(i32, @intFromFloat(@round(val * 100.0)))})
-        else if (std.mem.eql(u8, spec.unit, "f/"))
-            layout.fmt("f/{d:.1}", .{val})
-        else if (std.mem.eql(u8, spec.unit, "mm") or std.mem.eql(u8, spec.unit, "px"))
-            layout.fmt("{d}{s}", .{ @as(i32, @intFromFloat(@round(val))), spec.unit })
-        else
-            layout.fmt("{d:.2}{s}", .{ val, spec.unit });
-        clay_mod.text(val_str, .{ .textColor = COL_TEXT, .fontId = 2, .fontSize = 12 });
-        clay_mod.closeElement();
-
-        // Inset track + fill bar + crisp thumb cap
-        const track_id = clay_mod.idIndexed("sl.track", sid_u32);
-        clay_mod.openElement(.{
-            .id = track_id,
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(9) },
-                .padding = clay_mod.paddingAll(1),
+                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fixed(TOPBAR_H) },
+                .padding = .{ .left = 16, .right = 12, .top = 0, .bottom = 0 },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
-            .backgroundColor = COL_BG,
-            .cornerRadius = clay_mod.cornerRadius(4),
-            .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
+            .backgroundColor = col.surface,
         });
-        if (frac > 0.004) {
-            clay_mod.openElement(.{
-                .id = clay_mod.idIndexed("sl.fill", sid_u32),
-                .layout = .{ .sizing = .{ .width = clay_mod.sizingPercent(frac), .height = clay_mod.sizingGrow() } },
-                .backgroundColor = spec.color,
-                .cornerRadius = clay_mod.cornerRadius(3),
-            });
-            clay_mod.closeElement();
-        }
-        clay_mod.openElement(.{
-            .id = clay_mod.idIndexed("sl.thumb", sid_u32),
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(3), .height = clay_mod.sizingGrow() } },
-            .backgroundColor = clay_mod.rgba(235, 240, 248, 235),
-            .cornerRadius = clay_mod.cornerRadius(2),
-        });
-        clay_mod.closeElement();
-        clay_mod.closeElement();
 
-        sem.annotate(row_id, .{
-            .id = spec.sem_id,
-            .role = .slider,
-            .label = spec.label,
-            .value = val_str,
-            .actions = .{ .click = true, .drag = true, .adjust = true },
+        // Left: which project, and whether it is saved.
+        ui_mod.open(.{ .layout = .{
+            .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
+            .childGap = 9,
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
+        } });
+        clay_mod.text("DOLLY", .{ .textColor = col.text, .fontId = ui_mod.FONT_BOLD, .fontSize = 13, .letterSpacing = 1, .wrapMode = clay.CLAY_TEXT_WRAP_NONE });
+        ui_mod.label("/", col.faint);
+        ui_mod.label(s.meta.name, col.ink2);
+        ui_mod.gapW(6);
+        const status = self.statusLine();
+        const status_id = clay_mod.id("project.status");
+        ui_mod.open(.{
+            .id = status_id,
+            .layout = .{
+                .sizing = .{ .width = ui_mod.fit(), .height = ui_mod.fit() },
+                .childGap = 6,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
         });
-        clay_mod.closeElement();
-        return row_id;
+        ui_mod.open(.{
+            .layout = .{ .sizing = .{ .width = ui_mod.fixed(6), .height = ui_mod.fixed(6) } },
+            .backgroundColor = status.color,
+            .cornerRadius = clay_mod.cornerRadius(3),
+        });
+        ui_mod.close();
+        ui_mod.label(status.text, col.muted);
+        ui_mod.close();
+        ui.sem.annotate(status_id, .{ .id = "project.status", .role = .text, .label = "Project file", .value = status.text });
+        ui_mod.close();
+
+        // Centre: what the picture area shows.
+        const tabs_id = clay_mod.id("view.tabs");
+        ui_mod.open(.{
+            .id = tabs_id,
+            .layout = .{
+                .sizing = .{ .width = ui_mod.fit(), .height = ui_mod.fit() },
+                .padding = clay_mod.paddingAll(2),
+                .childGap = 2,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = col.ground,
+            .cornerRadius = clay_mod.cornerRadius(7),
+            .border = .{ .color = col.line, .width = clay_mod.borderAll(1) },
+        });
+        _ = ui_mod.button(ui, "mode.film", "Film", .{ .set_view = .film }, .{ .style = .ghost, .active = self.vp.mode == .film, .hint = "1", .pad_x = 11 });
+        _ = ui_mod.button(ui, "mode.stage", "Stage", .{ .set_view = .stage }, .{ .style = .ghost, .active = self.vp.mode == .stage, .hint = "2", .pad_x = 11 });
+        _ = ui_mod.button(ui, "mode.passes", "Passes", .{ .set_view = .passes }, .{ .style = .ghost, .active = self.vp.mode == .passes, .hint = "3", .pad_x = 11 });
+        ui_mod.close();
+
+        // Right: undo, redo, export.
+        ui_mod.open(.{ .layout = .{
+            .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
+            .childGap = 4,
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
+        } });
+        _ = ui_mod.button(ui, "history.undo", "Undo", .undo, .{ .style = .ghost, .disabled = !self.session.canUndo(), .height = 28 });
+        _ = ui_mod.button(ui, "history.redo", "Redo", .redo, .{ .style = .ghost, .disabled = !self.session.canRedo(), .height = 28 });
+        ui_mod.gapW(8);
+        overlays.exportButton(self, ui);
+        ui_mod.close();
+
+        ui_mod.close();
+        ui_mod.hrule(col.line);
+    }
+
+    fn drawViewer(self: *StudioApp, ui: *Ui, m: Metrics) void {
+        ui_mod.open(.{
+            .id = clay_mod.id("viewer"),
+            .layout = .{
+                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = col.ground,
+        });
+
+        const vp_id = clay_mod.id("stage.viewport");
+        const is_animating = self.vp.playing or self.vp.dragging_orbit or self.vp.focus_override_active;
+        const vp_elem = ui.layout.allocCustom(custom.CustomElement.gpuViewport(.{
+            .id = 1,
+            .hooks = self.vp.hooks(),
+            .retention = if (is_animating) .dynamic else .{ .keyed = self.vp.contentKey() },
+        }));
+        ui_mod.open(.{
+            .id = vp_id,
+            .layout = .{ .sizing = .{ .width = ui_mod.fixed(m.pic_w), .height = ui_mod.fixed(m.pic_h) } },
+            .custom = .{ .customData = vp_elem },
+        });
+        ui.sem.annotate(vp_id, .{
+            .id = "stage.viewport",
+            .role = .viewport,
+            .label = "The picture",
+            .value = @tagName(self.vp.mode),
+            .actions = .{ .click = true, .drag = true },
+        });
+        ui_mod.close();
+
+        overlays.pictureOverlays(self, ui, m);
+        ui_mod.close();
+    }
+
+    fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+        const self: *StudioApp = @ptrCast(@alignCast(raw));
+        self.layout_ptr = layout;
+        self.hits.reset();
+        self.eval = self.vp.currentEval();
+        if (self.selected_key) |i| {
+            if (i >= self.session.current.keyframes.len) self.selected_key = null;
+        }
+
+        const m = self.computeMetrics(layout.logical_w, layout.logical_h);
+        self.metrics = m;
+        var ui = Ui{ .layout = layout, .sem = sem, .hits = &self.hits };
+
+        ui_mod.open(.{
+            .id = clay_mod.id("studio.root"),
+            .layout = .{
+                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = col.ground,
+        });
+
+        self.drawTopBar(&ui);
+
+        ui_mod.open(.{
+            .id = clay_mod.id("studio.main"),
+            .layout = .{
+                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+        });
+        self.drawViewer(&ui, m);
+        if (m.levels_w > 0.0) inspector.drawLevels(self, &ui);
+        inspector.draw(self, &ui);
+        ui_mod.close();
+
+        dock.draw(self, &ui, m);
+
+        // Floating layers last, so they draw and hit-test above everything else.
+        ui.overlay = true;
+        overlays.draw(self, &ui, m);
+        ui.overlay = false;
+
+        ui_mod.close();
     }
 };
 
-fn drawSectionHeader(title: []const u8) void {
-    clay_mod.openElement(.{
-        .id = clay_mod.id(title),
-        .layout = .{
-            .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(24) },
-            .padding = .{ .left = 0, .right = 0, .top = 8, .bottom = 0 },
-            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_BOTTOM },
-        },
-    });
-    clay_mod.text(title, .{ .textColor = COL_TEXT_MUTED, .fontId = 1, .fontSize = 12 });
-    clay_mod.closeElement();
-}
+// ---------------------------------------------------------------------------
+// Desktop window (`dolly open <dir>`)
+// ---------------------------------------------------------------------------
 
-fn drawPillButton(
-    sem: *semantics_mod.SemanticTree,
-    elem_name: []const u8,
-    label: []const u8,
-    active: bool,
-    accent: clay.Clay_Color,
-) clay.Clay_ElementId {
-    const eid = clay_mod.id(elem_name);
-    clay_mod.openElement(.{
-        .id = eid,
-        .layout = .{
-            .sizing = .{ .width = clay_mod.sizingFit(), .height = clay_mod.sizingFixed(26) },
-            .padding = .{ .left = 10, .right = 10, .top = 4, .bottom = 4 },
-            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-        },
-        .backgroundColor = if (active) accent else COL_SURFACE_ALT,
-        .cornerRadius = clay_mod.cornerRadius(6),
-    });
-    const is_bright = active and (accent.r + accent.g + accent.b) > 360.0;
-    clay_mod.text(label, .{
-        .textColor = if (is_bright) COL_BG else (if (active) COL_TEXT else COL_TEXT_MUTED),
-        .fontId = 1,
-        .fontSize = 13,
-    });
-    sem.annotate(eid, .{
-        .id = elem_name,
-        .role = .button,
-        .label = label,
-        .value = if (active) "active" else "idle",
-        .actions = .{ .click = true },
-    });
-    clay_mod.closeElement();
-    return eid;
-}
+const sdl = kiln.host.sdl3.sdl;
 
-fn fetchRect(layout: *clay_mod.LayoutContext, eid: clay.Clay_ElementId) HitRect {
-    const d = layout.getElementData(eid);
-    if (!d.found) return .{};
-    return .{
-        .rect = .{ .x = d.boundingBox.x, .y = d.boundingBox.y, .w = d.boundingBox.width, .h = d.boundingBox.height },
-        .valid = true,
+// SDL keycodes for the characters a number field accepts. Kiln's key enum covers letters,
+// top-row digits and navigation, so "." and "-" and the number pad are read here instead.
+const SDLK_COMMA: u32 = 0x2c;
+const SDLK_MINUS: u32 = 0x2d;
+const SDLK_PERIOD: u32 = 0x2e;
+const SDLK_KP_MINUS: u32 = 0x40000056;
+const SDLK_KP_1: u32 = 0x40000059;
+const SDLK_KP_9: u32 = 0x40000061;
+const SDLK_KP_0: u32 = 0x40000062;
+const SDLK_KP_PERIOD: u32 = 0x40000063;
+
+fn charForKeycode(k: u32) ?u8 {
+    return switch (k) {
+        '0'...'9' => @intCast(k),
+        SDLK_PERIOD, SDLK_KP_PERIOD, SDLK_COMMA => '.',
+        SDLK_MINUS, SDLK_KP_MINUS => '-',
+        SDLK_KP_0 => '0',
+        SDLK_KP_1...SDLK_KP_9 => @intCast('1' + (k - SDLK_KP_1)),
+        else => null,
     };
 }
 
-// ---------------------------------------------------------------------------
-// Interactive 60fps SDL3 Desktop Entry (`dolly open <dir>`)
-// ---------------------------------------------------------------------------
+fn textWatch(userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.C) bool {
+    const app: *StudioApp = @ptrCast(@alignCast(userdata orelse return true));
+    if (event.*.type == sdl.SDL_EVENT_KEY_DOWN and app.edit != null) {
+        if (charForKeycode(@intCast(event.*.key.key))) |ch| app.typeChar(ch);
+    }
+    return true;
+}
 
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
+    app.text_from_watch = true;
 
-    const title = try std.fmt.allocPrintZ(allocator, "Dolly Studio — {s}", .{app.session.current.meta.name});
+    const title = try std.fmt.allocPrintZ(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name});
     defer allocator.free(title);
 
     var win = try kiln.host.sdl3.DesktopWindow.init(.{
@@ -1115,6 +1215,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     });
     defer win.deinit();
 
+    _ = sdl.SDL_AddEventWatch(textWatch, app);
+    defer sdl.SDL_RemoveEventWatch(textWatch, app);
+
     const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
         .fb_width = win.fb_w,
         .fb_height = win.fb_h,
@@ -1125,7 +1228,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 
     const layout = try clay_mod.LayoutContext.init(
         allocator,
-        .{ .width = win.logical_w, .height = win.logical_h, .max_elements = 4096 },
+        .{ .width = win.logical_w, .height = win.logical_h, .max_elements = 8192 },
         kiln.text.atlas.TextAtlas.measureCallback,
         renderer.text_atlas,
     );
@@ -1142,6 +1245,8 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var timer = try std.time.Timer.start();
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
+    // Presses that started on the picture keep going to the picture until release.
+    var picture_drag = false;
 
     while (running) {
         const wait_ms = pacer.status.waitTimeoutMs();
@@ -1153,9 +1258,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                     .quit => running = false,
                     .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
                     .pointer_move => |p| {
-                        const dragging_ui = app.active_slider != null or app.scrubbing_timeline or app.sound_view.active_slider != null or app.sound_view.scrubbing_wave;
-                        layout.setPointerState(p.x, p.y, dragging_ui);
-                        if (dragging_ui or app.sound_mode) {
+                        app.shift_down = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
+                        layout.setPointerState(p.x, p.y, app.isDragging() or picture_drag);
+                        if (app.isDragging()) {
                             StudioApp.onEventCb(app, cur);
                         } else {
                             _ = renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0);
@@ -1163,57 +1268,51 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                     },
                     .pointer_down => |p| {
                         layout.setPointerState(p.x, p.y, true);
-                        if (app.sound_mode or !renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods))) {
+                        if (app.wantsPointer(p.x, p.y)) {
                             StudioApp.onEventCb(app, cur);
+                        } else {
+                            // Finish any typing and close the export panel before the picture
+                            // takes the press.
+                            StudioApp.onEventCb(app, cur);
+                            if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods))) {
+                                picture_drag = true;
+                            }
                         }
                     },
                     .pointer_up => |p| {
                         layout.setPointerState(p.x, p.y, false);
-                        if (!app.sound_mode) {
+                        if (picture_drag) {
                             _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods));
+                            picture_drag = false;
                         }
                         StudioApp.onEventCb(app, cur);
                     },
                     .wheel => |w| {
-                        if (!app.sound_mode) {
+                        if (!app.wheel(w.x, w.y, w.dy)) {
                             _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
                         }
                     },
                     .key_down => |k| {
-                        if (k.key == .escape) running = false else StudioApp.onEventCb(app, cur);
+                        // Esc closes a menu or panel, or clears the selection. It never quits:
+                        // close the window, or press Ctrl+Q.
+                        if (k.key == .q and (k.mods.ctrl or k.mods.super)) running = false else StudioApp.onEventCb(app, cur);
                     },
-                    .key_up => {},
+                    .key_up => StudioApp.onEventCb(app, cur),
                 }
             }
         }
         if (!running) break;
 
-        if (app.export_requested) {
-            app.export_requested = false;
-            try app.session.flushSave();
-            const out_mp4 = try std.fs.path.join(allocator, &.{ project_dir, "out", "film-4k.mp4" });
-            defer allocator.free(out_mp4);
-            if (render_4k.run(allocator, .{
-                .project_dir = project_dir,
-                .out_path = out_mp4,
-                .width = 3840,
-                .height = 2160,
-            })) |_| {
-                app.export_status = "EXPORTED";
-            } else |err| {
-                std.log.err("Export 4K failed: {}", .{err});
-                app.export_status = "EXPORT ERR";
-            }
-        }
-
         const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lap())) / 1_000_000_000.0);
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
 
+        const playhead_before = app.vp.playhead_sec;
         const moving = StudioApp.updateCb(app, dt, elapsed, frame_idx);
 
-        // SDL3 audio playback sync: when playing with audio, the hardware sample clock drives the playhead.
+        // When there is a soundtrack, the sound card's clock drives the playhead during playback.
         if (app.live_mix.playbackBuffer()) |pb| {
+            audio_player.setMuted(app.muted);
             if (app.audio_seek_requested) {
                 app.audio_seek_requested = false;
                 audio_player.seek(app.vp.playhead_sec, pb.frames);
@@ -1221,12 +1320,21 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             audio_player.setPlaying(app.vp.playing, app.vp.playhead_sec, pb.frames);
             if (app.vp.playing) {
                 if (audio_player.pumpAndClockSec(pb)) |audio_t| {
-                    app.vp.playhead_sec = std.math.clamp(audio_t, 0.0, app.session.current.meta.duration_sec);
+                    const dur = app.session.current.meta.duration_sec;
+                    if (!app.vp.loop and audio_t + 0.25 < playhead_before) {
+                        // The sound wrapped back to the start: with Loop off, stop on the last frame.
+                        app.vp.playing = false;
+                        app.vp.playhead_sec = dur;
+                        audio_player.setPlaying(false, dur, pb.frames);
+                    } else {
+                        app.vp.playhead_sec = std.math.clamp(audio_t, 0.0, dur);
+                    }
                 }
             }
         } else {
             audio_player.setPlaying(false, 0.0, 0);
         }
+
         layout.beginLayout();
         sem.reset();
         StudioApp.layoutCb(app, layout, &sem);
@@ -1252,9 +1360,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 }
 
 // ---------------------------------------------------------------------------
-// Headless Studio Verification Suite (`dolly open <dir> --verify-studio <out>`)
-// Renders Film, Stage, and Passes Studio UI screenshots + verifies click-to-focus,
-// semantic snapshot, slider save-back, and external stage.json hot-reload!
+// Headless check (`dolly open <dir> --verify-studio <out_dir>`)
+//
+// Drives the studio without a window, saves a screenshot of each main state, and fails if a
+// click, an undo, or a save-back does not do what it should.
 // ---------------------------------------------------------------------------
 
 pub const VerifyStudioSummary = struct {
@@ -1262,23 +1371,53 @@ pub const VerifyStudioSummary = struct {
     focus_clicks: u64,
 };
 
+pub const VERIFY_SHOTS = [_][]const u8{
+    "studio-film.png",
+    "studio-key.png",
+    "studio-presets.png",
+    "studio-stage.png",
+    "studio-passes.png",
+    "studio-audio.png",
+    "studio-export.png",
+    "studio-exporting.png",
+    "studio-no-audio.png",
+};
+
 pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !void {
     const summary = try verifyStudioHeadlessQuiet(allocator, project_dir, out_dir);
-    const p_film = try std.fs.path.join(allocator, &.{ out_dir, "studio-film.png" });
-    defer allocator.free(p_film);
-    const p_stage = try std.fs.path.join(allocator, &.{ out_dir, "studio-stage.png" });
-    defer allocator.free(p_stage);
-    const p_passes = try std.fs.path.join(allocator, &.{ out_dir, "studio-passes.png" });
-    defer allocator.free(p_passes);
-    const p_sound = try std.fs.path.join(allocator, &.{ out_dir, "studio-sound.png" });
-    defer allocator.free(p_sound);
-
     const stdout = std.io.getStdOut().writer();
-    try stdout.print("[dolly-studio-verify] PASS: Film + Stage + Passes + Sound rendered ({d} prepares, {d} focus click, two-way stage.json verified)\n", .{
+    try stdout.print("[dolly-studio-verify] PASS: {d} studio states rendered ({d} prepares, {d} focus click, undo and two-way stage.json verified)\n", .{
+        VERIFY_SHOTS.len,
         summary.prepare_calls,
         summary.focus_clicks,
     });
-    try stdout.print("  screenshots: {s}, {s}, {s}, {s}\n", .{ p_film, p_stage, p_passes, p_sound });
+    try stdout.writeAll("  screenshots:");
+    for (VERIFY_SHOTS) |name| {
+        const p = try std.fs.path.join(allocator, &.{ out_dir, name });
+        defer allocator.free(p);
+        try stdout.print(" {s}", .{p});
+    }
+    try stdout.writeByte('\n');
+}
+
+/// Kiln's headless layout holds 2048 elements; staying under it keeps every state drawable.
+const HEADLESS_ELEMENT_BUDGET: i32 = 2000;
+
+fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.ArrayList(u8), comptime name: []const u8) !void {
+    // The driver only draws when it is stepped, so step it to pick up whatever just changed.
+    // Twice, because a few sizes (the scroll thumb) are read back from the frame before.
+    driver.stepOne();
+    driver.stepOne();
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"" ++ name ++ "\"}", resp.writer());
+    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioSnapshotFailed;
+    if (driver.layout_ctx.elementCount() > HEADLESS_ELEMENT_BUDGET) return error.StudioLayoutTooLarge;
+}
+
+fn act(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.ArrayList(u8), comptime json: []const u8) !void {
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson(json, resp.writer());
+    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioActionFailed;
 }
 
 pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !VerifyStudioSummary {
@@ -1298,71 +1437,139 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     var resp = std.ArrayList(u8).init(allocator);
     defer resp.deinit();
 
-    // 1. Film mode snapshot + semantic check (relative filenames confined to `output_dir` per KILN-01)
-    {
-        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-film.png\"}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioFilmSnapshotFailed;
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
-    }
+    // 1. Film, nothing selected. File names are relative: Kiln confines writes to `output_dir`.
+    try snapshot(&driver, &resp, "studio-film.png");
+    if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
+    if (std.mem.indexOf(u8, resp.items, "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
+    if (std.mem.indexOf(u8, resp.items, "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
 
-    // 2. Click-to-focus on Film viewport + settle spring
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.55,0.45]}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ViewportClickFailed;
+    // 2. Click the picture to set focus, then let the focus pull settle.
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.55,0.45]}");
     if (app.vp.focus_clicks != 1) return error.FocusClickDidNotFire;
-
     resp.clearRetainingCapacity();
     try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":90}", resp.writer());
 
-    // 3. Switch to Stage mode (3D orbit view + frustum/focus-plane/track/light gizmos)
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}", resp.writer());
+    // 3. Undo takes the focus click back, byte for byte; redo restores it.
+    {
+        if (!app.session.canUndo()) return error.FocusClickNotUndoable;
+        const after_click = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(after_click);
+        try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"history.undo\"}");
+        const undone = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(undone);
+        if (std.mem.eql(u8, after_click, undone)) return error.UndoDidNothing;
+        try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"history.redo\"}");
+        const redone = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(redone);
+        if (!std.mem.eql(u8, after_click, redone)) return error.RedoMismatch;
+    }
+
+    // 4. Select the middle keyframe with the camera rows open. The right panel leads with it.
+    app.notice = null;
+    app.perform(.camera_toggle);
+    const mid_key = app.session.current.keyframes.len / 2;
+    app.perform(.{ .select_key = mid_key });
+    try snapshot(&driver, &resp, "studio-key.png");
+    if (std.mem.indexOf(u8, resp.items, "\"id\":\"key.time\"") == null) return error.MissingKeyframeInspector;
+    if (app.selected_key != mid_key) return error.KeySelectFailed;
+
+    // 5. The presets menu, then apply one and undo it.
+    app.perform(.camera_toggle);
+    app.perform(.deselect);
+    app.perform(.presets_toggle);
+    try snapshot(&driver, &resp, "studio-presets.png");
+    {
+        const before = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(before);
+        app.perform(.{ .preset_apply = .cinematic_orbit });
+        if (app.notice == null or !app.notice.?.undo) return error.PresetNoticeMissing;
+        const applied = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(applied);
+        if (std.mem.eql(u8, before, applied)) return error.PresetDidNothing;
+        app.perform(.notice_undo);
+        const restored = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(restored);
+        if (!std.mem.eql(u8, before, restored)) return error.PresetUndoMismatch;
+        app.notice = null;
+    }
+
+    // 6. Stage and Passes views.
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}");
     if (app.vp.mode != .stage) return error.StageModeSwitchFailed;
-    resp.clearRetainingCapacity();
-    {
-        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-stage.png\"}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioStageSnapshotFailed;
-    }
-
-    // 4. Switch to Passes mode (6-up breakdown inside Studio UI)
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.passes\"}", resp.writer());
+    try snapshot(&driver, &resp, "studio-stage.png");
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.passes\"}");
     if (app.vp.mode != .passes) return error.PassesModeSwitchFailed;
-    resp.clearRetainingCapacity();
-    {
-        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-passes.png\"}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioPassesSnapshotFailed;
-    }
+    try snapshot(&driver, &resp, "studio-passes.png");
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.film\"}");
 
-    // 4b. Switch to Sound mode (M4b unified Sound View + camera-ride inspector + session-only solo check)
+    // 7. Sound rows open in the timeline, with the first camera-ridden sound selected.
     _ = app.live_mix.tick(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, true);
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"timeline.audio\"}");
+    if (!app.audio_open) return error.AudioRowsDidNotOpen;
     if (app.live_mix.bounced) |*b| {
-        // Select the first modulated stem (e.g. `pull`) and park at t = 2.2s so the screenshot showcases live `f` modulation
         for (b.stems, 0..) |st, si| {
             if (st.rides.len > 0) {
-                app.sound_view.selected_stem = si;
+                app.perform(.{ .stem_select = si });
                 break;
             }
         }
-        app.vp.seekTo(2.2);
+        app.vp.seekTo(@min(2.2, app.session.current.meta.duration_sec));
     }
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.sound\"}", resp.writer());
-    if (!app.sound_mode) return error.SoundModeSwitchFailed;
-    resp.clearRetainingCapacity();
-    {
-        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-sound.png\"}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioSoundSnapshotFailed;
-        if (app.live_mix.hasAudio()) {
-            if (std.mem.indexOf(u8, resp.items, "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
-            // Toggle session-only Solo and verify it stays active in memory but never hits stage.json
-            app.live_mix.toggleSolo(0);
-            if (!app.live_mix.isSolo(0)) return error.SessionSoloToggleFailed;
-        }
+    try snapshot(&driver, &resp, "studio-audio.png");
+    if (app.vp.mode != .film) return error.PictureLeftTheScreen;
+    if (app.live_mix.hasAudio()) {
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
     }
 
-    // 5. Verify two-way stage.json save-back (flushSave) and session-only solo invariant
+    // 8. The export panel: before rendering, then as it looks part-way through. The second
+    //    one sets the progress by hand, because a real 4K render is far too slow for a check.
+    app.perform(.audio_toggle);
+    app.perform(.export_toggle);
+    try snapshot(&driver, &resp, "studio-export.png");
+    if (std.mem.indexOf(u8, resp.items, "\"id\":\"export.render\"") == null) return error.MissingExportPanel;
+    {
+        const total = app.session.current.totalFrames();
+        app.export_job.total.store(total, .release);
+        app.export_job.frame.store(total * 55 / 100, .release);
+        app.export_job.phase.store(@intFromEnum(export_job_mod.Phase.frames), .release);
+        defer {
+            app.export_job.phase.store(@intFromEnum(export_job_mod.Phase.idle), .release);
+            app.export_job.frame.store(0, .release);
+            app.export_job.total.store(0, .release);
+        }
+        try snapshot(&driver, &resp, "studio-exporting.png");
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"export.cancel\"") == null) return error.MissingExportCancel;
+    }
+    app.perform(.export_toggle);
+
+    // 9. A film with no soundtrack says so and offers one. Taking the sound away is an edit
+    //    like any other, so undo brings it back exactly.
+    if (app.session.current.audio != null) {
+        const with_sound = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(with_sound);
+        app.session.checkpoint("Remove the soundtrack");
+        app.session.current.audio = null;
+        app.session.markDirty();
+        app.vp.seekTo(0.0);
+        try snapshot(&driver, &resp, "studio-no-audio.png");
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
+        if (app.session.undo() == null) return error.UndoDidNothing;
+        const back = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(back);
+        if (!std.mem.eql(u8, with_sound, back)) return error.SoundtrackUndoMismatch;
+        _ = app.live_mix.tick(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, true);
+    } else {
+        try snapshot(&driver, &resp, "studio-no-audio.png");
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
+    }
+
+    // Solo is for listening only: it holds in memory and must never reach stage.json.
+    if (app.live_mix.hasAudio()) {
+        app.live_mix.toggleSolo(0);
+        if (!app.live_mix.isSolo(0)) return error.SessionSoloToggleFailed;
+    }
+
+    // 10. What is on screen is what is on disk, and solo never leaks into the file.
     try app.session.flushSave();
     const raw_stage = try std.fs.cwd().readFileAlloc(allocator, app.session.stage_path, 4 * 1024 * 1024);
     defer allocator.free(raw_stage);
@@ -1370,9 +1577,11 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
 
     var reloaded = try stage_mod.loadFromFile(allocator, app.session.stage_path);
     defer reloaded.deinit();
-    if (@abs(reloaded.stage().lens.focus_distance_m - app.session.current.lens.focus_distance_m) > 1e-3) {
-        return error.TwoWaySaveMismatch;
-    }
+    const on_disk = try stage_mod.serializeAlloc(allocator, reloaded.stage());
+    defer allocator.free(on_disk);
+    const in_memory = try stage_mod.serializeAlloc(allocator, &app.session.current);
+    defer allocator.free(in_memory);
+    if (!std.mem.eql(u8, on_disk, in_memory)) return error.TwoWaySaveMismatch;
 
     return .{
         .prepare_calls = app.vp.prepare_calls,

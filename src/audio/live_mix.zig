@@ -5,7 +5,7 @@ const dsp_mod = @import("dsp.zig");
 const mod_mod = @import("modulation.zig");
 const mixer_mod = @import("mixer.zig");
 
-pub const WAVE_BINS: usize = 64;
+pub const WAVE_BINS: usize = 96;
 pub const MAX_STUDIO_STEMS: usize = 16;
 
 pub const PlayheadLevels = struct {
@@ -32,11 +32,11 @@ pub const LiveMix = struct {
     last_bounce_ms: f64 = 0.0,
     status: []const u8 = "IDLE",
 
-    /// 64-bin normalized [0..1] waveform peaks computed once per bounce.
+    /// Normalized [0..1] waveform peaks computed once per bounce.
     master_peaks: [WAVE_BINS]f32 = .{0.0} ** WAVE_BINS,
     reverb_peaks: [WAVE_BINS]f32 = .{0.0} ** WAVE_BINS,
     stem_peaks: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = [_][WAVE_BINS]f32{.{0.0} ** WAVE_BINS} ** MAX_STUDIO_STEMS,
-    /// 64-bin normalized [0..1] preview of each stem's first active camera ride.
+    /// Normalized [0..1] preview of each stem's first active camera ride.
     ride_bins: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = [_][WAVE_BINS]f32{.{0.0} ** WAVE_BINS} ** MAX_STUDIO_STEMS,
 
     pub fn init(allocator: std.mem.Allocator) LiveMix {

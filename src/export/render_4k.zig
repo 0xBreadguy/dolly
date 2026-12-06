@@ -138,6 +138,32 @@ pub const RenderOptions = struct {
     codec: VideoCodec = .h264,
     transparent: bool = false,
     write_stems: bool = false,
+    /// Stage file to render instead of `<project_dir>/stage.json`. The studio passes a snapshot
+    /// here so an export keeps rendering the project as it was when Export was pressed.
+    stage_path: ?[]const u8 = null,
+    /// Optional progress callback, called from the render loop.
+    progress: ?ProgressSink = null,
+};
+
+pub const ProgressStage = enum {
+    /// Bouncing the soundtrack before the first frame.
+    audio,
+    /// Rendering frame `frame` of `total`.
+    frames,
+    /// All frames sent; waiting for ffmpeg to finish the file.
+    encode,
+    /// Checking the finished file against the project's cues.
+    verify,
+    done,
+};
+
+pub const ProgressSink = struct {
+    ctx: ?*anyopaque = null,
+    report: *const fn (ctx: ?*anyopaque, stage: ProgressStage, frame: u64, total: u64) void,
+
+    pub fn emit(self: ProgressSink, stage: ProgressStage, frame: u64, total: u64) void {
+        self.report(self.ctx, stage, frame, total);
+    }
 };
 
 pub const RenderSummary = struct {
@@ -169,8 +195,9 @@ pub const RenderSummary = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
-    const stage_path = try std.fs.path.join(allocator, &.{ opts.project_dir, "stage.json" });
-    defer allocator.free(stage_path);
+    const default_stage_path = try std.fs.path.join(allocator, &.{ opts.project_dir, "stage.json" });
+    defer allocator.free(default_stage_path);
+    const stage_path = opts.stage_path orelse default_stage_path;
 
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
@@ -280,6 +307,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var audio_master_wav: ?[]u8 = null;
     defer if (audio_master_wav) |p| allocator.free(p);
     if (s.audio != null) {
+        if (opts.progress) |p| p.emit(.audio, 0, total_frames);
         const out_dir = std.fs.path.dirname(opts.out_path) orelse ".";
         const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
@@ -315,6 +343,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     const stdin_file = child.stdin.?;
     var frame_idx: u64 = 0;
     while (frame_idx < total_frames) : (frame_idx += 1) {
+        if (opts.progress) |p| p.emit(.frames, frame_idx, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
         try media.updateForEval(s.states, &eval);
@@ -339,6 +368,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
     stdin_file.close();
     child.stdin = null;
+    if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
 
     const term = try child.wait();
     switch (term) {

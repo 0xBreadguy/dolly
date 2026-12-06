@@ -32,6 +32,19 @@ pub const StageSession = struct {
     /// Scratch buffer for duration-scaled preset keyframes.
     preset_kf_buf: [8]stage_mod.Keyframe = undefined,
 
+    /// Undo and redo stacks. Each entry is the whole stage serialised as it was before (undo) or
+    /// after (redo) one user action, so a restore can never leave dangling slices.
+    undo_stack: std.ArrayListUnmanaged(HistoryEntry) = .{},
+    redo_stack: std.ArrayListUnmanaged(HistoryEntry) = .{},
+
+    pub const HISTORY_MAX: usize = 64;
+
+    pub const HistoryEntry = struct {
+        bytes: []u8,
+        /// Plain-words name of the action, a static string ("Change aperture").
+        label: []const u8,
+    };
+
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
         const dir_copy = try allocator.dupe(u8, project_dir);
         errdefer allocator.free(dir_copy);
@@ -59,9 +72,93 @@ pub const StageSession = struct {
         if (self.dirty) {
             self.flushSave() catch {};
         }
+        self.clearHistory(&self.undo_stack);
+        self.clearHistory(&self.redo_stack);
+        self.undo_stack.deinit(self.allocator);
+        self.redo_stack.deinit(self.allocator);
         self.loaded.deinit();
         self.allocator.free(self.stage_path);
         self.allocator.free(self.project_dir);
+    }
+
+    fn clearHistory(self: *StageSession, stack: *std.ArrayListUnmanaged(HistoryEntry)) void {
+        for (stack.items) |e| self.allocator.free(e.bytes);
+        stack.clearRetainingCapacity();
+    }
+
+    /// Records the stage as it is now, before one user action changes it. Call once per action
+    /// (once per drag, not once per pointer move). A new action discards anything left to redo.
+    pub fn checkpoint(self: *StageSession, label: []const u8) void {
+        const bytes = stage_mod.serializeAlloc(self.allocator, &self.current) catch return;
+        if (self.undo_stack.items.len >= HISTORY_MAX) {
+            const oldest = self.undo_stack.orderedRemove(0);
+            self.allocator.free(oldest.bytes);
+        }
+        self.undo_stack.append(self.allocator, .{ .bytes = bytes, .label = label }) catch {
+            self.allocator.free(bytes);
+            return;
+        };
+        self.clearHistory(&self.redo_stack);
+    }
+
+    /// Drops the newest checkpoint without restoring it (the action turned out to change nothing).
+    pub fn discardCheckpoint(self: *StageSession) void {
+        if (self.undo_stack.pop()) |e| self.allocator.free(e.bytes);
+    }
+
+    pub fn canUndo(self: *const StageSession) bool {
+        return self.undo_stack.items.len > 0;
+    }
+
+    pub fn canRedo(self: *const StageSession) bool {
+        return self.redo_stack.items.len > 0;
+    }
+
+    /// Restores the stage to how it was before the last action. Returns that action's label.
+    pub fn undo(self: *StageSession) ?[]const u8 {
+        return self.stepHistory(&self.undo_stack, &self.redo_stack);
+    }
+
+    /// Re-applies the action that `undo` last took back. Returns its label.
+    pub fn redo(self: *StageSession) ?[]const u8 {
+        return self.stepHistory(&self.redo_stack, &self.undo_stack);
+    }
+
+    fn stepHistory(
+        self: *StageSession,
+        from: *std.ArrayListUnmanaged(HistoryEntry),
+        to: *std.ArrayListUnmanaged(HistoryEntry),
+    ) ?[]const u8 {
+        const entry = from.pop() orelse return null;
+        const now_bytes = stage_mod.serializeAlloc(self.allocator, &self.current) catch {
+            from.append(self.allocator, entry) catch self.allocator.free(entry.bytes);
+            return null;
+        };
+        const next_loaded = stage_mod.loadFromSlice(self.allocator, entry.bytes) catch {
+            self.allocator.free(now_bytes);
+            self.allocator.free(entry.bytes);
+            return null;
+        };
+        to.append(self.allocator, .{ .bytes = now_bytes, .label = entry.label }) catch self.allocator.free(now_bytes);
+        self.allocator.free(entry.bytes);
+
+        self.loaded.deinit();
+        self.loaded = next_loaded;
+        self.current = self.loaded.stage().*;
+        self.markDirty();
+        return entry.label;
+    }
+
+    /// Re-homes `current` into a fresh arena after an edit pointed one of its slices at
+    /// temporary memory (a new keyframe list, a changed stem). The caller may free that
+    /// temporary memory as soon as this returns. Nothing is written to disk here.
+    pub fn rebuild(self: *StageSession) !void {
+        const bytes = try stage_mod.serializeAlloc(self.allocator, &self.current);
+        defer self.allocator.free(bytes);
+        const next_loaded = try stage_mod.loadFromSlice(self.allocator, bytes);
+        self.loaded.deinit();
+        self.loaded = next_loaded;
+        self.current = self.loaded.stage().*;
     }
 
     pub fn markDirty(self: *StageSession) void {
@@ -81,6 +178,8 @@ pub const StageSession = struct {
         }
         self.current.keyframes = self.preset_kf_buf[0..n];
         self.current.lens = p.lens;
+        // Move the keyframes out of the scratch buffer so a later edit can never alias it.
+        self.rebuild() catch {};
         self.markDirty();
     }
 

@@ -400,6 +400,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
     var remux_src: ?[]const u8 = null;
     var verify_override: ?bool = null;
     var out_path_opt: ?[]const u8 = null;
+    var stage_file: ?[]const u8 = null;
+    var report_progress = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -464,6 +466,11 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--stage-file") and i + 1 < args.len) {
+            i += 1;
+            stage_file = args[i];
+        } else if (std.mem.eql(u8, arg, "--progress")) {
+            report_progress = true;
         } else {
             try stderr.print("Unknown flag '{s}' for `dolly render`.\n", .{arg});
             std.process.exit(1);
@@ -535,6 +542,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
         .codec = codec,
         .transparent = transparent,
         .write_stems = write_stems,
+        .stage_path = stage_file,
+        .progress = if (report_progress) .{ .report = printExportProgress } else null,
     });
 
     const ms_per_frame = summary.elapsed_ms / @as(f64, @floatFromInt(@max(@as(u64, 1), summary.frames_rendered)));
@@ -551,13 +560,15 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
 
     // Automated post-export cue-sync verification for rendered video clips
     if (!is_still) {
-        const stage_path = try std.fs.path.join(allocator, &.{ dir, "stage.json" });
-        defer allocator.free(stage_path);
-        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        const default_stage_path = try std.fs.path.join(allocator, &.{ dir, "stage.json" });
+        defer allocator.free(default_stage_path);
+        // Check against the same stage the frames were rendered from.
+        var loaded = try stage_mod.loadFromFile(allocator, stage_file orelse default_stage_path);
         defer loaded.deinit();
 
         const should_verify = verify_override orelse (loaded.stage().cues.len > 0);
         if (should_verify) {
+            if (report_progress) printExportProgress(null, .verify, 0, 0);
             var report = try verify_cues.verifyMedia(allocator, loaded.stage(), out_path);
             defer report.deinit(allocator);
 
@@ -573,9 +584,21 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
                 report.max_abs_delta_ms,
                 report_path,
             });
+            if (report_progress) printExportProgress(null, .done, 0, 0);
             if (!report.ok) std.process.exit(1);
+            return;
         }
     }
+    if (report_progress) printExportProgress(null, .done, 0, 0);
+}
+
+/// `dolly render --progress`: one machine-readable line per step on stdout, which the studio's
+/// background export reads. The prefix keeps these apart from the human summary lines.
+pub const EXPORT_PROGRESS_PREFIX = "@@dolly-export ";
+
+fn printExportProgress(_: ?*anyopaque, stage: render_4k.ProgressStage, frame: u64, total: u64) void {
+    const out = std.io.getStdOut().writer();
+    out.print(EXPORT_PROGRESS_PREFIX ++ "stage={s} frame={d} total={d}\n", .{ @tagName(stage), frame, total }) catch {};
 }
 
 fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {

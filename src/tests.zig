@@ -12,6 +12,8 @@ const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
 const render_4k = @import("export/render_4k.zig");
 const studio_app = @import("studio/app.zig");
+const export_job = @import("studio/export_job.zig");
+const edit_mod = @import("project/edit.zig");
 const verify_cues = @import("export/verify_cues.zig");
 const audio_wav = @import("audio/wav.zig");
 const audio_dsp = @import("audio/dsp.zig");
@@ -989,7 +991,156 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
     try std.testing.expect(diff_pixels > 1500);
 }
 
-test "Studio headless verify smoke: Film, Stage, Passes, and Sound snapshots land inside output_dir" {
+test "Studio edit: changing an animated value on a keyframe updates it, between keyframes adds one, and the picture is unchanged at that instant" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makePreset("edit-test", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+    defer session.deinit();
+    const aspect = session.plane_aspect;
+
+    try std.testing.expect(edit_mod.isAnimated(&session.current, .aperture));
+    const key_count = session.current.keyframes.len;
+    const first_t = session.current.keyframes[0].t_sec;
+
+    // On a keyframe: the value lands on that keyframe and no keyframe is added.
+    const on_key = try edit_mod.setAnimatedValue(&session, .aperture, first_t, 5.6);
+    try std.testing.expect(!on_key.inserted);
+    try std.testing.expectEqual(key_count, session.current.keyframes.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.6), session.current.keyframes[0].overrides.?.aperture_fstop.?, 1e-5);
+
+    // Between keyframes: capture what the film shows there, add a keyframe, then change it.
+    const mid_t = edit_mod.snapToFrame(&session.current, (session.current.keyframes[0].t_sec + session.current.keyframes[1].t_sec) * 0.5);
+    try std.testing.expect(edit_mod.keyIndexAt(&session.current, mid_t) == null);
+    const before = timeline_mod.evaluate(&session.current, mid_t, 0, aspect);
+
+    const added_idx = try edit_mod.insertKeyAt(&session, mid_t);
+    try std.testing.expectEqual(key_count + 1, session.current.keyframes.len);
+    const after = timeline_mod.evaluate(&session.current, mid_t, 0, aspect);
+    for (0..3) |axis| {
+        try std.testing.expectApproxEqAbs(before.camera_pos[axis], after.camera_pos[axis], 1e-4);
+        try std.testing.expectApproxEqAbs(before.camera_target[axis], after.camera_target[axis], 1e-4);
+    }
+    try std.testing.expectApproxEqAbs(before.aperture_fstop, after.aperture_fstop, 1e-4);
+    try std.testing.expectApproxEqAbs(before.focus_distance_m, after.focus_distance_m, 1e-3);
+
+    const between = try edit_mod.setAnimatedValue(&session, .aperture, mid_t, 8.0);
+    try std.testing.expectEqual(added_idx, between.key_index);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), timeline_mod.evaluate(&session.current, mid_t, 0, aspect).aperture_fstop, 1e-4);
+
+    // Keyframes stay sorted and the edited stage still saves and reloads.
+    for (1..session.current.keyframes.len) |i| {
+        try std.testing.expect(session.current.keyframes[i].t_sec > session.current.keyframes[i - 1].t_sec);
+    }
+    try session.flushSave();
+    var reloaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(key_count + 1, reloaded.stage().keyframes.len);
+
+    // Retiming never lets a keyframe cross its neighbour; the last keyframe cannot be deleted.
+    try edit_mod.moveKey(&session, added_idx, 99.0);
+    try std.testing.expect(session.current.keyframes[added_idx].t_sec < session.current.keyframes[added_idx + 1].t_sec);
+    while (session.current.keyframes.len > 1) try edit_mod.deleteKey(&session, 0);
+    try std.testing.expectError(error.LastKeyframe, edit_mod.deleteKey(&session, 0));
+}
+
+test "Studio undo: a preset, a slider change and a keyframe edit each undo and redo to the exact bytes" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("undo-test", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+    defer session.deinit();
+
+    const original = try stage_mod.serializeAlloc(allocator, &session.current);
+    defer allocator.free(original);
+    try std.testing.expect(!session.canUndo());
+
+    session.checkpoint("Apply Orbit");
+    session.applyPreset(.cinematic_orbit);
+    const after_preset = try stage_mod.serializeAlloc(allocator, &session.current);
+    defer allocator.free(after_preset);
+    try std.testing.expect(!std.mem.eql(u8, original, after_preset));
+    // A preset replaces the camera move and leaves the frames and the soundtrack alone.
+    try std.testing.expect(session.current.audio != null);
+    try std.testing.expectEqual(preset.states.len, session.current.states.len);
+
+    session.checkpoint("Change bloom");
+    session.current.film.bloom_intensity = 0.61;
+    session.markDirty();
+
+    session.checkpoint("Add keyframe");
+    _ = try edit_mod.insertKeyAt(&session, 0.75);
+    const final = try stage_mod.serializeAlloc(allocator, &session.current);
+    defer allocator.free(final);
+
+    try std.testing.expectEqualStrings("Add keyframe", session.undo().?);
+    try std.testing.expectEqualStrings("Change bloom", session.undo().?);
+    {
+        const now = try stage_mod.serializeAlloc(allocator, &session.current);
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(after_preset, now);
+    }
+    try std.testing.expectEqualStrings("Apply Orbit", session.undo().?);
+    {
+        const now = try stage_mod.serializeAlloc(allocator, &session.current);
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(original, now);
+    }
+    try std.testing.expect(session.undo() == null);
+
+    try std.testing.expect(session.redo() != null);
+    try std.testing.expect(session.redo() != null);
+    try std.testing.expect(session.redo() != null);
+    try std.testing.expect(session.redo() == null);
+    {
+        const now = try stage_mod.serializeAlloc(allocator, &session.current);
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(final, now);
+    }
+
+    // A new action after an undo drops what was left to redo.
+    _ = session.undo();
+    session.checkpoint("Change bloom");
+    try std.testing.expect(!session.canRedo());
+}
+
+test "Studio export: progress lines and the cue report parse into what the export panel shows" {
+    const p = export_job.parseProgressLine(export_job.PROGRESS_PREFIX ++ "stage=frames frame=151 total=240").?;
+    try std.testing.expectEqual(export_job.Phase.frames, p.phase);
+    try std.testing.expectEqual(@as(u64, 151), p.frame);
+    try std.testing.expectEqual(@as(u64, 240), p.total);
+    try std.testing.expectEqual(export_job.Phase.verify, export_job.parseProgressLine(export_job.PROGRESS_PREFIX ++ "stage=verify frame=0 total=0").?.phase);
+    try std.testing.expect(export_job.parseProgressLine("Rendered 240 frame(s) @ 3840x2160") == null);
+    try std.testing.expect(export_job.parseProgressLine(export_job.PROGRESS_PREFIX ++ "stage=nonsense") == null);
+
+    const report =
+        \\{ "ok": false, "media_path": "out/film-4k.mp4", "total_cues": 2, "passed_cues": 1,
+        \\  "loudness": { "integrated_lufs": -16.02, "lra_lu": 1.1, "true_peak_dbtp": -2.8, "passed": true },
+        \\  "cues": [
+        \\    { "id": "palette_open", "kind": "state_cut", "expected_t_sec": 2.0, "delta_ms": 3.1, "tol_ms": 34.0, "passed": true },
+        \\    { "id": "palette_tick", "kind": "audio_beat", "expected_t_sec": 2.0, "tol_ms": 34.0, "passed": false, "reason": "no_peak" }
+        \\  ] }
+    ;
+    var result = export_job.Result{};
+    try export_job.parseReport(std.testing.allocator, report, &result);
+    try std.testing.expect(result.has_report);
+    try std.testing.expect(!result.all_passed);
+    try std.testing.expectEqual(@as(usize, 2), result.cue_count);
+    try std.testing.expectEqualStrings("palette_open", result.cues[0].id());
+    try std.testing.expect(result.cues[0].passed);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.1), result.cues[0].delta_ms.?, 1e-9);
+    try std.testing.expectEqualStrings("audio_beat", result.cues[1].kind());
+    try std.testing.expect(!result.cues[1].passed);
+    try std.testing.expect(result.cues[1].delta_ms == null);
+    try std.testing.expect(result.has_loudness);
+    try std.testing.expectApproxEqAbs(@as(f64, -16.02), result.integrated_lufs, 1e-9);
+}
+
+test "Studio headless verify smoke: every studio state is drawn inside output_dir, and undo, presets and save-back hold" {
     const allocator = std.testing.allocator;
     // The Studio driver creates its own EGL context; probe first so a GPU-less
     // machine skips instead of failing deep inside the driver.
@@ -998,7 +1149,7 @@ test "Studio headless verify smoke: Film, Stage, Passes, and Sound snapshots lan
         probe.deinit();
     }
 
-    // Studio parks at t = 2.2 s for the Sound snapshot; a 2.5 s stage keeps its
+    // Studio parks at t = 2.2 s for the sound-rows snapshot; a 2.5 s stage keeps its
     // LiveMix bounce short.
     var scored = stage_mod.makeScoredPreset("studio-verify-test", .macro_reveal);
     scored.meta.duration_sec = 2.5;
@@ -1037,7 +1188,7 @@ test "Studio headless verify smoke: Film, Stage, Passes, and Sound snapshots lan
     const summary = try studio_app.verifyStudioHeadlessQuiet(allocator, proj.dir_path, verify_dir);
     try std.testing.expect(summary.prepare_calls > 0);
 
-    for ([_][]const u8{ "studio-film.png", "studio-stage.png", "studio-passes.png", "studio-sound.png" }) |name| {
+    for (studio_app.VERIFY_SHOTS) |name| {
         const p = try std.fs.path.join(allocator, &.{ verify_dir, name });
         defer allocator.free(p);
         const st = try std.fs.cwd().statFile(p);

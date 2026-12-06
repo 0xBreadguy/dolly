@@ -1,0 +1,25 @@
+{
+  "objective": "Mock up an alternative to the current Dolly Studio UI (native Zig + Kiln desktop studio for turning UI screenshots into macro 3D product films) so BREAD and three agents can choose a direction together. UI and UX enhancements, informed by lessons from sibling projects (Kiln, Velvet) and the installed design and interface skills.",
+  "audience": "One person making a 4 to 20 second product film in long focused desktop sessions; also agents driving the studio headlessly through its semantic tree.",
+  "existingBrand": "Dolly: a darkroom for judging a picture. Dark UI, Plus Jakarta Sans (Regular, Bold) and JetBrains Mono Medium baked into the studio glyph atlas. Current palette is mineral obsidian with blue, emerald, amber, rose, orange and violet accents.",
+  "requiredContent": [
+    "View modes: Film, Stage, Passes, Sound",
+    "Live GPU viewport with click-to-focus and orbit",
+    "Inspector: Lens & Focus (4 sliders), Display Surface (subpixel layout toggle + 4 sliders), Film (4 sliders)",
+    "Shot presets: Macro, Orbit, Rack, Tilt",
+    "Transport: play, frame step, timecode, loudness",
+    "Timeline: UI states, camera keyframes, audio waveform and cues",
+    "Sound: stems with mute/solo, reverb bus, camera rides, levels, EBU R128 loudness, master bus, re-bounce",
+    "Project identity and two-way stage.json sync status",
+    "Export 4K"
+  ],
+  "tags": ["native desktop", "creative tool", "video editor", "timeline", "inspector", "dark", "darkroom", "cinema", "audio mixer"],
+  "constraints": {
+    "viewports": [{ "width": 1600, "height": 960 }],
+    "states": ["default", "exporting", "no-audio", "interaction"],
+    "modalities": { "motion": "none", "audio": "silent" },
+    "deliverable": "Static self-contained HTML mock plus PNG captures and one page of notes; not a port to Zig",
+    "platform": "Kiln (Clay layout + GLES): no text input widget, icon set, backdrop blur, drop shadows or layout gradients yet; each is a cost to call out"
+  },
+  "repairLimit": 2
+}

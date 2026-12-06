@@ -1,0 +1,2201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Redesign — demo-stage · 3D UI Cinema Stage</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    /* Grounds */
+    --bg-page: #000000;
+    --bg-window: #030303;
+    --bg-window-top: #080808;
+    --bg-panel: #0b0a0c;
+    --bg-row: #101012;
+    --bg-pill: #121214;
+    --bg-active: #141416;
+    --bg-card: #1a1a1d;
+    --bg-detail: #1d1d20;
+    --bg-track: #202024;
+    --bg-idle-preset: #222226;
+    --bg-btn: #25252a;
+    --bg-chip: #2c2c31;
+    --bg-knob-idle: #33333a;
+    --bg-well: #050505;
+    --bg-export: #060606;
+
+    /* Glows */
+    --ember-left: #1d0602;
+    --ember-right: #160a03;
+
+    /* Light */
+    --light-top: #f5f4f2;
+    --light-mid: #8a857d;
+    --light-low: #5b5750;
+    --light-chip: #c9c7c0;
+
+    /* Ink */
+    --ink-primary: #f4f3f1;
+    --ink-secondary: #96948f;
+    --ink-dim: #6c6a66;
+    --ink-menu-right: #8a8782;
+    --ink-group: #7c7974;
+    --ink-export-dim: #6a6762;
+    --ink-card-top: #a8a49d;
+
+    /* Lines */
+    --border-window: #25252a;
+    --border-rule: #1d1d20;
+    --border-clip: #2c2c31;
+    --border-active: #3a373d;
+
+    /* Accents */
+    --accent-amber: #a8651f;
+    --accent-amber-glow: #8a5a2a;
+    --accent-knob-warm: #b8763a;
+
+    /* Live optical CSS variables */
+    --opt-blur: 2.2px;
+    --opt-sheen: 0.24;
+    --opt-light-pool: 0.50;
+    --opt-bloom: 0.20;
+    --opt-exposure: 1.02;
+    --opt-vignette: 0.28;
+    --opt-grain: 0.04;
+    --opt-subpixel-opacity: 0.55;
+    --opt-subpixel-peak: 1.28;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg-page);
+    color: var(--ink-primary);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* Desktop App Shell — 1600x960 target, scales cleanly to viewport */
+  .app-host {
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-page);
+    padding: 0;
+  }
+
+  .studio-window {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    max-width: 1600px;
+    max-height: 960px;
+    background: linear-gradient(180deg, var(--bg-window-top) 0%, var(--bg-window) 28%, var(--bg-panel) 100%);
+    border: 1px solid var(--border-window);
+    border-radius: 8px;
+    box-shadow: 0 28px 64px rgba(0, 0, 0, 0.85);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(12px);
+    animation: windowRise 700ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  /* Warm ember pools inside studio window */
+  .studio-window::before,
+  .studio-window::after {
+    content: '';
+    position: absolute;
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0;
+    animation: emberFade 900ms cubic-bezier(0.22, 1, 0.36, 1) 120ms forwards;
+  }
+  .studio-window::before {
+    left: -80px;
+    bottom: -90px;
+    width: 560px;
+    height: 360px;
+    background: radial-gradient(ellipse at center, var(--ember-left) 0%, transparent 72%);
+  }
+  .studio-window::after {
+    right: -60px;
+    bottom: -80px;
+    width: 520px;
+    height: 340px;
+    background: radial-gradient(ellipse at center, var(--ember-right) 0%, transparent 72%);
+  }
+
+  @keyframes windowRise {
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes emberFade {
+    to { opacity: 1; }
+  }
+
+  /* Top Menu & Action Bar */
+  .menubar {
+    position: relative;
+    z-index: 2;
+    height: 46px;
+    min-height: 46px;
+    background: var(--bg-row);
+    border-bottom: 1px solid var(--border-rule);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .menu-left {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    line-height: 18px;
+    font-weight: 600;
+    letter-spacing: -0.28px;
+    color: var(--ink-primary);
+    padding-right: 6px;
+  }
+
+  .brand-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: var(--ink-primary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .menu-nav {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .menu-item {
+    background: none;
+    border: none;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 400;
+    cursor: pointer;
+    padding: 4px 2px;
+    transition: color 150ms ease;
+  }
+  .menu-item:hover {
+    color: var(--ink-primary);
+  }
+
+  .menu-center {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .project-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--bg-pill);
+    border: 1px solid var(--border-rule);
+    border-radius: 5px;
+    padding: 4px 12px;
+    font-size: 12px;
+    line-height: 16px;
+  }
+
+  .project-name {
+    font-weight: 500;
+    color: var(--ink-primary);
+  }
+
+  .status-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent-amber);
+    box-shadow: 0 0 6px var(--accent-amber);
+  }
+
+  .project-status {
+    color: var(--ink-dim);
+    font-weight: 400;
+  }
+
+  .history-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .icon-btn {
+    width: 28px;
+    height: 24px;
+    border-radius: 5px;
+    background: var(--bg-btn);
+    border: 1px solid var(--border-clip);
+    color: var(--ink-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease;
+  }
+  .icon-btn:hover {
+    background: var(--bg-chip);
+    color: var(--ink-primary);
+  }
+
+  .menu-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .meta-tag {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    line-height: 14px;
+    color: var(--ink-menu-right);
+  }
+
+  /* Signature Export 4K Action */
+  .export-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .export-btn {
+    position: relative;
+    height: 30px;
+    padding: 0 14px;
+    border-radius: 5px;
+    background: linear-gradient(180deg, #1b1a1c 0%, var(--bg-export) 100%);
+    border: 1px solid var(--border-clip);
+    box-shadow:
+      0 0 20px rgba(255, 255, 255, 0.16),
+      inset 0 1px 0 rgba(245, 244, 242, 0.45),
+      inset 0 6px 12px rgba(245, 244, 242, 0.08);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    transition: box-shadow 200ms ease, border-color 200ms ease, transform 120ms ease;
+  }
+  .export-btn:hover {
+    box-shadow:
+      0 0 26px rgba(255, 255, 255, 0.26),
+      inset 0 1px 0 rgba(245, 244, 242, 0.65),
+      inset 0 8px 14px rgba(245, 244, 242, 0.12);
+    border-color: var(--border-active);
+  }
+  .export-btn:active {
+    transform: translateY(1px);
+  }
+  .export-btn span {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    letter-spacing: -0.2px;
+    background: linear-gradient(180deg, var(--light-top) 0%, var(--ink-card-top) 55%, var(--ink-export-dim) 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .export-knob {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    background: linear-gradient(180deg, var(--bg-chip) 0%, var(--bg-window-top) 60%, var(--bg-window) 100%);
+    border: 1px solid var(--border-clip);
+    position: relative;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .export-knob::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 65%;
+    width: 10px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--accent-knob-warm);
+    box-shadow: 0 0 8px var(--accent-knob-warm);
+    transform: translate(-50%, -50%);
+    transition: transform 200ms ease;
+  }
+  .export-group:hover .export-knob::after {
+    transform: translate(calc(-50% - 2px), -50%);
+  }
+
+  /* Main Studio Workspace */
+  .workspace {
+    position: relative;
+    z-index: 2;
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr 372px;
+    gap: 12px;
+    padding: 10px;
+  }
+
+  /* Left / Center Column */
+  .stage-column {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    gap: 8px;
+  }
+
+  /* View Mode Tabs */
+  .view-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+    height: 28px;
+    min-height: 28px;
+  }
+
+  .view-tab {
+    position: relative;
+    height: 28px;
+    border-radius: 6px;
+    background: var(--bg-active);
+    border: 1px solid transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 180ms ease, color 150ms ease, transform 100ms ease;
+  }
+  .view-tab:hover:not(.active) {
+    background: var(--bg-track);
+    color: var(--ink-primary);
+  }
+  .view-tab:active {
+    transform: translateY(1px);
+  }
+  .view-tab.active {
+    background: linear-gradient(180deg, rgba(201, 199, 192, 0.24) 0%, var(--bg-chip) 18%, var(--bg-active) 100%);
+    border-color: var(--border-active);
+    color: var(--ink-primary);
+    box-shadow: inset 0 1px 0 rgba(245, 244, 242, 0.35);
+  }
+
+  /* Cinema Viewport + Transport Wrapper */
+  .viewport-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border-rule);
+    background: #000;
+  }
+
+  .cinema-viewport {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #000;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    perspective: 1100px;
+    cursor: grab;
+  }
+  .cinema-viewport:active {
+    cursor: grabbing;
+  }
+
+  /* Warm Light Pool behind 3D Tablet */
+  .light-pool {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 58% 48% at 50% 56%, rgba(168, 101, 31, calc(0.28 * var(--opt-light-pool))) 0%, rgba(110, 48, 14, calc(0.16 * var(--opt-light-pool))) 36%, transparent 74%),
+      radial-gradient(ellipse 36% 24% at 50% 78%, rgba(245, 244, 242, calc(0.08 * var(--opt-light-pool))) 0%, transparent 70%);
+    transition: opacity 120ms ease;
+  }
+
+  /* Stage Mode Grid Overlay */
+  .stage-grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 240ms ease;
+    background-image:
+      linear-gradient(rgba(168, 101, 31, 0.14) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(168, 101, 31, 0.14) 1px, transparent 1px);
+    background-size: 44px 44px;
+    transform: perspective(600px) rotateX(68deg) translateY(110px) scale(1.6);
+    mask-image: radial-gradient(ellipse at center, #000 30%, transparent 78%);
+  }
+  .cinema-viewport[data-mode="Stage"] .stage-grid {
+    opacity: 1;
+  }
+
+  /* Stage Mode HUD */
+  .stage-hud {
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    right: 14px;
+    display: flex;
+    justify-content: space-between;
+    pointer-events: none;
+    z-index: 8;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    color: var(--ink-dim);
+    opacity: 0.85;
+  }
+  .stage-badge {
+    background: rgba(16, 16, 18, 0.72);
+    border: 1px solid var(--border-clip);
+    border-radius: 4px;
+    padding: 3px 7px;
+    color: var(--ink-secondary);
+    backdrop-filter: blur(6px);
+  }
+  .stage-badge strong {
+    color: var(--ink-primary);
+    font-weight: 500;
+  }
+
+  /* 3D Camera Rig */
+  .camera-rig {
+    position: relative;
+    transform-style: preserve-3d;
+    transition: transform 650ms cubic-bezier(0.22, 1, 0.36, 1), filter 120ms ease;
+    filter: brightness(var(--opt-exposure));
+    will-change: transform;
+  }
+  .camera-rig.scrubbing {
+    transition: none;
+  }
+
+  /* Landscape 3D Tablet (1.6:1 aspect ratio) */
+  .tablet-3d {
+    position: relative;
+    width: 540px;
+    aspect-ratio: 16 / 10;
+    border-radius: 18px;
+    background: #0d0d0f;
+    padding: 10px;
+    border: 1px solid #2b2b30;
+    box-shadow:
+      0 -1px 0 rgba(245, 244, 242, 0.45),
+      0 28px 60px rgba(0, 0, 0, 0.92),
+      0 0 calc(40px * var(--opt-bloom)) rgba(245, 244, 242, calc(0.14 * var(--opt-bloom)));
+    transform-style: preserve-3d;
+  }
+
+  /* Silver Rim Light along top bezel */
+  .tablet-3d::before {
+    content: '';
+    position: absolute;
+    top: -1px;
+    left: 24px;
+    right: 24px;
+    height: 2px;
+    background: linear-gradient(90deg, transparent 0%, rgba(245, 244, 242, 0.7) 28%, rgba(245, 244, 242, 0.92) 50%, rgba(245, 244, 242, 0.4) 80%, transparent 100%);
+    border-radius: 2px;
+    pointer-events: none;
+  }
+
+  /* Faint floor reflection under tablet */
+  .tablet-reflection {
+    position: absolute;
+    left: 6%;
+    right: 6%;
+    bottom: -46px;
+    height: 36px;
+    background: radial-gradient(ellipse at center, rgba(245, 244, 242, 0.14) 0%, rgba(168, 101, 31, 0.08) 45%, transparent 75%);
+    filter: blur(10px);
+    transform: scaleY(0.5);
+    pointer-events: none;
+  }
+
+  /* Tablet Screen holding live Dark Studio Dashboard */
+  .tablet-screen {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    background: #09090b;
+    border: 1px solid #1e1e22;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 62px 1fr;
+  }
+
+  /* Left sidebar of dashboard */
+  .dash-sidebar {
+    background: #0d0d10;
+    border-right: 1px solid #1b1b20;
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dash-dot-row {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 4px;
+  }
+  .dash-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #2c2c32;
+  }
+  .dash-tile-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  .dash-tile {
+    aspect-ratio: 1;
+    border-radius: 4px;
+    background: #1b1b20;
+    border: 1px solid #26262c;
+  }
+  .dash-tile.lit {
+    background: linear-gradient(180deg, #d8d6cf 0%, #8a857d 100%);
+    border-color: #f4f3f1;
+  }
+
+  /* Main dashboard area */
+  .dash-main {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .dash-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .dash-search {
+    width: 160px;
+    height: 18px;
+    border-radius: 4px;
+    background: #131317;
+    border: 1px solid #222228;
+    padding: 0 7px;
+    display: flex;
+    align-items: center;
+    font-size: 8px;
+    color: #6c6a66;
+  }
+  .dash-avatar {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #c9c7c0, #5b5750);
+    border: 1px solid #3a373d;
+  }
+
+  .dash-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+  }
+  .dash-metric {
+    background: #121215;
+    border: 1px solid #1f1f24;
+    border-radius: 6px;
+    padding: 7px 8px;
+  }
+  .dash-metric-label {
+    font-size: 7px;
+    color: #6c6a66;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .dash-metric-val {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f4f3f1;
+    margin-top: 2px;
+  }
+
+  /* Area chart with pale rising curve */
+  .dash-chart {
+    position: relative;
+    height: 92px;
+    background: #111114;
+    border: 1px solid #1f1f24;
+    border-radius: 6px;
+    overflow: hidden;
+    padding: 8px;
+  }
+  .dash-chart svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* Bottom thumbnail grid */
+  .dash-thumbs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+    flex: 1;
+  }
+  .dash-thumb {
+    border-radius: 6px;
+    background: linear-gradient(145deg, #1a1a1f 0%, #101013 100%);
+    border: 1px solid #232329;
+    position: relative;
+    overflow: hidden;
+  }
+  .dash-thumb::after {
+    content: '';
+    position: absolute;
+    inset: 6px;
+    border-radius: 3px;
+    background: radial-gradient(circle at 30% 30%, rgba(244, 243, 241, 0.12), transparent 70%);
+  }
+
+  /* Command Palette UI State Overlay (appears at t >= 2.0s) */
+  .cmd-palette {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 248px;
+    transform: translate(-50%, -50%) scale(0.94);
+    background: rgba(16, 16, 19, 0.94);
+    border: 1px solid #3a373d;
+    border-radius: 8px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(245, 244, 242, 0.25);
+    padding: 8px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 280ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 4;
+  }
+  .cmd-palette.visible {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  .cmd-input {
+    font-size: 9px;
+    color: #f4f3f1;
+    padding: 5px 7px;
+    border-bottom: 1px solid #25252a;
+    margin-bottom: 5px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .cmd-row {
+    font-size: 8.5px;
+    color: #96948f;
+    padding: 4px 7px;
+    border-radius: 4px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .cmd-row.selected {
+    background: #25252a;
+    color: #f4f3f1;
+  }
+
+  /* RGB Subpixel Overlay on Tablet Screen */
+  .subpixel-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 5;
+    opacity: var(--opt-subpixel-opacity);
+    mix-blend-mode: overlay;
+    background-image: repeating-linear-gradient(
+      90deg,
+      rgba(255, 45, 45, 0.55) 0px,
+      rgba(255, 45, 45, 0.55) 1px,
+      rgba(45, 255, 90, 0.55) 1px,
+      rgba(45, 255, 90, 0.55) 2px,
+      rgba(45, 115, 255, 0.55) 2px,
+      rgba(45, 115, 255, 0.55) 3px
+    );
+    background-size: 3px 3px;
+  }
+  .subpixel-layer[data-surface="OLED PenTile"] {
+    background-image:
+      radial-gradient(circle at 1px 1px, rgba(255, 50, 50, 0.65) 0.7px, transparent 1px),
+      radial-gradient(circle at 2.5px 2px, rgba(50, 255, 100, 0.65) 0.7px, transparent 1px),
+      radial-gradient(circle at 1px 3px, rgba(60, 120, 255, 0.65) 0.7px, transparent 1px);
+    background-size: 4px 4px;
+  }
+  .subpixel-layer[data-surface="Off"] {
+    opacity: 0 !important;
+  }
+
+  /* Glass Sheen Specular Reflection */
+  .glass-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 6;
+    background: linear-gradient(
+      118deg,
+      transparent 18%,
+      rgba(245, 244, 242, calc(0.32 * var(--opt-sheen))) 36%,
+      rgba(245, 244, 242, calc(0.08 * var(--opt-sheen))) 46%,
+      transparent 58%
+    );
+  }
+
+  /* Physical Depth of Field (edge blur mask) */
+  .dof-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 7;
+    backdrop-filter: blur(var(--opt-blur));
+    -webkit-backdrop-filter: blur(var(--opt-blur));
+    mask-image: radial-gradient(ellipse 46% 44% at 48% 50%, transparent 48%, #000 100%);
+    -webkit-mask-image: radial-gradient(ellipse 46% 44% at 48% 50%, transparent 48%, #000 100%);
+  }
+
+  /* Vignette + Film Grain */
+  .vignette-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 8;
+    background: radial-gradient(ellipse at center, transparent 44%, rgba(0, 0, 0, calc(0.92 * var(--opt-vignette))) 100%);
+  }
+
+  .grain-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 9;
+    opacity: var(--opt-grain);
+    mix-blend-mode: screen;
+  }
+
+  /* Passes Mode Overlay */
+  .passes-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10;
+    display: none;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+    border: 1px solid rgba(244, 243, 241, 0.12);
+  }
+  .cinema-viewport[data-mode="Passes"] .passes-overlay {
+    display: grid;
+  }
+  .pass-quad {
+    border: 1px solid rgba(244, 243, 241, 0.1);
+    padding: 8px 10px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 9.5px;
+    color: var(--ink-secondary);
+    display: flex;
+    align-items: flex-end;
+  }
+  .pass-quad:nth-child(2) {
+    backdrop-filter: grayscale(1) contrast(1.8);
+    background: rgba(0, 0, 0, 0.25);
+  }
+  .pass-quad:nth-child(3) {
+    backdrop-filter: invert(0.88) grayscale(1);
+    background: rgba(168, 101, 31, 0.08);
+  }
+
+  /* Sound Mode Overlay */
+  .sound-overlay {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 14px;
+    height: 54px;
+    pointer-events: none;
+    z-index: 10;
+    display: none;
+    align-items: flex-end;
+    gap: 3px;
+    padding: 8px 12px;
+    background: rgba(11, 10, 12, 0.78);
+    border: 1px solid var(--border-clip);
+    border-radius: 6px;
+    backdrop-filter: blur(8px);
+  }
+  .cinema-viewport[data-mode="Sound"] .sound-overlay {
+    display: flex;
+  }
+  .sound-bar {
+    flex: 1;
+    background: linear-gradient(180deg, var(--accent-amber) 0%, #5b5750 100%);
+    border-radius: 1px;
+    min-height: 4px;
+  }
+
+  /* Transport Bar */
+  .transport-bar {
+    height: 38px;
+    min-height: 38px;
+    background: var(--bg-row);
+    border-top: 1px solid var(--border-rule);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+  }
+
+  .transport-left,
+  .transport-center,
+  .transport-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .play-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 5px;
+    background: var(--bg-active);
+    border: 1px solid var(--border-clip);
+    color: var(--ink-primary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 150ms ease, border-color 150ms ease;
+  }
+  .play-btn:hover {
+    background: var(--bg-chip);
+    border-color: var(--border-active);
+  }
+
+  .timecode {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    letter-spacing: 0.33px;
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .transport-metric {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+  }
+  .transport-label {
+    font-size: 9px;
+    line-height: 11px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.38px;
+    color: var(--ink-dim);
+  }
+  .transport-val {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rec-tag {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .rec-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-amber);
+  }
+
+  .skip-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .skip-btn {
+    background: none;
+    border: none;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    padding: 3px;
+    display: grid;
+    place-items: center;
+    transition: color 150ms ease;
+  }
+  .skip-btn:hover {
+    color: var(--ink-primary);
+  }
+
+  /* Shot Presets Row */
+  .presets-panel {
+    height: 92px;
+    min-height: 92px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-rule);
+    border-radius: 8px;
+    padding: 8px;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .preset-tile {
+    position: relative;
+    border-radius: 7px;
+    background: var(--bg-idle-preset);
+    border: 1px solid transparent;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: flex-start;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    transition: background 180ms ease, border-color 180ms ease, color 150ms ease;
+    overflow: hidden;
+  }
+  .preset-tile:hover:not(.selected) {
+    background: var(--bg-btn);
+    color: var(--ink-primary);
+  }
+  .preset-tile.selected {
+    background: linear-gradient(180deg, rgba(245, 244, 242, 0.22) 0%, rgba(138, 133, 125, 0.16) 14%, var(--bg-chip) 42%, var(--bg-active) 100%);
+    border-color: var(--border-active);
+    color: var(--ink-primary);
+    box-shadow:
+      inset 0 1px 0 rgba(245, 244, 242, 0.45),
+      0 6px 18px rgba(138, 90, 42, 0.35);
+  }
+  .preset-tile.selected::after {
+    content: '';
+    position: absolute;
+    left: 16%;
+    right: 16%;
+    bottom: -2px;
+    height: 4px;
+    background: var(--accent-amber-glow);
+    filter: blur(6px);
+    pointer-events: none;
+  }
+
+  .preset-name {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+  }
+  .preset-sub {
+    font-size: 9.5px;
+    color: var(--ink-dim);
+  }
+
+  /* Timeline Panel */
+  .timeline-panel {
+    position: relative;
+    height: 184px;
+    min-height: 184px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-rule);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .timeline-ruler {
+    height: 24px;
+    border-bottom: 1px solid var(--border-rule);
+    display: grid;
+    grid-template-columns: 88px 1fr;
+    align-items: center;
+    background: var(--bg-row);
+  }
+  .ruler-corner {
+    padding-left: 12px;
+    font-size: 9.5px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--ink-dim);
+  }
+  .ruler-marks {
+    position: relative;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-size: 11px;
+    line-height: 14px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+    cursor: ew-resize;
+  }
+
+  .timeline-tracks {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .track-row {
+    display: grid;
+    grid-template-columns: 88px 1fr;
+    border-bottom: 1px solid var(--border-rule);
+    min-height: 48px;
+    flex: 1;
+  }
+  .track-row:last-child {
+    border-bottom: none;
+    min-height: 54px;
+  }
+
+  .track-label {
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--ink-group);
+    border-right: 1px solid var(--border-rule);
+    background: rgba(16, 16, 18, 0.5);
+  }
+
+  .track-lane {
+    position: relative;
+    padding: 6px 12px;
+    display: flex;
+    align-items: center;
+  }
+
+  .clip {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    background: var(--bg-active);
+    border: 1px solid var(--border-clip);
+    border-radius: 6px;
+    padding: 4px 9px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .clip:hover {
+    border-color: var(--border-active);
+    background: #19191d;
+  }
+  .clip-title {
+    font-size: 10px;
+    line-height: 13px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .clip-detail {
+    font-size: 9.5px;
+    line-height: 12px;
+    color: var(--ink-dim);
+    white-space: nowrap;
+  }
+
+  /* Waveform Well */
+  .waveform-well {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: var(--bg-well);
+    border: 1px solid var(--border-rule);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .waveform-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .cue-chip {
+    position: absolute;
+    top: 5px;
+    bottom: 5px;
+    background: rgba(20, 20, 22, 0.86);
+    border: 1px solid var(--border-clip);
+    border-radius: 5px;
+    padding: 2px 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    backdrop-filter: blur(4px);
+  }
+
+  /* Amber Playhead */
+  .playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc(88px + 12px + (100% - 88px - 24px) * 0.55);
+    width: 1px;
+    background: var(--accent-amber);
+    box-shadow: 0 0 8px rgba(168, 101, 31, 0.65);
+    pointer-events: none;
+    z-index: 6;
+  }
+  .playhead::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: -4px;
+    width: 9px;
+    height: 9px;
+    background: var(--accent-amber);
+    clip-path: polygon(0 0, 100% 0, 50% 100%);
+  }
+
+  /* Right Column — Lens & Look Inspector */
+  .inspector {
+    position: relative;
+    background: linear-gradient(
+      180deg,
+      rgba(245, 244, 242, 0.14) 0%,
+      rgba(138, 133, 125, 0.08) 8%,
+      rgba(91, 87, 80, 0.04) 22%,
+      var(--bg-panel) 36%
+    );
+    border: 1px solid var(--border-rule);
+    border-radius: 8px;
+    padding: 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+    box-shadow: inset 0 1px 0 rgba(245, 244, 242, 0.35);
+  }
+
+  .inspector-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .group-heading {
+    font-size: 10px;
+    line-height: 14px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--ink-group);
+    padding: 0 4px;
+    margin-bottom: 2px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .slider-row {
+    height: 30px;
+    background: var(--bg-row);
+    border: 1px solid var(--border-rule);
+    border-radius: 7px;
+    padding: 0 10px;
+    display: grid;
+    grid-template-columns: 112px 1fr 66px;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .slider-row.mode-row {
+    grid-template-columns: 1fr auto;
+    cursor: pointer;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .slider-row.mode-row:hover {
+    border-color: var(--border-active);
+    background: #141417;
+  }
+
+  .row-label {
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 400;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mode-value {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-primary);
+  }
+
+  .ring-glyph {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.5px solid var(--light-top);
+    box-shadow: 0 0 6px rgba(245, 244, 242, 0.35);
+  }
+
+  /* Custom Range Sliders */
+  input[type="range"].studio-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 3px;
+    border-radius: 4px;
+    background: var(--bg-track);
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--bg-chip);
+    border: 1px solid var(--bg-knob-idle);
+    cursor: pointer;
+    transition: transform 150ms ease, border-color 150ms ease;
+  }
+  input[type="range"].studio-slider:hover::-webkit-slider-thumb {
+    border-color: var(--light-chip);
+    transform: scale(1.12);
+  }
+  input[type="range"].studio-slider.lit-knob::-webkit-slider-thumb {
+    background: linear-gradient(180deg, var(--light-top) 0%, var(--light-chip) 55%, var(--bg-knob-idle) 100%);
+    border-color: rgba(245, 244, 242, 0.65);
+    box-shadow: 0 0 8px rgba(245, 244, 242, 0.25);
+  }
+
+  .row-readout {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .row-readout svg {
+    color: var(--ink-dim);
+    flex-shrink: 0;
+  }
+
+  /* Inspector Footer Telemetry */
+  .inspector-footer {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-rule);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--ink-dim);
+  }
+
+  /* Toast for Export 4K */
+  .export-toast {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(16px);
+    background: #141416;
+    border: 1px solid var(--border-active);
+    border-radius: 8px;
+    padding: 10px 16px;
+    font-size: 12px;
+    color: var(--ink-primary);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.85), 0 0 20px rgba(168, 101, 31, 0.2);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 220ms ease, transform 220ms ease;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .export-toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .studio-window,
+    .studio-window::before,
+    .studio-window::after {
+      animation: none;
+      opacity: 1;
+      transform: none;
+    }
+    .camera-rig {
+      transition: none;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-host">
+  <main class="studio-window" aria-label="Redesign 3D UI Cinema Stage">
+    <!-- Top Menu & Action Bar -->
+    <header class="menubar">
+      <div class="menu-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="#030303" stroke="none">
+              <polygon points="7,4 20,12 7,20"/>
+            </svg>
+          </div>
+          <span>Redesign</span>
+        </div>
+        <nav class="menu-nav" aria-label="Application menu">
+          <button class="menu-item" type="button">File</button>
+          <button class="menu-item" type="button">Edit</button>
+          <button class="menu-item" type="button">View</button>
+          <button class="menu-item" type="button">Camera</button>
+          <button class="menu-item" type="button">Lighting</button>
+          <button class="menu-item" type="button">Export</button>
+        </nav>
+      </div>
+
+      <div class="menu-center">
+        <div class="project-pill" title="Project status">
+          <span class="project-name">demo-stage</span>
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="project-status" id="saveStatus">Saved · Editing</span>
+        </div>
+        <div class="history-btns">
+          <button class="icon-btn" type="button" title="Undo" aria-label="Undo">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 14 4 9 9 4"/>
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4"/>
+            </svg>
+          </button>
+          <button class="icon-btn" type="button" title="Redo" aria-label="Redo">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 14 20 9 15 4"/>
+              <path d="M4 20v-7a4 4 0 0 1 4-4h12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="menu-right">
+        <div class="meta-tag">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+          </svg>
+          <span>Magic Frame</span>
+        </div>
+        <div class="export-group">
+          <button class="export-btn" id="exportBtn" type="button">
+            <span>Export 4K</span>
+          </button>
+          <div class="export-knob" title="Render Output Profile: ProRes 4444" aria-hidden="true"></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Center Stage Column -->
+      <section class="stage-column">
+        <!-- View Modes -->
+        <div class="view-tabs" role="tablist" aria-label="Viewport Modes">
+          <button class="view-tab active" role="tab" aria-selected="true" data-mode="Film" type="button">Film</button>
+          <button class="view-tab" role="tab" aria-selected="false" data-mode="Stage" type="button">Stage</button>
+          <button class="view-tab" role="tab" aria-selected="false" data-mode="Passes" type="button">Passes</button>
+          <button class="view-tab" role="tab" aria-selected="false" data-mode="Sound" type="button">Sound</button>
+        </div>
+
+        <!-- Live 3D Cinema Viewport + Transport -->
+        <div class="viewport-shell">
+          <div class="cinema-viewport" id="cinemaViewport" data-mode="Film" role="img" aria-label="Live 3D cinema viewport showing a floating dark studio dashboard tablet with physical depth of field, RGB subpixels, glass sheen and warm studio lighting">
+            <div class="light-pool"></div>
+            <div class="stage-grid"></div>
+
+            <div class="stage-hud">
+              <div class="stage-badge">CAM <strong id="hudCam">85mm · f/1.4 · 0.44m</strong></div>
+              <div class="stage-badge">VIEW <strong id="hudMode">FILM</strong> · <strong id="hudState">Studio Stage</strong></div>
+            </div>
+
+            <!-- 3D Camera Rig -->
+            <div class="camera-rig" id="cameraRig">
+              <div class="tablet-3d">
+                <div class="tablet-screen">
+                  <!-- Left Sidebar -->
+                  <div class="dash-sidebar">
+                    <div class="dash-dot-row">
+                      <span class="dash-dot"></span>
+                      <span class="dash-dot"></span>
+                      <span class="dash-dot"></span>
+                    </div>
+                    <div class="dash-tile-grid">
+                      <div class="dash-tile lit"></div>
+                      <div class="dash-tile"></div>
+                      <div class="dash-tile"></div>
+                      <div class="dash-tile"></div>
+                      <div class="dash-tile"></div>
+                      <div class="dash-tile"></div>
+                    </div>
+                  </div>
+                  <!-- Main Dashboard -->
+                  <div class="dash-main">
+                    <div class="dash-topbar">
+                      <div class="dash-search">Search scenes, keyframes...</div>
+                      <div class="dash-avatar"></div>
+                    </div>
+                    <div class="dash-metrics">
+                      <div class="dash-metric">
+                        <div class="dash-metric-label">Render</div>
+                        <div class="dash-metric-val">60 fps</div>
+                      </div>
+                      <div class="dash-metric">
+                        <div class="dash-metric-label">Subpixel</div>
+                        <div class="dash-metric-val">1.28x</div>
+                      </div>
+                      <div class="dash-metric">
+                        <div class="dash-metric-label">Bokeh</div>
+                        <div class="dash-metric-val">46 px</div>
+                      </div>
+                      <div class="dash-metric">
+                        <div class="dash-metric-label">Output</div>
+                        <div class="dash-metric-val">4K HDR</div>
+                      </div>
+                    </div>
+                    <div class="dash-chart">
+                      <svg viewBox="0 0 360 76" preserveAspectRatio="none">
+                        <defs>
+                          <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stop-color="#f4f3f1" stop-opacity="0.28"/>
+                            <stop offset="100%" stop-color="#f4f3f1" stop-opacity="0"/>
+                          </linearGradient>
+                        </defs>
+                        <path d="M0 66 C 45 62, 78 52, 120 46 C 165 40, 200 28, 250 22 C 295 16, 330 11, 360 6 L 360 76 L 0 76 Z" fill="url(#areaGrad)"/>
+                        <path d="M0 66 C 45 62, 78 52, 120 46 C 165 40, 200 28, 250 22 C 295 16, 330 11, 360 6" fill="none" stroke="#f4f3f1" stroke-width="1.5"/>
+                      </svg>
+                    </div>
+                    <div class="dash-thumbs">
+                      <div class="dash-thumb"></div>
+                      <div class="dash-thumb"></div>
+                      <div class="dash-thumb"></div>
+                      <div class="dash-thumb"></div>
+                    </div>
+                  </div>
+
+                  <!-- Command Palette Overlay (UI State at 2.0s) -->
+                  <div class="cmd-palette visible" id="cmdPalette">
+                    <div class="cmd-input">
+                      <span>Rack focus to hero...</span>
+                      <span style="color:#6c6a66">⌘K</span>
+                    </div>
+                    <div class="cmd-row selected">
+                      <span>Apply Macro 85mm f/1.4</span>
+                      <span>↵</span>
+                    </div>
+                    <div class="cmd-row">
+                      <span>Toggle RGB LCD Subpixels</span>
+                      <span>⇧S</span>
+                    </div>
+                    <div class="cmd-row">
+                      <span>Export 4K Master</span>
+                      <span>⌘E</span>
+                    </div>
+                  </div>
+
+                  <!-- Live RGB Subpixel & Glass Sheen Layers -->
+                  <div class="subpixel-layer" id="subpixelLayer" data-surface="RGB LCD"></div>
+                  <div class="glass-sheen"></div>
+                </div>
+                <div class="tablet-reflection"></div>
+              </div>
+            </div>
+
+            <!-- Optical Post-Processing Layers -->
+            <div class="dof-overlay"></div>
+            <div class="vignette-layer"></div>
+            <canvas class="grain-canvas" id="grainCanvas"></canvas>
+
+            <!-- Passes Mode Split -->
+            <div class="passes-overlay">
+              <div class="pass-quad">BEAUTY · ACEScg</div>
+              <div class="pass-quad">SPECULAR · SHEEN</div>
+              <div class="pass-quad">Z-DEPTH · 0.44m</div>
+              <div class="pass-quad">SUBPIXEL · RGB</div>
+            </div>
+
+            <!-- Sound Mode Spectrum -->
+            <div class="sound-overlay" id="soundOverlay"></div>
+          </div>
+
+          <!-- Transport Bar -->
+          <div class="transport-bar">
+            <div class="transport-left">
+              <button class="play-btn" id="playBtn" type="button" aria-label="Play or Pause">
+                <svg id="playIcon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                  <polygon points="6,4 20,12 6,20"/>
+                </svg>
+              </button>
+              <div class="timecode" id="timecodeDisplay">00:02:12 · F132</div>
+            </div>
+
+            <div class="transport-center">
+              <div class="transport-metric">
+                <span class="transport-label">Loudness</span>
+                <span class="transport-val">-16.0 LUFS</span>
+              </div>
+              <div class="transport-metric">
+                <span class="transport-label">TrueTime</span>
+                <span class="transport-val">ON</span>
+              </div>
+            </div>
+
+            <div class="transport-right">
+              <div class="rec-tag">
+                <span class="rec-dot"></span>
+                <span>4K · 60FPS · REC</span>
+              </div>
+              <div class="skip-btns">
+                <button class="skip-btn" id="skipBackBtn" type="button" aria-label="Skip to start">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="6" y1="5" x2="6" y2="19"/>
+                    <polygon points="18 5 9 12 18 19 18 5"/>
+                  </svg>
+                </button>
+                <button class="skip-btn" id="skipFwdBtn" type="button" aria-label="Skip to end">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="5" x2="18" y2="19"/>
+                    <polygon points="6 5 15 12 6 19 6 5"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Shot Presets -->
+        <div class="presets-panel" role="group" aria-label="Shot Presets">
+          <button class="preset-tile selected" data-preset="Macro" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="7"/>
+              <circle cx="12" cy="12" r="3"/>
+              <line x1="12" y1="2" x2="12" y2="5"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+            <div>
+              <div class="preset-name">Macro</div>
+              <div class="preset-sub">85mm · Close</div>
+            </div>
+          </button>
+
+          <button class="preset-tile" data-preset="Orbit" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="12" rx="9" ry="4.5" transform="rotate(-20 12 12)"/>
+              <circle cx="19" cy="9" r="2" fill="currentColor"/>
+            </svg>
+            <div>
+              <div class="preset-name">Orbit</div>
+              <div class="preset-sub">Slow Arc</div>
+            </div>
+          </button>
+
+          <button class="preset-tile" data-preset="Rack" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="4" x2="12" y2="20"/>
+              <polyline points="8 8 12 4 16 8"/>
+              <polyline points="8 16 12 20 16 16"/>
+            </svg>
+            <div>
+              <div class="preset-name">Rack</div>
+              <div class="preset-sub">Focus Pull</div>
+            </div>
+          </button>
+
+          <button class="preset-tile" data-preset="Tilt" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="5 6 19 4 17 18 3 20 5 6"/>
+            </svg>
+            <div>
+              <div class="preset-name">Tilt</div>
+              <div class="preset-sub">Perspective</div>
+            </div>
+          </button>
+        </div>
+
+        <!-- 4.0s Timeline -->
+        <div class="timeline-panel" id="timelinePanel">
+          <div class="timeline-ruler">
+            <div class="ruler-corner">4.0s</div>
+            <div class="ruler-marks" id="rulerScrub">
+              <span>0s</span>
+              <span>1s</span>
+              <span>2s</span>
+              <span>3s</span>
+              <span>4s</span>
+            </div>
+          </div>
+
+          <div class="timeline-tracks">
+            <!-- UI States Track -->
+            <div class="track-row">
+              <div class="track-label">UI States</div>
+              <div class="track-lane">
+                <div class="clip" style="left: 12px; width: calc(48% - 14px);" data-jump="0">
+                  <div class="clip-title">Studio Stage</div>
+                  <div class="clip-detail">0.0s · Stage</div>
+                </div>
+                <div class="clip" style="left: calc(50% + 2px); width: calc(48% - 14px);" data-jump="2">
+                  <div class="clip-title">Command Palette</div>
+                  <div class="clip-detail">2.0s · Overlay</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Camera Keyframes Track -->
+            <div class="track-row">
+              <div class="track-label">Camera</div>
+              <div class="track-lane">
+                <div class="clip" style="left: 12px; width: 28%;" data-jump="0">
+                  <div class="clip-title">macro_entry</div>
+                  <div class="clip-detail">0.0s</div>
+                </div>
+                <div class="clip" style="left: calc(50% - 12%); width: 26%;" data-jump="2">
+                  <div class="clip-title">palette_rack</div>
+                  <div class="clip-detail">2.0s</div>
+                </div>
+                <div class="clip" style="right: 12px; width: 22%;" data-jump="4">
+                  <div class="clip-title">hero_pullback</div>
+                  <div class="clip-detail">4.0s</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Audio Waveform Track -->
+            <div class="track-row">
+              <div class="track-label">Audio</div>
+              <div class="track-lane">
+                <div class="waveform-well">
+                  <canvas class="waveform-canvas" id="waveformCanvas"></canvas>
+                  <div class="cue-chip" style="left: 6px; width: 82px;">
+                    <div class="clip-title">Cue A</div>
+                    <div class="clip-detail">0.0s</div>
+                  </div>
+                  <div class="cue-chip" style="left: 50%; width: 82px;">
+                    <div class="clip-title">Cue B</div>
+                    <div class="clip-detail">2.0s</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Playhead -->
+          <div class="playhead" id="playhead"></div>
+        </div>
+      </section>
+
+      <!-- Right Column: Lens & Look Inspector -->
+      <aside class="inspector" aria-label="Lens and Look Inspector">
+        <!-- Group 1: Lens & Focus -->
+        <div class="inspector-group">
+          <div class="group-heading">
+            <span>Lens &amp; Focus</span>
+            <span>OPTICS</span>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sFocal">Focal Length</label>
+            <input class="studio-slider" id="sFocal" type="range" min="24" max="150" step="1" value="85">
+            <div class="row-readout"><span id="vFocal">85mm</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sAperture">Aperture</label>
+            <input class="studio-slider" id="sAperture" type="range" min="1.0" max="8.0" step="0.1" value="1.4">
+            <div class="row-readout"><span id="vAperture">f/1.4</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sFocus">Focus Dist</label>
+            <input class="studio-slider" id="sFocus" type="range" min="0.15" max="1.20" step="0.01" value="0.44">
+            <div class="row-readout"><span id="vFocus">0.44m</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sBokeh">Max Bokeh</label>
+            <input class="studio-slider" id="sBokeh" type="range" min="0" max="80" step="1" value="46">
+            <div class="row-readout"><span id="vBokeh">46px</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+        </div>
+
+        <!-- Group 2: Display Surface -->
+        <div class="inspector-group">
+          <div class="group-heading">
+            <span>Display Surface</span>
+            <span>PANEL</span>
+          </div>
+
+          <button class="slider-row mode-row" id="surfaceModeBtn" type="button" title="Click to cycle Display Surface">
+            <span class="row-label">Display Surface</span>
+            <span class="mode-value">
+              <span id="surfaceModeText">RGB LCD</span>
+              <span class="ring-glyph" aria-hidden="true"></span>
+            </span>
+          </button>
+
+          <div class="slider-row">
+            <label class="row-label" for="sSubStrength">Subpixel Strength</label>
+            <input class="studio-slider lit-knob" id="sSubStrength" type="range" min="0" max="100" step="1" value="90">
+            <div class="row-readout"><span id="vSubStrength">90%</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sSubPeak">Subpixel Peak</label>
+            <input class="studio-slider lit-knob" id="sSubPeak" type="range" min="1.00" max="1.60" step="0.01" value="1.28">
+            <div class="row-readout"><span id="vSubPeak">1.28x</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sSheen">Glass Sheen</label>
+            <input class="studio-slider lit-knob" id="sSheen" type="range" min="0" max="100" step="1" value="24">
+            <div class="row-readout"><span id="vSheen">24%</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sLightPool">Light Pool</label>
+            <input class="studio-slider lit-knob" id="sLightPool" type="range" min="0" max="1.00" step="0.01" value="0.50">
+            <div class="row-readout"><span id="vLightPool">0.50</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+        </div>
+
+        <!-- Group 3: Film -->
+        <div class="inspector-group">
+          <div class="group-heading">
+            <span>Film</span>
+            <span>GRADE</span>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sBloom">Bloom</label>
+            <input class="studio-slider" id="sBloom" type="range" min="0" max="1.00" step="0.01" value="0.20">
+            <div class="row-readout"><span id="vBloom">0.20</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sExposure">Exposure</label>
+            <input class="studio-slider" id="sExposure" type="range" min="-1.00" max="1.00" step="0.05" value="0.05">
+            <div class="row-readout"><span id="vExposure">+0.05 EV</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sVignette">Vignette</label>
+            <input class="studio-slider" id="sVignette" type="range" min="0" max="100" step="1" value="28">
+            <div class="row-readout"><span id="vVignette">28%</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+
+          <div class="slider-row">
+            <label class="row-label" for="sGrain">Film Grain</label>
+            <input class="studio-slider" id="sGrain" type="range" min="0" max="20" step="1" value="2">
+            <div class="row-readout"><span id="vGrain">2%</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/></svg></div>
+          </div>
+        </div>
+
+        <div class="inspector-footer">
+          <span>12 shots · 4K · ACEScg</span>
+          <span>GPU Metal · 1.8ms</span>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<div class="export-toast" id="exportToast" role="status" aria-live="polite">
+  <span class="status-dot"></span>
+  <span>Queued <strong>demo-stage_4K_60fps.mov</strong> (ProRes 4444 · -16.0 LUFS)</span>
+</div>
+
+<script>
+(() => {
+  const root = document.documentElement;
+  const cameraRig = document.getElementById('cameraRig');
+  const cinemaViewport = document.getElementById('cinemaViewport');
+  const cmdPalette = document.getElementById('cmdPalette');
+  const subpixelLayer = document.getElementById('subpixelLayer');
+  const hudCam = document.getElementById('hudCam');
+  const hudMode = document.getElementById('hudMode');
+  const hudState = document.getElementById('hudState');
+  const playhead = document.getElementById('playhead');
+  const timecodeDisplay = document.getElementById('timecodeDisplay');
+  const playBtn = document.getElementById('playBtn');
+  const playIcon = document.getElementById('playIcon');
+  const rulerScrub = document.getElementById('rulerScrub');
+
+  // State
+  let currentTime = 2.20; // 00:02:12 at 60fps = frame 132
+  const duration = 4.0;
+  let isPlaying = false;
+  let lastFrame = performance.now();
+  let activePreset = 'Macro';
+  let dragYaw = 0;
+  let dragPitch = 0;
+
+  const presets = {
+    Macro: { rx: 9, ry: -13, rz: -1.2, scale: 1.06, tz: 30 },
+    Orbit: { rx: 14, ry: 18, rz: 1.5, scale: 0.96, tz: 0 },
+    Rack:  { rx: 6, ry: -6, rz: 0, scale: 1.12, tz: 45 },
+    Tilt:  { rx: 22, ry: -20, rz: -3.5, scale: 0.94, tz: -10 }
+  };
+
+  // Surface modes
+  const surfaceModes = ['RGB LCD', 'OLED PenTile', 'Off'];
+  let surfaceIdx = 0;
+  const surfaceBtn = document.getElementById('surfaceModeBtn');
+  const surfaceText = document.getElementById('surfaceModeText');
+
+  surfaceBtn.addEventListener('click', () => {
+    surfaceIdx = (surfaceIdx + 1) % surfaceModes.length;
+    const mode = surfaceModes[surfaceIdx];
+    surfaceText.textContent = mode;
+    subpixelLayer.setAttribute('data-surface', mode);
+  });
+
+  // Update 3D Camera Transform
+  function updateCamera() {
+    const p = presets[activePreset];
+    const focal = parseFloat(document.getElementById('sFocal').value);
+    const focalScale = 0.82 + ((focal - 24) / (150 - 24)) * 0.42;
+    // Timeline camera motion interpolation across 0s -> 4s
+    const tNorm = currentTime / duration;
+    const timelineYaw = (tNorm - 0.5) * 14;
+    const timelineScale = tNorm > 0.5 ? 1 - (tNorm - 0.5) * 0.14 : 1 + (0.5 - tNorm) * 0.08;
+
+    const rx = p.rx + dragPitch;
+    const ry = p.ry + timelineYaw + dragYaw;
+    const sc = p.scale * focalScale * timelineScale;
+
+    cameraRig.style.transform = `translateZ(${p.tz}px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) rotateZ(${p.rz}deg) scale(${sc.toFixed(3)})`;
+  }
+
+  // Update Optical Sliders
+  function syncOptics() {
+    const focal = document.getElementById('sFocal').value;
+    const aperture = parseFloat(document.getElementById('sAperture').value).toFixed(1);
+    const focus = parseFloat(document.getElementById('sFocus').value).toFixed(2);
+    const bokeh = document.getElementById('sBokeh').value;
+
+    const subStr = document.getElementById('sSubStrength').value;
+    const subPeak = parseFloat(document.getElementById('sSubPeak').value).toFixed(2);
+    const sheen = document.getElementById('sSheen').value;
+    const lightPool = parseFloat(document.getElementById('sLightPool').value).toFixed(2);
+
+    const bloom = parseFloat(document.getElementById('sBloom').value).toFixed(2);
+    const exp = parseFloat(document.getElementById('sExposure').value);
+    const vignette = document.getElementById('sVignette').value;
+    const grain = document.getElementById('sGrain').value;
+
+    document.getElementById('vFocal').textContent = `${focal}mm`;
+    document.getElementById('vAperture').textContent = `f/${aperture}`;
+    document.getElementById('vFocus').textContent = `${focus}m`;
+    document.getElementById('vBokeh').textContent = `${bokeh}px`;
+
+    document.getElementById('vSubStrength').textContent = `${subStr}%`;
+    document.getElementById('vSubPeak').textContent = `${subPeak}x`;
+    document.getElementById('vSheen').textContent = `${sheen}%`;
+    document.getElementById('vLightPool').textContent = lightPool;
+
+    document.getElementById('vBloom').textContent = bloom;
+    document.getElementById('vExposure').textContent = `${exp >= 0 ? '+' : ''}${exp.toFixed(2)} EV`;
+    document.getElementById('vVignette').textContent = `${vignette}%`;
+    document.getElementById('vGrain').textContent = `${grain}%`;
+
+    hudCam.textContent = `${focal}mm · f/${aperture} · ${focus}m`;
+
+    // Drive CSS optical variables
+    const dofPx = Math.max(0, (bokeh / 46) * (2.2 / parseFloat(aperture)) * 1.4);
+    root.style.setProperty('--opt-blur', `${dofPx.toFixed(2)}px`);
+    root.style.setProperty('--opt-subpixel-opacity', ((subStr / 100) * 0.62).toFixed(2));
+    root.style.setProperty('--opt-sheen', (sheen / 100).toFixed(2));
+    root.style.setProperty('--opt-light-pool', lightPool);
+    root.style.setProperty('--opt-bloom', bloom);
+    root.style.setProperty('--opt-exposure', (1 + exp * 0.4).toFixed(2));
+    root.style.setProperty('--opt-vignette', (vignette / 100).toFixed(2));
+    root.style.setProperty('--opt-grain', (grain / 100 * 1.8).toFixed(3));
+
+    updateCamera();
+  }
+
+  document.querySelectorAll('.studio-slider').forEach(slider => {
+    slider.addEventListener('input', syncOptics);
+  });
+
+  // View Mode Tabs
+  document.querySelectorAll('.view-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.view-tab').forEach(t => {
+        t.classList.remove('active');
+        t.setAttribute('aria-selected', 'false');
+      });
+      tab.classList.add('active');
+      tab.setAttribute('aria-selected', 'true');
+      const mode = tab.dataset.mode;
+      cinemaViewport.setAttribute('data-mode', mode);
+      hudMode.textContent = mode.toUpperCase();
+    });
+  });
+
+  // Shot Presets
+  document.querySelectorAll('.preset-tile').forEach(tile => {
+    tile.addEventListener('click', () => {
+      document.querySelectorAll('.preset-tile').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      activePreset = tile.dataset.preset;
+      dragYaw = 0;
+      dragPitch = 0;
+      updateCamera();
+    });
+  });
+
+  // Interactive 3D Viewport Drag
+  let dragging = false;
+  let startX = 0, startY = 0;
+  cinemaViewport.addEventListener('pointerdown', e => {
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    cameraRig.classList.add('scrubbing');
+  });
+  window.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    dragYaw = Math.max(-28, Math.min(28, dragYaw + (e.clientX - startX) * 0.12));
+    dragPitch = Math.max(-20, Math.min(20, dragPitch - (e.clientY - startY) * 0.12));
+    startX = e.clientX;
+    startY = e.clientY;
+    updateCamera();
+  });
+  window.addEventListener('pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    cameraRig.classList.remove('scrubbing');
+  });
+
+  // Timeline Playhead & Timecode
+  function renderTime() {
+    const pct = Math.max(0, Math.min(1, currentTime / duration));
+    playhead.style.left = `calc(88px + 12px + (100% - 88px - 24px) * ${pct.toFixed(4)})`;
+
+    const totalFrames = Math.round(currentTime * 60);
+    const secs = Math.floor(currentTime);
+    const frames = totalFrames % 60;
+    const ss = String(secs).padStart(2, '0');
+    const ff = String(frames).padStart(2, '0');
+    timecodeDisplay.textContent = `00:${ss}:${ff} · F${totalFrames}`;
+
+    // Toggle UI State at 2.0s
+    const showPalette = currentTime >= 2.0;
+    cmdPalette.classList.toggle('visible', showPalette);
+    hudState.textContent = showPalette ? 'Command Palette' : 'Studio Stage';
+
+    updateCamera();
+  }
+
+  // Play / Pause
+  function setPlaying(next) {
+    isPlaying = next;
+    playIcon.innerHTML = isPlaying
+      ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
+      : '<polygon points="6,4 20,12 6,20"/>';
+  }
+  playBtn.addEventListener('click', () => setPlaying(!isPlaying));
+  document.getElementById('skipBackBtn').addEventListener('click', () => { currentTime = 0; renderTime(); });
+  document.getElementById('skipFwdBtn').addEventListener('click', () => { currentTime = duration; renderTime(); });
+
+  // Clip jump clicks
+  document.querySelectorAll('.clip[data-jump]').forEach(clip => {
+    clip.addEventListener('click', () => {
+      currentTime = parseFloat(clip.dataset.jump);
+      renderTime();
+    });
+  });
+
+  // Ruler scrubbing
+  let scrubbingRuler = false;
+  function scrubFromEvent(e) {
+    const rect = rulerScrub.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left - 12) / (rect.width - 24)));
+    currentTime = x * duration;
+    renderTime();
+  }
+  rulerScrub.addEventListener('pointerdown', e => {
+    scrubbingRuler = true;
+    cameraRig.classList.add('scrubbing');
+    scrubFromEvent(e);
+  });
+  window.addEventListener('pointermove', e => {
+    if (scrubbingRuler) scrubFromEvent(e);
+  });
+  window.addEventListener('pointerup', () => {
+    if (scrubbingRuler) {
+      scrubbingRuler = false;
+      cameraRig.classList.remove('scrubbing');
+    }
+  });
+
+  // Draw dense audio waveform on canvas
+  function drawWaveform() {
+    const canvas = document.getElementById('waveformCanvas');
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    const bars = Math.floor(rect.width / 3);
+    const mid = rect.height / 2;
+
+    for (let i = 0; i < bars; i++) {
+      const t = i / bars;
+      const env = Math.sin(t * Math.PI) * 0.65 + 0.35;
+      const n = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+      const h = Math.max(3, n * env * (rect.height - 10));
+      ctx.fillStyle = t > 0.48 && t < 0.56 ? 'rgba(168, 101, 31, 0.72)' : 'rgba(150, 148, 143, 0.38)';
+      ctx.fillRect(i * 3, mid - h / 2, 1.5, h);
+    }
+  }
+
+  // Sound Mode Spectrum Bars
+  const soundOverlay = document.getElementById('soundOverlay');
+  for (let i = 0; i < 42; i++) {
+    const bar = document.createElement('div');
+    bar.className = 'sound-bar';
+    bar.style.height = `${12 + Math.round(Math.abs(Math.sin(i * 0.7)) * 28)}px`;
+    soundOverlay.appendChild(bar);
+  }
+
+  // Film Grain Canvas
+  const grainCanvas = document.getElementById('grainCanvas');
+  const gCtx = grainCanvas.getContext('2d');
+  grainCanvas.width = 160;
+  grainCanvas.height = 90;
+  function drawGrain() {
+    const img = gCtx.createImageData(160, 90);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const v = (Math.random() * 255) | 0;
+      d[i] = d[i + 1] = d[i + 2] = v;
+      d[i + 3] = 255;
+    }
+    gCtx.putImageData(img, 0, 0);
+  }
+
+  // Export 4K Toast
+  const exportBtn = document.getElementById('exportBtn');
+  const exportToast = document.getElementById('exportToast');
+  let toastTimer = null;
+  exportBtn.addEventListener('click', () => {
+    exportToast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => exportToast.classList.remove('show'), 2800);
+  });
+
+  // Main Animation Loop
+  let grainTick = 0;
+  function loop(now) {
+    const dt = (now - lastFrame) / 1000;
+    lastFrame = now;
+
+    if (isPlaying) {
+      currentTime += dt;
+      if (currentTime > duration) currentTime = 0;
+      renderTime();
+    }
+
+    grainTick++;
+    if (grainTick % 4 === 0 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      drawGrain();
+    }
+
+    requestAnimationFrame(loop);
+  }
+
+  // Init
+  syncOptics();
+  renderTime();
+  drawWaveform();
+  drawGrain();
+  window.addEventListener('resize', drawWaveform);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -37,9 +37,14 @@ dolly/
     │   ├── gl.zig                 # Live GL capability queries
     │   └── png_io.zig             # PNG read/write helpers
     ├── studio/
-    │   ├── app.zig                # `dolly open`: Kiln desktop app, Film / Stage / Passes / Sound, --verify-studio
-    │   ├── viewport_bridge.zig    # Pipeline -> Kiln two-phase GpuViewport bridge + viewport-local input
-    │   └── sound_view.zig         # Sound view: stem lanes, ride lane, inspector, meters, loudness panel
+    │   ├── app.zig                # `dolly open`: state, input, actions, undo, the window loop, --verify-studio
+    │   ├── ui.zig                 # Palette, drawing helpers, and the per-frame list of clickable regions
+    │   ├── params.zig             # Every editable number: name, range, formatting, typed input, stem edits
+    │   ├── inspector.zig          # Settings panel (film look / keyframe / sound) and the levels panel
+    │   ├── dock.zig               # Transport and the one timeline: cues, screens, camera keyframes + curves, sound rows
+    │   ├── overlays.zig           # Labels over the picture, notices, presets and easing menus, export panel
+    │   ├── export_job.zig         # Background export: runs `dolly render` as a child process, progress, cancel, cue report
+    │   └── viewport_bridge.zig    # Pipeline -> Kiln two-phase GpuViewport bridge + viewport-local input
     ├── audio/                     # Deterministic 48 kHz f32 sound engine (pure CPU)
     │   ├── wav.zig                # WAV I/O + exact sample-count math
     │   ├── sources.zig            # Closed source set: wav, hit, tone, noise (seeded per stem)
@@ -344,7 +349,9 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
 - `dolly capture <url> --out <dir>/frames [--script capture.json] [--scale 4]`
   - Optional Playwright-backed `@4x` (`deviceScaleFactor: 4`) state capturer for localhost/staging URLs; writes lossless PNGs and appends/updates `states[]` in `stage.json`.
 - `dolly open <dir>`
-  - Launches native 60fps Kiln Studio UI with **Film / Stage / Passes** viewports (+ **Sound** view in M4), 4 shot presets, click-to-focus, 12-slider inspector, timeline (States / Keyframes / labelled Cue markers / Audio & Camera-Ride lanes), and live two-way `stage.json` sync.
+  - Launches the native 60fps Kiln Studio UI: the picture (**Film / Stage / Passes**), a settings panel that shows what is selected (the film's look, a keyframe, or a sound), and one timeline (cues, screens, camera keyframes with optional curves, sound rows). Click-to-focus, keyframe add / drag / retime / duplicate / delete / easing, 4 shot presets, whole-session undo, background export with progress, cancel and the cue report, and live two-way `stage.json` sync. The design record is `design/mockups/consensus/DECISION.md`.
+  - Undo is a stack of whole-stage JSON snapshots held by `StageSession` (`checkpoint` once per action or drag). Edits that build new slices re-home the stage through `StageSession.rebuild()` (serialize, parse, swap) so nothing outlives a temporary buffer.
+  - Export never renders in the UI process. The studio writes the current stage to `out/.export-stage.json` and runs `dolly render <dir> --4k --stage-file <snapshot> --progress --out out/<name>.rendering.mp4`, renaming the result over the previous export only on success. This keeps one render graph (rule 1) and leaves the studio editable while it runs.
 - `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux] [--stems] [--verify-cues]`
   - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
   - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present) and writes `verify-cues.json`.
@@ -483,8 +490,8 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
 - **Sound Sheet PNG (`--mode sound`):** Headless composite of aligned waveforms, labelled markers, baked ride curves, and the short-term LUFS curve—the audio counterpart to `--mode passes` for multimodal inspection.
 
 ### 6.4 Kiln Studio UI Integration (`dolly open`)
-- **One Unified Sound View (No Separate Mix Desk):** Avoid skeuomorphic console knobs, vertical faders, live FFT analyzers, and musical BPM/bar/key grids. Reuse the M2 horizontal slider inspector grammar, marking camera-modulated parameters with an orange **`f` badge** (showing the live value + editing the ride `out` range).
-- **Timeline & Meters:** Color-coded stem rows with Mute/Solo (`M`/`S`), collapsible baked camera-ride lane under modulated stems, playhead level meters via Kiln's existing `SdfRect.fill_fraction`, and a master loudness panel displaying the latest bounce's Momentary / Short-Term / Integrated LUFS, True Peak, and short-term rolling graph.
+- **Sound Lives In The Timeline (No Separate Mix Desk, No Separate Screen):** Avoid skeuomorphic console knobs, vertical faders, live FFT analyzers, and musical BPM/bar/key grids. The Audio row of the timeline opens into one row per sound; selecting a sound puts its sliders in the settings panel, where a camera-ridden setting is marked "set by the camera" (the slider edits the top of the ride's `out` range). The picture stays on screen the whole time.
+- **Timeline & Meters:** Color-coded stem rows with Mute/Solo (`M`/`S`, solo is session-only), a baked camera-ride row under the selected ridden stem, playhead level meters and a loudness panel (integrated LUFS, true peak, loudness range, lint flags) beside the picture while the sound rows are open.
 - **Kiln Primitives:** Prototype min/max waveform & ride-curve strips through Kiln's existing `app_custom` hook first (upstreaming a single instanced anti-aliased polyline/data-strip primitive to Kiln once proven).
 
 ### 6.5 Explicit Non-Goals (Cut From Scope)
@@ -533,8 +540,8 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
     - `src/audio/` pure-CPU engine (`wav`, `sources` [`wav`, `hit`, `tone`, `noise`], `dsp` [TPT SVF, static EQ, offline FFT convolution reverb with seeded procedural or WAV IR, 4× oversampled true-peak lookahead limiter], `modulation` [750 Hz control track + asymmetric one-pole follower baked from `t=0`], `mixer`, `loudness` [native BS.1770-4 + `report.json` with telemetry percentiles, ride stats, hit salience, lint flags, bounce delta]).
     - CLI: `dolly bounce`, `dolly audio import`, `dolly render --remux` / `--stems`, plus scored `dolly init` preset with zero binary audio assets.
     - Verifier & MCP: EBU R128 loudness (`ffmpeg ebur128=peak=true`) + `stem_id` onset gating in `verify_cues.zig`; audio mutations in `act`, sound-sheet PNG in `render` (`--mode sound`), playhead levels/telemetry/rides in `snapshot`.
-  - **M4b — Studio Sound View & SDL3 Playback (`dolly open`) *(Landed)*:**
-    - Unified **Sound** view in Kiln: stem lanes (`M`/`S` with session-only solo, gain/send sliders), baked camera-ride lane, selected-stem inspector with orange `f` badges, playhead `SdfRect.fill_fraction` meters, and master EBU R128 loudness panel + rolling short-term graph.
+  - **M4b — Studio Sound & SDL3 Playback (`dolly open`) *(Landed; folded into the single-timeline studio by the studio design pass)*:**
+    - Sound rows in the studio timeline: stem rows (`M`/`S` with session-only solo), baked camera-ride row, selected-stem settings, playhead meters, and the master EBU R128 loudness panel.
     - SDL3 audio stream playback from cached dry-stem + reverb buffers (instant live gain/mute/solo sum; ~150 ms debounced re-bounce on DSP/keyframe edits; audio stream sample clock drives playhead).
 - **Verification Gates:**
   1. **Determinism & FPS Independence:** Two bounces produce identical `master.wav` SHA-256 on the same target; bouncing the same stage at `24` vs. `60` fps produces an identical audio hash; playback from any `t` matches the offline bounce slice.

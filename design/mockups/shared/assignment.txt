@@ -1,0 +1,7 @@
+You're going to do a design pass over the dolly frontend suite.
+
+You, a neon agent and an opus agent are to mock up alternatives to what is in place so we can decide as a group what's the best.
+
+UI and UX enhancements for the studio with the learning of our other projects + making sure we account for our design and interface skills
+
+Explicitly check those skills during this run

@@ -18,9 +18,9 @@ pub fn build(b: *std.Build) void {
         .width = 2048,
         .max_height = 2048,
         .fonts = &.{
-            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Regular.ttf"), .sizes = "13,14,16,18" },
-            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Bold.ttf"), .sizes = "13,14,16,20" },
-            .{ .path = kiln_dep.path("assets/fonts/JetBrainsMono-Medium.ttf"), .sizes = "12,13,14,16" },
+            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Regular.ttf"), .sizes = "11,12,13,14,16,18" },
+            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Bold.ttf"), .sizes = "12,13,14,16,20" },
+            .{ .path = kiln_dep.path("assets/fonts/JetBrainsMono-Medium.ttf"), .sizes = "11,12,13,14,16" },
         },
     });
 

@@ -48,7 +48,7 @@ Quick end-to-end smoke after building:
 | `src/main.zig` | CLI parsing and dispatch for every subcommand |
 | `src/project/` | `stage.json` model and schema upgrades (`stage.zig`), timeline evaluation (`timeline.zig`), two-way file sync (`watcher.zig`) |
 | `src/renderer/` | The fixed 5-pass pipeline, shaders, lens math, gizmos, textures, video-as-state decoding |
-| `src/studio/` | `dolly open`: the Kiln app, viewport bridge, Sound view, `--verify-studio` |
+| `src/studio/` | `dolly open`: app state and input (`app.zig`), settings panel, timeline, floating panels, background export (`export_job.zig`), viewport bridge, `--verify-studio` |
 | `src/audio/` | Sources, DSP, camera-ride modulation, the offline mixer, BS.1770-4 loudness, SDL3 playback |
 | `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
 | `src/capture/` | Embedded Node CDP script for `dolly capture` |
@@ -73,7 +73,7 @@ These are the project's invariants. Breaking one usually passes the compiler and
 
 Dolly is built so agents can verify output without eyes or ears. Use the artifacts, not just the exit code:
 
-- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots every studio view. Open the PNGs.
+- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots nine studio states (film, a selected keyframe, the presets menu, stage, passes, sound rows, the export panel idle and mid-export, and a film with no soundtrack) and fails if undo, a preset or save-back misbehaves. Open the PNGs.
 - **Read the audio report.** `dolly bounce` writes `out/audio/report.json` with LUFS, true peak, per-stem energy, ride utilisation, hit salience and lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`...). `--sound-sheet` / `--mode sound` draws the waveforms and ride curves.
 - **Verify the delivered file.** `dolly verify-cues <dir> <media>` checks the actual MP4/MOV with ffmpeg and writes `verify-cues.json`.
 - **Prove determinism when you touch audio or rendering.** Two bounces of the same stage must produce the same `master_sha256`; the existing tests cover this, so keep them green rather than loosening them.

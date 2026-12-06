@@ -495,7 +495,12 @@ pub const LoadedStage = struct {
 pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !LoadedStage {
     const data = try std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024 * 1024);
     defer allocator.free(data);
+    return loadFromSlice(allocator, data);
+}
 
+/// Parses and validates a `stage.json` document held in memory. The result owns every slice it
+/// references, so `data` may be freed as soon as this returns.
+pub fn loadFromSlice(allocator: std.mem.Allocator, data: []const u8) !LoadedStage {
     var parsed = try std.json.parseFromSlice(Stage, allocator, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
@@ -518,19 +523,25 @@ pub fn writeBytesAtomic(path: []const u8, bytes: []const u8) !void {
     try af.finish();
 }
 
-pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
-    try s.validate();
-
+/// Serialises `s` exactly as `saveAtomic` writes it (caller owns the bytes). Does not validate,
+/// so it is safe for undo snapshots of a stage that is mid-edit.
+pub fn serializeAlloc(allocator: std.mem.Allocator, s: *const Stage) ![]u8 {
     var buf = std.ArrayList(u8).init(allocator);
-    defer buf.deinit();
+    errdefer buf.deinit();
 
     try std.json.stringify(s.*, .{
         .whitespace = .indent_2,
         .emit_null_optional_fields = false,
     }, buf.writer());
     try buf.append('\n');
+    return buf.toOwnedSlice();
+}
 
-    try writeBytesAtomic(path, buf.items);
+pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
+    try s.validate();
+    const bytes = try serializeAlloc(allocator, s);
+    defer allocator.free(bytes);
+    try writeBytesAtomic(path, bytes);
 }
 
 // ---------------------------------------------------------------------------

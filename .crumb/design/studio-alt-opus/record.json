@@ -1,0 +1,397 @@
+{
+  "schemaVersion": 1,
+  "name": "studio-alt-opus",
+  "surface": "app",
+  "revision": 2,
+  "brief": {
+    "objective": "Mock up an alternative to the current Dolly Studio UI (native Zig + Kiln desktop studio for turning UI screenshots into macro 3D product films) so BREAD and three agents can choose a direction together. UI and UX enhancements, informed by lessons from sibling projects (Kiln, Velvet) and the installed design and interface skills.",
+    "audience": "One person making a 4 to 20 second product film in long focused desktop sessions; also agents driving the studio headlessly through its semantic tree.",
+    "existingBrand": "Dolly: a darkroom for judging a picture. Dark UI, Plus Jakarta Sans (Regular, Bold) and JetBrains Mono Medium baked into the studio glyph atlas. Current palette is mineral obsidian with blue, emerald, amber, rose, orange and violet accents.",
+    "requiredContent": [
+      "View modes: Film, Stage, Passes, Sound",
+      "Live GPU viewport with click-to-focus and orbit",
+      "Inspector: Lens & Focus (4 sliders), Display Surface (subpixel layout toggle + 4 sliders), Film (4 sliders)",
+      "Shot presets: Macro, Orbit, Rack, Tilt",
+      "Transport: play, frame step, timecode, loudness",
+      "Timeline: UI states, camera keyframes, audio waveform and cues",
+      "Sound: stems with mute/solo, reverb bus, camera rides, levels, EBU R128 loudness, master bus, re-bounce",
+      "Project identity and two-way stage.json sync status",
+      "Export 4K"
+    ],
+    "tags": [
+      "native desktop",
+      "creative tool",
+      "video editor",
+      "timeline",
+      "inspector",
+      "dark",
+      "darkroom",
+      "cinema",
+      "audio mixer"
+    ],
+    "constraints": {
+      "viewports": [
+        {
+          "width": 1600,
+          "height": 960
+        }
+      ],
+      "states": [
+        "default",
+        "exporting",
+        "no-audio",
+        "interaction"
+      ],
+      "modalities": {
+        "motion": "none",
+        "audio": "silent"
+      },
+      "deliverable": "Static self-contained HTML mock plus PNG captures and one page of notes; not a port to Zig",
+      "platform": "Kiln (Clay layout + GLES): no text input widget, icon set, backdrop blur, drop shadows or layout gradients yet; each is a cost to call out"
+    },
+    "repairLimit": 2,
+    "assignment": {
+      "text": "You're going to do a design pass over the dolly frontend suite.\n\nYou, a neon agent and an opus agent are to mock up alternatives to what is in place so we can decide as a group what's the best.\n\nUI and UX enhancements for the studio with the learning of our other projects + making sure we account for our design and interface skills\n\nExplicitly check those skills during this run\n",
+      "sha256": "10c4ed9597d967d4b2197573307e5944d48d2ef26dd753a6ff425ca2b0415fe7"
+    }
+  },
+  "direction": {
+    "concept": "Darkroom (refine): keep Dolly's three zones (top bar, viewport + inspector, timeline dock) and make them excellent. The picture is the only bright thing; chrome is neutral graphite; one safelight amber means 'the camera drives this' (camera keyframes, the camera track gizmo, keyframe-owned inspector values, camera-speed rides).",
+    "question": "Does this frame look right at this moment, and what is driving what I see?",
+    "frequentJob": "Scrub to a moment, judge the frame, nudge a lens or film value, keep going; occasionally export.",
+    "visualPriorities": [
+      "viewport image edge to edge at 16:9 with no letterbox",
+      "truthful time in the dock with one playhead through every track",
+      "inspector values readable as numbers first, tracks second",
+      "state visible where it applies (ownership on the value, export on the ruler)"
+    ],
+    "palette": {
+      "ground": "#0b0b0c",
+      "surface": "#111113",
+      "raised": "#18181b",
+      "line": "#232326",
+      "control": "#3a3a3f",
+      "text": "#ececec",
+      "muted": "#a9a9ae",
+      "faint": "#8b8b91",
+      "accent_camera": "#e9b44c (camera keyframes, camera track, keyframe-owned values, rides)",
+      "positive": "#3fc07a",
+      "negative": "#e5566f",
+      "data": "stem colours from stage.json; pass legends from the renderer"
+    },
+    "typography": {
+      "ui": "Plus Jakarta Sans Regular/Bold 12-14px",
+      "figures": "JetBrains Mono Medium for every value, timecode and id (tabular by construction)",
+      "scale": "11/12/13/14/20"
+    },
+    "composition": "44px top bar; 1300x716 viewport holding a 16:9 image with no letterbox; 300px inspector with sections plus a History list in the former dead space; 200px dock: transport header, ruler with cue flags, States, Camera, Lens (aperture curve), Audio. Sound view grows the dock into stem lanes on the same x-scale and keeps the picture visible.",
+    "motion": "Static mock (motion: none). Intent for Kiln: no animation on keyboard or high-frequency actions (scrub, view switch, value nudge); press feedback scale 0.97 on buttons; popovers 150ms ease-out from trigger; export progress is honest frame count.",
+    "states": [
+      "default",
+      "exporting (non-blocking, frame N/240, ruler fills with rendered range, cancel)",
+      "no-audio (frame kept, one sentence, Add scored preset)",
+      "drag (Aperture mid-drag between keys, fine-drag, numeric field focused, 'adds key at 2.20s')",
+      "preset (Rack previewed as ghost keys before Apply; undoable)"
+    ],
+    "exclusions": [
+      "six accent hues on chrome",
+      "coloured slider fills for non-animated values",
+      "presets as one-click buttons beside Play",
+      "modal blocking export",
+      "glass, blur, glow, gradients, drop shadows except on floating menus"
+    ],
+    "protected": [
+      "three-zone layout",
+      "Plus Jakarta Sans + JetBrains Mono",
+      "dark darkroom ground",
+      "keys 1-4, Space, arrows",
+      "semantic ids on every control"
+    ],
+    "assumptions": [
+      "focus distance values at 1.2s and 2.2s are illustrative; aperture values are computed from stage.json with Dolly's kf1 easing",
+      "Rack preset keys taken from src/project/stage.zig KF_FOCUS_RACK"
+    ]
+  },
+  "references": [
+    {
+      "id": "baseline-captures",
+      "kind": "product_capture",
+      "source": {
+        "path": "design/mockups/baseline/studio-film.jpg",
+        "description": "Current Dolly Studio headless captures (film, stage, passes, sound)"
+      },
+      "path": "design/mockups/baseline/studio-film.jpg",
+      "composition": "Three zones at 1600x960",
+      "borrow": [
+        "layout zones",
+        "content inventory",
+        "glyph faces"
+      ],
+      "limitations": [
+        "six chrome hues",
+        "letterboxed passes",
+        "untruthful timeline widths"
+      ],
+      "provenance": "Captured from the real studio by the lead",
+      "hash": "e8c3f675f70fc5c006a61fb4db4f50a108d7e4161d6954eaad975dc4abdc4aa7"
+    },
+    {
+      "id": "il-timeline-scrubber",
+      "kind": "source",
+      "source": "https://interfacelineage.com/timeline-scrubber",
+      "composition": "Thumb is input and feedback; time maps to x",
+      "borrow": "Linear true-time ruler with playhead crossing every track",
+      "limitations": "Flat ribbon gives dead time equal width; acceptable at 4-20s"
+    },
+    {
+      "id": "il-track-and-thumb",
+      "kind": "source",
+      "source": "https://interfacelineage.com/track-and-thumb-slider",
+      "composition": "One thumb as readout and handle",
+      "borrow": "A second channel for exact values: numeric field plus fine drag",
+      "limitations": "Slider alone cannot hit round numbers"
+    },
+    {
+      "id": "il-honest-progress",
+      "kind": "source",
+      "source": "https://interfacelineage.com/honest-vs-theater-progress",
+      "composition": "Bar only when work is known",
+      "borrow": "Export shows frame N/240 and the last rendered frame; unknown setup phase named, not faked",
+      "limitations": "None for a known frame count"
+    },
+    {
+      "id": "il-dont-mode-me-in",
+      "kind": "source",
+      "source": "https://interfacelineage.com/dont-mode-me-in",
+      "composition": "Modeless; modes readable at the work",
+      "borrow": "Export does not lock editing; preset preview shown in the viewport itself; Esc returns to rest",
+      "limitations": "Sound remains a view"
+    },
+    {
+      "id": "il-noun-then-verb",
+      "kind": "source",
+      "source": "https://interfacelineage.com/noun-then-verb",
+      "composition": "Select, then act; undo fixes commands",
+      "borrow": "Presets previewed before Apply; every edit one undo step",
+      "limitations": "Preview needs a ghost-key render path"
+    }
+  ],
+  "assets": [
+    {
+      "id": "shared-renders",
+      "role": "viewport imagery",
+      "source": "design/mockups/shared/*.jpg",
+      "destination": "design/mockups/opus/index.html (referenced by relative path)",
+      "status": "referenced",
+      "provenance": "Real Dolly renders supplied by the lead"
+    },
+    {
+      "id": "fonts",
+      "role": "type",
+      "source": "design/mockups/shared/*.ttf",
+      "destination": "design/mockups/opus/index.html (@font-face)",
+      "status": "referenced",
+      "provenance": "Faces baked into the studio glyph atlas"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "shot-film-default",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-default.png",
+      "coverage": [
+        "primary-task",
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "a14eaee23049c443e376f6184ce29dc697fee7d23527988bb4b296f1eb776826",
+      "revision": 2
+    },
+    {
+      "id": "shot-stage-default",
+      "type": "image",
+      "path": "design/mockups/opus/shots/stage-default.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "2a2649dbd2b3cc294ba19fdf9a4b5606e02d2033d7528589e56d7a6ff9e59be8",
+      "revision": 2
+    },
+    {
+      "id": "shot-passes-default",
+      "type": "image",
+      "path": "design/mockups/opus/shots/passes-default.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "992ddd9827c4558b9c5210dd9d74c816a4332d4b3f21cc6b5ca188275bd12672",
+      "revision": 2
+    },
+    {
+      "id": "shot-sound-default",
+      "type": "image",
+      "path": "design/mockups/opus/shots/sound-default.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "4f2bf81955b54940c4161207c75fe6d4d1257415d3c037fe724bcdd4d5aa08fc",
+      "revision": 2
+    },
+    {
+      "id": "shot-film-exporting",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-exporting.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:exporting"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "377c45ea4441dfa14d457251d583d0108a83db893fb13f7219cc6da5861cbd73",
+      "revision": 2
+    },
+    {
+      "id": "shot-film-export-error",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-export-error.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:exporting"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "cb5f5b4dc4675aaea9e8908439b305868033b5d723d561b249587e22181c20a1",
+      "revision": 2
+    },
+    {
+      "id": "shot-film-no-audio",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-no-audio.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:no-audio"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "0f633ad05b86cd7bfd58246b31a810a667925c56224b59908fa3dabe9a494973",
+      "revision": 2
+    },
+    {
+      "id": "shot-sound-no-audio",
+      "type": "image",
+      "path": "design/mockups/opus/shots/sound-no-audio.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:no-audio"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "91c89f7e4c11e090de20cb39cfca33b017da8c21f16a64edb71b776981ad1033",
+      "revision": 2
+    },
+    {
+      "id": "shot-film-drag",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-drag.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "6accbb55008ccc269b22311911183bee0ac8672c0e9a60f1d19b65b59115e765",
+      "revision": 2
+    },
+    {
+      "id": "shot-film-preset",
+      "type": "image",
+      "path": "design/mockups/opus/shots/film-preset.png",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "chromium --headless --hide-scrollbars --window-size=1600,960 --screenshot (index.html ?chrome=0)",
+      "hash": "9718fb2bf1822a90dc780657b01387d54eb0b24b067dd97e7eb6a81fdfd934d6",
+      "revision": 2
+    },
+    {
+      "id": "objective-checks",
+      "type": "check",
+      "path": ".crumb/design/studio-alt-opus/media/checks.txt",
+      "coverage": [
+        "build",
+        "accessibility"
+      ],
+      "producer": "chromium --dump-dom + python name/contrast audit",
+      "hash": "8184d47cc2934dd16cdeb4dc42ce6c605918d227b25e6fd87aac0e05383a780a",
+      "revision": 2
+    }
+  ],
+  "review": {
+    "statuses": {
+      "visual": "pass",
+      "motion": "not_applicable",
+      "audio": "not_applicable",
+      "objective": "not_reviewed"
+    },
+    "evidenceHashes": [
+      "a14eaee23049c443e376f6184ce29dc697fee7d23527988bb4b296f1eb776826",
+      "2a2649dbd2b3cc294ba19fdf9a4b5606e02d2033d7528589e56d7a6ff9e59be8",
+      "992ddd9827c4558b9c5210dd9d74c816a4332d4b3f21cc6b5ca188275bd12672",
+      "4f2bf81955b54940c4161207c75fe6d4d1257415d3c037fe724bcdd4d5aa08fc",
+      "377c45ea4441dfa14d457251d583d0108a83db893fb13f7219cc6da5861cbd73",
+      "cb5f5b4dc4675aaea9e8908439b305868033b5d723d561b249587e22181c20a1",
+      "0f633ad05b86cd7bfd58246b31a810a667925c56224b59908fa3dabe9a494973",
+      "91c89f7e4c11e090de20cb39cfca33b017da8c21f16a64edb71b776981ad1033",
+      "6accbb55008ccc269b22311911183bee0ac8672c0e9a60f1d19b65b59115e765",
+      "9718fb2bf1822a90dc780657b01387d54eb0b24b067dd97e7eb6a81fdfd934d6",
+      "8184d47cc2934dd16cdeb4dc42ce6c605918d227b25e6fd87aac0e05383a780a"
+    ],
+    "findings": [
+      {
+        "severity": "minor",
+        "evidenceIds": [
+          "objective-checks"
+        ],
+        "explanation": "Empty slider track (#2c2c31 on #111113) measures 1.36:1, under 3:1 for 1.4.11; position is carried by fill (5.51:1) and thumb (14.6:1), which pass.",
+        "repair": "If the group wants the full range legible, lift --track to about #4a4a52 and remeasure; no other change."
+      },
+      {
+        "severity": "minor",
+        "evidenceIds": [
+          "shot-film-drag"
+        ],
+        "explanation": "In the drag state the auto-key note pushes History down to one visible entry at 1600x960.",
+        "repair": "Collapse History to a one-line Undo summary while a note is open, or make the note replace the History header."
+      },
+      {
+        "severity": "minor",
+        "evidenceIds": [
+          "shot-film-preset"
+        ],
+        "explanation": "The preset preview banner claims the viewport previews Rack, but the static mock shows the unchanged render; a real build must render the preview camera.",
+        "repair": "In Kiln, evaluate the preset keys into a scratch timeline and render the viewport from it while the menu item is highlighted."
+      },
+      {
+        "severity": "info",
+        "evidenceIds": [
+          "shot-film-default",
+          "shot-stage-default"
+        ],
+        "explanation": "Focus-distance values at 1.2 s and 2.2 s are illustrative (Dolly derives them from focus_point_uv and camera); aperture values are computed from stage.json with kf1 easing.",
+        "repair": "Replace with evaluated values when ported."
+      },
+      {
+        "severity": "info",
+        "evidenceIds": [
+          "objective-checks"
+        ],
+        "explanation": "Objective task-interaction coverage (keyboard Tab traversal, focus return, Escape) was not exercised; no browser automation was used. Motion and audio are absent by brief (motion: none, audio: silent).",
+        "repair": "Exercise keyboard paths in the Kiln build via the semantic tree."
+      }
+    ],
+    "revision": 2
+  }
+}

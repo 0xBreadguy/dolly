@@ -1,7 +1,7 @@
 //! Dolly Studio (`dolly open <dir>`): one window with the picture, a settings panel on the
 //! right, and one timeline along the bottom.
 //!
-//! The layout and behaviour follow `design/mockups/consensus/DECISION.md`. In short:
+//! Layout and behaviour:
 //! - The right panel shows whatever is selected: the look of the film, a keyframe, or a sound.
 //! - Sound lives in the timeline as rows under the picture's rows; there is no separate screen.
 //! - A setting that changes over time carries an amber diamond. Changing it records the new

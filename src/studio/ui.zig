@@ -1,7 +1,7 @@
 //! Shared drawing helpers for the studio: the palette, text, small shapes, buttons, and the
 //! list of clickable regions each frame produces.
 //!
-//! The look follows `design/mockups/consensus/DECISION.md`: neutral dark grey with no colour
+//! Visual direction: neutral dark grey with no colour
 //! cast (so the interface never tints how the picture reads), one warm accent that means
 //! "this changes over time" and nothing else, and one white button for the main action.
 const std = @import("std");

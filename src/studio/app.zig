@@ -426,7 +426,8 @@ pub const StudioApp = struct {
     fn revealExport(self: *StudioApp) void {
         const out_dir = std.fs.path.join(self.allocator, &.{ self.session.project_dir, "out" }) catch return;
         defer self.allocator.free(out_dir);
-        var child = std.process.Child.init(&.{ "xdg-open", out_dir }, self.allocator);
+        const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
+        var child = std.process.Child.init(&.{ opener, out_dir }, self.allocator);
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Ignore;
         child.stderr_behavior = .Ignore;

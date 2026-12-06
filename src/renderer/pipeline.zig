@@ -692,6 +692,7 @@ pub const Pipeline = struct {
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
         if (mode == .film) {
+            gl.glBindVertexArray(0);
             return .{ .fbo = self.final_fbo, .tex = self.final_tex };
         }
 
@@ -718,6 +719,7 @@ pub const Pipeline = struct {
         setFloat(self.passes_prog, "uFocusDistanceM", eval.focus_distance_m);
         setVec2(self.passes_prog, "uViewportRes", .{ w_f, h_f });
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+        gl.glBindVertexArray(0);
 
         return .{ .fbo = self.passes_fbo, .tex = self.passes_tex };
     }

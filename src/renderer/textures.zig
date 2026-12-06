@@ -43,22 +43,38 @@ pub const UiTexture = struct {
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
 
-        // Immutable uncompressed SRGB8_ALPHA8 storage (zero ETC2/BCn ringing + hardware linear
+        // Uncompressed SRGB8_ALPHA8 storage (zero ETC2/BCn ringing + hardware linear
         // filtering across bilinear, trilinear, and 16x anisotropic taps).
-        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
-
-        // Level 0 upload (top-down: v=0 is top of UI window)
-        gl.glTexSubImage2D(
-            gl.GL_TEXTURE_2D,
-            0,
-            0,
-            0,
-            @intCast(width),
-            @intCast(height),
-            gl.GL_RGBA,
-            gl.GL_UNSIGNED_BYTE,
-            rgba_top_down.ptr,
-        );
+        // Immutable glTexStorage2D on GLES 3.x; mutable glTexImage2D per mip on macOS GL 4.1 Core.
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
+        if (comptime gl_mod.has_tex_storage) {
+            gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
+            // Level 0 upload (top-down: v=0 is top of UI window)
+            gl.glTexSubImage2D(
+                gl.GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                @intCast(width),
+                @intCast(height),
+                gl.GL_RGBA,
+                gl.GL_UNSIGNED_BYTE,
+                rgba_top_down.ptr,
+            );
+        } else {
+            gl.glTexImage2D(
+                gl.GL_TEXTURE_2D,
+                0,
+                gl_mod.GL_SRGB8_ALPHA8,
+                @intCast(width),
+                @intCast(height),
+                0,
+                gl.GL_RGBA,
+                gl.GL_UNSIGNED_BYTE,
+                rgba_top_down.ptr,
+            );
+        }
 
         // Build linear-light mip pyramid so thin white/colored text strokes don't darken on pullback
         if (levels > 1) {
@@ -115,17 +131,31 @@ pub const UiTexture = struct {
                     }
                 }
 
-                gl.glTexSubImage2D(
-                    gl.GL_TEXTURE_2D,
-                    @intCast(lvl),
-                    0,
-                    0,
-                    @intCast(nw),
-                    @intCast(nh),
-                    gl.GL_RGBA,
-                    gl.GL_UNSIGNED_BYTE,
-                    level_u8.ptr,
-                );
+                if (comptime gl_mod.has_tex_storage) {
+                    gl.glTexSubImage2D(
+                        gl.GL_TEXTURE_2D,
+                        @intCast(lvl),
+                        0,
+                        0,
+                        @intCast(nw),
+                        @intCast(nh),
+                        gl.GL_RGBA,
+                        gl.GL_UNSIGNED_BYTE,
+                        level_u8.ptr,
+                    );
+                } else {
+                    gl.glTexImage2D(
+                        gl.GL_TEXTURE_2D,
+                        @intCast(lvl),
+                        gl_mod.GL_SRGB8_ALPHA8,
+                        @intCast(nw),
+                        @intCast(nh),
+                        0,
+                        gl.GL_RGBA,
+                        gl.GL_UNSIGNED_BYTE,
+                        level_u8.ptr,
+                    );
+                }
 
                 // Copy next_lin into curr_lin for next mip step
                 const count = @as(usize, nw) * @as(usize, nh) * 4;
@@ -150,7 +180,7 @@ pub const UiTexture = struct {
         };
     }
 
-    /// Allocates immutable `GL_SRGB8_ALPHA8` texture storage + mip chain without initial pixel upload
+    /// Allocates uncompressed `GL_SRGB8_ALPHA8` texture storage + mip chain without initial pixel upload
     /// (used for animated video UI states updated in-place via `updateRgba`).
     pub fn initStorage(width: u32, height: u32, caps: gl_mod.GlCaps) !UiTexture {
         if (width == 0 or height == 0) return error.InvalidTextureDimensions;
@@ -162,7 +192,30 @@ pub const UiTexture = struct {
         var tex: gl.GLuint = 0;
         gl.glGenTextures(1, &tex);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
-        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
+        if (comptime gl_mod.has_tex_storage) {
+            gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
+        } else {
+            var mw: u32 = width;
+            var mh: u32 = height;
+            var lvl: u32 = 0;
+            while (lvl < levels) : (lvl += 1) {
+                gl.glTexImage2D(
+                    gl.GL_TEXTURE_2D,
+                    @intCast(lvl),
+                    gl_mod.GL_SRGB8_ALPHA8,
+                    @intCast(mw),
+                    @intCast(mh),
+                    0,
+                    gl.GL_RGBA,
+                    gl.GL_UNSIGNED_BYTE,
+                    null,
+                );
+                mw = @max(@as(u32, 1), mw / 2);
+                mh = @max(@as(u32, 1), mh / 2);
+            }
+        }
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);

@@ -95,6 +95,9 @@ const CDP_CAPTURE_MJS =
     \\  'google-chrome-stable',
     \\  'google-chrome',
     \\  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    \\  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    \\  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    \\  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     \\].filter(Boolean);
     \\
     \\const profileDir = mkdtempSync(join(tmpdir(), 'dolly-cdp-'));

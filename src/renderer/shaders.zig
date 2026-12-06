@@ -2,9 +2,13 @@ const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
 
-pub const FULLSCREEN_VERT =
-    \\#version 300 es
-    \\precision highp float;
+/// Target-appropriate GLSL header: Desktop OpenGL 4.1 Core on macOS, GLSL ES 3.00 on Linux/GLES.
+pub const GLSL_HEADER = if (gl_mod.is_macos)
+    "#version 410 core\n"
+else
+    "#version 300 es\nprecision highp float;\n";
+
+pub const FULLSCREEN_VERT = GLSL_HEADER ++
     \\out vec2 vUv;
     \\void main() {
     \\    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
@@ -13,9 +17,7 @@ pub const FULLSCREEN_VERT =
     \\}
 ;
 
-pub const BG_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const BG_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\
     \\uniform int uBgMode;          // 0=void, 1=cyclorama, 2=transparent
@@ -74,9 +76,7 @@ pub const BG_FRAG =
     \\}
 ;
 
-pub const WINDOW_VERT =
-    \\#version 300 es
-    \\precision highp float;
+pub const WINDOW_VERT = GLSL_HEADER ++
     \\layout(location = 0) in vec2 aPos; // Inflated [-0.515 .. +0.515] so straight edges get full AA ramp
     \\layout(location = 1) in vec2 aUv;  // [-0.015 .. +1.015], v=0 top
     \\uniform vec2 uPlaneSize;           // world width, height in meters
@@ -95,9 +95,7 @@ pub const WINDOW_VERT =
     \\}
 ;
 
-pub const WINDOW_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const WINDOW_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\in vec3 vWorldPos;
     \\in float vViewDepth;
@@ -317,9 +315,7 @@ pub const WINDOW_FRAG =
 ;
 
 // Pass 2a: Classify each 16x16 tile -> { maxAbsCoc, maxNearCoc, minDepth, hasPlane }
-pub const DOF_TILE_BUILD_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uSceneTex;
     \\uniform sampler2D uCoverageTex;
     \\uniform ivec2 uSceneSize;
@@ -364,9 +360,7 @@ pub const DOF_TILE_BUILD_FRAG =
 ;
 
 // Pass 2b: Dilate tile bounds by ceil(maxCoc / 16) so foreground bokeh bleed is never clipped
-pub const DOF_TILE_DILATE_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const DOF_TILE_DILATE_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uTileSrc;
     \\uniform ivec2 uTileSize;
     \\uniform int uTileRadius;
@@ -394,9 +388,7 @@ pub const DOF_TILE_DILATE_FRAG =
 ;
 
 // Pass 2c: Tile-accelerated golden-angle spiral DoF with IGN angle+radius jitter & axial CA
-pub const DOF_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const DOF_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uSceneTex;     // RGB = linear HDR, A = view depth (m)
@@ -510,9 +502,7 @@ pub const DOF_FRAG =
     \\}
 ;
 
-pub const BLOOM_PREFILTER_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\uniform sampler2D uDofTex;
     \\uniform vec2 uSrcTexelSize;
@@ -547,9 +537,7 @@ pub const BLOOM_PREFILTER_FRAG =
     \\}
 ;
 
-pub const BLOOM_DOWN_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const BLOOM_DOWN_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\uniform sampler2D uSrcTex;
     \\uniform vec2 uSrcTexelSize;
@@ -566,9 +554,7 @@ pub const BLOOM_DOWN_FRAG =
     \\}
 ;
 
-pub const BLOOM_BLUR_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const BLOOM_BLUR_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\uniform sampler2D uSrcTex;
     \\uniform vec2 uDirection;
@@ -584,9 +570,7 @@ pub const BLOOM_BLUR_FRAG =
     \\}
 ;
 
-pub const COMPOSITE_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uDofTex;
@@ -695,9 +679,7 @@ pub const COMPOSITE_FRAG =
     \\}
 ;
 
-pub const PASSES_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const PASSES_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uSceneTex;

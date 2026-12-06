@@ -6,6 +6,8 @@ const timeline_mod = @import("project/timeline.zig");
 const watcher_mod = @import("project/watcher.zig");
 const cam_mod = @import("renderer/camera.zig");
 const gl_mod = @import("renderer/gl.zig");
+const shaders_mod = @import("renderer/shaders.zig");
+const gizmos_mod = @import("renderer/gizmos.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const tex_mod = @import("renderer/textures.zig");
 const video_source = @import("renderer/video_source.zig");
@@ -1236,4 +1238,105 @@ test "release hardening: version build option and safe stem path segments" {
     const out_audio = try proj.path(&.{ "out", "audio" });
     defer allocator.free(out_audio);
     try std.testing.expectError(error.UnsafeStemId, audio_mixer.writeBounceOutputs(allocator, &res, out_audio, null, true));
+}
+
+test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, and Retina dpr=2 click-to-focus" {
+    const allocator = std.testing.allocator;
+    const expected_prefix = if (gl_mod.is_macos) "#version 410 core\n" else "#version 300 es\n";
+    const all_shaders = [_][]const u8{
+        shaders_mod.FULLSCREEN_VERT,
+        shaders_mod.BG_FRAG,
+        shaders_mod.WINDOW_VERT,
+        shaders_mod.WINDOW_FRAG,
+        shaders_mod.DOF_TILE_BUILD_FRAG,
+        shaders_mod.DOF_TILE_DILATE_FRAG,
+        shaders_mod.DOF_FRAG,
+        shaders_mod.BLOOM_PREFILTER_FRAG,
+        shaders_mod.BLOOM_DOWN_FRAG,
+        shaders_mod.BLOOM_BLUR_FRAG,
+        shaders_mod.COMPOSITE_FRAG,
+        shaders_mod.PASSES_FRAG,
+        gizmos_mod.LINE_VERT,
+        gizmos_mod.LINE_FRAG,
+    };
+    for (all_shaders) |src| {
+        try std.testing.expect(std.mem.startsWith(u8, src, expected_prefix));
+    }
+
+    // Verify lossless UI texture upload + video storage/update leave zero GL errors on both GLES3 and macOS GL 4.1 Core.
+    {
+        var egl = try initEglOrSkip();
+        defer egl.deinit();
+        const caps = gl_mod.GlCaps.queryLive();
+        try std.testing.expectEqual(!gl_mod.is_macos, caps.is_gles);
+        try std.testing.expect(caps.has_color_buffer_float);
+
+        const gl = gl_mod.c;
+        while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+        const tw: u32 = 64;
+        const th: u32 = 36;
+        const px = try allocator.alloc(u8, tw * th * 4);
+        defer allocator.free(px);
+        @memset(px, 200);
+
+        var static_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, px, caps);
+        defer static_tex.deinit();
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        var dyn_tex = try tex_mod.UiTexture.initStorage(tw, th, caps);
+        defer dyn_tex.deinit();
+        try dyn_tex.updateRgba(px);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
+
+    // Verify Retina HiDPI (dpr = 2.0) studio rendering and normalized click-to-focus coordinates.
+    var preset = stage_mod.makePreset("hidpi-test", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+
+    const px = try allocator.alloc(u8, 160 * 90 * 4);
+    defer allocator.free(px);
+    @memset(px, 180);
+    for ([_][]const u8{ "01-studio.png", "02-command-palette.png" }) |fname| {
+        const fp = try std.fs.path.join(allocator, &.{ frames_dir, fname });
+        defer allocator.free(fp);
+        try kiln.headless.png.writePng(allocator, fp, 160, 90, px);
+    }
+
+    const out_dir = try proj.path(&.{"hidpi-out"});
+    defer allocator.free(out_dir);
+    try std.fs.cwd().makePath(out_dir);
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+        .width = 2400,
+        .height = 1440,
+        .dpr = 2.0,
+        .output_dir = out_dir,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer driver.deinit();
+
+    var resp = std.ArrayList(u8).init(allocator);
+    defer resp.deinit();
+    driver.stepOne();
+    driver.stepOne();
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"hidpi-film.png\"}", resp.writer());
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.5,0.5]}", resp.writer());
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u64, 1), app.vp.focus_clicks);
+
+    const png_path = try std.fs.path.join(allocator, &.{ out_dir, "hidpi-film.png" });
+    defer allocator.free(png_path);
+    const st = try std.fs.cwd().statFile(png_path);
+    try std.testing.expect(st.size > 4096);
 }

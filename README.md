@@ -48,6 +48,16 @@ zig build -Doptimize=ReleaseFast
 | `dolly bounce <dir>` | Live | Deterministic 48 kHz f32 stem bounce, camera-ridden modulation (`f`), EBU R128 loudness report & `--sound-sheet` |
 | `dolly audio import <file>` | Live | Converts any external audio file to 48 kHz f32 WAV under `audio/stems/` with SHA-256 & prompt provenance |
 
+## Tests
+
+```bash
+zig build test                              # whole suite (src/tests.zig)
+zig build test -Dtest-filter=M4a            # only tests whose names contain "M4a"
+DOLLY_TEST_STRICT=1 zig build test          # fail, don't skip, when EGL or ffmpeg is missing
+```
+
+GPU tests skip without a headless EGL/GLES stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Mesa llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
+
 ## Architecture
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the fixed 5-pass `RGBA16F` shader pipeline, Kiln (`../kiln`) `GpuViewport` contract, Milestone 4 **Dolly Sound** engine specification, and [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) for the `stage.json` v0.1 format.

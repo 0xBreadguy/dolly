@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # One Debug run on Linux. Kiln's own CI already covers its backends, optimize
+    # modes, and macOS/Android/wasm; Dolly's test step never runs Kiln's suite.
+    name: Linux (Mesa llvmpipe EGL, ffmpeg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Kiln is fetched by `zig build` from the URL+hash pin in build.zig.zon.
+      - name: Install Zig 0.14.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install EGL/GLES, libpng, zlib, ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libpng-dev zlib1g-dev ffmpeg
+
+      - name: Unit, audio, and headless EGL/Studio/ffmpeg tests
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+          # Fail (don't skip) GPU/ffmpeg tests if the runner lacks them
+          DOLLY_TEST_STRICT: "1"
+        run: zig build test --summary all

@@ -155,6 +155,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Zig 0.14.1's Mach-O linker expects arm64-macos targets in SDK .tbd stubs
+      # (Xcode 16 / macOS 15 SDK). Pin Xcode 16 if present so a future runner default
+      # bump to Xcode 26+ doesn't break linking.
+      - name: Select Xcode 16 (macOS 15 SDK)
+        run: |
+          XCODE16=$(ls -d /Applications/Xcode_16*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE16" ]; then
+            sudo xcode-select -s "$XCODE16"
+          fi
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ env.ZIG_VERSION }}

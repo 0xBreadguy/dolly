@@ -77,15 +77,19 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
             libpng-dev zlib1g-dev ffmpeg pkg-config
 
-      - name: Set SDL3 install prefix
-        run: echo "SDL3_PREFIX=$HOME/sdl3-prefix" >> "$GITHUB_ENV"
+      # SDL3 is configured for /usr/local but installed into a staging dir that
+      # gets cached. It has to end up in /usr/local, not a custom prefix:
+      # pkg-config's -I only reaches Dolly's root module, while Kiln's
+      # @cImport("SDL3/SDL.h") relies on Zig's native include dirs.
+      - name: Set SDL3 staging dir
+        run: echo "SDL3_STAGE=$HOME/sdl3-stage" >> "$GITHUB_ENV"
 
       - name: Restore SDL3 build
         id: sdl3-cache
         uses: actions/cache@v6
         with:
-          path: ~/sdl3-prefix
-          key: sdl3-${{ env.SDL3_TAG }}-${{ runner.os }}-ubuntu-24.04
+          path: ~/sdl3-stage
+          key: sdl3-${{ env.SDL3_TAG }}-${{ runner.os }}-ubuntu-24.04-usrlocal
 
       # Only needed to compile SDL3. SDL's CMake fails on any enabled backend whose
       # headers are missing, so this is the "all available features" list from
@@ -107,15 +111,17 @@ jobs:
           git clone --depth 1 --branch "$SDL3_TAG" https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$SDL3_PREFIX" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF
           cmake --build "$RUNNER_TEMP/SDL/build"
-          cmake --install "$RUNNER_TEMP/SDL/build"
+          DESTDIR="$SDL3_STAGE" cmake --install "$RUNNER_TEMP/SDL/build"
 
-      - name: Point pkg-config and the loader at SDL3
+      - name: Install SDL3 into /usr/local
         run: |
-          echo "PKG_CONFIG_PATH=$SDL3_PREFIX/lib/pkgconfig:$SDL3_PREFIX/lib/x86_64-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$SDL3_PREFIX/lib:$SDL3_PREFIX/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          sudo cp -a "$SDL3_STAGE/usr/local/." /usr/local/
+          sudo ldconfig
+          pkg-config --modversion sdl3
+          test -f /usr/local/include/SDL3/SDL.h
 
       - name: zig build -Doptimize=ReleaseFast
         run: zig build -Doptimize=ReleaseFast

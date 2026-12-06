@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
 const timeline_mod = @import("project/timeline.zig");
@@ -735,7 +736,7 @@ test "capture CLI flags default use_gpu=false and enable --gpu cleanly" {
     defer allocator.free(d_json);
     try std.testing.expect(std.mem.indexOf(u8, d_json, "\"useGpu\":false") != null);
 
-    const gpu_args = [_][]const u8{ "https://variant.com/", "--dir", "/tmp/v", "--gpu", "--size", "1440x900", "--scale", "4" };
+    const gpu_args = [_][]const u8{ "https://example.org/", "--dir", "/tmp/v", "--gpu", "--size", "1440x900", "--scale", "4" };
     const g_opts = try capture_mod.parseCliArgs(&gpu_args);
     try std.testing.expectEqual(true, g_opts.use_gpu);
     try std.testing.expectEqual(@as(u32, 1440), g_opts.width);
@@ -1194,4 +1195,45 @@ test "Studio headless verify smoke: every studio state is drawn inside output_di
         const st = try std.fs.cwd().statFile(p);
         try std.testing.expect(st.size > 4096);
     }
+}
+
+test "release hardening: version build option and safe stem path segments" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expect(build_options.version.len > 0);
+    try std.testing.expect(std.mem.indexOfScalar(u8, build_options.version, '.') != null);
+
+    try std.testing.expect(audio_mixer.isSafePathSegment("bed"));
+    try std.testing.expect(audio_mixer.isSafePathSegment("ui_clicks-01"));
+    try std.testing.expect(!audio_mixer.isSafePathSegment(""));
+    try std.testing.expect(!audio_mixer.isSafePathSegment("."));
+    try std.testing.expect(!audio_mixer.isSafePathSegment(".."));
+    try std.testing.expect(!audio_mixer.isSafePathSegment("../escape"));
+    try std.testing.expect(!audio_mixer.isSafePathSegment("sub/stem"));
+    try std.testing.expect(!audio_mixer.isSafePathSegment("sub\\stem"));
+    try std.testing.expect(!audio_mixer.isSafePathSegment("bad\x00id"));
+
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+
+    var s = stage_mod.makePreset("escape-test", .macro_reveal);
+    s.meta.duration_sec = 0.25;
+    var bad_stems = [_]stage_mod.AudioStem{
+        .{
+            .id = "../../escape",
+            .label = "Escape",
+            .source = .{ .tone = .{} },
+        },
+    };
+    s.audio = .{
+        .master = .{},
+        .stems = &bad_stems,
+    };
+
+    var res = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+    defer res.deinit(allocator);
+
+    const out_audio = try proj.path(&.{ "out", "audio" });
+    defer allocator.free(out_audio);
+    try std.testing.expectError(error.UnsafeStemId, audio_mixer.writeBounceOutputs(allocator, &res, out_audio, null, true));
 }

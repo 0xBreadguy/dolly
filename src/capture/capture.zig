@@ -86,7 +86,7 @@ const CDP_CAPTURE_MJS =
     \\import { spawn } from 'node:child_process';
     \\import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
     \\import { tmpdir } from 'node:os';
-    \\import { join } from 'node:path';
+    \\import { join, resolve, sep } from 'node:path';
     \\
     \\const cfg = JSON.parse(process.argv[2]);
     \\const browserBins = [
@@ -315,7 +315,14 @@ const CDP_CAPTURE_MJS =
     \\      await settlePaint(cdp, sessionId);
     \\      idx++;
     \\      const file = step.file || `${String(idx).padStart(2, '0')}-${step.id || 'state'}.png`;
-    \\      const outFile = join(cfg.framesDir, file);
+    \\      if (typeof file !== 'string' || !file || file === '.' || file === '..' || file.includes('/') || file.includes('\\') || file.includes('\0')) {
+    \\        throw new Error(`Unsafe capture output filename: ${JSON.stringify(file)}`);
+    \\      }
+    \\      const framesRoot = resolve(cfg.framesDir);
+    \\      const outFile = resolve(framesRoot, file);
+    \\      if (!outFile.startsWith(framesRoot + sep)) {
+    \\        throw new Error(`Capture output escapes frames directory: ${JSON.stringify(file)}`);
+    \\      }
     \\      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
     \\      writeFileSync(outFile, Buffer.from(shot.data, 'base64'));
     \\      captured.push({

@@ -19,7 +19,7 @@ System packages:
 sudo pacman -S mesa libpng zlib ffmpeg sdl3
 
 # Debian / Ubuntu
-sudo apt install libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libpng-dev zlib1g-dev ffmpeg
+sudo apt install libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libpng-dev zlib1g-dev ffmpeg pkg-config
 ```
 
 SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubuntu 25.04+ package it as `libsdl3-dev`; on Ubuntu 24.04, build it from source the way [CI does](.github/workflows/ci.yml). For `dolly capture` you'll also want Node 26 and Chromium.

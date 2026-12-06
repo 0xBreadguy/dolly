@@ -2,7 +2,7 @@
 zig-pkg/
 zig-out/
 out/
+.crumb/
 *.mp4
 *.mov
-!tests/fixtures/**
 .DS_Store

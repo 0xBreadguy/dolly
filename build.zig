@@ -1,9 +1,24 @@
 const std = @import("std");
 const kiln_build = @import("kiln");
 
+const Manifest = struct {
+    version: []const u8,
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const manifest = std.zon.parse.fromSlice(
+        Manifest,
+        b.allocator,
+        @embedFile("build.zig.zon"),
+        null,
+        .{ .ignore_unknown_fields = true },
+    ) catch @panic("failed to parse build.zig.zon version");
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", manifest.version);
 
     const kiln_dep = b.dependency("kiln", .{
         .target = target,
@@ -31,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     exe_mod.addImport("kiln", kiln_mod);
+    exe_mod.addOptions("build_options", build_options);
     exe_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
 
     const exe = b.addExecutable(.{
@@ -60,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     test_mod.addImport("kiln", kiln_mod);
+    test_mod.addOptions("build_options", build_options);
     test_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
 
     const unit_tests = b.addTest(.{

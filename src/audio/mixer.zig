@@ -444,6 +444,17 @@ fn buildAudioReport(
     };
 }
 
+/// Returns true if `name` is safe to interpolate as a single filename segment
+/// (non-empty, not `.` or `..`, and contains no path separators or NUL bytes).
+pub fn isSafePathSegment(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Writes `master.wav`, `report.json`, and optional `stems/<id>.wav` + `reverb.wav` under `audio_out_dir`.
 pub fn writeBounceOutputs(
     allocator: std.mem.Allocator,
@@ -471,6 +482,7 @@ pub fn writeBounceOutputs(
         defer allocator.free(stems_dir);
         try std.fs.cwd().makePath(stems_dir);
         for (res.stems) |st| {
+            if (!isSafePathSegment(st.id)) return error.UnsafeStemId;
             const fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{st.id});
             defer allocator.free(fname);
             const sp = try std.fs.path.join(allocator, &.{ stems_dir, fname });

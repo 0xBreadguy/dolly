@@ -1,8 +1,28 @@
 const std = @import("std");
+const kiln_build = @import("kiln");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const kiln_dep = b.dependency("kiln", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const kiln_mod = kiln_dep.module("kiln");
+    const kiln_baker = kiln_dep.artifact("kiln-bake-atlas");
+
+    // Bake Dolly's Studio UI KLA1 font atlas at build time from Kiln's bundled OFL fonts
+    const studio_atlas = kiln_build.addBakeAtlasStep(b, kiln_baker, .{
+        .output_name = "dolly_studio_atlas.bin",
+        .width = 2048,
+        .max_height = 2048,
+        .fonts = &.{
+            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Regular.ttf"), .sizes = "13,14,16,18" },
+            .{ .path = kiln_dep.path("assets/fonts/PlusJakartaSans-Bold.ttf"), .sizes = "13,14,16,20" },
+            .{ .path = kiln_dep.path("assets/fonts/JetBrainsMono-Medium.ttf"), .sizes = "12,13,14,16" },
+        },
+    });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -10,13 +30,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    exe_mod.addImport("kiln", kiln_mod);
+    exe_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
 
     const exe = b.addExecutable(.{
         .name = "dolly",
         .root_module = exe_mod,
     });
-
-    linkNativeLibs(exe);
+    kiln_build.linkDesktop(exe, target);
+    linkPng(exe);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -27,25 +49,27 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run dolly CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests (pure CPU: stage.json, timeline, camera, sample assets)
-    const unit_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+    // Unit + Headless EGL/Studio integration tests (no SDL3 window required)
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
     });
-    linkNativeLibs(unit_tests);
+    test_mod.addImport("kiln", kiln_mod);
+    test_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
+
+    const unit_tests = b.addTest(.{
+        .root_module = test_mod,
+    });
+    kiln_build.linkHeadless(unit_tests, target);
+    linkPng(unit_tests);
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run unit tests");
+    const test_step = b.step("test", "Run unit and headless EGL/Studio tests");
     test_step.dependOn(&run_unit_tests.step);
 }
 
-fn linkNativeLibs(step: *std.Build.Step.Compile) void {
-    step.linkSystemLibrary("EGL");
-    step.linkSystemLibrary("GLESv2");
+fn linkPng(step: *std.Build.Step.Compile) void {
     step.linkSystemLibrary("png16");
     step.linkSystemLibrary("z");
-    step.linkSystemLibrary("m");
 }

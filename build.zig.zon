@@ -3,7 +3,11 @@
     .version = "0.1.0",
     .fingerprint = 0x68891eb23eab943d,
     .minimum_zig_version = "0.14.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .kiln = .{
+            .path = "../kiln",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

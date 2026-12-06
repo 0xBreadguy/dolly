@@ -39,9 +39,9 @@ zig build -Doptimize=ReleaseFast
 
 | Command | Status | What it does |
 | :--- | :---: | :--- |
-| `dolly init <dir>` | M1 | Scaffolds `stage.json` + crisp procedural `@4x` UI sample frames |
-| `dolly render <dir>` | M1 | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|passes`, `MP4` / `ProRes 4444`) |
-| `dolly open <dir>` | M2 | Live 60fps Kiln studio UI (`Film` / `Stage` / `Passes`, 12-slider inspector, click-to-focus, two-way `stage.json` sync) |
+| `dolly init <dir>` | Live | Scaffolds `stage.json` + crisp procedural `@4x` UI sample frames |
+| `dolly open <dir>` | Live | Native 60fps Kiln studio UI (`Film` / `Stage` / `Passes`, 3D Stage gizmos, 12-slider inspector, click-to-focus, two-way `stage.json` sync) |
+| `dolly render <dir>` | Live | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|stage\|passes`, BT.709 `MP4` / `ProRes 4444`) |
 | `dolly mcp <dir>` | M3 | Native stdio MCP (`snapshot` / `act` / `seek` / `render` / `verify-cues`) |
 | `dolly capture <url>` | M3 | Optional Playwright `@4x` URL state capture into `frames/` |
 

@@ -1,24 +1,26 @@
 const std = @import("std");
+const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
 const sample_assets = @import("project/sample_assets.zig");
 const render_4k = @import("export/render_4k.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
-const egl_mod = @import("renderer/egl_headless.zig");
+const gl_mod = @import("renderer/gl.zig");
+const studio_app = @import("studio/app.zig");
 
 const USAGE =
     \\dolly — 3D UI Cinema Stage & Deterministic 4K Renderer (v0.1)
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt]
-    \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|passes]
+    \\  dolly open <dir> [--verify-studio <out_dir>]
+    \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
     \\                     [--codec h264|prores4444] [--transparent] [--out <path>]
     \\  dolly inspect <dir>
     \\
-    \\Upcoming milestones:
-    \\  dolly open <dir>      (M2: Live 60fps Kiln Studio UI)
-    \\  dolly mcp <dir>       (M3: Semantic snapshot/act/seek/render/verify-cues MCP)
-    \\  dolly capture <url>   (M3: Scripted @4x Playwright state capture)
+    \\Upcoming Milestone 3:
+    \\  dolly mcp <dir>       (Semantic snapshot/act/seek/render/verify-cues MCP)
+    \\  dolly capture <url>   (Scripted @4x Playwright state capture)
     \\
 ;
 
@@ -44,16 +46,44 @@ pub fn main() !void {
         return;
     } else if (std.mem.eql(u8, cmd, "init")) {
         try cmdInit(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "open")) {
+        try cmdOpen(allocator, args[2..], stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "inspect")) {
         try cmdInspect(allocator, args[2..], stdout, stderr);
-    } else if (std.mem.eql(u8, cmd, "open") or std.mem.eql(u8, cmd, "mcp") or std.mem.eql(u8, cmd, "capture")) {
-        try stderr.print("`dolly {s}` is scheduled for Milestone 2/3 (see ARCHITECTURE.md).\n", .{cmd});
+    } else if (std.mem.eql(u8, cmd, "mcp") or std.mem.eql(u8, cmd, "capture")) {
+        try stderr.print("`dolly {s}` is scheduled for Milestone 3 (see ARCHITECTURE.md).\n", .{cmd});
         std.process.exit(2);
     } else {
         try stderr.print("Unknown command '{s}'.\n\n{s}", .{ cmd, USAGE });
         std.process.exit(1);
+    }
+}
+
+fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: anytype) !void {
+    if (args.len < 1) {
+        try stderr.writeAll("Usage: dolly open <dir> [--verify-studio <out_dir>]\n");
+        std.process.exit(1);
+    }
+    const dir = args[0];
+    var verify_out: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--verify-studio") and i + 1 < args.len) {
+            i += 1;
+            verify_out = args[i];
+        } else {
+            try stderr.print("Unknown flag '{s}' for `dolly open`.\n", .{args[i]});
+            std.process.exit(1);
+        }
+    }
+
+    if (verify_out) |out_dir| {
+        try studio_app.verifyStudioHeadless(allocator, dir, out_dir);
+    } else {
+        try studio_app.runInteractive(allocator, dir);
     }
 }
 
@@ -98,7 +128,7 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
     if (args.len < 1) {
-        try stderr.writeAll("Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|passes] [--still <sec>] [--out <path>]\n");
+        try stderr.writeAll("Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes] [--still <sec>] [--out <path>]\n");
         std.process.exit(1);
     }
     const dir = args[0];
@@ -132,10 +162,12 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
             i += 1;
             if (std.mem.eql(u8, args[i], "film")) {
                 mode = .film;
+            } else if (std.mem.eql(u8, args[i], "stage")) {
+                mode = .stage;
             } else if (std.mem.eql(u8, args[i], "passes")) {
                 mode = .passes;
             } else {
-                try stderr.print("Invalid mode '{s}' (expected film or passes).\n", .{args[i]});
+                try stderr.print("Invalid mode '{s}' (expected film, stage, or passes).\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, arg, "--still") and i + 1 < args.len) {
@@ -173,7 +205,11 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
     const out_path = out_path_opt orelse blk: {
         const is_still = still_sec != null or still_frame != null;
         const fname = if (is_still)
-            (if (mode == .passes) "passes.png" else "still.png")
+            (switch (mode) {
+                .film => "still.png",
+                .stage => "stage.png",
+                .passes => "passes.png",
+            })
         else
             (if (codec == .prores4444) "film.mov" else "film.mp4");
         default_out = try std.fs.path.join(allocator, &.{ dir, "out", fname });
@@ -218,8 +254,9 @@ fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: an
     defer loaded.deinit();
     const s = loaded.stage();
 
-    var egl = try egl_mod.EglHeadless.init();
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
     defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
 
     try stdout.print("Dolly Stage: {s} (schema v{s})\n", .{ s.meta.name, s.schema_version });
     try stdout.print("  output:  {d}x{d} @ {d}fps ({d:.2}s = {d} frames)\n", .{
@@ -229,11 +266,11 @@ fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: an
         s.meta.duration_sec,
         s.totalFrames(),
     });
-    try stdout.print("  surface: {d}x{d} virtual px, layout={s}, gain={d:.2}x\n", .{
+    try stdout.print("  surface: {d}x{d} virtual px, layout={s}, peak={d:.2}x\n", .{
         s.surface.virtual_resolution[0],
         s.surface.virtual_resolution[1],
         s.surface.subpixel_layout,
-        s.surface.subpixel_gain,
+        s.surface.subpixel_peak,
     });
     try stdout.print("  tracks:  {d} state(s), {d} keyframe(s), {d} cue(s)\n", .{
         s.states.len,
@@ -241,10 +278,10 @@ fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: an
         s.cues.len,
     });
     try stdout.print("  gpu:     {s} ({s}) | RGBA16F={} | aniso={d:.0}x | max_tex={d}\n", .{
-        egl.caps.renderer,
-        egl.caps.version,
-        egl.caps.has_color_buffer_float,
-        egl.caps.max_anisotropy,
-        egl.caps.max_texture_size,
+        caps.renderer,
+        caps.version,
+        caps.has_color_buffer_float,
+        caps.max_anisotropy,
+        caps.max_texture_size,
     });
 }

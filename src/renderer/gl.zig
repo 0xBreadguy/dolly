@@ -1,41 +1,48 @@
 const std = @import("std");
+const kiln = @import("kiln");
 
-pub const c = @cImport({
-    @cInclude("GLES3/gl31.h");
-    @cInclude("GLES3/gl3ext.h");
-});
-
-pub const egl = @cImport({
-    @cInclude("EGL/egl.h");
-    @cInclude("EGL/eglext.h");
-});
-
-// Extension & format constants not always exposed in base gl31.h
-pub const GL_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FE;
-pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FF;
-pub const GL_RGBA16F: c.GLint = 0x881A;
+pub const c = kiln.gfx.gl.c;
+pub const GL_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_TEXTURE_MAX_ANISOTROPY_EXT;
+pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT;
+pub const GL_RGBA16F: c.GLint = @intCast(kiln.gfx.gl.GL_RGBA16F);
+pub const GL_HALF_FLOAT: c.GLenum = kiln.gfx.gl.GL_HALF_FLOAT;
 pub const GL_R8: c.GLint = 0x8229;
 pub const GL_SRGB8_ALPHA8: c.GLint = 0x8C43;
 
 pub const GlCaps = struct {
-    vendor: []const u8,
-    renderer: []const u8,
-    version: []const u8,
-    gl_major: i32,
-    gl_minor: i32,
-    has_color_buffer_float: bool,
-    has_anisotropy: bool,
-    max_anisotropy: f32,
-    max_texture_size: i32,
+    vendor: []const u8 = "unknown",
+    renderer: []const u8 = "unknown",
+    version: []const u8 = "unknown",
+    gl_major: i32 = 3,
+    gl_minor: i32 = 0,
+    has_color_buffer_float: bool = true,
+    has_anisotropy: bool = false,
+    max_anisotropy: f32 = 1.0,
+    max_texture_size: i32 = 4096,
 
-    pub fn query() GlCaps {
-        const vendor_ptr = c.glGetString(c.GL_VENDOR);
-        const renderer_ptr = c.glGetString(c.GL_RENDERER);
-        const version_ptr = c.glGetString(c.GL_VERSION);
+    pub fn fromKiln(k: kiln.gfx.gl.GlCaps) GlCaps {
+        const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
+        const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
+        const version = kiln.gfx.gl.getString(c.GL_VERSION);
+        const cbf = k.ext_color_buffer_float or (k.gl_major > 3) or (k.gl_major == 3 and k.gl_minor >= 2);
+        return .{
+            .vendor = vendor,
+            .renderer = renderer,
+            .version = version,
+            .gl_major = k.gl_major,
+            .gl_minor = k.gl_minor,
+            .has_color_buffer_float = cbf,
+            .has_anisotropy = k.ext_texture_filter_anisotropic,
+            .max_anisotropy = @min(k.max_anisotropy, 16.0),
+            .max_texture_size = k.max_texture_size,
+        };
+    }
 
-        const vendor = if (vendor_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(vendor_ptr))) else "unknown";
-        const renderer = if (renderer_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(renderer_ptr))) else "unknown";
-        const version = if (version_ptr != null) std.mem.span(@as([*:0]const u8, @ptrCast(version_ptr))) else "unknown";
+    /// Direct live GL query (works even inside `zig test` where Kiln's probe short-circuits).
+    pub fn queryLive() GlCaps {
+        const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
+        const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
+        const version = kiln.gfx.gl.getString(c.GL_VERSION);
 
         var major: c.GLint = 3;
         var minor: c.GLint = 0;
@@ -45,7 +52,7 @@ pub const GlCaps = struct {
         var num_exts: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_EXTENSIONS, &num_exts);
 
-        var has_cbf = false;
+        var has_cbf = (major > 3) or (major == 3 and minor >= 2);
         var has_aniso = false;
         var i: c.GLint = 0;
         while (i < num_exts) : (i += 1) {
@@ -53,17 +60,15 @@ pub const GlCaps = struct {
             if (ext_ptr == null) continue;
             const ext = std.mem.span(@as([*:0]const u8, @ptrCast(ext_ptr)));
             if (std.mem.eql(u8, ext, "GL_EXT_color_buffer_float") or
-                std.mem.eql(u8, ext, "GL_EXT_color_buffer_half_float"))
+                std.mem.eql(u8, ext, "GL_EXT_color_buffer_half_float") or
+                std.mem.eql(u8, ext, "GL_ARB_color_buffer_float"))
             {
                 has_cbf = true;
-            } else if (std.mem.eql(u8, ext, "GL_EXT_texture_filter_anisotropic")) {
+            } else if (std.mem.eql(u8, ext, "GL_EXT_texture_filter_anisotropic") or
+                std.mem.eql(u8, ext, "GL_ARB_texture_filter_anisotropic"))
+            {
                 has_aniso = true;
             }
-        }
-
-        // GLES 3.2 guarantees RGBA16F color-renderability cleanly via major/minor integers
-        if (!has_cbf and (major > 3 or (major == 3 and minor >= 2))) {
-            has_cbf = true;
         }
 
         var max_aniso: f32 = 1.0;

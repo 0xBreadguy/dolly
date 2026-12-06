@@ -1,10 +1,10 @@
 const std = @import("std");
+const kiln = @import("kiln");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
-const egl_mod = @import("../renderer/egl_headless.zig");
+const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const tex_mod = @import("../renderer/textures.zig");
-const png_io = @import("../renderer/png_io.zig");
 
 pub const VideoCodec = enum {
     h264,
@@ -73,10 +73,15 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         if (dir.len > 0) try std.fs.cwd().makePath(dir);
     }
 
-    var egl = try egl_mod.EglHeadless.init();
+    // Use Kiln's cross-platform headless EGL/CGL host (16x16 dummy surface; Dolly owns 4K FBOs)
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
     defer egl.deinit();
 
-    var pipeline = try pipe_mod.Pipeline.init(egl.caps, width, height);
+    const caps = gl_mod.GlCaps.queryLive();
+    var prog_cache = kiln.gfx.shaders.ProgramCache.init(allocator, kiln.gfx.gl.GlCaps.probe());
+    defer prog_cache.deinit(true);
+
+    var pipeline = try pipe_mod.Pipeline.initWithCache(caps, &prog_cache, width, height);
     defer pipeline.deinit();
 
     var state_textures = try allocator.alloc(tex_mod.UiTexture, s.states.len);
@@ -89,7 +94,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     for (s.states, 0..) |st, i| {
         const img_path = try std.fs.path.join(allocator, &.{ opts.project_dir, st.source });
         defer allocator.free(img_path);
-        state_textures[i] = try tex_mod.UiTexture.uploadFromPng(allocator, img_path, egl.caps);
+        state_textures[i] = try tex_mod.UiTexture.uploadFromPng(allocator, img_path, caps);
         uploaded_count += 1;
         if (i > 0 and (state_textures[i].width != state_textures[0].width or state_textures[i].height != state_textures[0].height)) {
             std.log.err("State '{s}' dimensions ({d}x{d}) do not match state 0 ({d}x{d}).", .{
@@ -106,17 +111,13 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     const plane_aspect: f32 = @as(f32, @floatFromInt(state_textures[0].width)) /
         @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
 
-    const frame_bytes: usize = @as(usize, width) * @as(usize, height) * 4;
-    const rgba_buf = try allocator.alloc(u8, frame_bytes);
-    defer allocator.free(rgba_buf);
-
     const quality = pipe_mod.RenderQuality{
         .dof_taps = opts.dof_taps,
     };
 
     var timer = try std.time.Timer.start();
 
-    // Still PNG export path
+    // Still PNG export path using Kiln's parallel pure-Zig PNG encoder (13.2ms @ 4K!)
     if (is_still) {
         const frame_idx: u64 = if (opts.still_frame) |f|
             f
@@ -126,19 +127,23 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
         const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
         const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
-        pipeline.readbackRgba8(out.fbo, rgba_buf);
-        try png_io.savePng(allocator, opts.out_path, width, height, rgba_buf, true);
+        try kiln.headless.png.captureFramebufferPng(allocator, out.fbo, @intCast(width), @intCast(height), opts.out_path);
 
         return RenderSummary.init(
             width,
             height,
             1,
             @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
-            egl.caps.renderer,
+            caps.renderer,
         );
     }
 
-    // Full deterministic video export piped straight into native ffmpeg with exact BT.709 color tags
+    // Full deterministic video export via Kiln's async double-PBO ReadbackRing -> native ffmpeg
+    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+    defer ring.deinit();
+    // Skip CPU flip: ffmpeg's filtergraph already performs `vflip` alongside BT.709 color conversion
+    ring.setFlipY(false);
+
     const total_frames = s.totalFrames();
     const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
     defer allocator.free(size_str);
@@ -228,8 +233,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
         const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
-        pipeline.readbackRgba8(out.fbo, rgba_buf);
-        try stdin_file.writeAll(rgba_buf);
+        if (try ring.pushAndPop(out.fbo)) |ready_rgba| {
+            try stdin_file.writeAll(ready_rgba);
+        }
+    }
+    if (try ring.flushLast()) |last_rgba| {
+        try stdin_file.writeAll(last_rgba);
     }
 
     stdin_file.close();
@@ -248,6 +257,6 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         height,
         total_frames,
         @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
-        egl.caps.renderer,
+        caps.renderer,
     );
 }

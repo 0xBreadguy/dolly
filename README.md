@@ -45,7 +45,8 @@ zig build -Doptimize=ReleaseFast
 | `dolly render <dir>` | Live | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|stage\|passes`, BT.709 `MP4` / `ProRes 4444`) + auto cue verification |
 | `dolly verify-cues <dir> <media>` | Live | Independent FFmpeg post-export visual cut & audio-beat sync verifier (`verify-cues.json`) |
 | `dolly mcp <dir>` | Live | Native stdio JSON-RPC 2.0 MCP (`get_stage` / `snapshot` / `act` / `seek` / `render` / `verify_cues`) |
-| `dolly bounce <dir>` | M4 | Deterministic 48 kHz f32 stem bounce, camera-ridden modulation (`f`), EBU R128 loudness report & `--remux` |
+| `dolly bounce <dir>` | Live | Deterministic 48 kHz f32 stem bounce, camera-ridden modulation (`f`), EBU R128 loudness report & `--sound-sheet` |
+| `dolly audio import <file>` | Live | Converts any external audio file to 48 kHz f32 WAV under `audio/stems/` with SHA-256 & prompt provenance |
 
 ## Architecture
 

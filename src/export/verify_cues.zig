@@ -43,10 +43,22 @@ pub const CueResult = struct {
     reason: []const u8 = "ok",
 };
 
+pub const LoudnessReport = struct {
+    integrated_lufs: f64,
+    lra_lu: f64,
+    true_peak_dbtp: f64,
+    target_lufs: ?f32 = null,
+    ceiling_dbtp: ?f32 = null,
+    gated: bool = false,
+    passed: bool = true,
+    reason: []const u8 = "ok",
+};
+
 pub const VerifyReport = struct {
     ok: bool,
     media_path: []const u8,
     stream: StreamInfo,
+    loudness: ?LoudnessReport = null,
     total_cues: usize,
     passed_cues: usize,
     failed_cues: usize,
@@ -59,7 +71,7 @@ pub const VerifyReport = struct {
     }
 
     pub fn writeJson(self: *const VerifyReport, writer: anytype) !void {
-        try std.json.stringify(self.*, .{ .whitespace = .indent_2 }, writer);
+        try std.json.stringify(self.*, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, writer);
     }
 
     pub fn saveAtomic(self: *const VerifyReport, allocator: std.mem.Allocator, out_path: []const u8) !void {
@@ -141,10 +153,44 @@ pub fn verifyMedia(
         }
     }
 
+    var loudness: ?LoudnessReport = null;
+    if (stream.has_audio) {
+        if (probeLoudnessEbur128(allocator, media_path)) |eb| {
+            var lr = LoudnessReport{
+                .integrated_lufs = eb.integrated_lufs,
+                .lra_lu = eb.lra_lu,
+                .true_peak_dbtp = eb.true_peak_dbtp,
+            };
+            if (s.audio) |aud| {
+                if (aud.master) |m| {
+                    lr.target_lufs = m.target_lufs;
+                    lr.ceiling_dbtp = m.ceiling_dbtp;
+                    lr.gated = true;
+                    const is_lossy = std.mem.eql(u8, stream.audio_codec, "aac") or std.mem.eql(u8, stream.audio_codec, "mp3");
+                    const lufs_tol: f64 = if (is_lossy) 1.0 else 0.5;
+                    const tp_ceiling: f64 = if (is_lossy) @max(-1.0, @as(f64, m.ceiling_dbtp) + 0.55) else @as(f64, m.ceiling_dbtp) + 0.1;
+                    const lufs_ok = (!m.normalize) or (@abs(eb.integrated_lufs - @as(f64, m.target_lufs)) <= lufs_tol);
+                    const tp_ok = eb.true_peak_dbtp <= tp_ceiling;
+                    lr.passed = lufs_ok and tp_ok;
+                    lr.reason = if (!tp_ok)
+                        "true_peak_exceeds_ceiling"
+                    else if (!lufs_ok)
+                        "integrated_lufs_out_of_target"
+                    else
+                        "ok";
+                }
+            }
+            loudness = lr;
+        } else |_| {}
+    }
+
+    const loudness_ok = if (loudness) |l| (!l.gated or l.passed) else true;
+
     return .{
-        .ok = (failed_count == 0 and !stream.fps_mismatch),
+        .ok = (failed_count == 0 and !stream.fps_mismatch and loudness_ok),
         .media_path = media_path,
         .stream = stream,
+        .loudness = loudness,
         .total_cues = results.len,
         .passed_cues = passed_count,
         .failed_cues = failed_count,
@@ -164,6 +210,18 @@ fn evaluateSingleCue(
     const expect = cue.expect orelse stage_mod.CueExpect{};
     const tol_ms = expect.tol_ms;
 
+    if (std.mem.eql(u8, cue.kind, "marker") or (std.mem.eql(u8, cue.kind, "custom") and cue.expect == null)) {
+        return .{
+            .id = cue.id,
+            .kind = cue.kind,
+            .expected_t_sec = cue.t_sec,
+            .expected_peak_t_sec = cue.t_sec,
+            .tol_ms = tol_ms,
+            .passed = true,
+            .reason = "marker",
+        };
+    }
+
     if (std.mem.eql(u8, cue.kind, "audio_beat")) {
         if (!stream.has_audio) {
             return .{
@@ -175,6 +233,18 @@ fn evaluateSingleCue(
                 .passed = false,
                 .reason = "no_audio_stream_in_media",
             };
+        }
+        // If `expect.stem_id` is set and the printed stem WAV sits beside the delivered media,
+        // verify onset cleanly on the isolated stem (zero music/reverb bleed).
+        if (expect.stem_id) |sid| {
+            const media_dir = std.fs.path.dirname(media_path) orelse ".";
+            const stem_fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{sid});
+            defer allocator.free(stem_fname);
+            const stem_path = try std.fs.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
+            defer allocator.free(stem_path);
+            if (std.fs.cwd().statFile(stem_path)) |_| {
+                return verifyAudioBeat(allocator, stem_path, cue, tol_ms);
+            } else |_| {}
         }
         return verifyAudioBeat(allocator, media_path, cue, tol_ms);
     }
@@ -623,4 +693,85 @@ pub fn parseFraction(s: []const u8) f64 {
         return if (den > 0.0) num / den else 0.0;
     }
     return std.fmt.parseFloat(f64, s) catch 0.0;
+}
+
+pub const Ebur128Summary = struct {
+    integrated_lufs: f64 = -70.0,
+    lra_lu: f64 = 0.0,
+    true_peak_dbtp: f64 = -120.0,
+};
+
+/// Independently measures Integrated LUFS, LRA, and True Peak (`dBTP`) on any delivered
+/// media or WAV file via FFmpeg's `ebur128=peak=true` filter.
+pub fn probeLoudnessEbur128(allocator: std.mem.Allocator, media_path: []const u8) !Ebur128Summary {
+    const res = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{
+            "ffmpeg",
+            "-nostats",
+            "-v",
+            "info",
+            "-i",
+            media_path,
+            "-vn",
+            "-af",
+            "ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
+        },
+        .max_output_bytes = 2 * 1024 * 1024,
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    if (res.term != .Exited or res.term.Exited != 0) return error.FfmpegEbur128Failed;
+
+    return parseEbur128Summary(res.stderr);
+}
+
+pub fn parseEbur128Summary(stderr_text: []const u8) !Ebur128Summary {
+    const summary_idx = std.mem.lastIndexOf(u8, stderr_text, "Summary:") orelse return error.MissingEbur128Summary;
+    const tail = stderr_text[summary_idx..];
+
+    var out = Ebur128Summary{};
+    var in_true_peak = false;
+    var found_i = false;
+
+    var lines = std.mem.splitScalar(u8, tail, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \r\t");
+        if (std.mem.startsWith(u8, line, "True peak:")) {
+            in_true_peak = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "I:")) {
+            if (parseFirstFloat(line["I:".len..])) |v| {
+                out.integrated_lufs = v;
+                found_i = true;
+            }
+        } else if (std.mem.startsWith(u8, line, "LRA:")) {
+            if (parseFirstFloat(line["LRA:".len..])) |v| {
+                out.lra_lu = v;
+            }
+        } else if (in_true_peak and std.mem.startsWith(u8, line, "Peak:")) {
+            if (parseFirstFloat(line["Peak:".len..])) |v| {
+                out.true_peak_dbtp = v;
+            }
+        }
+    }
+
+    if (!found_i) return error.MissingEbur128Integrated;
+    return out;
+}
+
+fn parseFirstFloat(s: []const u8) ?f64 {
+    const trimmed = std.mem.trimLeft(u8, s, " \t");
+    var end: usize = 0;
+    while (end < trimmed.len) : (end += 1) {
+        const ch = trimmed[end];
+        if (!((ch >= '0' and ch <= '9') or ch == '-' or ch == '+' or ch == '.')) break;
+    }
+    if (end == 0) return null;
+    return std.fmt.parseFloat(f64, trimmed[0..end]) catch null;
 }

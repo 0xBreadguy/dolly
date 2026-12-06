@@ -19,6 +19,73 @@ pub const EvaluatedFrame = struct {
     transition_mix: f32,
 };
 
+pub const Telemetry = struct {
+    time_sec: f64,
+    camera_speed: f32,
+    camera_distance_m: f32,
+    focus_distance_m: f32,
+    aperture_fstop: f32,
+    transition_mix: f32,
+};
+
+/// Evaluates continuous camera & lens telemetry at `time_sec` independent of `meta.fps`.
+/// Camera velocity uses a fixed-step `dt = 1/240 s` central difference (one-sided at boundaries).
+pub fn telemetry(s: *const stage_mod.Stage, time_sec: f64, plane_aspect: f32) Telemetry {
+    const dt: f64 = 1.0 / 240.0;
+    const t = std.math.clamp(time_sec, 0.0, s.meta.duration_sec);
+    const eval = evaluate(s, t, 0, plane_aspect);
+
+    const t_lo = @max(0.0, t - dt * 0.5);
+    const t_hi = @min(s.meta.duration_sec, t + dt * 0.5);
+    const span = t_hi - t_lo;
+    const speed: f32 = if (span > 1e-7) blk: {
+        const e_lo = evaluate(s, t_lo, 0, plane_aspect);
+        const e_hi = evaluate(s, t_hi, 0, plane_aspect);
+        const dx = e_hi.camera_pos[0] - e_lo.camera_pos[0];
+        const dy = e_hi.camera_pos[1] - e_lo.camera_pos[1];
+        const dz = e_hi.camera_pos[2] - e_lo.camera_pos[2];
+        const dist = @sqrt(dx * dx + dy * dy + dz * dz);
+        break :blk @floatCast(@as(f64, dist) / span);
+    } else 0.0;
+
+    const cdx = eval.camera_pos[0] - eval.camera_target[0];
+    const cdy = eval.camera_pos[1] - eval.camera_target[1];
+    const cdz = eval.camera_pos[2] - eval.camera_target[2];
+    const cam_dist = @sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+
+    return .{
+        .time_sec = t,
+        .camera_speed = speed,
+        .camera_distance_m = cam_dist,
+        .focus_distance_m = eval.focus_distance_m,
+        .aperture_fstop = eval.aperture_fstop,
+        .transition_mix = eval.transition_mix,
+    };
+}
+
+/// Reads PNG width/height directly from the 24-byte PNG IHDR header without needing an EGL/GL context.
+pub fn readPngAspect(path: []const u8) ?f32 {
+    var f = std.fs.cwd().openFile(path, .{}) catch return null;
+    defer f.close();
+    var hdr: [24]u8 = undefined;
+    const n = f.readAll(&hdr) catch return null;
+    if (n < 24) return null;
+    const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (!std.mem.eql(u8, hdr[0..8], &sig)) return null;
+    if (!std.mem.eql(u8, hdr[12..16], "IHDR")) return null;
+    const w = std.mem.readInt(u32, hdr[16..20], .big);
+    const h = std.mem.readInt(u32, hdr[20..24], .big);
+    if (w == 0 or h == 0) return null;
+    return @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+}
+
+pub fn resolveProjectPlaneAspect(allocator: std.mem.Allocator, project_dir: []const u8, s: *const stage_mod.Stage) f32 {
+    if (s.states.len == 0) return 16.0 / 9.0;
+    const full = std.fs.path.join(allocator, &.{ project_dir, s.states[0].source }) catch return 16.0 / 9.0;
+    defer allocator.free(full);
+    return readPngAspect(full) orelse 16.0 / 9.0;
+}
+
 pub fn timeSecForFrame(frame_index: u64, fps: u32) f64 {
     return @as(f64, @floatFromInt(frame_index)) / @as(f64, @floatFromInt(fps));
 }

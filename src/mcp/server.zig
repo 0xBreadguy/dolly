@@ -10,6 +10,7 @@ const gizmos_mod = @import("../renderer/gizmos.zig");
 const tex_mod = @import("../renderer/textures.zig");
 const render_4k = @import("../export/render_4k.zig");
 const verify_cues = @import("../export/verify_cues.zig");
+const audio_mixer = @import("../audio/mixer.zig");
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -22,11 +23,11 @@ const INIT_RESULT_JSON =
 const TOOLS_LIST_JSON =
     "{\"tools\":[" ++
     "{\"name\":\"get_stage\",\"description\":\"Return the complete current stage.json document plus the catalog of settable parameters with min/max ranges and current values.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
-    "{\"name\":\"snapshot\",\"description\":\"Return semantic 3D stage telemetry (camera pose, focus plane, raycasted UI screen bounds & coverage %, CoC, subpixel visibility, keyframe override status, counts) and optionally render a still PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"png_path\":{\"type\":\"string\",\"description\":\"Optional output path to render a still PNG of the current frame.\"},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]},\"width\":{\"type\":\"integer\",\"minimum\":160,\"maximum\":3840},\"height\":{\"type\":\"integer\",\"minimum\":90,\"maximum\":2160},\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}}}}," ++
-    "{\"name\":\"act\",\"description\":\"Mutate stage parameters, click-to-focus on the 3D UI plane, upsert keyframes or cues, set meta duration/fps, apply presets, switch viewport mode, or orbit the 3D stage camera. Persists atomically to stage.json.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\"]},\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"},\"value\":{\"description\":\"Numeric or string value for set_param.\"},\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"},\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus.\"},\"preset\":{\"type\":\"string\",\"enum\":[\"macro_reveal\",\"cinematic_orbit\",\"focus_rack\",\"hero_tilt\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]},\"yaw_deg\":{\"type\":\"number\"},\"pitch_deg\":{\"type\":\"number\"},\"distance\":{\"type\":\"number\"},\"id\":{\"type\":\"string\"},\"t_sec\":{\"type\":\"number\",\"minimum\":0},\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\"]},\"position\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"roll_deg\":{\"type\":\"number\"},\"fov_deg\":{\"type\":\"number\"},\"aperture_fstop\":{\"type\":\"number\"},\"focus_distance_m\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\"},\"tol_ms\":{\"type\":\"number\"},\"state_id\":{\"type\":\"string\"},\"duration_sec\":{\"type\":\"number\"},\"fps\":{\"type\":\"integer\",\"enum\":[24,30,60]}}}}," ++
+    "{\"name\":\"snapshot\",\"description\":\"Return semantic 3D stage & camera telemetry (pose, speed, distance, focus plane, raycasted UI screen bounds & coverage %, CoC, subpixel visibility, keyframe override status, counts) and optionally render a still PNG (film, stage, passes, or headless sound sheet).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"png_path\":{\"type\":\"string\",\"description\":\"Optional output path to render a still PNG of the current frame or sound sheet.\"},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\"]},\"width\":{\"type\":\"integer\",\"minimum\":160,\"maximum\":3840},\"height\":{\"type\":\"integer\",\"minimum\":90,\"maximum\":2160},\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}}}}," ++
+    "{\"name\":\"act\",\"description\":\"Mutate stage parameters, click-to-focus on the 3D UI plane, upsert keyframes or cues/markers, edit audio stem/master mix (mute/gain/pan/send/filter/active_take; solo is never persisted), set meta duration/fps, apply presets, switch viewport mode, or orbit the 3D stage camera. Persists atomically to stage.json.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]},\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"},\"value\":{\"description\":\"Numeric, boolean, or string value for set_param / set_stem_param.\"},\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"},\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus.\"},\"preset\":{\"type\":\"string\",\"enum\":[\"macro_reveal\",\"cinematic_orbit\",\"focus_rack\",\"hero_tilt\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]},\"yaw_deg\":{\"type\":\"number\"},\"pitch_deg\":{\"type\":\"number\"},\"distance\":{\"type\":\"number\"},\"id\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"stem_id\":{\"type\":\"string\"},\"t_sec\":{\"type\":\"number\",\"minimum\":0},\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\"]},\"position\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"roll_deg\":{\"type\":\"number\"},\"fov_deg\":{\"type\":\"number\"},\"aperture_fstop\":{\"type\":\"number\"},\"focus_distance_m\":{\"type\":\"number\"},\"kind\":{\"type\":\"string\"},\"tol_ms\":{\"type\":\"number\"},\"state_id\":{\"type\":\"string\"},\"duration_sec\":{\"type\":\"number\"},\"fps\":{\"type\":\"integer\",\"enum\":[24,30,60]},\"normalize\":{\"type\":\"boolean\"},\"target_lufs\":{\"type\":\"number\"},\"gain_db\":{\"type\":\"number\"},\"ceiling_dbtp\":{\"type\":\"number\"},\"highpass_hz\":{\"type\":\"number\"},\"fade_out_sec\":{\"type\":\"number\"}}}}," ++
     "{\"name\":\"seek\",\"description\":\"Move the deterministic virtual playhead to an exact time, frame index, state_id, keyframe_id, or cue_id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"t_sec\":{\"type\":\"number\",\"minimum\":0},\"frame\":{\"type\":\"integer\",\"minimum\":0},\"state_id\":{\"type\":\"string\"},\"keyframe_id\":{\"type\":\"string\"},\"cue_id\":{\"type\":\"string\"}}}}," ++
-    "{\"name\":\"render\",\"description\":\"Run a deterministic headless still PNG or full video export (H.264 BT.709 MP4 or ProRes 4444 MOV with optional alpha) and optional automatic post-export FFmpeg cue verification.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"out_path\"],\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":7680},\"height\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":4320},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]},\"still_sec\":{\"type\":\"number\",\"minimum\":0},\"frame\":{\"type\":\"integer\",\"minimum\":0},\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256},\"codec\":{\"type\":\"string\",\"enum\":[\"h264\",\"prores4444\"]},\"transparent\":{\"type\":\"boolean\"},\"verify_cues\":{\"type\":\"boolean\"}}}}," ++
-    "{\"name\":\"verify_cues\",\"description\":\"Independently probe an exported MP4/MOV via FFmpeg against stage.json cues (detecting off-by-one state cuts, silent transitions, fps mismatch, and AAC audio priming drift).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"media_path\"],\"properties\":{\"media_path\":{\"type\":\"string\"},\"report_path\":{\"type\":\"string\",\"description\":\"Optional path to write verify-cues.json.\"}}}}" ++
+    "{\"name\":\"render\",\"description\":\"Run a deterministic headless still PNG, Sound Sheet PNG (mode=sound), audio-only 48 kHz bounce (mode=bounce), or full video export (H.264 BT.709 MP4 or ProRes 4444 MOV) and optional automatic post-export FFmpeg cue & EBU R128 loudness verification.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"out_path\"],\"properties\":{\"out_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":7680},\"height\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":4320},\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\",\"bounce\"]},\"still_sec\":{\"type\":\"number\",\"minimum\":0},\"frame\":{\"type\":\"integer\",\"minimum\":0},\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256},\"codec\":{\"type\":\"string\",\"enum\":[\"h264\",\"prores4444\"]},\"transparent\":{\"type\":\"boolean\"},\"stems\":{\"type\":\"boolean\"},\"verify_cues\":{\"type\":\"boolean\"}}}}," ++
+    "{\"name\":\"verify_cues\",\"description\":\"Independently probe an exported MP4/MOV via FFmpeg against stage.json cues and EBU R128 loudness targets (detecting off-by-one state cuts, silent transitions, fps mismatch, AAC priming drift, and loudness/true-peak violations).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"media_path\"],\"properties\":{\"media_path\":{\"type\":\"string\"},\"report_path\":{\"type\":\"string\",\"description\":\"Optional path to write verify-cues.json.\"}}}}" ++
     "]}";
 
 const ParamSpec = struct {
@@ -288,28 +289,41 @@ pub const McpServer = struct {
 
     fn toolSnapshot(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
         var req_mode = self.mode;
-        if (getStr(args, "mode")) |ms| req_mode = try parseMode(ms);
+        var sound_sheet = false;
+        if (getStr(args, "mode")) |ms| {
+            if (std.mem.eql(u8, ms, "sound")) {
+                sound_sheet = true;
+            } else {
+                req_mode = try parseMode(ms);
+            }
+        }
 
         var rendered_png: ?[]const u8 = null;
         var render_ms: f64 = 0.0;
 
         if (getStr(args, "png_path")) |png_path| {
-            const w = try getClampedU32(args, "width", 1280, 160, 3840);
-            const h = try getClampedU32(args, "height", 720, 90, 2160);
-            const taps = try getClampedU32(args, "dof_taps", 64, 1, 256);
             var timer = try std.time.Timer.start();
-            try self.ensureGpu(w, h);
-            const eval = self.currentEval();
-            const out = self.pipeline.renderFrameWithStageCam(
-                &self.session.current,
-                &eval,
-                self.state_textures.items,
-                req_mode,
-                .{ .dof_taps = taps },
-                false,
-                self.stage_cam,
-            );
-            try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
+            if (sound_sheet) {
+                var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, null);
+                defer bounced.deinit(self.allocator);
+                try audio_mixer.renderSoundSheet(self.allocator, &self.session.current, &bounced, png_path);
+            } else {
+                const w = try getClampedU32(args, "width", 1280, 160, 3840);
+                const h = try getClampedU32(args, "height", 720, 90, 2160);
+                const taps = try getClampedU32(args, "dof_taps", 64, 1, 256);
+                try self.ensureGpu(w, h);
+                const eval = self.currentEval();
+                const out = self.pipeline.renderFrameWithStageCam(
+                    &self.session.current,
+                    &eval,
+                    self.state_textures.items,
+                    req_mode,
+                    .{ .dof_taps = taps },
+                    false,
+                    self.stage_cam,
+                );
+                try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
+            }
             render_ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
             rendered_png = png_path;
         }
@@ -383,6 +397,10 @@ pub const McpServer = struct {
             }
             self.session.markDirty();
             try self.session.flushSave();
+        } else if (std.mem.eql(u8, action, "set_stem_param")) {
+            try self.actSetStemParam(args);
+        } else if (std.mem.eql(u8, action, "set_audio_master")) {
+            try self.actSetAudioMaster(args);
         } else {
             return error.UnknownAction;
         }
@@ -476,13 +494,16 @@ pub const McpServer = struct {
         const t_sec = std.math.clamp(getFloat(args, "t_sec") orelse self.playhead_sec, 0.0, s.meta.duration_sec);
         const kind = getStr(args, "kind") orelse "state_cut";
         const tol_ms = std.math.clamp(getFloat(args, "tol_ms") orelse 34.0, 1.0, 500.0);
+        const is_marker = std.mem.eql(u8, kind, "marker");
 
         const new_cue = stage_mod.Cue{
             .id = id,
+            .label = getStr(args, "label"),
             .t_sec = t_sec,
             .kind = kind,
-            .expect = .{
+            .expect = if (is_marker) null else .{
                 .state_id = getStr(args, "state_id"),
+                .stem_id = getStr(args, "stem_id"),
                 .tol_ms = tol_ms,
             },
         };
@@ -508,6 +529,78 @@ pub const McpServer = struct {
 
         self.session.current.cues = list.items;
         try self.session.forceSaveAndReload();
+    }
+
+    fn actSetStemParam(self: *McpServer, args: ?std.json.ObjectMap) !void {
+        const stem_id = getStr(args, "stem_id") orelse return error.MissingStemId;
+        const param = getStr(args, "param") orelse return error.MissingParam;
+        if (std.mem.eql(u8, param, "solo")) return error.SoloCannotBePersisted;
+        const val = if (args) |a| (a.get("value") orelse return error.MissingValue) else return error.MissingValue;
+
+        const aud_opt = &self.session.current.audio;
+        if (aud_opt.* == null) return error.NoAudioConfigured;
+        const orig_stems = aud_opt.*.?.stems orelse return error.AudioNotMultiStem;
+
+        const copy = try self.allocator.dupe(stage_mod.AudioStem, orig_stems);
+        defer self.allocator.free(copy);
+
+        var found = false;
+        for (copy) |*st| {
+            if (!std.mem.eql(u8, st.id, stem_id)) continue;
+            found = true;
+            if (std.mem.eql(u8, param, "gain_db")) {
+                st.gain_db = std.math.clamp(try jsonF32(val), -60.0, 12.0);
+            } else if (std.mem.eql(u8, param, "pan")) {
+                st.pan = std.math.clamp(try jsonF32(val), -1.0, 1.0);
+            } else if (std.mem.eql(u8, param, "send")) {
+                st.send = std.math.clamp(try jsonF32(val), 0.0, 2.0);
+            } else if (std.mem.eql(u8, param, "lowpass_hz")) {
+                st.lowpass_hz = std.math.clamp(try jsonF32(val), 20.0, 20_000.0);
+            } else if (std.mem.eql(u8, param, "lowpass_q")) {
+                st.lowpass_q = std.math.clamp(try jsonF32(val), 0.25, 18.0);
+            } else if (std.mem.eql(u8, param, "highpass_hz")) {
+                st.highpass_hz = std.math.clamp(try jsonF32(val), 15.0, 12_000.0);
+            } else if (std.mem.eql(u8, param, "mute")) {
+                st.mute = switch (val) {
+                    .bool => |b| b,
+                    else => return error.InvalidValueType,
+                };
+            } else if (std.mem.eql(u8, param, "active_take")) {
+                switch (st.source) {
+                    .wav => |*w| {
+                        w.active_take = switch (val) {
+                            .string => |str| str,
+                            .null => null,
+                            else => return error.InvalidValueType,
+                        };
+                    },
+                    else => return error.NotAWavStem,
+                }
+            } else {
+                return error.UnknownStemParam;
+            }
+            break;
+        }
+        if (!found) return error.StemNotFound;
+
+        self.session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+        aud_opt.*.?.stems = copy;
+        try self.session.forceSaveAndReload();
+    }
+
+    fn actSetAudioMaster(self: *McpServer, args: ?std.json.ObjectMap) !void {
+        if (self.session.current.audio == null) return error.NoAudioConfigured;
+        var m = self.session.current.audio.?.master orelse stage_mod.AudioMaster{};
+        if (getBool(args, "normalize")) |b| m.normalize = b;
+        if (getFloat(args, "target_lufs")) |v| m.target_lufs = std.math.clamp(@as(f32, @floatCast(v)), -36.0, -6.0);
+        if (getFloat(args, "gain_db")) |v| m.gain_db = std.math.clamp(@as(f32, @floatCast(v)), -24.0, 24.0);
+        if (getFloat(args, "ceiling_dbtp")) |v| m.ceiling_dbtp = std.math.clamp(@as(f32, @floatCast(v)), -6.0, 0.0);
+        if (getFloat(args, "highpass_hz")) |v| m.highpass_hz = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 120.0);
+        if (getFloat(args, "fade_out_sec")) |v| m.fade_out_sec = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 10.0);
+        self.session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+        self.session.current.audio.?.master = m;
+        self.session.markDirty();
+        try self.session.flushSave();
     }
 
     fn toolSeek(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
@@ -557,6 +650,39 @@ pub const McpServer = struct {
 
     fn toolRender(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
         const out_path = getStr(args, "out_path") orelse return error.MissingOutPath;
+        const write_stems: bool = getBool(args, "stems") orelse false;
+
+        if (getStr(args, "mode")) |m| {
+            if (std.mem.eql(u8, m, "sound")) {
+                try self.session.flushSave();
+                var timer = try std.time.Timer.start();
+                var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, null);
+                defer bounced.deinit(self.allocator);
+                try audio_mixer.renderSoundSheet(self.allocator, &self.session.current, &bounced, out_path);
+                const ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+                try writer.print("{{\"ok\":true,\"mode\":\"sound\",\"out_path\":{},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(out_path, .{}), ms });
+                try std.json.stringify(bounced.report, .{ .emit_null_optional_fields = false }, writer);
+                try writer.writeByte('}');
+                return;
+            }
+            if (std.mem.eql(u8, m, "bounce")) {
+                try self.session.flushSave();
+                var timer = try std.time.Timer.start();
+                const out_dir = std.fs.path.dirname(out_path) orelse ".";
+                const prev_rep = try std.fs.path.join(self.allocator, &.{ out_dir, "report.json" });
+                defer self.allocator.free(prev_rep);
+                var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, prev_rep);
+                defer bounced.deinit(self.allocator);
+                const master_path = try audio_mixer.writeBounceOutputs(self.allocator, &bounced, out_dir, out_path, write_stems);
+                defer self.allocator.free(master_path);
+                const ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+                try writer.print("{{\"ok\":true,\"mode\":\"bounce\",\"out_path\":{},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(master_path, .{}), ms });
+                try std.json.stringify(bounced.report, .{ .emit_null_optional_fields = false }, writer);
+                try writer.writeByte('}');
+                return;
+            }
+        }
+
         const w: ?u32 = if (hasKey(args, "width")) try getClampedU32(args, "width", 1920, 64, 7680) else null;
         const h: ?u32 = if (hasKey(args, "height")) try getClampedU32(args, "height", 1080, 64, 4320) else null;
         const mode: pipe_mod.RenderMode = if (getStr(args, "mode")) |m| try parseMode(m) else self.mode;
@@ -589,6 +715,7 @@ pub const McpServer = struct {
             .still_frame = still_frame,
             .codec = codec,
             .transparent = transparent,
+            .write_stems = write_stems,
         });
 
         const is_still = still_sec != null or still_frame != null;
@@ -743,8 +870,10 @@ pub const McpServer = struct {
     ) !void {
         const s = &self.session.current;
         const eval = self.currentEval();
+        const tel = timeline_mod.telemetry(s, eval.time_sec, self.session.plane_aspect);
         const fr = self.computeFraming(&eval);
         const state_id = s.states[eval.curr_state_idx].id;
+        const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
 
         const SnapshotPayload = struct {
             ok: bool = true,
@@ -762,6 +891,7 @@ pub const McpServer = struct {
                 roll_deg: f32,
                 focal_length_mm: f32,
             },
+            telemetry: timeline_mod.Telemetry,
             optics: struct {
                 aperture_fstop: f32,
                 focus_distance_m: f32,
@@ -780,6 +910,7 @@ pub const McpServer = struct {
                 states: usize,
                 keyframes: usize,
                 cues: usize,
+                stems: usize,
             },
         };
 
@@ -798,6 +929,7 @@ pub const McpServer = struct {
                 .roll_deg = eval.roll_deg,
                 .focal_length_mm = eval.focal_length_mm,
             },
+            .telemetry = tel,
             .optics = .{
                 .aperture_fstop = eval.aperture_fstop,
                 .focus_distance_m = eval.focus_distance_m,
@@ -816,6 +948,7 @@ pub const McpServer = struct {
                 .states = s.states.len,
                 .keyframes = s.keyframes.len,
                 .cues = s.cues.len,
+                .stems = stem_count,
             },
         };
         try std.json.stringify(body, .{ .emit_null_optional_fields = false }, writer);
@@ -989,6 +1122,16 @@ fn getClampedU32(obj: ?std.json.ObjectMap, key: []const u8, default_val: u32, mi
     if (raw < 0) return error.InvalidArgument;
     const cast_val = std.math.cast(u32, raw) orelse return error.InvalidArgument;
     return std.math.clamp(cast_val, min_val, max_val);
+}
+
+fn jsonF32(v: std.json.Value) !f32 {
+    const f: f64 = switch (v) {
+        .float => |x| x,
+        .integer => |i| @floatFromInt(i),
+        else => return error.InvalidValueType,
+    };
+    if (!std.math.isFinite(f)) return error.NonFiniteParameter;
+    return @floatCast(f);
 }
 
 fn getFloat(obj: ?std.json.ObjectMap, key: []const u8) ?f64 {

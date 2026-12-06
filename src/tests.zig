@@ -9,6 +9,11 @@ const pipe_mod = @import("renderer/pipeline.zig");
 const tex_mod = @import("renderer/textures.zig");
 const mcp_server = @import("mcp/server.zig");
 const verify_cues = @import("export/verify_cues.zig");
+const audio_wav = @import("audio/wav.zig");
+const audio_dsp = @import("audio/dsp.zig");
+const audio_mod = @import("audio/modulation.zig");
+const audio_loud = @import("audio/loudness.zig");
+const audio_mixer = @import("audio/mixer.zig");
 
 test "stage preset save, reload, and sorted-timestamp validation" {
     const allocator = std.testing.allocator;
@@ -308,4 +313,292 @@ test "verify_cues fraction parsing and stage finiteness validation" {
     var bad = stage_mod.makePreset("nan-check", .macro_reveal);
     bad.lens.aperture_fstop = std.math.nan(f32);
     try std.testing.expectError(error.NonFiniteParameter, bad.validate());
+}
+
+test "M4a: scored v0.2 bounce determinism, FPS independence, exact length, and stem null <= -120 dBFS" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    const s60 = stage_mod.makeScoredPreset("scored-test", .macro_reveal);
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &s60);
+
+    // Round-trip v0.2 JSON load + verify `solo` never appears in serialized JSON
+    const raw_json = try std.fs.cwd().readFileAlloc(allocator, stage_path, 4 * 1024 * 1024);
+    defer allocator.free(raw_json);
+    try std.testing.expect(std.mem.indexOf(u8, raw_json, "\"solo\"") == null);
+
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("0.2", loaded.stage().schema_version);
+
+    // 1. Two independent bounces produce bit-identical SHA-256
+    var b1 = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
+    defer b1.deinit(allocator);
+    var b2 = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
+    defer b2.deinit(allocator);
+
+    try std.testing.expectEqualStrings(&b1.report.master_sha256, &b2.report.master_sha256);
+
+    // 2. Exact integer sample count: 4.0s * 60fps * (48000/60) = 192000 samples
+    try std.testing.expectEqual(@as(usize, 192_000), b1.master.frames);
+
+    // 3. FPS independence: 24 fps produces exact same sample count & identical audio SHA-256
+    var s24 = loaded.stage().*;
+    s24.meta.fps = 24;
+    var b24 = try audio_mixer.bounce(allocator, &s24, dir_path, 16.0 / 9.0, null);
+    defer b24.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 192_000), b24.master.frames);
+    try std.testing.expectEqualStrings(&b1.report.master_sha256, &b24.report.master_sha256);
+
+    // 4. Stem null test: sum(dry stems) + reverb_return nulls against pre_master at <= -120 dBFS
+    var max_err: f64 = 0.0;
+    for (0..b1.pre_master.frames) |i| {
+        var sum_l: f32 = 0.0;
+        var sum_r: f32 = 0.0;
+        for (b1.stems) |st| {
+            if (!st.mute) {
+                sum_l += st.dry.getL(i);
+                sum_r += st.dry.getR(i);
+            }
+        }
+        sum_l += b1.reverb_return.getL(i);
+        sum_r += b1.reverb_return.getR(i);
+        const err_l = @abs(@as(f64, sum_l) - @as(f64, b1.pre_master.getL(i)));
+        const err_r = @abs(@as(f64, sum_r) - @as(f64, b1.pre_master.getR(i)));
+        max_err = @max(max_err, @max(err_l, err_r));
+    }
+    try std.testing.expect(audio_dsp.linearToDb(max_err) <= -120.0);
+
+    // 5. Camera ride actually moved smoothly on macro_reveal and hit salience was recorded
+    try std.testing.expect(b1.report.telemetry_percentiles.camera_speed.max > 1.0);
+    try std.testing.expect(b1.stems[1].rides.len == 1);
+    try std.testing.expect(b1.stems[1].rides[0].max_val > b1.stems[1].rides[0].min_val + 100.0);
+    try std.testing.expect(b1.report.stems[0].hit_salience.len >= 4);
+
+    // 6. Sound Sheet PNG renders cleanly without EGL/GPU
+    const sheet_path = try std.fs.path.join(allocator, &.{ dir_path, "out", "sound-sheet.png" });
+    defer allocator.free(sheet_path);
+    try audio_mixer.renderSoundSheet(allocator, loaded.stage(), &b1, sheet_path);
+    const stat = try std.fs.cwd().statFile(sheet_path);
+    try std.testing.expect(stat.size > 4096);
+}
+
+test "M4a: native BS.1770-4 meter agrees with FFmpeg ebur128 within 0.1 LU and enforces true-peak ceiling" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    // 1. Synthetic 1 kHz stereo sine @ -20 dBFS (4 seconds @ 48 kHz)
+    const frames: usize = 48_000 * 4;
+    var sine = try audio_wav.StereoBuffer.initZero(allocator, frames);
+    defer sine.deinit(allocator);
+    const amp: f64 = audio_dsp.dbToLinear(-20.0);
+    for (0..frames) |i| {
+        const v: f32 = @floatCast(amp * @sin(2.0 * std.math.pi * 1000.0 * @as(f64, @floatFromInt(i)) / 48_000.0));
+        sine.set(i, v, v);
+    }
+    const sine_path = try std.fs.path.join(allocator, &.{ dir_path, "sine.wav" });
+    defer allocator.free(sine_path);
+    try audio_wav.writeWavF32(allocator, sine_path, &sine);
+
+    const native_sine = try audio_loud.measureBuffer(allocator, &sine, false);
+    allocator.free(native_sine.short_term_10hz);
+    const ff_sine = try verify_cues.probeLoudnessEbur128(allocator, sine_path);
+    try std.testing.expectApproxEqAbs(ff_sine.integrated_lufs, @as(f64, native_sine.metrics.integrated_lufs), 0.1);
+
+    // 2. Scored preset bounce normalized to -16 LUFS / -1.5 dBTP ceiling
+    const s = stage_mod.makeScoredPreset("lufs-test", .macro_reveal);
+    var b = try audio_mixer.bounce(allocator, &s, dir_path, 16.0 / 9.0, null);
+    defer b.deinit(allocator);
+
+    const audio_out = try std.fs.path.join(allocator, &.{ dir_path, "out", "audio" });
+    defer allocator.free(audio_out);
+    const master_wav = try audio_mixer.writeBounceOutputs(allocator, &b, audio_out, null, true);
+    defer allocator.free(master_wav);
+
+    const ff_master = try verify_cues.probeLoudnessEbur128(allocator, master_wav);
+    try std.testing.expectApproxEqAbs(ff_master.integrated_lufs, @as(f64, b.report.master.integrated_lufs), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f64, -16.0), ff_master.integrated_lufs, 0.5);
+    try std.testing.expect(ff_master.true_peak_dbtp <= -1.4);
+
+    // 3. Cue-locked hit onset on printed ticks stem lands within +/- 1 ms of 2.000 s
+    const ticks_wav = try std.fs.path.join(allocator, &.{ audio_out, "stems", "ticks.wav" });
+    defer allocator.free(ticks_wav);
+    var ticks_buf = try audio_wav.readWavStereo48k(allocator, ticks_wav);
+    defer ticks_buf.deinit(allocator);
+    // Look around sample 96000 (2.000 s) +/- 96 samples (2 ms)
+    var peak_idx: usize = 96_000;
+    var peak_val: f32 = 0.0;
+    for (95_900..96_480) |idx| {
+        const v = @max(@abs(ticks_buf.getL(idx)), @abs(ticks_buf.getR(idx)));
+        if (v > peak_val) {
+            peak_val = v;
+            peak_idx = idx;
+        }
+    }
+    try std.testing.expect(peak_val > 0.05);
+    // Onset energy starts right at 96000 (within 1 ms = 48 samples of transient start)
+    var first_onset: usize = 96_480;
+    for (95_900..96_480) |idx| {
+        const v = @max(@abs(ticks_buf.getL(idx)), @abs(ticks_buf.getR(idx)));
+        if (v > peak_val * 0.15) {
+            first_onset = idx;
+            break;
+        }
+    }
+    const diff_samples: isize = @as(isize, @intCast(first_onset)) - 96_000;
+    try std.testing.expect(@abs(diff_samples) <= 48);
+}
+
+test "M4a: legacy v0.1 single-path bed honors offset_sec & gain_db and round-trips as v0.1" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    // Write a short 48 kHz impulse WAV bed
+    var bed = try audio_wav.StereoBuffer.initZero(allocator, 48_000 * 2);
+    defer bed.deinit(allocator);
+    for (0..240) |i| {
+        bed.set(i, 0.8, 0.8);
+    }
+    const bed_path = try std.fs.path.join(allocator, &.{ dir_path, "bed.wav" });
+    defer allocator.free(bed_path);
+    try audio_wav.writeWavF32(allocator, bed_path, &bed);
+
+    var s = stage_mod.makePreset("legacy-bed", .macro_reveal);
+    s.meta.duration_sec = 2.0;
+    s.audio = .{
+        .path = "bed.wav",
+        .offset_sec = 0.5,
+        .gain_db = -6.0,
+    };
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("0.1", loaded.stage().schema_version);
+    try std.testing.expect(loaded.stage().audio.?.stems == null);
+
+    var b = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
+    defer b.deinit(allocator);
+    // Before 0.5 s (sample 24000) should be silent; at 0.5 s amplitude should be ~0.8 * 10^(-6/20) ≈ 0.40
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), b.master.getL(100), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40095), b.master.getL(24_010), 0.01);
+}
+
+test "M4a: MCP telemetry snapshot, sound-sheet render, audio act, and solo rejection" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+
+    const scored = stage_mod.makeScoredPreset("mcp-sound", .macro_reveal);
+    try stage_mod.saveAtomic(allocator, stage_path, &scored);
+
+    var srv = try mcp_server.McpServer.init(allocator, dir_path);
+    defer srv.deinit();
+
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+
+    // 1. snapshot includes camera telemetry and stem count without GPU init
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        const inner = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        var sp = try std.json.parseFromSlice(std.json.Value, allocator, inner, .{});
+        defer sp.deinit();
+        try std.testing.expect(sp.value.object.get("telemetry") != null);
+        try std.testing.expectEqual(@as(i64, 3), sp.value.object.get("counts").?.object.get("stems").?.integer);
+        try std.testing.expect(!srv.egl_ready);
+    }
+
+    // 2. act set_stem_param updates gain_db and rejects persisting `solo`
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"gain_db\",\"value\":-3.5}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"solo\",\"value\":true}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+
+    // 3. render mode=bounce returns audio_report without EGL
+    const wav_out = try std.fs.path.join(allocator, &.{ dir_path, "out", "audio", "master.wav" });
+    defer allocator.free(wav_out);
+    const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"render\",\"arguments\":{{\"mode\":\"bounce\",\"out_path\":{}}}}}}}", .{std.json.fmt(wav_out, .{})});
+    defer allocator.free(req);
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine(req, out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expect(!srv.egl_ready);
+    }
+}
+
+test "M4a: stepped camera-speed modulation through TPT SVF stays smooth and click-free" {
+    const allocator = std.testing.allocator;
+    // Construct a stage with an abrupt velocity step at t = 1.0 s (stationary -> fast linear jump)
+    var s = stage_mod.makeScoredPreset("step-test", .macro_reveal);
+    s.meta.duration_sec = 2.0;
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "hold0", .t_sec = 0.0, .easing = "linear", .camera = .{ .position = .{ 0, 0, 1.0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "hold1", .t_sec = 1.0, .easing = "linear", .camera = .{ .position = .{ 0, 0, 1.0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "jump", .t_sec = 2.0, .easing = "linear", .camera = .{ .position = .{ 0, 0, 5.0 }, .target = .{ 0, 0, 0 } } },
+    };
+    s.keyframes = &kfs;
+
+    var track = try audio_mod.TelemetryTrack.bake(allocator, &s, 48_000 * 2, 16.0 / 9.0);
+    defer track.deinit(allocator);
+
+    var ride = try audio_mod.bakeRide(allocator, &track, .{
+        .param = "lowpass_hz",
+        .from = "camera.speed",
+        .in = .{ 0.0, 4.0 },
+        .out = .{ 100.0, 2000.0 },
+        .curve = "exp",
+        .attack_sec = 0.25,
+        .release_sec = 1.0,
+    });
+    defer ride.deinit(allocator);
+
+    // Feed a constant 220 Hz sine through the camera-modulated TPT SVF and verify zero spikes/clicks
+    var svf = audio_dsp.TptSvf{};
+    var prev: f64 = 0.0;
+    var max_step: f64 = 0.0;
+    for (0..96_000) |i| {
+        const fc = ride.sampleAt(i);
+        const x = 0.4 * @sin(2.0 * std.math.pi * 220.0 * @as(f64, @floatFromInt(i)) / 48_000.0);
+        const y = svf.process(x, fc, 2.0, .lowpass);
+        try std.testing.expect(std.math.isFinite(y));
+        if (i > 100) {
+            max_step = @max(max_step, @abs(y - prev));
+        }
+        prev = y;
+    }
+    // Smooth 220 Hz sine through stable SVF should have small sample-to-sample derivative (no clicks)
+    try std.testing.expect(max_step < 0.06);
 }

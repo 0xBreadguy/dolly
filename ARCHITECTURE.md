@@ -519,10 +519,10 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
   - Automated post-export FFmpeg cue-sync verifier (`verify_cues.zig`) integrated into `dolly render`, `dolly verify-cues`, and `dolly mcp`, validated with synthetic flash/tone + real state-cut fixtures.
   - `dolly capture <url>` headless CDP `@3x`/`@4x` URL & scripted multi-state capture CLI feeding directly into `frames/` and `stage.json`.
 
-### Milestone 4 — Dolly Sound *(Next — Picture-Locked Stems, Camera Rides & Loudness Gate)*
+### Milestone 4 — Dolly Sound *(M4a Landed — M4b Studio Sound View & SDL3 Playback Next)*
 **Goal:** Deterministic, camera-coupled stem audio authored in `stage.json`, rendered by one pure-CPU Zig 48 kHz bounce engine, audited without ears via structured reports + sound sheets, and previewed in `dolly open`.
 - **Split for clean execution:**
-  - **M4a — Headless Engine, Schema, Mux Fixes & Verification:**
+  - **M4a — Headless Engine, Schema, Mux Fixes & Verification *(Landed)*:**
     - Schema & evaluator prep: version-set loader (`0.1` + `0.2`, v0.1 single-`path` round-trip safe), optional `cues[].label` / `kind: "marker"`, PNG-header `plane_aspect` lookup (decoupling `timeline.evaluate()` from GL), and `timeline.telemetry(t)` (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `lens.aperture_fstop`, `state.transition_mix`).
     - Audio mux fixes in `render_4k.zig`: honor `offset_sec` & `gain_db`, drop `-shortest`, lock `-ar 48000`, use `pcm_s24le` for ProRes `.mov`, and route all audio through the deterministic 48 kHz bounce.
     - `src/audio/` pure-CPU engine (`wav`, `sources` [`wav`, `hit`, `tone`, `noise`], `dsp` [TPT SVF, static EQ, offline FFT convolution reverb with seeded procedural or WAV IR, 4× oversampled true-peak lookahead limiter], `modulation` [750 Hz control track + asymmetric one-pole follower baked from `t=0`], `mixer`, `loudness` [native BS.1770-4 + `report.json` with telemetry percentiles, ride stats, hit salience, lint flags, bounce delta]).

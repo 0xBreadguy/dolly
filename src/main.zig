@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
 const sample_assets = @import("project/sample_assets.zig");
@@ -13,7 +14,7 @@ const audio_mixer = @import("audio/mixer.zig");
 const audio_wav = @import("audio/wav.zig");
 
 const USAGE =
-    \\dolly — 3D UI Cinema Stage & Deterministic 4K Renderer (v0.2)
+    "dolly — 3D UI Cinema Stage & Deterministic 4K Renderer (v" ++ build_options.version ++ ")\n" ++
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
@@ -30,8 +31,9 @@ const USAGE =
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
     \\  dolly mcp <dir>
     \\  dolly inspect <dir>
+    \\  dolly --version
     \\
-;
+    ;
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -52,6 +54,9 @@ pub fn main() !void {
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) {
         try stdout.writeAll(USAGE);
+        return;
+    } else if (std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version")) {
+        try stdout.print("dolly {s}\n", .{build_options.version});
         return;
     } else if (std.mem.eql(u8, cmd, "init")) {
         try cmdInit(allocator, args[2..], stdout, stderr);
@@ -318,6 +323,10 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyt
 
     const base_name = std.fs.path.stem(src_file);
     const id = stem_id orelse base_name;
+    if (!audio_mixer.isSafePathSegment(id)) {
+        try stderr.print("Invalid stem id '{s}': must be a single path segment without '/', '\\', or '..'.\n", .{id});
+        std.process.exit(1);
+    }
     const rel_wav = try std.fmt.allocPrint(allocator, "audio/stems/{s}.wav", .{id});
     defer allocator.free(rel_wav);
     const dst_wav = try std.fs.path.join(allocator, &.{ dir, rel_wav });
@@ -384,7 +393,7 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyt
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
     if (args.len < 1) {
-        try stderr.writeAll("Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes] [--still <sec>] [--out <path>]\n");
+        try stderr.writeAll("Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>] [--taps <1..256>] [--codec h264|prores4444] [--transparent] [--stems] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n");
         std.process.exit(1);
     }
     const dir = args[0];

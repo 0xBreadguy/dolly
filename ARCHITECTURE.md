@@ -136,7 +136,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 - **Inputs:**
   - `uFrameCurr` / `uFrameNext` (sampler2D, uncompressed RGBA, linear-light mips + anisotropy), `uTransitionMix` (`0..1` for crossfade cuts).
   - `uVirtualRes` (`vec2`, e.g. `1920.0, 1080.0` logical display pixels on the physical glass).
-  - `uSubpixelLayout` (`0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_stripe`), `uSubpixelStrength`, `uSubpixelGain` (default `3.4`), `uPixelGap`.
+  - `uSubpixelLayout` (`0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_stripe`), `uSubpixelStrength`, `uSubpixelPeak` (default `1.28`), `uPixelGap`.
   - `uLightPoolPos` (`vec3`), `uLightPoolSpread` (`vec2`), `uLightPoolColor` (`vec3`), `uLightPoolIntensity`.
   - `uGlassReflectivity`, `uGlassRoughness`, `uCornerRadiusUv`.
 - **Subpixel & Anti-Shimmer Pullback:**
@@ -149,7 +149,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 
   vec3 rawLin = srgbToLinear(sampleUiFrame(vUv));
   vec3 mask = evalSubpixelMask(cell, uSubpixelLayout, uPixelGap); // R:[0..1/3], G:[1/3..2/3], B:[2/3..1]
-  vec3 maskedLin = rawLin * mask * uSubpixelGain;
+  vec3 maskedLin = rawLin * mask * uSubpixelPeak;
   vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
   ```
 - **Gaussian Overhead Light Pool & Fresnel Glass Sheen:**
@@ -205,7 +205,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 
 ---
 
-## 3. Git-Native Project Format (`stage.json` v0.1)
+## 3. Git-Native Project Format (`stage.json` v0.1 / v0.2)
 
 A Dolly project is a self-contained folder that diffs cleanly in Git:
 
@@ -346,26 +346,27 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
 ### 5.1 CLI + MCP
 - `dolly init <dir> [--preset macro_reveal]`
   - Scaffolds `<dir>/stage.json` + generates a crisp, high-contrast procedural `@4x` (`3840×2160`) sample UI PNG (`frames/01-sample.png`) with hairline typography, code/metrics cards, and an accent glow so first launch and first 4K render work immediately out of the box (and ships a procedural scored soundtrack preset in M4 with zero binary audio assets).
-- `dolly capture <url> --out <dir>/frames [--script capture.json] [--scale 4]`
-  - Optional Playwright-backed `@4x` (`deviceScaleFactor: 4`) state capturer for localhost/staging URLs; writes lossless PNGs and appends/updates `states[]` in `stage.json`.
+- `dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]`
+  - Zero-dependency Node CDP `@3x`/`@4x` state capturer for live/localhost URLs; writes lossless PNGs into `<project_dir>/frames/` and appends/updates `states[]` in `stage.json`.
 - `dolly open <dir>`
   - Launches the native 60fps Kiln Studio UI: the picture (**Film / Stage / Passes**), a settings panel that shows what is selected (the film's look, a keyframe, or a sound), and one timeline (cues, screens, camera keyframes with optional curves, sound rows). Click-to-focus, keyframe add / drag / retime / duplicate / delete / easing, 4 shot presets, whole-session undo, background export with progress, cancel and the cue report, and live two-way `stage.json` sync. The design record is `design/mockups/consensus/DECISION.md`.
   - Undo is a stack of whole-stage JSON snapshots held by `StageSession` (`checkpoint` once per action or drag). Edits that build new slices re-home the stage through `StageSession.rebuild()` (serialize, parse, swap) so nothing outlives a temporary buffer.
   - Export never renders in the UI process. The studio writes the current stage to `out/.export-stage.json` and runs `dolly render <dir> --4k --stage-file <snapshot> --progress --out out/<name>.rendering.mp4`, renaming the result over the previous export only on success. This keeps one render graph (rule 1) and leaves the studio editable while it runs.
-- `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux] [--stems] [--verify-cues]`
-  - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
+- `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux <existing_video>] [--stems] [--verify-cues] [--stage-file <path>] [--progress]`
+  - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
   - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present) and writes `verify-cues.json`.
 - `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
 - `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` *(M4)*
   - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
 - `dolly mcp <dir>`
-  - Lightweight native stdio JSON-RPC MCP server (<10ms cold start) exposing 5 tools (extended in M4 without adding a second server):
+  - Lightweight native stdio JSON-RPC MCP server (<10ms cold start) exposing 6 tools (extended in M4 without adding a second server):
+    - `get_stage` — full current `stage.json` document plus the catalog of settable parameters with ranges and current values.
     - `snapshot` — full semantic stage state + 3D framing & camera telemetry metrics (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `state.transition_mix`, UI plane screen coverage %, focus-plane UV intersection, CoC, active cues, plus playhead audio levels & ride values in M4) + optional PNG render (`film`, `stage`, `passes`, or M4 `sound` sheet).
     - `act` — mutate sliders, apply shot presets, click-to-focus at normalized UV, add/update/delete keyframes/states/markers, switch viewport mode, and in M4 edit stem gain/pan/send/filter/mute/active take/rides/master targets (writes through to `stage.json`; `solo` is never persisted).
     - `seek` — set virtual playhead to exact `t_sec` or `frame_index`.
     - `render` — render a single still PNG (at preview or 4K quality, any mode including `sound` sheet), audio-only bounce, or full video clip via `ffmpeg`.
-    - `verify-cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues and EBU R128 loudness/true-peak targets.
+    - `verify_cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues and EBU R128 loudness/true-peak targets.
 
 ### 5.2 Post-Export Cue-Sync & Loudness Verification (`verify_cues.zig`)
 Closes the exported-video-cue gap: agents can't trust internal render counters to prove that cuts and hits landed in the delivered file, so Dolly checks the file itself:

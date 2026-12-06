@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
@@ -17,7 +18,7 @@ const PROTOCOL_VERSION = "2024-11-05";
 const INIT_RESULT_JSON =
     "{\"protocolVersion\":\"" ++ PROTOCOL_VERSION ++ "\"," ++
     "\"capabilities\":{\"tools\":{}}," ++
-    "\"serverInfo\":{\"name\":\"dolly\",\"version\":\"0.1.0\"}," ++
+    "\"serverInfo\":{\"name\":\"dolly\",\"version\":\"" ++ build_options.version ++ "\"}," ++
     "\"instructions\":\"Call get_stage or snapshot first to inspect the 3D stage and optics. Use seek and act (set_param, click_to_focus, upsert_keyframe, upsert_cue, apply_preset) to direct the shot. Call render for 4K/1080p stills or video (which automatically runs FFmpeg cue verification).\"}";
 
 const TOOLS_LIST_JSON =
@@ -42,7 +43,7 @@ const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "lens.aperture_fstop", .kind = "number", .min = 0.95, .max = 22.0 },
     .{ .name = "lens.focus_distance_m", .kind = "number", .min = 0.05, .max = 50.0 },
     .{ .name = "lens.max_coc_px", .kind = "number", .min = 0.0, .max = 96.0 },
-    .{ .name = "surface.subpixel_layout", .kind = "enum(off|rgb_stripe|oled_stripe)" },
+    .{ .name = "surface.subpixel_layout", .kind = "enum(none|rgb_stripe|bgr_stripe|oled_stripe)" },
     .{ .name = "surface.subpixel_strength", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "surface.subpixel_peak", .kind = "number", .min = 1.05, .max = 6.0 },
     .{ .name = "surface.pixel_gap", .kind = "number", .min = 0.0, .max = 0.45 },
@@ -57,7 +58,7 @@ const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "film.grain_amount", .kind = "number", .min = 0.0, .max = 0.25 },
     .{ .name = "film.chromatic_aberration", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "film.axial_ca", .kind = "number", .min = 0.0, .max = 0.3 },
-    .{ .name = "stage.background_mode", .kind = "enum(solid|cyclorama|transparent)" },
+    .{ .name = "stage.background_mode", .kind = "enum(void|cyclorama|transparent)" },
     .{ .name = "stage.bezel_mm", .kind = "number", .min = 0.0, .max = 50.0 },
     .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
 };

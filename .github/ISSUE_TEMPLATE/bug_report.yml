@@ -45,7 +45,7 @@ body:
       label: Environment
       description: Commit, OS, GPU and driver, ffmpeg version.
       value: |
-        - Dolly commit:
+        - Dolly version (`dolly --version`) / commit:
         - OS:
         - GPU / driver (`glxinfo -B` or `eglinfo -B`):
         - ffmpeg (`ffmpeg -version | head -1`):

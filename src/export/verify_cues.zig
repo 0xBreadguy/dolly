@@ -556,10 +556,8 @@ fn verifyAudioBeat(
         const prev = flux[h - 1];
         const next = if (h + 1 < n_hops) flux[h + 1] else 0.0;
         if (flux[h] >= peak_thresh and flux[h] >= prev and flux[h] >= next) {
-            // Leading edge of a 16ms window enters the right side of the window at `(h*hop + win_samples - hop)`
-            // so the onset step starts at `h * hop + win_samples - hop/2`? Wait: when an impulse starts at
-            // sample S, the window `[start, start+win_samples)` first contains it when `start + win_samples > S`,
-            // i.e. `start ≈ S - win_samples + hop`. So `S ≈ start + win_samples - hop`!
+            // An impulse at sample S enters the right edge of the window `[start, start+win_samples)`
+            // at `start ≈ S - win_samples + hop`, so recover `S ≈ h*hop + win_samples - hop`.
             const onset_sample = @as(f64, @floatFromInt(h * hop + win_samples - hop));
             const t_cand = win_start + (onset_sample / sample_rate);
             const dist = @abs(t_cand - cue.t_sec);

@@ -19,9 +19,10 @@ permissions:
 
 env:
   ZIG_VERSION: 0.14.1
-  # Pinned SDL3 release. Ubuntu 24.04 has no SDL3 package yet,
-  # so the build job compiles it once and caches the install prefix.
+  # Pinned SDL3 release commit (release-3.4.18). Ubuntu 24.04 has no SDL3 package
+  # yet, so the build job compiles it once and caches the install prefix.
   SDL3_TAG: release-3.4.18
+  SDL3_SHA: 829a65d769d935c4852f8159e964312c0957260a
   # Headless GLES3 on Mesa llvmpipe, no display server.
   LIBGL_ALWAYS_SOFTWARE: "1"
   EGL_PLATFORM: surfaceless
@@ -89,7 +90,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/sdl3-stage
-          key: sdl3-${{ env.SDL3_TAG }}-${{ runner.os }}-ubuntu-24.04-usrlocal-v1
+          key: sdl3-${{ env.SDL3_TAG }}-${{ env.SDL3_SHA }}-${{ runner.os }}-ubuntu-24.04-usrlocal-v1
 
       # Only needed to compile SDL3. SDL's CMake fails on any enabled backend whose
       # headers are missing, so this is the "all available features" list from
@@ -108,7 +109,12 @@ jobs:
       - name: Build SDL3 from source
         if: steps.sdl3-cache.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch "$SDL3_TAG" https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
+          mkdir -p "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" init
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_SHA"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_SHA"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local \

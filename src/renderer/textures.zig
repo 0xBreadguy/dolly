@@ -24,10 +24,13 @@ pub const UiTexture = struct {
         caps: gl_mod.GlCaps,
     ) !UiTexture {
         if (width == 0 or height == 0) return error.InvalidTextureDimensions;
-        if (@as(i32, @intCast(width)) > caps.max_texture_size or @as(i32, @intCast(height)) > caps.max_texture_size) {
+        const w_i32 = std.math.cast(i32, width) orelse return error.TextureExceedsGpuLimit;
+        const h_i32 = std.math.cast(i32, height) orelse return error.TextureExceedsGpuLimit;
+        if (w_i32 > caps.max_texture_size or h_i32 > caps.max_texture_size) {
             return error.TextureExceedsGpuLimit;
         }
-        const expected = @as(usize, width) * @as(usize, height) * 4;
+        const pixel_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.TextureExceedsGpuLimit;
+        const expected = std.math.mul(usize, pixel_count, 4) catch return error.TextureExceedsGpuLimit;
         if (rgba_top_down.len < expected) return error.InvalidTextureBuffer;
 
         // Precompute sRGB [0..255] -> linear f32 LUT for fast linear-light mip downsampling

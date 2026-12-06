@@ -9,6 +9,7 @@
 //! The file is rendered under a temporary name and only moved to its final name when the
 //! render succeeds. A failed or cancelled export leaves any earlier export untouched.
 const std = @import("std");
+const safe_fs = @import("../project/safe_fs.zig");
 
 pub const PROGRESS_PREFIX = "@@dolly-export ";
 
@@ -255,28 +256,34 @@ pub const ExportJob = struct {
         self.freePaths();
 
         const a = self.allocator;
+        if (!safe_fs.isSafePathSegment(file_name)) return error.UnsafePathSegment;
+        var out_dir_handle = try safe_fs.ensureSubdirNoSymlink(project_dir, &.{"out"});
+        out_dir_handle.close();
         const out_dir = try std.fs.path.join(a, &.{ project_dir, "out" });
         defer a.free(out_dir);
-        try std.fs.cwd().makePath(out_dir);
 
         self.project_dir = try a.dupe(u8, project_dir);
         self.out_path = try std.fs.path.join(a, &.{ out_dir, file_name });
         const ext = std.fs.path.extension(file_name);
         const stem = file_name[0 .. file_name.len - ext.len];
-        const tmp_name = try std.fmt.allocPrint(a, "{s}.rendering{s}", .{ stem, ext });
+        const rand_hex = safe_fs.randomHex16();
+        const tmp_name = try std.fmt.allocPrint(a, "{s}.rendering-{s}{s}", .{ stem, rand_hex, ext });
         defer a.free(tmp_name);
         self.tmp_path = try std.fs.path.join(a, &.{ out_dir, tmp_name });
-        self.snapshot_path = try std.fs.path.join(a, &.{ out_dir, ".export-stage.json" });
+        const snap_name = try std.fmt.allocPrint(a, ".export-stage-{s}.json", .{rand_hex});
+        defer a.free(snap_name);
+        self.snapshot_path = try std.fs.path.join(a, &.{ out_dir, snap_name });
         self.report_path = try std.fs.path.join(a, &.{ out_dir, "verify-cues.json" });
+
+        try safe_fs.rejectSymlinkPath(self.out_path.?);
+        try safe_fs.rejectSymlinkPath(self.report_path.?);
+        try safe_fs.rejectSymlinkPath(self.tmp_path.?);
+        try safe_fs.rejectSymlinkPath(self.snapshot_path.?);
 
         // A stale report from an earlier export must not be read back as this one's result.
         std.fs.cwd().deleteFile(self.report_path.?) catch {};
         std.fs.cwd().deleteFile(self.tmp_path.?) catch {};
-        {
-            var f = try std.fs.cwd().createFile(self.snapshot_path.?, .{ .truncate = true });
-            defer f.close();
-            try f.writeAll(stage_json);
-        }
+        try safe_fs.writeFileAtomicNoSymlink(self.snapshot_path.?, stage_json);
 
         self.result = .{};
         self.err_len = 0;
@@ -408,9 +415,7 @@ pub const ExportJob = struct {
         const text = std.fs.cwd().readFileAlloc(a, path, 4 * 1024 * 1024) catch return;
         const fixed = std.mem.replaceOwned(u8, a, text, self.tmp_path.?, self.out_path.?) catch return;
         if (std.mem.eql(u8, text, fixed)) return;
-        var f = std.fs.cwd().createFile(path, .{ .truncate = true }) catch return;
-        defer f.close();
-        f.writeAll(fixed) catch {};
+        safe_fs.writeFileAtomicNoSymlink(path, fixed) catch {};
     }
 
     fn runChild(self: *ExportJob) !void {

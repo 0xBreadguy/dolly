@@ -20,6 +20,7 @@ const semantics_mod = kiln.layout.semantics;
 const host_types = kiln.host.types;
 
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
@@ -426,8 +427,10 @@ pub const StudioApp = struct {
     fn revealExport(self: *StudioApp) void {
         const out_dir = std.fs.path.join(self.allocator, &.{ self.session.project_dir, "out" }) catch return;
         defer self.allocator.free(out_dir);
+        const abs_out = std.fs.cwd().realpathAlloc(self.allocator, out_dir) catch return;
+        defer self.allocator.free(abs_out);
         const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
-        var child = std.process.Child.init(&.{ opener, out_dir }, self.allocator);
+        var child = std.process.Child.init(&.{ opener, abs_out }, self.allocator);
         child.stdin_behavior = .Ignore;
         child.stdout_behavior = .Ignore;
         child.stderr_behavior = .Ignore;
@@ -1450,9 +1453,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     {
         const nodes_path = try std.fs.path.join(allocator, &.{ out_dir, "studio-film.json" });
         defer allocator.free(nodes_path);
-        var f = try std.fs.cwd().createFile(nodes_path, .{ .truncate = true });
-        defer f.close();
-        try f.writeAll(resp.items);
+        try safe_fs.writeFileAtomicNoSymlink(nodes_path, resp.items);
     }
 
     // 2. Click the picture to set focus, then let the focus pull settle.

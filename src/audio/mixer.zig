@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const wav_mod = @import("wav.zig");
 const dsp_mod = @import("dsp.zig");
@@ -90,6 +91,12 @@ pub fn bounce(
         }
     else
         stage_mod.AudioMaster{};
+
+    // Cap total stereo f32 bounce memory (stems + reverb send/return + pre_master + master) to 1 GiB.
+    const max_bounce_bytes: usize = 1024 * 1024 * 1024;
+    const stereo_buf_bytes = std.math.mul(usize, total_samples, 2 * @sizeOf(f32)) catch return error.AudioMemoryBudgetExceeded;
+    const est_total_bytes = std.math.mul(usize, stereo_buf_bytes, stems_spec.len + 4) catch return error.AudioMemoryBudgetExceeded;
+    if (est_total_bytes > max_bounce_bytes) return error.AudioMemoryBudgetExceeded;
 
     var stem_bounces = try allocator.alloc(StemBounce, stems_spec.len);
     var built_stems: usize = 0;
@@ -463,6 +470,7 @@ pub fn writeBounceOutputs(
     master_wav_override: ?[]const u8,
     write_stems: bool,
 ) ![]u8 {
+    try safe_fs.rejectSymlinkPath(audio_out_dir);
     try std.fs.cwd().makePath(audio_out_dir);
 
     const master_path = if (master_wav_override) |p|
@@ -470,27 +478,32 @@ pub fn writeBounceOutputs(
     else
         try std.fs.path.join(allocator, &.{ audio_out_dir, "master.wav" });
     errdefer allocator.free(master_path);
+    try safe_fs.rejectSymlinkPath(master_path);
 
     try wav_mod.writeWavF32(allocator, master_path, &res.master);
 
     const report_path = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
     defer allocator.free(report_path);
+    try safe_fs.rejectSymlinkPath(report_path);
     try res.report.saveAtomic(allocator, report_path);
 
     if (write_stems) {
+        var stems_handle = try safe_fs.ensureSubdirNoSymlink(audio_out_dir, &.{"stems"});
+        stems_handle.close();
         const stems_dir = try std.fs.path.join(allocator, &.{ audio_out_dir, "stems" });
         defer allocator.free(stems_dir);
-        try std.fs.cwd().makePath(stems_dir);
         for (res.stems) |st| {
             if (!isSafePathSegment(st.id)) return error.UnsafeStemId;
             const fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{st.id});
             defer allocator.free(fname);
             const sp = try std.fs.path.join(allocator, &.{ stems_dir, fname });
             defer allocator.free(sp);
+            try safe_fs.rejectSymlinkPath(sp);
             try wav_mod.writeWavF32(allocator, sp, &st.dry);
         }
         const rev_path = try std.fs.path.join(allocator, &.{ stems_dir, "_reverb.wav" });
         defer allocator.free(rev_path);
+        try safe_fs.rejectSymlinkPath(rev_path);
         try wav_mod.writeWavF32(allocator, rev_path, &res.reverb_return);
     }
 

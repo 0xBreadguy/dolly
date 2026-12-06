@@ -406,7 +406,14 @@ pub const Pipeline = struct {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.scene_fbo);
         gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
         gl.glDisable(gl.GL_DEPTH_TEST);
-        gl.glClearDepthf(1.0);
+        gl.glDepthMask(gl.GL_TRUE);
+        if (gl_mod.is_macos) {
+            // Desktop OpenGL 4.1 Core: prefer `glClearDepth` over the ES-compat
+            // `glClearDepthf` (Apple's Software Renderer can ignore `glClearDepthf`).
+            gl.glClearDepth(1.0);
+        } else {
+            gl.glClearDepthf(1.0);
+        }
         gl.glClear(gl.GL_DEPTH_BUFFER_BIT);
 
         gl.glUseProgram(self.bg_prog);
@@ -426,8 +433,9 @@ pub const Pipeline = struct {
         gl.glBindVertexArray(self.empty_vao);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
-        // 1b: 3D UI Window plane
+        // 1b: 3D UI Window plane (single quad; always write depth for Stage gizmo occlusion)
         gl.glEnable(gl.GL_DEPTH_TEST);
+        gl.glDepthFunc(gl.GL_ALWAYS);
         gl.glUseProgram(self.win_prog);
         setVec2(self.win_prog, "uPlaneSize", .{ plane_w, plane_h });
         setMat4(self.win_prog, "uView", &view);
@@ -473,6 +481,7 @@ pub const Pipeline = struct {
 
         gl.glBindVertexArray(self.plane_vao);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        gl.glDepthFunc(gl.GL_LESS);
         gl.glDisable(gl.GL_DEPTH_TEST);
 
         // -------------------------------------------------------------------

@@ -3,7 +3,7 @@ const stage_mod = @import("../project/stage.zig");
 
 pub const CaptureOptions = struct {
     url: []const u8,
-    project_dir: []const u8,
+    project_dir: []const u8 = ".",
     width: u32 = 1280,
     height: u32 = 720,
     scale: u32 = 3, // 1280x720 @3x -> 3840x2160 crisp 4K; @4x -> 5120x2880
@@ -11,7 +11,63 @@ pub const CaptureOptions = struct {
     script_path: ?[]const u8 = null,
     state_interval_sec: f64 = 2.0,
     update_stage: bool = true,
+    use_gpu: bool = false,
 };
+
+pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
+    if (args.len < 1) return error.MissingUrl;
+    var opts = CaptureOptions{
+        .url = args[0],
+    };
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if ((std.mem.eql(u8, arg, "--dir") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
+            i += 1;
+            opts.project_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--scale") and i + 1 < args.len) {
+            i += 1;
+            opts.scale = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--wait-ms") and i + 1 < args.len) {
+            i += 1;
+            opts.wait_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--script") and i + 1 < args.len) {
+            i += 1;
+            opts.script_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            opts.use_gpu = true;
+        } else if (std.mem.eql(u8, arg, "--size") and i + 1 < args.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], 'x');
+            const ws = it.next() orelse return error.InvalidSize;
+            const hs = it.next() orelse return error.InvalidSize;
+            opts.width = try std.fmt.parseInt(u32, ws, 10);
+            opts.height = try std.fmt.parseInt(u32, hs, 10);
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return opts;
+}
+
+pub fn serializeConfigJson(allocator: std.mem.Allocator, opts: CaptureOptions, frames_dir: []const u8) ![]u8 {
+    const cfg = .{
+        .url = opts.url,
+        .framesDir = frames_dir,
+        .width = opts.width,
+        .height = opts.height,
+        .scale = opts.scale,
+        .waitMs = opts.wait_ms,
+        .scriptPath = opts.script_path,
+        .stateIntervalSec = opts.state_interval_sec,
+        .useGpu = opts.use_gpu,
+    };
+    var cfg_buf = std.ArrayList(u8).init(allocator);
+    errdefer cfg_buf.deinit();
+    try std.json.stringify(cfg, .{}, cfg_buf.writer());
+    return cfg_buf.toOwnedSlice();
+}
 
 pub const CapturedState = struct {
     id: []const u8,
@@ -64,13 +120,19 @@ const CDP_CAPTURE_MJS =
     \\
     \\async function launchChrome() {
     \\  const needNoSandbox = (typeof process.getuid === 'function' && process.getuid() === 0) || process.env.DOLLY_NO_SANDBOX === '1';
+    \\  const gpuFlags = cfg.useGpu
+    \\    ? (process.platform === 'linux'
+    \\        ? ['--use-gl=angle', '--use-angle=gl-egl', '--enable-webgl', '--ignore-gpu-blocklist']
+    \\        : ['--enable-webgl', '--ignore-gpu-blocklist'])
+    \\    : ['--disable-gpu'];
     \\  for (const bin of browserBins) {
     \\    let child = null;
     \\    try {
     \\      const flags = [
     \\        '--headless=new',
+    \\        `--window-size=${cfg.width},${cfg.height}`,
     \\        ...(needNoSandbox ? ['--no-sandbox'] : []),
-    \\        '--disable-gpu',
+    \\        ...gpuFlags,
     \\        '--disable-dev-shm-usage',
     \\        '--hide-scrollbars',
     \\        '--no-first-run',
@@ -112,7 +174,7 @@ const CDP_CAPTURE_MJS =
     \\        const id = nextId++;
     \\        const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
     \\        return new Promise((res, rej) => {
-    \\          const t = setTimeout(() => { pending.delete(id); rej(new Error(`CDP timeout: ${method}`)); }, 15000);
+    \\          const t = setTimeout(() => { pending.delete(id); rej(new Error(`CDP timeout: ${method}`)); }, 30000);
     \\          pending.set(id, { res: (v) => { clearTimeout(t); res(v); }, rej: (e) => { clearTimeout(t); rej(e); } });
     \\          sock.send(JSON.stringify(msg));
     \\        });
@@ -148,8 +210,15 @@ const CDP_CAPTURE_MJS =
     \\async function settlePaint(cdp, sessionId) {
     \\  await cdp.send('Runtime.evaluate', {
     \\    expression: `(async () => {
-    \\      if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch {} }
-    \\      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    \\      if (document.fonts && document.fonts.ready) {
+    \\        try { await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 4000))]); } catch {}
+    \\      }
+    \\      await new Promise((r) => {
+    \\        let done = false;
+    \\        const fin = () => { if (!done) { done = true; r(); } };
+    \\        setTimeout(fin, 1500);
+    \\        requestAnimationFrame(() => requestAnimationFrame(fin));
+    \\      });
     \\      return true;
     \\    })()`,
     \\    awaitPromise: true,
@@ -282,24 +351,12 @@ pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
     defer allocator.free(frames_dir);
     try std.fs.cwd().makePath(frames_dir);
 
-    const cfg = .{
-        .url = opts.url,
-        .framesDir = frames_dir,
-        .width = opts.width,
-        .height = opts.height,
-        .scale = opts.scale,
-        .waitMs = opts.wait_ms,
-        .scriptPath = opts.script_path,
-        .stateIntervalSec = opts.state_interval_sec,
-    };
-
-    var cfg_buf = std.ArrayList(u8).init(allocator);
-    defer cfg_buf.deinit();
-    try std.json.stringify(cfg, .{}, cfg_buf.writer());
+    const cfg_json = try serializeConfigJson(allocator, opts, frames_dir);
+    defer allocator.free(cfg_json);
 
     // Pipe embedded ESM driver directly via stdin (`node --input-type=module - <cfg>`) so
     // concurrent captures never collide on a shared temporary driver file.
-    var child = std.process.Child.init(&.{ "node", "--input-type=module", "-", cfg_buf.items }, allocator);
+    var child = std.process.Child.init(&.{ "node", "--input-type=module", "-", cfg_json }, allocator);
     child.stdin_behavior = .Pipe;
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;

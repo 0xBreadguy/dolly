@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("stage.zig");
+const video_source = @import("../renderer/video_source.zig");
 
 /// Manages live two-way sync between Dolly's in-memory mutable `Stage` and `<dir>/stage.json`:
 /// - UI edits mark `dirty = true` and debounce (~150ms) an atomic `.tmp` + rename write.
@@ -195,7 +196,11 @@ pub const StageSession = struct {
                 hasher.update(std.mem.asBytes(&fstat.size));
             } else |_| {}
             if (i == 0) {
-                if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                if (video_source.isVideoPath(st.source)) {
+                    if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
+                } else {
+                    if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                }
             }
         }
         self.sources_hash = hasher.final();

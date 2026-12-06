@@ -83,6 +83,7 @@ pub const Pipeline = struct {
     final_fbo: gl.GLuint = 0,
     final_tex: gl.GLuint = 0,
     final_depth_rb: gl.GLuint = 0,
+    final_hdr: bool = false,
 
     passes_fbo: gl.GLuint = 0,
     passes_tex: gl.GLuint = 0,
@@ -99,12 +100,26 @@ pub const Pipeline = struct {
         width: u32,
         height: u32,
     ) !Pipeline {
+        return initWithCacheAndPrecision(caps, program_cache, width, height, false);
+    }
+
+    /// Initializes the render graph with optional `GL_RGBA16F` high-precision final output targets
+    /// (used by 10-bit/16-bit `ProRes 4444` export via Kiln `v0.3.0` GPU quant pack).
+    pub fn initWithCacheAndPrecision(
+        caps: gl_mod.GlCaps,
+        program_cache: ?*kiln.gfx.shaders.ProgramCache,
+        width: u32,
+        height: u32,
+        high_precision_output: bool,
+    ) !Pipeline {
         if (!caps.has_color_buffer_float) {
             std.log.err("GPU lacks GL_EXT_color_buffer_float (required for RGBA16F HDR targets).", .{});
             return error.MissingFloatFramebufferSupport;
         }
 
-        var self = Pipeline{};
+        var self = Pipeline{
+            .final_hdr = high_precision_output,
+        };
         errdefer self.teardown(true);
 
         self.bg_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BG_FRAG, "bg");
@@ -290,8 +305,10 @@ pub const Pipeline = struct {
             try checkFbo("bloom_e");
         }
 
-        // Pass 4: Final Film / Stage RGBA8 + Depth24 (for depth-tested 3D Stage gizmos)
-        self.final_tex = createRenderTex(w, h, gl.GL_RGBA8, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, gl.GL_LINEAR);
+        // Pass 4: Final Film / Stage (RGBA8 by default, RGBA16F for 10/16-bit ProRes 4444) + Depth24
+        const out_internal_fmt: gl.GLint = if (self.final_hdr) @intCast(gl_mod.GL_RGBA16F) else gl.GL_RGBA8;
+        const out_type: gl.GLenum = if (self.final_hdr) gl_mod.GL_HALF_FLOAT else gl.GL_UNSIGNED_BYTE;
+        self.final_tex = createRenderTex(w, h, out_internal_fmt, gl.GL_RGBA, out_type, gl.GL_LINEAR);
         gl.glGenRenderbuffers(1, &self.final_depth_rb);
         gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, self.final_depth_rb);
         gl.glRenderbufferStorage(gl.GL_RENDERBUFFER, gl.GL_DEPTH_COMPONENT24, @intCast(w), @intCast(h));
@@ -301,8 +318,8 @@ pub const Pipeline = struct {
         gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_RENDERBUFFER, self.final_depth_rb);
         try checkFbo("final");
 
-        // Pass 5: 6-up Passes breakdown RGBA8
-        self.passes_tex = createRenderTex(w, h, gl.GL_RGBA8, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, gl.GL_LINEAR);
+        // Pass 5: 6-up Passes breakdown
+        self.passes_tex = createRenderTex(w, h, out_internal_fmt, gl.GL_RGBA, out_type, gl.GL_LINEAR);
         gl.glGenFramebuffers(1, &self.passes_fbo);
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.passes_fbo);
         gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.passes_tex, 0);

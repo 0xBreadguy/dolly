@@ -150,6 +150,54 @@ pub const UiTexture = struct {
         };
     }
 
+    /// Allocates immutable `GL_SRGB8_ALPHA8` texture storage + mip chain without initial pixel upload
+    /// (used for animated video UI states updated in-place via `updateRgba`).
+    pub fn initStorage(width: u32, height: u32, caps: gl_mod.GlCaps) !UiTexture {
+        if (width == 0 or height == 0) return error.InvalidTextureDimensions;
+        if (@as(i32, @intCast(width)) > caps.max_texture_size or @as(i32, @intCast(height)) > caps.max_texture_size) {
+            return error.TextureExceedsGpuLimit;
+        }
+
+        const levels = mipLevelCount(width, height);
+        var tex: gl.GLuint = 0;
+        gl.glGenTextures(1, &tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+        if (caps.has_anisotropy and caps.max_anisotropy > 1.0) {
+            gl.glTexParameterf(gl.GL_TEXTURE_2D, gl_mod.GL_TEXTURE_MAX_ANISOTROPY_EXT, caps.max_anisotropy);
+        }
+
+        return .{
+            .id = tex,
+            .width = width,
+            .height = height,
+        };
+    }
+
+    /// Updates an existing `UiTexture` in-place with top-down RGBA8 pixels and regenerates its mip chain on GPU.
+    pub fn updateRgba(self: *UiTexture, rgba_top_down: []const u8) !void {
+        const expected = @as(usize, self.width) * @as(usize, self.height) * 4;
+        if (rgba_top_down.len < expected) return error.InvalidTextureBuffer;
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.id);
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+        gl.glTexSubImage2D(
+            gl.GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            @intCast(self.width),
+            @intCast(self.height),
+            gl.GL_RGBA,
+            gl.GL_UNSIGNED_BYTE,
+            rgba_top_down.ptr,
+        );
+        gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
+    }
+
     pub fn deinit(self: *UiTexture) void {
         if (self.id != 0) {
             gl.glDeleteTextures(1, &self.id);

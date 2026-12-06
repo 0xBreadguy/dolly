@@ -3,7 +3,7 @@ const kiln = @import("kiln");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gizmos_mod = @import("../renderer/gizmos.zig");
-const tex_mod = @import("../renderer/textures.zig");
+const video_source = @import("../renderer/video_source.zig");
 const cam_mod = @import("../renderer/camera.zig");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
@@ -40,7 +40,7 @@ pub const DollyViewport = struct {
     gl_generation: u32 = 0,
     pipeline: pipe_mod.Pipeline = .{},
     pipeline_ready: bool = false,
-    state_textures: std.ArrayListUnmanaged(tex_mod.UiTexture) = .{},
+    media: ?video_source.StateMediaSet = null,
     loaded_revision: u64 = 0,
     loaded_sources_hash: u64 = 0,
     plane_aspect: f32 = 16.0 / 9.0,
@@ -65,7 +65,6 @@ pub const DollyViewport = struct {
 
     pub fn deinit(self: *DollyViewport) void {
         self.releaseGl(true);
-        self.state_textures.deinit(self.allocator);
     }
 
     pub fn hooks(self: *DollyViewport) kiln.gfx.viewport.ViewportHooks {
@@ -155,19 +154,20 @@ pub const DollyViewport = struct {
             };
         }
 
-        if (self.state_textures.items.len == 0 or self.loaded_revision != self.session.revision) {
+        if (self.media == null or self.loaded_revision != self.session.revision) {
             self.reloadStateTextures(caps) catch |err| {
                 std.log.err("Dolly state texture load failed: {}", .{err});
                 return false;
             };
         }
-        return self.state_textures.items.len > 0;
+        return if (self.media) |m| m.textures.len > 0 else false;
     }
 
     fn reloadStateTextures(self: *DollyViewport, caps: gl_mod.GlCaps) !void {
         const s = &self.session.current;
-        // Skip PNG re-decode for slider edits, but reload whenever state count, paths, or file mtimes change!
-        if (self.state_textures.items.len == s.states.len and
+        // Skip media re-load for slider edits, but reload whenever state count, paths, or file mtimes change!
+        if (self.media != null and
+            self.media.?.textures.len == s.states.len and
             self.loaded_revision != 0 and
             self.loaded_sources_hash == self.session.sources_hash)
         {
@@ -175,19 +175,21 @@ pub const DollyViewport = struct {
             return;
         }
 
-        for (self.state_textures.items) |*t| t.deinit();
-        self.state_textures.clearRetainingCapacity();
+        if (self.media) |*m| {
+            m.deinit(true);
+            self.media = null;
+        }
 
-        for (s.states) |st| {
-            const full_path = try std.fs.path.join(self.allocator, &.{ self.session.project_dir, st.source });
-            defer self.allocator.free(full_path);
-            const tex = try tex_mod.UiTexture.uploadFromPng(self.allocator, full_path, caps);
-            try self.state_textures.append(self.allocator, tex);
-        }
-        if (self.state_textures.items.len > 0) {
-            const t0 = self.state_textures.items[0];
-            self.plane_aspect = @as(f32, @floatFromInt(t0.width)) / @max(1.0, @as(f32, @floatFromInt(t0.height)));
-        }
+        const next_media = try video_source.StateMediaSet.init(
+            self.allocator,
+            self.session.project_dir,
+            s.states,
+            caps,
+            s.meta.fps,
+            false,
+        );
+        self.plane_aspect = next_media.planeAspect();
+        self.media = next_media;
         self.loaded_revision = self.session.revision;
         self.loaded_sources_hash = self.session.sources_hash;
     }
@@ -197,10 +199,10 @@ pub const DollyViewport = struct {
             self.pipeline.teardown(gl_valid);
             self.pipeline_ready = false;
         }
-        if (gl_valid) {
-            for (self.state_textures.items) |*t| t.deinit();
+        if (self.media) |*m| {
+            m.deinit(gl_valid);
+            self.media = null;
         }
-        self.state_textures.clearRetainingCapacity();
         self.loaded_revision = 0;
     }
 
@@ -210,11 +212,16 @@ pub const DollyViewport = struct {
         self.prepare_calls += 1;
 
         const eval = self.currentEval();
+        if (self.media) |*m| {
+            m.updateForEval(self.session.current.states, &eval) catch |err| {
+                std.log.warn("Dolly video state update failed: {}", .{err});
+            };
+        }
         const taps: u32 = if (vp.headless and vp.physical.w >= 3840) 256 else self.interactive_dof_taps;
         const out = self.pipeline.renderFrameWithStageCam(
             &self.session.current,
             &eval,
-            self.state_textures.items,
+            self.media.?.textures,
             self.mode,
             .{ .dof_taps = taps },
             false,

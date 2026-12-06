@@ -1257,22 +1257,13 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 // semantic snapshot, slider save-back, and external stage.json hot-reload!
 // ---------------------------------------------------------------------------
 
+pub const VerifyStudioSummary = struct {
+    prepare_calls: u64,
+    focus_clicks: u64,
+};
+
 pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !void {
-    try std.fs.cwd().makePath(out_dir);
-
-    const app = try StudioApp.init(allocator, project_dir);
-    defer app.deinit();
-
-    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
-        .width = 1600,
-        .height = 960,
-        .dpr = 1.0,
-    }, STUDIO_ATLAS, app.callbacks());
-    defer driver.deinit();
-
-    var resp = std.ArrayList(u8).init(allocator);
-    defer resp.deinit();
-
+    const summary = try verifyStudioHeadlessQuiet(allocator, project_dir, out_dir);
     const p_film = try std.fs.path.join(allocator, &.{ out_dir, "studio-film.png" });
     defer allocator.free(p_film);
     const p_stage = try std.fs.path.join(allocator, &.{ out_dir, "studio-stage.png" });
@@ -1282,11 +1273,34 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     const p_sound = try std.fs.path.join(allocator, &.{ out_dir, "studio-sound.png" });
     defer allocator.free(p_sound);
 
-    // 1. Film mode snapshot + semantic check
+    const stdout = std.io.getStdOut().writer();
+    try stdout.print("[dolly-studio-verify] PASS: Film + Stage + Passes + Sound rendered ({d} prepares, {d} focus click, two-way stage.json verified)\n", .{
+        summary.prepare_calls,
+        summary.focus_clicks,
+    });
+    try stdout.print("  screenshots: {s}, {s}, {s}, {s}\n", .{ p_film, p_stage, p_passes, p_sound });
+}
+
+pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !VerifyStudioSummary {
+    try std.fs.cwd().makePath(out_dir);
+
+    const app = try StudioApp.init(allocator, project_dir);
+    defer app.deinit();
+
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+        .width = 1600,
+        .height = 960,
+        .dpr = 1.0,
+        .output_dir = out_dir,
+    }, STUDIO_ATLAS, app.callbacks());
+    defer driver.deinit();
+
+    var resp = std.ArrayList(u8).init(allocator);
+    defer resp.deinit();
+
+    // 1. Film mode snapshot + semantic check (relative filenames confined to `output_dir` per KILN-01)
     {
-        const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"snapshot\",\"png\":\"{s}\"}}", .{p_film});
-        defer allocator.free(cmd);
-        try driver.handleCommandJson(cmd, resp.writer());
+        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-film.png\"}", resp.writer());
         if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioFilmSnapshotFailed;
         if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
         if (std.mem.indexOf(u8, resp.items, "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
@@ -1307,9 +1321,7 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     if (app.vp.mode != .stage) return error.StageModeSwitchFailed;
     resp.clearRetainingCapacity();
     {
-        const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"snapshot\",\"png\":\"{s}\"}}", .{p_stage});
-        defer allocator.free(cmd);
-        try driver.handleCommandJson(cmd, resp.writer());
+        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-stage.png\"}", resp.writer());
         if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioStageSnapshotFailed;
     }
 
@@ -1319,9 +1331,7 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     if (app.vp.mode != .passes) return error.PassesModeSwitchFailed;
     resp.clearRetainingCapacity();
     {
-        const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"snapshot\",\"png\":\"{s}\"}}", .{p_passes});
-        defer allocator.free(cmd);
-        try driver.handleCommandJson(cmd, resp.writer());
+        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-passes.png\"}", resp.writer());
         if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioPassesSnapshotFailed;
     }
 
@@ -1342,9 +1352,7 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     if (!app.sound_mode) return error.SoundModeSwitchFailed;
     resp.clearRetainingCapacity();
     {
-        const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"snapshot\",\"png\":\"{s}\"}}", .{p_sound});
-        defer allocator.free(cmd);
-        try driver.handleCommandJson(cmd, resp.writer());
+        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"studio-sound.png\"}", resp.writer());
         if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioSoundSnapshotFailed;
         if (app.live_mix.hasAudio()) {
             if (std.mem.indexOf(u8, resp.items, "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
@@ -1366,10 +1374,8 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
         return error.TwoWaySaveMismatch;
     }
 
-    const stdout = std.io.getStdOut().writer();
-    try stdout.print("[dolly-studio-verify] PASS: Film + Stage + Passes + Sound rendered ({d} prepares, {d} focus click, two-way stage.json verified)\n", .{
-        app.vp.prepare_calls,
-        app.vp.focus_clicks,
-    });
-    try stdout.print("  screenshots: {s}, {s}, {s}, {s}\n", .{ p_film, p_stage, p_passes, p_sound });
+    return .{
+        .prepare_calls = app.vp.prepare_calls,
+        .focus_clicks = app.vp.focus_clicks,
+    };
 }

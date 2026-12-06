@@ -11,6 +11,7 @@ const video_source = @import("renderer/video_source.zig");
 const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
 const render_4k = @import("export/render_4k.zig");
+const studio_app = @import("studio/app.zig");
 const verify_cues = @import("export/verify_cues.zig");
 const audio_wav = @import("audio/wav.zig");
 const audio_dsp = @import("audio/dsp.zig");
@@ -917,4 +918,56 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
         if (dr + dg + db > 40) diff_pixels += 1;
     }
     try std.testing.expect(diff_pixels > 1500);
+}
+
+test "Kiln v0.4.0 verifyStudioHeadless passes KILN-01 output_dir confinement for Film, Stage, Passes, and Sound" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const frames_dir = try std.fs.path.join(allocator, &.{ dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+
+    // Create two fast synthetic 320x180 PNG frames for the scored preset
+    const tw: u32 = 320;
+    const th: u32 = 180;
+    const px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(px);
+    for (0..th) |y| {
+        for (0..tw) |x| {
+            const idx = (y * tw + x) * 4;
+            px[idx + 0] = @intCast((x * 255) / tw);
+            px[idx + 1] = @intCast((y * 255) / th);
+            px[idx + 2] = 180;
+            px[idx + 3] = 255;
+        }
+    }
+    const f1 = try std.fs.path.join(allocator, &.{ frames_dir, "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try std.fs.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
+    defer allocator.free(f2);
+    try kiln.headless.png.writePng(allocator, f1, @intCast(tw), @intCast(th), px);
+    try kiln.headless.png.writePng(allocator, f2, @intCast(tw), @intCast(th), px);
+
+    const scored = stage_mod.makeScoredPreset("studio-v040-test", .macro_reveal);
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &scored);
+
+    const verify_dir = try std.fs.path.join(allocator, &.{ dir_path, "verify-out" });
+    defer allocator.free(verify_dir);
+
+    const summary = try studio_app.verifyStudioHeadlessQuiet(allocator, dir_path, verify_dir);
+    try std.testing.expect(summary.prepare_calls > 0);
+    try std.testing.expectEqual(@as(u64, 1), summary.focus_clicks);
+
+    for ([_][]const u8{ "studio-film.png", "studio-stage.png", "studio-passes.png", "studio-sound.png" }) |name| {
+        const p = try std.fs.path.join(allocator, &.{ verify_dir, name });
+        defer allocator.free(p);
+        const st = try std.fs.cwd().statFile(p);
+        try std.testing.expect(st.size > 4096);
+    }
 }

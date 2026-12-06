@@ -1,6 +1,6 @@
 # Dolly — Architecture, Shader Pipeline & Sound Specification
 
-**Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into Rex-style macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
+**Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
 - **Stack:** Zig `0.14.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v0.4.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
@@ -386,7 +386,7 @@ Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound
 3. **Closed Source Set (WAV + 3 Procedural Primitives):**
    - `wav`: 48 kHz f32 WAV on disk (external music or AI-generated stems like ACE-Step imported via `dolly audio import`), with optional `takes[]` + `active_take` (max 8) and `provenance` metadata (`tool`, `prompt`, `seed`, `sha256`) for A/B auditioning. Dolly never executes generative models internally.
    - `hit`: Sample-accurate one-shot transient (WAV sample or built-in seeded noise-burst + pitch-drop knock) triggered directly by `cue:<id>` or `state:*` IDs—guaranteed to stay locked when the film is retimed.
-   - `tone`: Lightweight saw/sine/triangle oscillator + optional sub-octave + detune + AR envelope, enabling camera-ridden bass pulls (`rexdr`'s signature) and letting `dolly init` ship a scored preset with zero binary audio files.
+   - `tone`: Lightweight saw/sine/triangle oscillator + optional sub-octave + detune + AR envelope, enabling camera-ridden bass pulls and letting `dolly init` ship a scored preset with zero binary audio files.
    - `noise`: Seeded filtered room tone / bed.
    - Per-stem PRNG seeds derive from `meta.seed ^ hash(stem.id)` so adding/reordering stems never perturbs other stems' noise.
 4. **Camera-Driven Modulation (`f rides the camera`):**
@@ -501,7 +501,7 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
 ## 7. Tight v0.1 → v0.4 Milestone Plan
 
 ### Milestone 1 — First Macro Subpixel + DoF 4K Frame *(Landed — Proof of Visual Quality)*
-**Goal:** Produce a genuine, Rex-grade `3840×2160` macro still & 3-second 60fps MP4 clip on disk—validating the fixed shader pipeline, `RGBA16F` depth-in-alpha CoC DoF (`256` taps), RGB subpixel mask + `fwidth` anti-shimmer pullback, overhead Gaussian light pool, Fresnel sheen, quarter-res bloom, and filmic composite.
+**Goal:** Produce a genuine, production-grade `3840×2160` macro still & 3-second 60fps MP4 clip on disk—validating the fixed shader pipeline, `RGBA16F` depth-in-alpha CoC DoF (`256` taps), RGB subpixel mask + `fwidth` anti-shimmer pullback, overhead Gaussian light pool, Fresnel sheen, quarter-res bloom, and filmic composite.
 - **Deliverables:**
   - `build.zig` + `stage.json` v0.1 parser/serializer + `dolly init` (with crisp procedural `@4x` sample UI frame).
   - Fixed 5-pass GLES 3.1/3.2 pipeline (`renderer/pipeline.zig`, `shaders.zig`, `camera.zig`, `textures.zig`).

@@ -14,6 +14,7 @@ const audio_dsp = @import("audio/dsp.zig");
 const audio_mod = @import("audio/modulation.zig");
 const audio_loud = @import("audio/loudness.zig");
 const audio_mixer = @import("audio/mixer.zig");
+const audio_live = @import("audio/live_mix.zig");
 
 test "stage preset save, reload, and sorted-timestamp validation" {
     const allocator = std.testing.allocator;
@@ -601,4 +602,44 @@ test "M4a: stepped camera-speed modulation through TPT SVF stays smooth and clic
     }
     // Smooth 220 Hz sine through stable SVF should have small sample-to-sample derivative (no clicks)
     try std.testing.expect(max_step < 0.06);
+}
+
+test "M4b: LiveMix unmodified playback matches offline bounce byte-for-byte, session-only solo isolates stems" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    const s = stage_mod.makeScoredPreset("livemix-test", .macro_reveal);
+    var mix = audio_live.LiveMix.init(allocator);
+    defer mix.deinit();
+
+    const bounced = mix.tick(&s, dir_path, 16.0 / 9.0, 1, true);
+    try std.testing.expect(bounced);
+    try std.testing.expect(mix.hasAudio());
+
+    // 1. Unmodified playback buffer is identical to offline bounce master
+    var offline = try audio_mixer.bounce(allocator, &s, dir_path, 16.0 / 9.0, null);
+    defer offline.deinit(allocator);
+    const pb = mix.playbackBuffer() orelse return error.MissingPlaybackBuffer;
+    try std.testing.expectEqualSlices(f32, offline.master.samples, pb.samples);
+
+    // 2. Live camera ride readout at t = 2.2 s is above base cutoff (camera moving fast)
+    const live_lp = mix.liveRideValue(1, .lowpass_hz, 2.2) orelse return error.MissingRideValue;
+    try std.testing.expect(live_lp > 150.0);
+
+    // 3. Session-only solo isolates stem 0 (`ticks`) and mutes other stems in playhead metering
+    mix.toggleSolo(0);
+    try std.testing.expect(mix.isSolo(0));
+    const lv_solo = mix.levelsAt(2.0);
+    try std.testing.expect(lv_solo.stem_db[0] > -30.0);
+    try std.testing.expect(lv_solo.stem_db[1] <= -119.0);
+    try std.testing.expect(lv_solo.reverb_db <= -119.0);
+
+    mix.clearSolo();
+    try std.testing.expect(!mix.isSolo(0));
+    const lv_full = mix.levelsAt(2.0);
+    try std.testing.expect(lv_full.stem_db[1] > -30.0);
+    try std.testing.expect(lv_full.reverb_db > -45.0);
 }

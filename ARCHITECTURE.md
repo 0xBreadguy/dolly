@@ -519,7 +519,7 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
   - Automated post-export FFmpeg cue-sync verifier (`verify_cues.zig`) integrated into `dolly render`, `dolly verify-cues`, and `dolly mcp`, validated with synthetic flash/tone + real state-cut fixtures.
   - `dolly capture <url>` headless CDP `@3x`/`@4x` URL & scripted multi-state capture CLI feeding directly into `frames/` and `stage.json`.
 
-### Milestone 4 — Dolly Sound *(M4a Landed — M4b Studio Sound View & SDL3 Playback Next)*
+### Milestone 4 — Dolly Sound *(Landed — M4a Headless Engine + M4b Studio Sound View & SDL3 Playback)*
 **Goal:** Deterministic, camera-coupled stem audio authored in `stage.json`, rendered by one pure-CPU Zig 48 kHz bounce engine, audited without ears via structured reports + sound sheets, and previewed in `dolly open`.
 - **Split for clean execution:**
   - **M4a — Headless Engine, Schema, Mux Fixes & Verification *(Landed)*:**
@@ -528,7 +528,7 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
     - `src/audio/` pure-CPU engine (`wav`, `sources` [`wav`, `hit`, `tone`, `noise`], `dsp` [TPT SVF, static EQ, offline FFT convolution reverb with seeded procedural or WAV IR, 4× oversampled true-peak lookahead limiter], `modulation` [750 Hz control track + asymmetric one-pole follower baked from `t=0`], `mixer`, `loudness` [native BS.1770-4 + `report.json` with telemetry percentiles, ride stats, hit salience, lint flags, bounce delta]).
     - CLI: `dolly bounce`, `dolly audio import`, `dolly render --remux` / `--stems`, plus scored `dolly init` preset with zero binary audio assets.
     - Verifier & MCP: EBU R128 loudness (`ffmpeg ebur128=peak=true`) + `stem_id` onset gating in `verify_cues.zig`; audio mutations in `act`, sound-sheet PNG in `render` (`--mode sound`), playhead levels/telemetry/rides in `snapshot`.
-  - **M4b — Studio Sound View & SDL3 Playback (`dolly open`):**
+  - **M4b — Studio Sound View & SDL3 Playback (`dolly open`) *(Landed)*:**
     - Unified **Sound** view in Kiln: stem lanes (`M`/`S` with session-only solo, gain/send sliders), baked camera-ride lane, selected-stem inspector with orange `f` badges, playhead `SdfRect.fill_fraction` meters, and master EBU R128 loudness panel + rolling short-term graph.
     - SDL3 audio stream playback from cached dry-stem + reverb buffers (instant live gain/mute/solo sum; ~150 ms debounced re-bounce on DSP/keyframe edits; audio stream sample clock drives playhead).
 - **Verification Gates:**

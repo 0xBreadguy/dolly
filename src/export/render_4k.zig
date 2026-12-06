@@ -5,6 +5,7 @@ const timeline_mod = @import("../project/timeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const tex_mod = @import("../renderer/textures.zig");
+const audio_mixer = @import("../audio/mixer.zig");
 
 pub const VideoCodec = enum {
     h264,
@@ -22,6 +23,7 @@ pub const RenderOptions = struct {
     still_frame: ?u64 = null,
     codec: VideoCodec = .h264,
     transparent: bool = false,
+    write_stems: bool = false,
 };
 
 pub const RenderSummary = struct {
@@ -170,15 +172,20 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         "pipe:0",
     });
 
-    var audio_full_path: ?[]u8 = null;
-    defer if (audio_full_path) |p| allocator.free(p);
-    var audio_filter: ?[]u8 = null;
-    defer if (audio_filter) |p| allocator.free(p);
-    var dur_str: ?[]u8 = null;
-    defer if (dur_str) |p| allocator.free(p);
-    if (s.audio) |aud| {
-        audio_full_path = try std.fs.path.join(allocator, &.{ opts.project_dir, aud.path });
-        try argv.appendSlice(&.{ "-i", audio_full_path.? });
+    var audio_master_wav: ?[]u8 = null;
+    defer if (audio_master_wav) |p| allocator.free(p);
+    if (s.audio != null) {
+        const out_dir = std.fs.path.dirname(opts.out_path) orelse ".";
+        const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+        defer allocator.free(audio_out_dir);
+        const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+        defer allocator.free(prev_rep);
+
+        var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, plane_aspect, prev_rep);
+        defer bounced.deinit(allocator);
+
+        audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
+        try argv.appendSlice(&.{ "-i", audio_master_wav.? });
     }
 
     // Explicit BT.709 RGB->YUV conversion + VUI/container color tags so UI brand colors never shift
@@ -215,37 +222,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         },
     }
 
-    if (s.audio) |aud| {
-        const exact_dur = @as(f64, @floatFromInt(total_frames)) / @as(f64, @floatFromInt(s.meta.fps));
-        dur_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{exact_dur});
-        if (aud.offset_sec > 0.0005) {
-            const delay_ms: u64 = @intFromFloat(@round(aud.offset_sec * 1000.0));
-            audio_filter = try std.fmt.allocPrint(
-                allocator,
-                "[1:a]adelay={d}:all=1,volume={d:.2}dB,apad[a]",
-                .{ delay_ms, aud.gain_db },
-            );
-        } else if (aud.offset_sec < -0.0005) {
-            audio_filter = try std.fmt.allocPrint(
-                allocator,
-                "[1:a]atrim=start={d:.6},asetpts=PTS-STARTPTS,volume={d:.2}dB,apad[a]",
-                .{ -aud.offset_sec, aud.gain_db },
-            );
-        } else {
-            audio_filter = try std.fmt.allocPrint(
-                allocator,
-                "[1:a]volume={d:.2}dB,apad[a]",
-                .{aud.gain_db},
-            );
+    if (audio_master_wav != null) {
+        try argv.appendSlice(&.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
+        switch (opts.codec) {
+            .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k" }),
+            .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
         }
-        try argv.appendSlice(&.{
-            "-filter_complex", audio_filter.?,
-            "-map",            "0:v:0",
-            "-map",            "[a]",
-            "-c:a",            "aac",
-            "-b:a",            "256k",
-            "-t",              dur_str.?,
-        });
     } else {
         try argv.append("-an");
     }
@@ -292,4 +274,73 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
         caps.renderer,
     );
+}
+
+/// Fast audio-only re-bounce and stream-copy remux (`-c:v copy`) onto an existing rendered video
+/// without re-rendering 4K GPU frames.
+pub fn remuxAudio(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    video_path: []const u8,
+    out_path: []const u8,
+    codec: VideoCodec,
+    write_stems: bool,
+) !f64 {
+    var timer = try std.time.Timer.start();
+
+    const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+    defer allocator.free(stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+    const s = loaded.stage();
+    if (s.audio == null) return error.NoAudioConfigured;
+
+    const out_dir = std.fs.path.dirname(out_path) orelse ".";
+    if (out_dir.len > 0) try std.fs.cwd().makePath(out_dir);
+    const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+    defer allocator.free(audio_out_dir);
+    const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+    defer allocator.free(prev_rep);
+
+    var bounced = try audio_mixer.bounce(allocator, s, project_dir, null, prev_rep);
+    defer bounced.deinit(allocator);
+    const master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, write_stems);
+    defer allocator.free(master_wav);
+
+    // If remuxing in-place, write to a temp sibling then atomically rename
+    const same_path = std.mem.eql(u8, video_path, out_path);
+    const target_path = if (same_path)
+        try std.fmt.allocPrint(allocator, "{s}.remux.tmp.{s}", .{ out_path, if (codec == .prores4444) "mov" else "mp4" })
+    else
+        try allocator.dupe(u8, out_path);
+    defer allocator.free(target_path);
+
+    var argv = std.ArrayList([]const u8).init(allocator);
+    defer argv.deinit();
+    try argv.appendSlice(&.{
+        "ffmpeg", "-y",         "-loglevel", "error",
+        "-i",     video_path,   "-i",        master_wav,
+        "-map",   "0:v:0",      "-map",      "1:a:0",
+        "-c:v",   "copy",       "-ar",       "48000",
+    });
+    switch (codec) {
+        .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),
+        .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+    }
+    try argv.append(target_path);
+
+    const res = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv.items,
+        .max_output_bytes = 256 * 1024,
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .Exited or res.term.Exited != 0) return error.FfmpegRemuxFailed;
+
+    if (same_path) {
+        try std.fs.cwd().rename(target_path, out_path);
+    }
+
+    return @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
 }

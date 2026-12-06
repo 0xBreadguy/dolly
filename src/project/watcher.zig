@@ -229,7 +229,8 @@ pub const StageSession = struct {
     fn loadAudioPeaksIfPresent(self: *StageSession) void {
         self.has_audio_peaks = false;
         const aud = self.current.audio orelse return;
-        const full = std.fs.path.join(self.allocator, &.{ self.project_dir, aud.path }) catch return;
+        const rel_path = aud.path orelse return;
+        const full = std.fs.path.join(self.allocator, &.{ self.project_dir, rel_path }) catch return;
         defer self.allocator.free(full);
 
         const data = std.fs.cwd().readFileAlloc(self.allocator, full, 32 * 1024 * 1024) catch return;

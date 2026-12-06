@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0xBreadguy/dolly/schemas/stage.v0.2.schema.json",
+  "title": "Dolly Stage Project (v0.2 — Dolly Sound)",
+  "description": "Git-native 3D UI cinema stage, camera track, shader surface, deterministic 48 kHz multi-stem sound with camera-driven modulation, and verification cue specification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "meta", "states", "keyframes"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": ["0.1", "0.2"]
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "fps", "duration_sec", "resolution"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "fps": { "type": "integer", "enum": [24, 30, 60], "default": 60 },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0, "maximum": 600 },
+        "resolution": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 320, "maximum": 7680 },
+            { "type": "integer", "minimum": 240, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [3840, 2160]
+        },
+        "seed": { "type": "integer", "minimum": 0, "default": 1337 }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "background_mode": {
+          "type": "string",
+          "enum": ["void", "cyclorama", "transparent"],
+          "default": "cyclorama"
+        },
+        "background_color": { "$ref": "#/$defs/rgb_linear" },
+        "cyclorama_inner": { "$ref": "#/$defs/rgb_linear" },
+        "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
+        "plane_width_m": { "type": "number", "exclusiveMinimum": 0.1, "maximum": 10.0 },
+        "corner_radius_px": { "type": "number", "minimum": 0, "maximum": 256 },
+        "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50 }
+      }
+    },
+    "lens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "focal_length_mm": { "type": "number", "minimum": 18, "maximum": 200 },
+        "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+        "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
+        "focus_point_uv": { "$ref": "#/$defs/vec2" },
+        "max_coc_px": { "type": "number", "minimum": 0, "maximum": 96 }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "virtual_resolution": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 320, "maximum": 7680 },
+            { "type": "integer", "minimum": 240, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "subpixel_layout": { "type": "string", "enum": ["rgb_stripe", "bgr_stripe", "oled_stripe", "none"] },
+        "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "subpixel_peak": { "type": "number", "minimum": 1.05, "maximum": 6.0 },
+        "subpixel_gain": { "type": "number", "minimum": 1.0, "maximum": 6.0 },
+        "pixel_gap": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "glass_roughness": { "type": "number", "minimum": 0.02, "maximum": 1 },
+        "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+        "light_pool_pos": { "$ref": "#/$defs/vec3" },
+        "light_pool_spread": { "$ref": "#/$defs/vec2" },
+        "light_pool_color": { "$ref": "#/$defs/rgb_linear" }
+      }
+    },
+    "film": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+        "bloom_threshold": { "type": "number", "minimum": 0, "maximum": 4 },
+        "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4 },
+        "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+        "highlight_shoulder": { "type": "number", "minimum": 0.5, "maximum": 1.0 },
+        "vignette": { "type": "number", "minimum": 0, "maximum": 1 },
+        "grain_amount": { "type": "number", "minimum": 0, "maximum": 0.25 },
+        "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0 },
+        "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
+        "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 }
+      }
+    },
+    "states": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "source"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "source": { "type": "string" },
+          "transition": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": { "type": "string", "enum": ["cut", "crossfade"] },
+              "duration_sec": { "type": "number", "minimum": 0, "maximum": 5 }
+            }
+          }
+        }
+      }
+    },
+    "keyframes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "camera"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "easing": { "type": "string", "enum": ["linear", "ease_in_out", "cubic_out", "expo_out", "spring"] },
+          "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "camera": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["position", "target"],
+            "properties": {
+              "position": { "$ref": "#/$defs/vec3" },
+              "target": { "$ref": "#/$defs/vec3" },
+              "roll_deg": { "type": "number", "minimum": -180, "maximum": 180 },
+              "fov_deg": { "type": "number", "minimum": 8, "maximum": 110 }
+            }
+          },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
+              "focus_point_uv": { "$ref": "#/$defs/vec2" },
+              "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+              "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+              "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+              "light_pool_pos": { "$ref": "#/$defs/vec3" }
+            }
+          }
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Either legacy v0.1 single-bed (`path`) or v0.2 multi-stem (`stems`, `reverb`, `master`). `solo` is studio-session-only and forbidden in stage.json.",
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "offset_sec": { "type": "number" },
+        "gain_db": { "type": "number", "minimum": -60, "maximum": 12 },
+        "beats_sec": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "master": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "normalize": { "type": "boolean", "default": true },
+            "target_lufs": { "type": "number", "minimum": -36, "maximum": -6, "default": -16.0 },
+            "gain_db": { "type": "number", "minimum": -24, "maximum": 24, "default": 0.0 },
+            "ceiling_dbtp": { "type": "number", "minimum": -6, "maximum": 0, "default": -1.5 },
+            "highpass_hz": { "type": "number", "minimum": 0, "maximum": 120, "default": 22.0 },
+            "fade_out_sec": { "type": "number", "minimum": 0, "maximum": 10, "default": 0.0 }
+          }
+        },
+        "reverb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ir": {
+              "type": "object",
+              "oneOf": [
+                {
+                  "required": ["noise"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "noise": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "rt60_sec": { "type": "number", "minimum": 0.1, "maximum": 12.0 },
+                        "predelay_ms": { "type": "number", "minimum": 0.0, "maximum": 200.0 },
+                        "damping_hz": { "type": "number", "minimum": 400, "maximum": 20000 }
+                      }
+                    }
+                  }
+                },
+                {
+                  "required": ["wav"],
+                  "additionalProperties": false,
+                  "properties": { "wav": { "type": "string", "minLength": 1 } }
+                }
+              ]
+            },
+            "return_db": { "type": "number", "minimum": -60, "maximum": 12, "default": -3.0 }
+          }
+        },
+        "stems": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "source"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string" },
+              "color": { "type": "string" },
+              "source": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "required": ["wav"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "wav": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path"],
+                        "properties": {
+                          "path": { "type": "string", "minLength": 1 },
+                          "offset_sec": { "type": "number", "default": 0.0 },
+                          "loop": { "type": "boolean", "default": false },
+                          "active_take": { "type": "string" },
+                          "takes": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": ["id", "path"],
+                              "properties": {
+                                "id": { "type": "string", "minLength": 1 },
+                                "path": { "type": "string", "minLength": 1 },
+                                "provenance": { "$ref": "#/$defs/audio_provenance" }
+                              }
+                            }
+                          },
+                          "provenance": { "$ref": "#/$defs/audio_provenance" }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": ["hit"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "hit": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "at": { "type": "array", "items": { "type": "string" } },
+                          "voice": { "type": "string", "enum": ["click", "knock", "tick"] },
+                          "wav_path": { "type": "string" },
+                          "decay_ms": { "type": "number", "minimum": 5, "maximum": 500 },
+                          "pitch_hz": { "type": "number", "minimum": 60, "maximum": 8000 },
+                          "pitch_end_hz": { "type": "number", "minimum": 40, "maximum": 6000 }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": ["tone"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "tone": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "wave": { "type": "string", "enum": ["saw", "sine", "triangle"] },
+                          "notes": { "type": "array", "items": { "type": "string" } },
+                          "detune_cents": { "type": "number", "minimum": 0, "maximum": 100 },
+                          "start_sec": { "type": "number", "minimum": 0 },
+                          "end_sec": { "type": "number", "minimum": 0 },
+                          "attack_sec": { "type": "number", "minimum": 0.002, "maximum": 10 },
+                          "release_sec": { "type": "number", "minimum": 0.002, "maximum": 10 }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "required": ["noise"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "noise": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "color": { "type": "string", "enum": ["white", "pink", "brown"] },
+                          "start_sec": { "type": "number", "minimum": 0 },
+                          "end_sec": { "type": "number", "minimum": 0 },
+                          "attack_sec": { "type": "number", "minimum": 0.002, "maximum": 10 },
+                          "release_sec": { "type": "number", "minimum": 0.002, "maximum": 10 }
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "highpass_hz": { "type": "number", "minimum": 15, "maximum": 12000 },
+              "lowpass_hz": { "type": "number", "minimum": 20, "maximum": 20000 },
+              "lowpass_q": { "type": "number", "minimum": 0.25, "maximum": 18 },
+              "eq": {
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": { "type": "string", "enum": ["peak", "low_shelf", "high_shelf"] },
+                    "freq_hz": { "type": "number", "minimum": 20, "maximum": 20000 },
+                    "gain_db": { "type": "number", "minimum": -24, "maximum": 24 },
+                    "q": { "type": "number", "minimum": 0.25, "maximum": 16 }
+                  }
+                }
+              },
+              "gain_db": { "type": "number", "minimum": -60, "maximum": 12 },
+              "pan": { "type": "number", "minimum": -1, "maximum": 1 },
+              "send": { "type": "number", "minimum": 0, "maximum": 2 },
+              "mute": { "type": "boolean" },
+              "rides": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["param", "from", "in", "out"],
+                  "properties": {
+                    "param": { "type": "string", "enum": ["lowpass_hz", "highpass_hz", "gain_db", "pan", "send"] },
+                    "from": {
+                      "type": "string",
+                      "enum": ["camera.speed", "camera.distance_m", "lens.focus_distance_m", "lens.aperture_fstop", "state.transition_mix"]
+                    },
+                    "enabled": { "type": "boolean", "default": true },
+                    "in": { "$ref": "#/$defs/vec2" },
+                    "out": { "$ref": "#/$defs/vec2" },
+                    "curve": { "type": "string", "enum": ["lin", "exp", "db"], "default": "lin" },
+                    "attack_sec": { "type": "number", "minimum": 0.001, "maximum": 10 },
+                    "release_sec": { "type": "number", "minimum": 0.001, "maximum": 10 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "kind": {
+            "type": "string",
+            "enum": ["state_cut", "focus_lock", "camera_hit", "audio_beat", "marker", "custom"]
+          },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "state_id": { "type": "string" },
+              "stem_id": { "type": "string" },
+              "focus_uv": { "$ref": "#/$defs/vec2" },
+              "luma_delta_min": { "type": "number", "minimum": 0, "maximum": 1 },
+              "tol_ms": { "type": "number", "minimum": 1, "maximum": 500 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec2": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vec3": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }, { "type": "number" }],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "rgb_linear": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "audio_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": { "type": "string" },
+        "prompt": { "type": "string" },
+        "seed": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string" }
+      }
+    }
+  }
+}

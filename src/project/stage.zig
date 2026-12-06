@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const SCHEMA_VERSION = "0.1";
+pub const SCHEMA_VERSION_V2 = "0.2";
 
 pub const BackgroundMode = enum {
     void,
@@ -195,15 +196,153 @@ pub const Keyframe = struct {
     overrides: ?KeyframeOverrides = null,
 };
 
-pub const AudioSpec = struct {
+pub const AudioProvenance = struct {
+    tool: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    seed: ?u64 = null,
+    sha256: ?[]const u8 = null,
+};
+
+pub const AudioTake = struct {
+    id: []const u8,
+    path: []const u8,
+    provenance: ?AudioProvenance = null,
+};
+
+pub const WavSource = struct {
     path: []const u8,
     offset_sec: f64 = 0.0,
+    loop: bool = false,
+    takes: []const AudioTake = &.{},
+    active_take: ?[]const u8 = null,
+    provenance: ?AudioProvenance = null,
+};
+
+pub const HitSource = struct {
+    at: []const []const u8 = &.{},
+    voice: []const u8 = "click",
+    wav_path: ?[]const u8 = null,
+    decay_ms: f32 = 30.0,
+    pitch_hz: f32 = 600.0,
+    pitch_end_hz: f32 = 180.0,
+};
+
+pub const ToneSource = struct {
+    wave: []const u8 = "saw",
+    notes: []const []const u8 = &.{"A1"},
+    detune_cents: f32 = 6.0,
+    start_sec: f64 = 0.0,
+    end_sec: ?f64 = null,
+    attack_sec: f32 = 0.25,
+    release_sec: f32 = 1.2,
+};
+
+pub const NoiseSource = struct {
+    color: []const u8 = "pink",
+    start_sec: f64 = 0.0,
+    end_sec: ?f64 = null,
+    attack_sec: f32 = 0.15,
+    release_sec: f32 = 0.5,
+};
+
+pub const AudioSource = union(enum) {
+    wav: WavSource,
+    hit: HitSource,
+    tone: ToneSource,
+    noise: NoiseSource,
+};
+
+pub const EqBand = struct {
+    kind: []const u8 = "peak",
+    freq_hz: f32 = 1000.0,
     gain_db: f32 = 0.0,
-    beats_sec: []const f64 = &.{},
+    q: f32 = 1.0,
+};
+
+pub const AudioRide = struct {
+    param: []const u8,
+    from: []const u8,
+    enabled: bool = true,
+    in: [2]f32,
+    out: [2]f32,
+    curve: []const u8 = "lin",
+    attack_sec: f32 = 0.15,
+    release_sec: f32 = 0.60,
+};
+
+pub const AudioStem = struct {
+    id: []const u8,
+    label: ?[]const u8 = null,
+    color: ?[]const u8 = null,
+    source: AudioSource,
+    highpass_hz: ?f32 = null,
+    lowpass_hz: ?f32 = null,
+    lowpass_q: f32 = 0.707,
+    eq: []const EqBand = &.{},
+    gain_db: f32 = 0.0,
+    pan: f32 = 0.0,
+    send: f32 = 0.0,
+    mute: bool = false,
+    rides: []const AudioRide = &.{},
+};
+
+pub const NoiseIrSpec = struct {
+    rt60_sec: f32 = 5.5,
+    predelay_ms: f32 = 12.0,
+    damping_hz: f32 = 4500.0,
+};
+
+pub const ReverbIr = union(enum) {
+    noise: NoiseIrSpec,
+    wav: []const u8,
+};
+
+pub const AudioReverb = struct {
+    ir: ReverbIr = .{ .noise = .{} },
+    return_db: f32 = -3.0,
+};
+
+pub const AudioMaster = struct {
+    normalize: bool = true,
+    target_lufs: f32 = -16.0,
+    gain_db: f32 = 0.0,
+    ceiling_dbtp: f32 = -1.5,
+    highpass_hz: f32 = 22.0,
+    fade_out_sec: f32 = 0.0,
+};
+
+pub const AudioSpec = struct {
+    // Legacy v0.1 single-bed fields (preserved verbatim for v0.1 round-trip)
+    path: ?[]const u8 = null,
+    offset_sec: ?f64 = null,
+    gain_db: ?f32 = null,
+    beats_sec: ?[]const f64 = null,
+
+    // v0.2 multi-stem fields
+    master: ?AudioMaster = null,
+    reverb: ?AudioReverb = null,
+    stems: ?[]const AudioStem = null,
+
+    pub fn isMultiStem(self: *const AudioSpec) bool {
+        return self.stems != null;
+    }
+
+    pub fn legacyOffsetSec(self: *const AudioSpec) f64 {
+        return self.offset_sec orelse 0.0;
+    }
+
+    pub fn legacyGainDb(self: *const AudioSpec) f32 {
+        return self.gain_db orelse 0.0;
+    }
+
+    pub fn legacyBeats(self: *const AudioSpec) []const f64 {
+        return self.beats_sec orelse &.{};
+    }
 };
 
 pub const CueExpect = struct {
     state_id: ?[]const u8 = null,
+    stem_id: ?[]const u8 = null,
     focus_uv: ?[2]f32 = null,
     luma_delta_min: ?f32 = null,
     tol_ms: f64 = 34.0,
@@ -211,6 +350,7 @@ pub const CueExpect = struct {
 
 pub const Cue = struct {
     id: []const u8,
+    label: ?[]const u8 = null,
     t_sec: f64,
     kind: []const u8,
     expect: ?CueExpect = null,
@@ -229,7 +369,9 @@ pub const Stage = struct {
     cues: []const Cue = &.{},
 
     pub fn validate(self: *const Stage) !void {
-        if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION)) {
+        if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION) and
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2))
+        {
             return error.UnsupportedSchemaVersion;
         }
         if (self.meta.fps != 24 and self.meta.fps != 30 and self.meta.fps != 60) {
@@ -262,6 +404,74 @@ pub const Stage = struct {
             if (!std.math.isFinite(kf.t_sec) or kf.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and kf.t_sec < self.keyframes[i - 1].t_sec) return error.UnsortedKeyframes;
         }
+        if (self.audio) |aud| {
+            try validateAudio(&aud);
+        }
+    }
+
+    fn validateAudio(aud: *const AudioSpec) !void {
+        if (aud.stems) |stems| {
+            if (stems.len > 16) return error.TooManyAudioStems;
+            for (stems) |st| {
+                if (st.id.len == 0) return error.EmptyStemId;
+                if (!std.math.isFinite(st.gain_db) or !std.math.isFinite(st.pan) or !std.math.isFinite(st.send)) {
+                    return error.NonFiniteParameter;
+                }
+                if (st.eq.len > 3) return error.TooManyEqBands;
+                switch (st.source) {
+                    .wav => |w| {
+                        if (w.takes.len > 8) return error.TooManyAudioTakes;
+                    },
+                    else => {},
+                }
+                for (st.rides) |r| {
+                    if (!isValidRideParam(r.param)) return error.InvalidRideParam;
+                    if (!isValidRideSource(r.from)) return error.InvalidRideSource;
+                    if (!isValidRideCurve(r.curve)) return error.InvalidRideCurve;
+                    if (!std.math.isFinite(r.in[0]) or !std.math.isFinite(r.in[1]) or
+                        !std.math.isFinite(r.out[0]) or !std.math.isFinite(r.out[1]) or
+                        !std.math.isFinite(r.attack_sec) or !std.math.isFinite(r.release_sec))
+                    {
+                        return error.NonFiniteParameter;
+                    }
+                    if (std.mem.eql(u8, r.curve, "exp") and (r.out[0] <= 0.0 or r.out[1] <= 0.0)) {
+                        return error.InvalidExpRideRange;
+                    }
+                }
+            }
+        } else if (aud.path == null) {
+            return error.InvalidAudioSpec;
+        }
+        if (aud.master) |m| {
+            if (!std.math.isFinite(m.target_lufs) or !std.math.isFinite(m.gain_db) or
+                !std.math.isFinite(m.ceiling_dbtp) or !std.math.isFinite(m.highpass_hz) or
+                !std.math.isFinite(m.fade_out_sec) or m.fade_out_sec < 0.0)
+            {
+                return error.InvalidAudioMaster;
+            }
+        }
+    }
+
+    pub fn isValidRideParam(p: []const u8) bool {
+        return std.mem.eql(u8, p, "lowpass_hz") or
+            std.mem.eql(u8, p, "highpass_hz") or
+            std.mem.eql(u8, p, "gain_db") or
+            std.mem.eql(u8, p, "pan") or
+            std.mem.eql(u8, p, "send");
+    }
+
+    pub fn isValidRideSource(src: []const u8) bool {
+        return std.mem.eql(u8, src, "camera.speed") or
+            std.mem.eql(u8, src, "camera.distance_m") or
+            std.mem.eql(u8, src, "lens.focus_distance_m") or
+            std.mem.eql(u8, src, "lens.aperture_fstop") or
+            std.mem.eql(u8, src, "state.transition_mix");
+    }
+
+    pub fn isValidRideCurve(c: []const u8) bool {
+        return std.mem.eql(u8, c, "lin") or
+            std.mem.eql(u8, c, "exp") or
+            std.mem.eql(u8, c, "db");
     }
 
     pub fn totalFrames(self: *const Stage) u64 {
@@ -489,6 +699,107 @@ const KF_HERO_TILT = [_]Keyframe{
     },
 };
 
+const DEFAULT_SCORED_HITS_AT = [_][]const u8{ "every:0.5", "cue:palette_open" };
+const DEFAULT_PULL_NOTES = [_][]const u8{ "A1", "A0" };
+const DEFAULT_PULL_RIDES = [_]AudioRide{
+    .{
+        .param = "lowpass_hz",
+        .from = "camera.speed",
+        .enabled = true,
+        .in = .{ 0.0, 2.5 },
+        .out = .{ 75.0, 480.0 },
+        .curve = "exp",
+        .attack_sec = 0.28,
+        .release_sec = 1.6,
+    },
+};
+
+const DEFAULT_SCORED_STEMS = [_]AudioStem{
+    .{
+        .id = "ticks",
+        .label = "Ticks",
+        .color = "#C8D0DC",
+        .source = .{ .hit = .{
+            .at = &DEFAULT_SCORED_HITS_AT,
+            .voice = "tick",
+            .decay_ms = 32.0,
+            .pitch_hz = 620.0,
+            .pitch_end_hz = 180.0,
+        } },
+        .highpass_hz = 450.0,
+        .gain_db = -8.0,
+        .pan = 0.0,
+        .send = 0.35,
+    },
+    .{
+        .id = "pull",
+        .label = "Pull",
+        .color = "#E07A3D",
+        .source = .{ .tone = .{
+            .wave = "saw",
+            .notes = &DEFAULT_PULL_NOTES,
+            .detune_cents = 6.5,
+            .start_sec = 0.0,
+            .end_sec = 3.6,
+            .attack_sec = 0.45,
+            .release_sec = 1.2,
+        } },
+        .lowpass_hz = 90.0,
+        .lowpass_q = 2.2,
+        .gain_db = -5.5,
+        .pan = 0.0,
+        .send = 0.45,
+        .rides = &DEFAULT_PULL_RIDES,
+    },
+    .{
+        .id = "room_tone",
+        .label = "Room Tone",
+        .color = "#7EA396",
+        .source = .{ .noise = .{
+            .color = "pink",
+            .start_sec = 0.0,
+            .end_sec = 3.65,
+            .attack_sec = 0.25,
+            .release_sec = 0.5,
+        } },
+        .lowpass_hz = 320.0,
+        .lowpass_q = 0.707,
+        .gain_db = -22.0,
+        .pan = 0.0,
+        .send = 0.15,
+    },
+};
+
+const DEFAULT_SCORED_CUES = [_]Cue{
+    .{
+        .id = "macro_entry",
+        .label = "Macro Entry",
+        .t_sec = 0.0,
+        .kind = "marker",
+    },
+    .{
+        .id = "palette_open",
+        .label = "Command Palette",
+        .t_sec = 2.0,
+        .kind = "state_cut",
+        .expect = .{
+            .state_id = "palette",
+            .luma_delta_min = 0.015,
+            .tol_ms = 34.0,
+        },
+    },
+    .{
+        .id = "palette_tick",
+        .label = "Palette Hit",
+        .t_sec = 2.0,
+        .kind = "audio_beat",
+        .expect = .{
+            .stem_id = "ticks",
+            .tol_ms = 34.0,
+        },
+    },
+};
+
 pub fn makePreset(name: []const u8, preset: PresetKind) Stage {
     const kfs: []const Keyframe = switch (preset) {
         .macro_reveal => &KF_MACRO_REVEAL,
@@ -514,4 +825,32 @@ pub fn makePreset(name: []const u8, preset: PresetKind) Stage {
         .audio = null,
         .cues = &DEFAULT_CUES,
     };
+}
+
+/// Generates a v0.2 preset complete with deterministic procedural stems (cue-locked ticks,
+/// camera-ridden saw/sub pull, filtered room tone, and seeded room reverb) — zero binary WAVs.
+pub fn makeScoredPreset(name: []const u8, preset: PresetKind) Stage {
+    var s = makePreset(name, preset);
+    s.schema_version = SCHEMA_VERSION_V2;
+    s.cues = &DEFAULT_SCORED_CUES;
+    s.audio = .{
+        .master = .{
+            .normalize = true,
+            .target_lufs = -16.0,
+            .gain_db = 0.0,
+            .ceiling_dbtp = -1.5,
+            .highpass_hz = 22.0,
+            .fade_out_sec = 0.35,
+        },
+        .reverb = .{
+            .ir = .{ .noise = .{
+                .rt60_sec = 3.2,
+                .predelay_ms = 12.0,
+                .damping_hz = 4500.0,
+            } },
+            .return_db = -5.0,
+        },
+        .stems = &DEFAULT_SCORED_STEMS,
+    };
+    return s;
 }

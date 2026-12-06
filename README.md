@@ -41,11 +41,13 @@ zig build -Doptimize=ReleaseFast
 | :--- | :---: | :--- |
 | `dolly init <dir>` | Live | Scaffolds `stage.json` + crisp procedural `@4x` UI sample frames |
 | `dolly capture <url>` | Live | Headless `@3x`/`@4x` CDP URL & scripted multi-state UI capture into `frames/` + `stage.json` |
-| `dolly open <dir>` | Live | Native 60fps Kiln studio UI (`Film` / `Stage` / `Passes`, 3D Stage gizmos, 12-slider inspector, click-to-focus, two-way `stage.json` sync) |
+| `dolly open <dir>` | Live | Native 60fps Kiln studio UI (`Film` / `Stage` / `Passes` / `Sound`, 3D Stage gizmos, 12-slider inspector, click-to-focus, SDL3 stem playback, two-way `stage.json` sync) |
 | `dolly render <dir>` | Live | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|stage\|passes`, BT.709 `MP4` / `ProRes 4444`) + auto cue verification |
 | `dolly verify-cues <dir> <media>` | Live | Independent FFmpeg post-export visual cut & audio-beat sync verifier (`verify-cues.json`) |
 | `dolly mcp <dir>` | Live | Native stdio JSON-RPC 2.0 MCP (`get_stage` / `snapshot` / `act` / `seek` / `render` / `verify_cues`) |
+| `dolly bounce <dir>` | Live | Deterministic 48 kHz f32 stem bounce, camera-ridden modulation (`f`), EBU R128 loudness report & `--sound-sheet` |
+| `dolly audio import <file>` | Live | Converts any external audio file to 48 kHz f32 WAV under `audio/stems/` with SHA-256 & prompt provenance |
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the fixed 5-pass `RGBA16F` shader pipeline, Kiln (`../kiln`) `GpuViewport` contract, and [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) for the `stage.json` v0.1 format.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the fixed 5-pass `RGBA16F` shader pipeline, Kiln (`../kiln`) `GpuViewport` contract, Milestone 4 **Dolly Sound** engine specification, and [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) for the `stage.json` v0.1 format.

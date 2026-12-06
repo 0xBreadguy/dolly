@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+out/
+*.mp4
+*.mov
+!tests/fixtures/**
+.DS_Store

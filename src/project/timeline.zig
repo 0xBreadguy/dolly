@@ -1,0 +1,220 @@
+const std = @import("std");
+const stage_mod = @import("stage.zig");
+const cam_mod = @import("../renderer/camera.zig");
+
+pub const EvaluatedFrame = struct {
+    frame_index: u64,
+    time_sec: f64,
+    camera_pos: [3]f32,
+    camera_target: [3]f32,
+    roll_deg: f32,
+    focal_length_mm: f32,
+    aperture_fstop: f32,
+    focus_distance_m: f32,
+    exposure_ev: f32,
+    light_pool_intensity: f32,
+    light_pool_pos: [3]f32,
+    curr_state_idx: usize,
+    next_state_idx: usize,
+    transition_mix: f32,
+};
+
+pub fn timeSecForFrame(frame_index: u64, fps: u32) f64 {
+    return @as(f64, @floatFromInt(frame_index)) / @as(f64, @floatFromInt(fps));
+}
+
+pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
+    const u = std.math.clamp(raw_u, 0.0, 1.0);
+    if (bezier) |b| {
+        return evalCubicBezier(b[0], b[1], b[2], b[3], u);
+    }
+    return switch (kind) {
+        .linear => u,
+        .ease_in_out => if (u < 0.5) 4.0 * u * u * u else 1.0 - std.math.pow(f64, -2.0 * u + 2.0, 3.0) / 2.0,
+        .cubic_out => 1.0 - std.math.pow(f64, 1.0 - u, 3.0),
+        .expo_out => if (u >= 1.0) 1.0 else 1.0 - std.math.pow(f64, 2.0, -10.0 * u),
+        .spring => blk: {
+            if (u <= 0.0) break :blk 0.0;
+            if (u >= 1.0) break :blk 1.0;
+            // Critically-damped-adjacent cinema settle curve
+            const decay = @exp(-7.5 * u);
+            break :blk 1.0 - decay * (@cos(9.0 * u) + 0.35 * @sin(9.0 * u));
+        },
+    };
+}
+
+fn evalCubicBezier(x1: f32, y1: f32, x2: f32, y2: f32, x_target: f64) f64 {
+    // Solve B_x(t) = x_target via Newton-Raphson with bisection fallback
+    const cx1: f64 = x1;
+    const cy1: f64 = y1;
+    const cx2: f64 = x2;
+    const cy2: f64 = y2;
+
+    var lo: f64 = 0.0;
+    var hi: f64 = 1.0;
+    var t: f64 = x_target;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const mt = 1.0 - t;
+        const bx = 3.0 * mt * mt * t * cx1 + 3.0 * mt * t * t * cx2 + t * t * t;
+        const err = bx - x_target;
+        if (@abs(err) < 1e-6) break;
+        if (err < 0.0) lo = t else hi = t;
+        const dbx = 3.0 * mt * mt * cx1 + 6.0 * mt * t * (cx2 - cx1) + 3.0 * t * t * (1.0 - cx2);
+        if (@abs(dbx) > 1e-6) {
+            const next_t = t - err / dbx;
+            t = if (next_t > lo and next_t < hi) next_t else 0.5 * (lo + hi);
+        } else {
+            t = 0.5 * (lo + hi);
+        }
+    }
+    const mt = 1.0 - t;
+    return 3.0 * mt * mt * t * cy1 + 3.0 * mt * t * t * cy2 + t * t * t;
+}
+
+fn lerpF32(a: f32, b: f32, t: f32) f32 {
+    return a + (b - a) * t;
+}
+
+fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
+    return .{
+        lerpF32(a[0], b[0], t),
+        lerpF32(a[1], b[1], t),
+        lerpF32(a[2], b[2], t),
+    };
+}
+
+fn resolveFocusDistance(
+    pos: [3]f32,
+    target: [3]f32,
+    plane_w: f32,
+    plane_h: f32,
+    explicit_dist: ?f32,
+    focus_uv: ?[2]f32,
+    default_dist: f32,
+    default_uv: ?[2]f32,
+) f32 {
+    if (explicit_dist) |d| return d;
+    const uv = focus_uv orelse default_uv orelse return default_dist;
+    const pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
+    const fwd = cam_mod.normalize(cam_mod.sub(target, pos));
+    const view_z = cam_mod.dot(cam_mod.sub(pt, pos), fwd);
+    return @max(0.05, view_z);
+}
+
+pub fn evaluate(
+    s: *const stage_mod.Stage,
+    time_sec: f64,
+    frame_index: u64,
+    plane_aspect: f32,
+) EvaluatedFrame {
+    const plane_w = s.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, plane_aspect);
+
+    // 1. Keyframe camera & overrides interpolation
+    const kfs = s.keyframes;
+    var k0_idx: usize = 0;
+    var k1_idx: usize = 0;
+    if (kfs.len == 1 or time_sec <= kfs[0].t_sec) {
+        k0_idx = 0;
+        k1_idx = 0;
+    } else if (time_sec >= kfs[kfs.len - 1].t_sec) {
+        k0_idx = kfs.len - 1;
+        k1_idx = kfs.len - 1;
+    } else {
+        for (0..kfs.len - 1) |i| {
+            if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
+                k0_idx = i;
+                k1_idx = i + 1;
+                break;
+            }
+        }
+    }
+
+    const kf0 = kfs[k0_idx];
+    const kf1 = kfs[k1_idx];
+    const span = kf1.t_sec - kf0.t_sec;
+    const raw_u: f64 = if (span > 1e-9) (time_sec - kf0.t_sec) / span else 0.0;
+    const ease_kind = stage_mod.EasingKind.fromString(kf1.easing) catch .ease_in_out;
+    const w: f32 = @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
+
+    const pos = lerpVec3(kf0.camera.position, kf1.camera.position, w);
+    const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);
+    const roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
+
+    const ov0 = kf0.overrides orelse stage_mod.KeyframeOverrides{};
+    const ov1 = kf1.overrides orelse stage_mod.KeyframeOverrides{};
+
+    const ap0 = ov0.aperture_fstop orelse s.lens.aperture_fstop;
+    const ap1 = ov1.aperture_fstop orelse s.lens.aperture_fstop;
+    const aperture = lerpF32(ap0, ap1, w);
+
+    const ev0 = ov0.exposure_ev orelse s.film.exposure_ev;
+    const ev1 = ov1.exposure_ev orelse s.film.exposure_ev;
+    const exposure = lerpF32(ev0, ev1, w);
+
+    const lp_int0 = ov0.light_pool_intensity orelse s.surface.light_pool_intensity;
+    const lp_int1 = ov1.light_pool_intensity orelse s.surface.light_pool_intensity;
+    const lp_int = lerpF32(lp_int0, lp_int1, w);
+
+    const lp_pos0 = ov0.light_pool_pos orelse s.surface.light_pool_pos;
+    const lp_pos1 = ov1.light_pool_pos orelse s.surface.light_pool_pos;
+    const lp_pos = lerpVec3(lp_pos0, lp_pos1, w);
+
+    // Focus distance: if either keyframe uses focus_point_uv, interpolate UV on the UI plane
+    // so rack focuses glide smoothly across the display surface.
+    const focus_dist: f32 = blk: {
+        if (ov0.focus_point_uv != null or ov1.focus_point_uv != null) {
+            const uv0 = ov0.focus_point_uv orelse s.lens.focus_point_uv orelse [2]f32{ 0.5, 0.5 };
+            const uv1 = ov1.focus_point_uv orelse s.lens.focus_point_uv orelse uv0;
+            const uv = [2]f32{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) };
+            break :blk resolveFocusDistance(pos, target, plane_w, plane_h, null, uv, s.lens.focus_distance_m, null);
+        }
+        const fd0 = resolveFocusDistance(kf0.camera.position, kf0.camera.target, plane_w, plane_h, ov0.focus_distance_m, null, s.lens.focus_distance_m, s.lens.focus_point_uv);
+        const fd1 = resolveFocusDistance(kf1.camera.position, kf1.camera.target, plane_w, plane_h, ov1.focus_distance_m, null, s.lens.focus_distance_m, s.lens.focus_point_uv);
+        break :blk lerpF32(fd0, fd1, w);
+    };
+
+    // 2. Active UI state & crossfade transition
+    var curr_idx: usize = 0;
+    var next_idx: usize = 0;
+    var mix: f32 = 0.0;
+    for (s.states, 0..) |st, i| {
+        if (time_sec >= st.t_sec) {
+            curr_idx = i;
+            next_idx = i;
+        }
+    }
+    if (curr_idx > 0) {
+        const st = s.states[curr_idx];
+        const tr_kind = stage_mod.TransitionKind.fromString(st.transition.type) catch .cut;
+        if (tr_kind == .crossfade and st.transition.duration_sec > 1e-6) {
+            const elapsed = time_sec - st.t_sec;
+            if (elapsed >= 0.0 and elapsed < st.transition.duration_sec) {
+                const frac = std.math.clamp(elapsed / st.transition.duration_sec, 0.0, 1.0);
+                // Smoothstep transition curve
+                const smooth = frac * frac * (3.0 - 2.0 * frac);
+                next_idx = curr_idx;
+                curr_idx = curr_idx - 1;
+                mix = @floatCast(smooth);
+            }
+        }
+    }
+
+    return .{
+        .frame_index = frame_index,
+        .time_sec = time_sec,
+        .camera_pos = pos,
+        .camera_target = target,
+        .roll_deg = roll,
+        .focal_length_mm = s.lens.focal_length_mm,
+        .aperture_fstop = aperture,
+        .focus_distance_m = focus_dist,
+        .exposure_ev = exposure,
+        .light_pool_intensity = lp_int,
+        .light_pool_pos = lp_pos,
+        .curr_state_idx = curr_idx,
+        .next_state_idx = next_idx,
+        .transition_mix = mix,
+    };
+}

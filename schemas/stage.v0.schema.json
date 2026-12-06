@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0xBreadguy/dolly/schemas/stage.v0.schema.json",
+  "title": "Dolly Stage Project (v0.1)",
+  "description": "Git-native 3D UI cinema stage, camera track, shader surface, and verification cue specification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "meta", "states", "keyframes"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "fps", "duration_sec", "resolution"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "fps": { "type": "integer", "enum": [24, 30, 60], "default": 60 },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0, "maximum": 600 },
+        "resolution": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 320, "maximum": 7680 },
+            { "type": "integer", "minimum": 240, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [3840, 2160]
+        },
+        "seed": { "type": "integer", "minimum": 0, "default": 1337 }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "background_mode": {
+          "type": "string",
+          "enum": ["void", "cyclorama", "transparent"],
+          "default": "cyclorama"
+        },
+        "background_color": { "$ref": "#/$defs/rgb_linear", "default": [0.01, 0.01, 0.012] },
+        "cyclorama_inner": { "$ref": "#/$defs/rgb_linear", "default": [0.055, 0.058, 0.068] },
+        "cyclorama_outer": { "$ref": "#/$defs/rgb_linear", "default": [0.012, 0.013, 0.016] },
+        "plane_width_m": { "type": "number", "exclusiveMinimum": 0.1, "maximum": 10.0, "default": 1.6 },
+        "corner_radius_px": { "type": "number", "minimum": 0, "maximum": 256, "default": 24 },
+        "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50, "default": 0 }
+      }
+    },
+    "lens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "focal_length_mm": { "type": "number", "minimum": 18, "maximum": 200, "default": 85 },
+        "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22, "default": 2.0 },
+        "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50, "default": 1.2 },
+        "focus_point_uv": {
+          "description": "Optional click-to-focus UV on the UI plane; when set, focus_distance_m tracks ray-plane distance.",
+          "$ref": "#/$defs/vec2"
+        },
+        "max_coc_px": { "type": "number", "minimum": 0, "maximum": 96, "default": 28 }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "virtual_resolution": {
+          "description": "Logical display panel pixel grid used for RGB subpixel structure.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 320, "maximum": 7680 },
+            { "type": "integer", "minimum": 240, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [1920, 1080]
+        },
+        "subpixel_layout": {
+          "type": "string",
+          "enum": ["rgb_stripe", "bgr_stripe", "oled_stripe", "none"],
+          "default": "rgb_stripe"
+        },
+        "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.85 },
+        "subpixel_gain": { "type": "number", "minimum": 1.0, "maximum": 6.0, "default": 3.4 },
+        "pixel_gap": { "type": "number", "minimum": 0, "maximum": 0.45, "default": 0.14 },
+        "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.22 },
+        "glass_roughness": { "type": "number", "minimum": 0.02, "maximum": 1, "default": 0.18 },
+        "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4, "default": 0.45 },
+        "light_pool_pos": { "$ref": "#/$defs/vec3", "default": [0.15, 0.55, 0.9] },
+        "light_pool_spread": { "$ref": "#/$defs/vec2", "default": [0.85, 0.55] },
+        "light_pool_color": { "$ref": "#/$defs/rgb_linear", "default": [1.0, 0.97, 0.93] }
+      }
+    },
+    "film": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2, "default": 0.18 },
+        "bloom_threshold": { "type": "number", "minimum": 0, "maximum": 4, "default": 0.92 },
+        "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4, "default": 1.25 },
+        "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4, "default": 0.0 },
+        "highlight_shoulder": { "type": "number", "minimum": 0.5, "maximum": 1.0, "default": 0.85 },
+        "vignette": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.28 },
+        "grain_amount": { "type": "number", "minimum": 0, "maximum": 0.25, "default": 0.025 },
+        "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0, "default": 1.0 }
+      }
+    },
+    "states": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "source"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "source": {
+            "type": "string",
+            "description": "Relative path to lossless @2x/@4x PNG under project directory (e.g. frames/01-hero.png)."
+          },
+          "transition": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": { "type": "string", "enum": ["cut", "crossfade"], "default": "cut" },
+              "duration_sec": { "type": "number", "minimum": 0, "maximum": 5, "default": 0 }
+            }
+          }
+        }
+      }
+    },
+    "keyframes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "camera"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "easing": {
+            "type": "string",
+            "enum": ["linear", "ease_in_out", "cubic_out", "expo_out", "spring"],
+            "default": "ease_in_out"
+          },
+          "bezier": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "number" },
+              { "type": "number" },
+              { "type": "number" },
+              { "type": "number" }
+            ],
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "camera": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["position", "target"],
+            "properties": {
+              "position": { "$ref": "#/$defs/vec3" },
+              "target": { "$ref": "#/$defs/vec3" },
+              "roll_deg": { "type": "number", "minimum": -180, "maximum": 180, "default": 0 },
+              "fov_deg": { "type": "number", "minimum": 8, "maximum": 110 }
+            }
+          },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
+              "focus_point_uv": { "$ref": "#/$defs/vec2" },
+              "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+              "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+              "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+              "light_pool_pos": { "$ref": "#/$defs/vec3" }
+            }
+          }
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "offset_sec": { "type": "number", "default": 0 },
+        "gain_db": { "type": "number", "minimum": -60, "maximum": 12, "default": 0 },
+        "beats_sec": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "kind": {
+            "type": "string",
+            "enum": ["state_cut", "focus_lock", "camera_hit", "audio_beat", "custom"]
+          },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "state_id": { "type": "string" },
+              "focus_uv": { "$ref": "#/$defs/vec2" },
+              "luma_delta_min": { "type": "number", "minimum": 0, "maximum": 1 },
+              "tol_ms": { "type": "number", "minimum": 1, "maximum": 500, "default": 34 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec2": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vec3": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }, { "type": "number" }],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "rgb_linear": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    }
+  }
+}

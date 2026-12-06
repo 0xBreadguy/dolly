@@ -1,5 +1,50 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+```text
+     __      ____
+ ___/ /___  / / /_ __
+/ _  / _ \/ / / // /
+\_,_/\___/_/_/\_, /
+             /___/
+```
 
 # Dolly
 
-Created in [T3 Code](https://t3.codes).
+![Zig 0.14.1](https://img.shields.io/badge/zig-0.14.1-f7a41d?style=flat-square)
+![GLES 3.1](https://img.shields.io/badge/GLES-3.1%20HDR-2ea44f?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
+Local **3D UI cinema stage & deterministic 4K renderer**—turning `@2x`/`@4x` UI screenshots into macro 3D product films with RGB LCD/OLED subpixel structure, physical depth of field, glass sheen, separable bloom, and filmic grading.
+
+No hosted SaaS. Just a Git-native project folder (`stage.json` + `frames/*.png`), a native GLES 3.1/3.2 HDR shader stack, and native `ffmpeg` output.
+
+## Quickstart
+
+Requires Zig `0.14.1`, `ffmpeg`, Mesa/EGL + GLES3 (`libEGL`, `libGLESv2`), and `libpng16`.
+
+```bash
+# Build dolly
+zig build -Doptimize=ReleaseFast
+
+# Scaffold a project with built-in @4x sample UI frames
+./zig-out/bin/dolly init demo-stage
+
+# Render a 4K macro still + 6-up shader breakdown contact sheet
+./zig-out/bin/dolly render demo-stage --4k --still 0.0 --out demo-stage/out/macro-4k.png
+./zig-out/bin/dolly render demo-stage --4k --mode passes --still 0.0 --out demo-stage/out/passes-4k.png
+
+# Render the full 4K 60fps MP4 via native ffmpeg
+./zig-out/bin/dolly render demo-stage --4k --out demo-stage/out/film-4k.mp4
+```
+
+## Commands
+
+| Command | Status | What it does |
+| :--- | :---: | :--- |
+| `dolly init <dir>` | M1 | Scaffolds `stage.json` + crisp procedural `@4x` UI sample frames |
+| `dolly render <dir>` | M1 | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|passes`, `MP4` / `ProRes 4444`) |
+| `dolly open <dir>` | M2 | Live 60fps Kiln studio UI (`Film` / `Stage` / `Passes`, 12-slider inspector, click-to-focus, two-way `stage.json` sync) |
+| `dolly mcp <dir>` | M3 | Native stdio MCP (`snapshot` / `act` / `seek` / `render` / `verify-cues`) |
+| `dolly capture <url>` | M3 | Optional Playwright `@4x` URL state capture into `frames/` |
+
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the fixed 5-pass `RGBA16F` shader pipeline, Kiln (`../kiln`) `GpuViewport` contract, and [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) for the `stage.json` v0.1 format.

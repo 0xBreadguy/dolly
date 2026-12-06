@@ -10,6 +10,7 @@ pub const AudioPlayer = struct {
     stream: ?*sdl.SDL_AudioStream = null,
     active: bool = false,
     playing: bool = false,
+    muted: bool = false,
     /// Sample index in the cached 48 kHz buffer that has been pushed into SDL's queue.
     pushed_sample: usize = 0,
     total_samples: usize = 0,
@@ -45,6 +46,14 @@ pub const AudioPlayer = struct {
             sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
             self.active = false;
         }
+    }
+
+    /// Silences or restores the speakers without touching the film's sound or the export.
+    pub fn setMuted(self: *AudioPlayer, muted: bool) void {
+        const st = self.stream orelse return;
+        if (muted == self.muted) return;
+        self.muted = muted;
+        _ = sdl.SDL_SetAudioStreamGain(st, if (muted) 0.0 else 1.0);
     }
 
     pub fn setPlaying(self: *AudioPlayer, want_play: bool, playhead_sec: f64, total_samples: usize) void {

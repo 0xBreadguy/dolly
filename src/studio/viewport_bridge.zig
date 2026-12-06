@@ -8,6 +8,7 @@ const cam_mod = @import("../renderer/camera.zig");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
+const edit_mod = @import("../project/edit.zig");
 
 /// Bridges Dolly's 5-pass HDR `Pipeline` into Kiln's two-phase `kiln.gfx.viewport.GpuViewport` hook:
 /// - Shares Kiln's `ProgramCache` (`glProgramBinary` disk cache + macOS GL 4.1 Core translation).
@@ -25,6 +26,8 @@ pub const DollyViewport = struct {
 
     playhead_sec: f64 = 0.0,
     playing: bool = false,
+    /// With Loop off, playback stops on the last frame instead of starting over.
+    loop: bool = true,
     frame_counter: u64 = 0,
 
     // Smooth click-to-focus rack animation & visual indicator
@@ -49,6 +52,9 @@ pub const DollyViewport = struct {
     last_vp_aspect: f32 = 16.0 / 9.0,
     prepare_calls: u64 = 0,
     focus_clicks: u64 = 0,
+    /// Set when a click on the picture changed a focus that moves over time, so the studio
+    /// can say that a keyframe was changed or added. The studio clears it after reading.
+    focus_edit: ?edit_mod.SetResult = null,
 
     pub fn init(allocator: std.mem.Allocator, session: *watcher_mod.StageSession) DollyViewport {
         var self = DollyViewport{
@@ -83,14 +89,23 @@ pub const DollyViewport = struct {
             self.playhead_sec += @as(f64, dt);
             const dur = self.session.current.meta.duration_sec;
             if (dur > 0.0 and self.playhead_sec >= dur) {
-                self.playhead_sec = @mod(self.playhead_sec, dur);
+                if (self.loop) {
+                    self.playhead_sec = @mod(self.playhead_sec, dur);
+                } else {
+                    self.playhead_sec = dur;
+                    self.playing = false;
+                }
             }
             self.frame_counter += 1;
             moving = true;
         }
         if (self.focus_override_active) {
             self.focus_spring.step(dt, false);
-            if (!self.focus_spring.isSettled()) moving = true;
+            if (self.focus_spring.isSettled()) {
+                // The pull has arrived; from here the saved value is what shows.
+                self.focus_override_active = false;
+            }
+            moving = true;
         }
         if (self.focus_ping_alpha > 0.005) {
             self.focus_ping_alpha = @max(0.0, self.focus_ping_alpha - dt * 1.4);
@@ -232,7 +247,7 @@ pub const DollyViewport = struct {
             .tex_id = out.tex,
             .uv_flip_y = true,
             .premultiplied = false,
-            .corner_radius = .{ 12, 12, 12, 12 },
+            .corner_radius = .{ 0, 0, 0, 0 },
             .opacity = 1.0,
         } };
     }
@@ -284,14 +299,23 @@ pub const DollyViewport = struct {
                         self.focus_ping_alpha = 1.0;
                         self.focus_clicks += 1;
 
-                        // Persist click-to-focus cleanly back into `stage.json`
-                        self.session.current.lens.focus_distance_m = hit.distance_m;
-                        if (hit.inside_plane) {
-                            self.session.current.lens.focus_point_uv = hit.plane_uv;
+                        // Save the new focus. One undo step takes the whole click back.
+                        self.session.checkpoint("Set focus");
+                        const uv: ?[2]f32 = if (hit.inside_plane) hit.plane_uv else null;
+                        if (edit_mod.isAnimated(&self.session.current, .focus)) {
+                            // Focus changes over time here, so the click belongs to the
+                            // keyframe at the playhead (added if there is none).
+                            const t = self.playhead_sec;
+                            if (edit_mod.setAnimatedFocusPoint(self.session, t, uv, hit.distance_m)) |res| {
+                                self.focus_edit = res;
+                            } else |_| {
+                                self.session.discardCheckpoint();
+                            }
                         } else {
-                            self.session.current.lens.focus_point_uv = null;
+                            self.session.current.lens.focus_distance_m = hit.distance_m;
+                            self.session.current.lens.focus_point_uv = uv;
+                            self.session.markDirty();
                         }
-                        self.session.markDirty();
                         return true;
                     }
                 }

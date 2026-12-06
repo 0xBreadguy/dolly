@@ -40,6 +40,9 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
             libpng-dev zlib1g-dev ffmpeg
 
+      - name: zig fmt --check
+        run: zig fmt --check build.zig build.zig.zon src
+
       - name: zig build test
         run: zig build test
 

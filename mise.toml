@@ -1,0 +1,3 @@
+[tools]
+# Dolly and Kiln currently build only with this exact Zig release.
+zig = "0.14.1"

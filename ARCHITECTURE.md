@@ -14,7 +14,7 @@
 dolly/
 ├── build.zig / build.zig.zon      # Kiln pinned as a git dependency (url + hash)
 ├── ARCHITECTURE.md                # This spec
-├── AGENTS.md / CLAUDE.md          # Working rules for coding agents
+├── AGENTS.md                      # Working rules for coding agents (CLAUDE.md / GEMINI.md import it)
 ├── docs/mcp.md                    # Driving Dolly from an agent over MCP
 ├── schemas/
 │   ├── stage.v0.schema.json       # stage.json v0.1

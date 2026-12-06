@@ -45,7 +45,7 @@ No GPU? `export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless` runs everythin
 
 ## Using AI agents
 
-Totally fine. Point your agent at [AGENTS.md](AGENTS.md) (Claude Code picks it up through `CLAUDE.md`), review what it wrote, and make sure the checks in the PR template were actually run. You're responsible for the change either way.
+Totally fine. Most agents read [AGENTS.md](AGENTS.md) on their own; Claude Code and Gemini CLI pick it up through `CLAUDE.md` and `GEMINI.md`. Review what your agent wrote, and make sure the checks in the PR template were actually run. You're responsible for the change either way.
 
 ## Assets and licensing
 

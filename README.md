@@ -79,7 +79,7 @@ zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
 zig fmt --check build.zig build.zig.zon src
 ```
 
-CI runs all three on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs (Claude Code loads it through `CLAUDE.md`). Security reports go through [SECURITY.md](SECURITY.md).
+CI runs all three on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 

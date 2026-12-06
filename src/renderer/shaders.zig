@@ -109,19 +109,27 @@ pub const WINDOW_FRAG =
     \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\
-    \\vec3 evalSubpixelMask(vec2 cell, int layoutMode, float gap) {
-    \\    if (layoutMode == 0) return vec3(1.0);
-    \\    // Vertical pixel black-matrix gap (top/bottom of diode)
-    \\    float yHalf = 0.5 - gap * 0.5;
-    \\    float yMask = smoothstep(yHalf + 0.05, yHalf - 0.05, abs(cell.y - 0.5));
+    \\float pulseIntegral(float x, float lo, float hi) {
+    \\    float n = floor(x);
+    \\    float f = fract(x);
+    \\    return n * (hi - lo) + clamp(f - lo, 0.0, hi - lo);
+    \\}
     \\
-    \\    float xGap = gap * 0.42;
-    \\    float s0 = smoothstep(0.0 + xGap * 0.5, 0.0 + xGap + 0.03, cell.x) *
-    \\               smoothstep(0.3333 - xGap * 0.5, 0.3333 - xGap - 0.03, cell.x);
-    \\    float s1 = smoothstep(0.3333 + xGap * 0.5, 0.3333 + xGap + 0.03, cell.x) *
-    \\               smoothstep(0.6667 - xGap * 0.5, 0.6667 - xGap - 0.03, cell.x);
-    \\    float s2 = smoothstep(0.6667 + xGap * 0.5, 0.6667 + xGap + 0.03, cell.x) *
-    \\               smoothstep(1.0 - xGap * 0.5, 1.0 - xGap - 0.03, cell.x);
+    \\// Exact 1D box-filtered periodic pulse integral: zero Moire aliasing at any zoom level.
+    \\float filteredPulse(float x, float fw, float lo, float hi) {
+    \\    float halfW = clamp(fw * 0.5, 0.002, 0.5);
+    \\    return (pulseIntegral(x + halfW, lo, hi) - pulseIntegral(x - halfW, lo, hi)) / (2.0 * halfW);
+    \\}
+    \\
+    \\vec3 evalSubpixelMask(vec2 px, vec2 fw, int layoutMode, float gap) {
+    \\    if (layoutMode == 0) return vec3(1.0);
+    \\    float gY = clamp(gap * 0.5, 0.0, 0.35);
+    \\    float yMask = filteredPulse(px.y, fw.y, gY, 1.0 - gY);
+    \\
+    \\    float gX = clamp(gap * 0.22, 0.0, 0.10);
+    \\    float s0 = filteredPulse(px.x, fw.x, 0.0000 + gX, 0.3333 - gX);
+    \\    float s1 = filteredPulse(px.x, fw.x, 0.3333 + gX, 0.6667 - gX);
+    \\    float s2 = filteredPulse(px.x, fw.x, 0.6667 + gX, 1.0000 - gX);
     \\
     \\    if (layoutMode == 1) {
     \\        // LCD RGB vertical stripes
@@ -130,11 +138,12 @@ pub const WINDOW_FRAG =
     \\        // LCD BGR vertical stripes
     \\        return vec3(s2, s1, s0) * yMask;
     \\    } else {
-    \\        // OLED pill-shaped subpixels with slightly tighter aperture & stronger green emitter
-    \\        float rPill = s0 * smoothstep(0.45, 0.30, abs(cell.y - 0.5));
-    \\        float gPill = s1 * smoothstep(0.47, 0.32, abs(cell.y - 0.5)) * 1.08;
-    \\        float bPill = s2 * smoothstep(0.44, 0.28, abs(cell.y - 0.5));
-    \\        return vec3(rPill, gPill, bPill);
+    \\        // OLED subpixels: deeper black matrix & slightly wider green emitter aperture
+    \\        float oy = clamp(gap * 0.72 + 0.06, 0.06, 0.38);
+    \\        float oR = filteredPulse(px.x, fw.x, 0.04, 0.28) * filteredPulse(px.y, fw.y, oy, 1.0 - oy);
+    \\        float oG = filteredPulse(px.x, fw.x, 0.36, 0.64) * filteredPulse(px.y, fw.y, oy * 0.85, 1.0 - oy * 0.85) * 1.06;
+    \\        float oB = filteredPulse(px.x, fw.x, 0.72, 0.96) * filteredPulse(px.y, fw.y, oy, 1.0 - oy);
+    \\        return vec3(oR, oG, oB);
     \\    }
     \\}
     \\
@@ -171,24 +180,24 @@ pub const WINDOW_FRAG =
     \\    vec3 s1 = (uTransitionMix > 0.001) ? texture(uFrameNext, vUv).rgb : s0;
     \\    vec3 rawLin = mix(srgbToLinear(s0), srgbToLinear(s1), uTransitionMix);
     \\
-    \\    // Virtual display pixel grid + RGB/OLED subpixel stripe mask
+    \\    // Virtual display pixel grid + analytically box-filtered RGB/OLED subpixel mask
     \\    vec2 px = vUv * uVirtualRes;
-    \\    vec2 cell = fract(px);
-    \\    float pxFootprint = max(fwidth(px.x), fwidth(px.y));
-    \\    // Anti-shimmer fade on pullback (zero Moire shimmer)
-    \\    float subpixelVis = 1.0 - smoothstep(0.1, 0.3, pxFootprint);
+    \\    vec2 fw = max(fwidth(px), vec2(0.0005));
+    \\    float pxFootprint = max(fw.x, fw.y);
+    \\    // Anti-shimmer fade on pullback (zero Moire shimmer at every distance)
+    \\    float subpixelVis = 1.0 - smoothstep(0.10, 0.30, pxFootprint);
     \\
-    \\    vec3 mask = evalSubpixelMask(cell, uSubpixelLayout, uPixelGap);
-    \\    // Subtle inter-subpixel dark floor so black matrix looks physical rather than noisy
+    \\    vec3 mask = evalSubpixelMask(px, fw, uSubpixelLayout, uPixelGap);
     \\    vec3 maskedLin = rawLin * mask * uSubpixelGain;
     \\    vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
     \\
-    \\    // Subtle anodized bezel rim highlight along outer edge
+    \\    // Crisp anodized glass bezel + directional overhead chamfer catchlight
     \\    if (uBezelNorm > 0.0001) {
     \\        float bezelMask = smoothstep(-uBezelNorm - aa, -uBezelNorm + aa, d);
-    \\        float rimHighlight = smoothstep(-uBezelNorm * 0.5, 0.0, d) * 0.06;
-    \\        vec3 bezelCol = vec3(0.045, 0.048, 0.056) + vec3(rimHighlight);
-    \\        panelLin = mix(panelLin, bezelCol, bezelMask * 0.85);
+    \\        float innerRim = exp(-pow((d + uBezelNorm * 0.45) / max(aa * 1.4, uBezelNorm * 0.22), 2.0));
+    \\        float topCatch = smoothstep(0.35, -0.45, boxP.y) * 0.14 + 0.04;
+    \\        vec3 bezelCol = vec3(0.032, 0.036, 0.044) + vec3(innerRim * topCatch) * uLightPoolColor;
+    \\        panelLin = mix(panelLin, bezelCol, bezelMask * 0.90);
     \\    }
     \\
     \\    // Glass surface shading: Gaussian overhead light pool + Schlick Fresnel sheen
@@ -255,6 +264,11 @@ pub const DOF_FRAG =
     \\    return clamp(cocPx, -uMaxCocPx, uMaxCocPx);
     \\}
     \\
+    \\// Deterministic Interleaved Gradient Noise (Jimenez) for artifact-free bokeh disc rotation
+    \\float ign(vec2 p) {
+    \\    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    \\}
+    \\
     \\void main() {
     \\    vec4 center = texture(uSceneTex, vUv);
     \\    float centerCov = texture(uCoverageTex, vUv).r;
@@ -273,15 +287,15 @@ pub const DOF_FRAG =
     \\    float totalW = 1.0;
     \\
     \\    float fTaps = float(uTapCount);
-    \\    // Search radius covers potential foreground bokeh spill even when center is sharp
     \\    float maxRadius = max(absCenterCoc, uMaxCocPx * 0.45);
+    \\    float angleJitter = ign(gl_FragCoord.xy) * 6.2831853;
     \\
     \\    for (int i = 0; i < 256; ++i) {
     \\        if (i >= uTapCount) break;
     \\        float fi = float(i) + 0.5;
     \\        float rNorm = sqrt(fi / fTaps);
     \\        float rPx = rNorm * maxRadius;
-    \\        float theta = fi * GOLDEN_ANGLE;
+    \\        float theta = fi * GOLDEN_ANGLE + angleJitter;
     \\        vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
     \\        vec2 sampleUv = clamp(vUv + offset, vec2(0.0005), vec2(0.9995));
     \\
@@ -290,16 +304,14 @@ pub const DOF_FRAG =
     \\        float sCoc = computeSignedCocPx(s.a);
     \\        float absSCoc = abs(sCoc);
     \\
-    \\        // Soft disc inclusion: sample contributes if its CoC reaches center,
-    \\        // or if center is out-of-focus and sample is not sharply in front.
-    \\        float sampleReaches = smoothstep(rPx - 1.25, rPx + 1.25, absSCoc);
-    \\        float centerReaches = smoothstep(rPx - 1.25, rPx + 1.25, absCenterCoc);
+    \\        // Smooth optical disc inclusion (soft Gaussian-edged aperture avoids ring aliasing)
+    \\        float sampleReaches = smoothstep(rPx - 1.5, rPx + 1.5, absSCoc);
+    \\        float centerReaches = smoothstep(rPx - 1.5, rPx + 1.5, absCenterCoc);
     \\        // Prevent sharp foreground from leaking onto blurred background;
     \\        // only defocused foreground (sCoc < -0.5 && s.a < center.a) bleeds over sharper planes.
     \\        float fgReject = (s.a < center.a - 0.015) ? sampleReaches : 1.0;
     \\        float w = (sCoc < -0.5 && s.a < center.a - 0.005) ? sampleReaches : (centerReaches * fgReject);
     \\
-    \\        // Slight optical weighting for cleaner bright-UI bokeh highlights
     \\        if (w > 0.0001) {
     \\            acc += s.rgb * w;
     \\            accCov += sCov * w;
@@ -382,6 +394,7 @@ pub const COMPOSITE_FRAG =
     \\uniform float uVignette;
     \\uniform float uGrainAmount;
     \\uniform float uGrainSize;
+    \\uniform float uChromaticAberration;
     \\uniform uint uFrameIndex;
     \\uniform uint uSeed;
     \\uniform int uTransparentBg;
@@ -413,7 +426,18 @@ pub const COMPOSITE_FRAG =
     \\}
     \\
     \\void main() {
-    \\    vec3 dof = texture(uDofTex, vUv).rgb;
+    \\    vec3 dof;
+    \\    if (uChromaticAberration > 0.0005) {
+    \\        // Subtle radial lateral CA: zero at optical center, gentle R/B fringe toward corners
+    \\        vec2 radial = vUv - 0.5;
+    \\        float r2 = dot(radial, radial);
+    \\        vec2 caShift = radial * r2 * uChromaticAberration * 0.012;
+    \\        dof.r = texture(uDofTex, clamp(vUv + caShift, vec2(0.0005), vec2(0.9995))).r;
+    \\        dof.g = texture(uDofTex, vUv).g;
+    \\        dof.b = texture(uDofTex, clamp(vUv - caShift, vec2(0.0005), vec2(0.9995))).b;
+    \\    } else {
+    \\        dof = texture(uDofTex, vUv).rgb;
+    \\    }
     \\    vec3 bloom = texture(uBloomTex, vUv).rgb;
     \\    vec3 hdr = (dof + bloom * uBloomIntensity) * exp2(uExposureEv);
     \\

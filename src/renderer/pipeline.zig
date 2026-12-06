@@ -407,6 +407,7 @@ pub const Pipeline = struct {
         setFloat(self.comp_prog, "uVignette", s.film.vignette);
         setFloat(self.comp_prog, "uGrainAmount", s.film.grain_amount);
         setFloat(self.comp_prog, "uGrainSize", s.film.grain_size * coc_scale);
+        setFloat(self.comp_prog, "uChromaticAberration", s.film.chromatic_aberration);
         setUint(self.comp_prog, "uFrameIndex", @truncate(eval.frame_index));
         setUint(self.comp_prog, "uSeed", s.meta.seed);
         setInt(self.comp_prog, "uTransparentBg", if (bg_mode_enum == .transparent) 1 else 0);

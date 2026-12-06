@@ -149,6 +149,7 @@ pub const FilmSettings = struct {
     vignette: f32 = 0.28,
     grain_amount: f32 = 0.022,
     grain_size: f32 = 1.0,
+    chromatic_aberration: f32 = 0.12,
 };
 
 pub const Transition = struct {

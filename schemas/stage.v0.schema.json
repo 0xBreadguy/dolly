@@ -105,7 +105,8 @@
         "highlight_shoulder": { "type": "number", "minimum": 0.5, "maximum": 1.0, "default": 0.85 },
         "vignette": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.28 },
         "grain_amount": { "type": "number", "minimum": 0, "maximum": 0.25, "default": 0.025 },
-        "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0, "default": 1.0 }
+        "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0, "default": 1.0 },
+        "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0, "default": 0.12 }
       }
     },
     "states": {

@@ -235,6 +235,202 @@
       "provenance": "OFL; the same files baked into the studio atlas"
     }
   ],
-  "evidence": [],
-  "review": null
+  "evidence": [
+    {
+      "id": "build-film",
+      "type": "image",
+      "path": "design/studio/studio-film.jpg",
+      "coverage": [
+        "primary-task",
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "dceccaa3fb991cbb67be674bc04a0d8311ffd1d1c4bc936b96f71bf8de7031d8",
+      "revision": 2
+    },
+    {
+      "id": "build-stage",
+      "type": "image",
+      "path": "design/studio/studio-stage.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "aa722adea6cf7fa3a37efdf6c027b60155dfe19066f507a92ff508313f564f23",
+      "revision": 2
+    },
+    {
+      "id": "build-passes",
+      "type": "image",
+      "path": "design/studio/studio-passes.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:default"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "ff912ecaad3dca527f3b7598a47f09a1fb7673b8e6c73254a192f6a3f03181e8",
+      "revision": 2
+    },
+    {
+      "id": "build-key",
+      "type": "image",
+      "path": "design/studio/studio-key.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "8fef8df9c41dfb6aba68618e2f4492cc48c279b751e90557bec4c33c641e5acd",
+      "revision": 2
+    },
+    {
+      "id": "build-presets",
+      "type": "image",
+      "path": "design/studio/studio-presets.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "32a2821defb390da0223528f9616bc0a726bb45ee0ce7c2b267f6060af18f680",
+      "revision": 2
+    },
+    {
+      "id": "build-audio",
+      "type": "image",
+      "path": "design/studio/studio-audio.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "d4adc99e3034cbb459c0468a693e0573568edb6eb873e1410c496810032cd9e3",
+      "revision": 2
+    },
+    {
+      "id": "build-export",
+      "type": "image",
+      "path": "design/studio/studio-export.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:interaction"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "41ff0f9b9b136e722bdda5b701bb2e3c016f1bc79282406b48cc8a44d8d7b888",
+      "revision": 2
+    },
+    {
+      "id": "build-exporting",
+      "type": "image",
+      "path": "design/studio/studio-exporting.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:exporting"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "6b4d364f30fd5591ae88627f7d635eece6408f10acb53d421b56db059ad486b4",
+      "revision": 2
+    },
+    {
+      "id": "build-no-audio",
+      "type": "image",
+      "path": "design/studio/studio-no-audio.jpg",
+      "coverage": [
+        "viewport:1600x960",
+        "state:no-audio"
+      ],
+      "producer": "dolly open <dir> --verify-studio (headless Kiln driver, 1600x960) on a fresh dolly init --scored project; JPEG q3 via ffmpeg",
+      "hash": "6218d5129da6f9dac2b49aacd9e2f7a5275b9a6fd26412fee25d5992c5f23840",
+      "revision": 2
+    },
+    {
+      "id": "live-export-done",
+      "type": "image",
+      "path": "design/studio/live-export-done.jpg",
+      "coverage": [
+        "state:exporting"
+      ],
+      "producer": "the real SDL3 window in a private desktop (omabox) at 1896x1030 after a full 4K export",
+      "hash": "6f020a454a0e8649defbe09458fdcaef4e0bf335251b5eca2b14e1c3de0b090b",
+      "revision": 2
+    },
+    {
+      "id": "build-checks",
+      "type": "check",
+      "path": "design/studio/checks.json",
+      "coverage": [
+        "build",
+        "task-interaction",
+        "accessibility"
+      ],
+      "producer": "strict test suite (GPU and software GL), --verify-studio, a live-window walk in omabox, two real exports, WCAG contrast arithmetic on the palette",
+      "hash": "7412dc05684cd261076b4e56212127855620713cb5de0619fe65a3664323dd84",
+      "revision": 2
+    }
+  ],
+  "review": {
+    "statuses": {
+      "visual": "pass",
+      "motion": "not_applicable",
+      "audio": "not_applicable",
+      "objective": "pass"
+    },
+    "evidenceHashes": [
+      "dceccaa3fb991cbb67be674bc04a0d8311ffd1d1c4bc936b96f71bf8de7031d8",
+      "aa722adea6cf7fa3a37efdf6c027b60155dfe19066f507a92ff508313f564f23",
+      "ff912ecaad3dca527f3b7598a47f09a1fb7673b8e6c73254a192f6a3f03181e8",
+      "8fef8df9c41dfb6aba68618e2f4492cc48c279b751e90557bec4c33c641e5acd",
+      "32a2821defb390da0223528f9616bc0a726bb45ee0ce7c2b267f6060af18f680",
+      "d4adc99e3034cbb459c0468a693e0573568edb6eb873e1410c496810032cd9e3",
+      "41ff0f9b9b136e722bdda5b701bb2e3c016f1bc79282406b48cc8a44d8d7b888",
+      "6b4d364f30fd5591ae88627f7d635eece6408f10acb53d421b56db059ad486b4",
+      "6218d5129da6f9dac2b49aacd9e2f7a5275b9a6fd26412fee25d5992c5f23840",
+      "6f020a454a0e8649defbe09458fdcaef4e0bf335251b5eca2b14e1c3de0b090b",
+      "7412dc05684cd261076b4e56212127855620713cb5de0619fe65a3664323dd84"
+    ],
+    "findings": [
+      {
+        "id": "no-keyboard-focus",
+        "severity": "minor",
+        "evidenceIds": [
+          "build-checks"
+        ],
+        "explanation": "There is no Tab focus or focus ring, and sliders cannot be reached by keyboard. Shortcuts cover transport, views, keyframes, undo and export. Kiln has no focus system and this build stays out of Kiln.",
+        "repair": "Add a focus model in Dolly's own hit list (Tab order from the list, arrow keys adjust the focused slider), or take it up with Kiln's maintainers."
+      },
+      {
+        "id": "picture-letterboxed-when-rows-open",
+        "severity": "minor",
+        "evidenceIds": [
+          "build-key",
+          "build-audio"
+        ],
+        "explanation": "With curves or sound rows open the timeline takes height from the picture, and because the picture keeps a true 16:9 shape it gets dark bars either side.",
+        "repair": "Let the levels panel or the bars carry something useful, or cap how tall the timeline may grow before it scrolls."
+      },
+      {
+        "id": "words-where-the-mock-had-icons",
+        "severity": "minor",
+        "evidenceIds": [
+          "build-film"
+        ],
+        "explanation": "The studio font has no arrow or icon glyphs, so Undo, Redo, Loop and Sound are words, and transport icons are built from rectangles. It reads clearly but is plainer than the mock.",
+        "repair": "Bake a small icon face into the atlas from Dolly's build.zig."
+      },
+      {
+        "id": "not-built-from-the-direction",
+        "severity": "minor",
+        "evidenceIds": [
+          "build-film",
+          "build-presets"
+        ],
+        "explanation": "Left out of this build: Fit and 100 percent zoom for the picture, a hover preview of a preset before applying it, and a history list. Curves are filled graphs rather than editable lines. The row the mock calls Frames is named Screens, to keep it apart from the frame counter.",
+        "repair": "Take each as a follow-up if wanted."
+      }
+    ],
+    "notes": "Motion: not applicable, the direction sets motion to none and nothing in the build animates on its own. Audio: not applicable to the interface, which makes no sound of its own; the film's soundtrack is covered by the audio engine's own tests.",
+    "revision": 2
+  }
 }

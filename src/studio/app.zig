@@ -1444,14 +1444,27 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
     if (std.mem.indexOf(u8, resp.items, "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
     if (std.mem.indexOf(u8, resp.items, "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
+    // Keep the list of named controls beside the screenshots, so the studio can be checked
+    // (and driven) by reading as well as by looking.
+    {
+        const nodes_path = try std.fs.path.join(allocator, &.{ out_dir, "studio-film.json" });
+        defer allocator.free(nodes_path);
+        var f = try std.fs.cwd().createFile(nodes_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(resp.items);
+    }
 
     // 2. Click the picture to set focus, then let the focus pull settle.
+    const before_click = try stage_mod.serializeAlloc(allocator, &app.session.current);
+    defer allocator.free(before_click);
     try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.55,0.45]}");
     if (app.vp.focus_clicks != 1) return error.FocusClickDidNotFire;
     resp.clearRetainingCapacity();
     try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":90}", resp.writer());
 
-    // 3. Undo takes the focus click back, byte for byte; redo restores it.
+    // 3. Undo takes the focus click back, byte for byte; redo restores it. (On a project
+    //    this check has already run on, the click lands on the focus it set last time, so
+    //    the two states can be equal; what must hold is that each step is exact.)
     {
         if (!app.session.canUndo()) return error.FocusClickNotUndoable;
         const after_click = try stage_mod.serializeAlloc(allocator, &app.session.current);
@@ -1459,7 +1472,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"history.undo\"}");
         const undone = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(undone);
-        if (std.mem.eql(u8, after_click, undone)) return error.UndoDidNothing;
+        if (!std.mem.eql(u8, before_click, undone)) return error.UndoMismatch;
         try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"history.redo\"}");
         const redone = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(redone);

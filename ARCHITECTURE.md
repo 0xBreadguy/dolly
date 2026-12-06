@@ -1,6 +1,6 @@
-# Dolly — v0.1 Architecture & Shader Pass Specification
+# Dolly — Architecture, Shader Pipeline & Sound Specification
 
-**Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into Rex-style macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, and agent-verifiable timelines.
+**Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into Rex-style macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
 - **Stack:** Zig `0.14.1` + **Kiln** (`../kiln`, Zig + Clay v0.14 + instanced GLES 3.1/3.2 + EGL) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
@@ -30,12 +30,20 @@ dolly/
 │   │   ├── gizmos.zig             # Stage-mode 3D overlays (frustum, focus ring, spline, light pool)
 │   │   └── textures.zig           # Lossless RGBA/sRGB @4x frame upload + linear mip generation (NO ETC2)
 │   ├── studio/
-│   │   ├── app.zig                # Kiln desktop app: Film / Stage / Passes viewports
-│   │   ├── inspector.zig          # Right-hand 12-slider inspector (Lens & Focus, Display Surface, Film)
-│   │   └── timeline_ui.zig        # States, Camera Keyframes, Cue markers, optional Audio Waveform
+│   │   ├── app.zig                # Kiln desktop app: Film / Stage / Passes / Sound views
+│   │   ├── inspector.zig          # Right-hand 12-slider inspector (+ selected stem strip in M4)
+│   │   └── timeline_ui.zig        # States, Camera Keyframes, labelled Cue markers, Stem & Ride lanes
+│   ├── audio/                     # M3 seam -> M4 deterministic 48 kHz f32 sound engine (pure CPU)
+│   │   ├── wav.zig                # 48 kHz f32/PCM24 WAV I/O & ffmpeg import helper
+│   │   ├── sources.zig            # Closed source set: wav, hit (cue-locked), tone (osc/sub), noise
+│   │   ├── dsp.zig                # Zavalishin TPT SVF, static EQ, offline FFT convolution, 4x true-peak limiter
+│   │   ├── modulation.zig         # Camera-ride telemetry sampler + asymmetric one-pole follower baked from t=0
+│   │   ├── mixer.zig              # Single deterministic offline bounce (dry stems + room return + master)
+│   │   ├── loudness.zig           # Native BS.1770-4 (LUFS/LRA/dBTP) + audio-report.json & salience metrics
+│   │   └── playback.zig           # Thin SDL3 audio stream bridge (dolly open only; never linked in headless CI)
 │   ├── export/
 │   │   ├── render_4k.zig          # Headless EGL virtual-clock loop + async PBO readback -> ffmpeg stdin pipe
-│   │   └── verify_cues.zig        # Post-export FFmpeg media probe & cue-sync verifier
+│   │   └── verify_cues.zig        # Post-export FFmpeg media probe, cue-sync & EBU R128 loudness verifier
 │   ├── capture/
 │   │   └── playwright.zig         # Optional `@4x` scripted URL state capture driver
 │   └── mcp/
@@ -46,8 +54,8 @@ dolly/
 ```
 
 ### Core Architectural Invariants
-1. **Single Render Graph, Two Hosts:** Interactive 60fps (`dolly open`) and headless 4K (`dolly render --4k`) execute the **exact same** `renderer/pipeline.zig` shader graph. The only differences between preview and final export are output resolution, DoF tap count (`56` interactive vs. `256` final), and virtual-clock stepping.
-2. **Deterministic Pixels & Time:** All animation, transitions, camera motion, and film grain are pure functions of `(stage_state, frame_index, fps, meta.seed)`. Wall-clock time never enters shaders or timeline evaluation.
+1. **Single Render Graph, Two Hosts:** Interactive 60fps (`dolly open`) and headless 4K (`dolly render --4k`) execute the **exact same** `renderer/pipeline.zig` shader graph. The only differences between preview and final export are output resolution, DoF tap count (`56` interactive vs. `256` final), and virtual-clock stepping. In M4, sound follows the exact same rule: one offline deterministic 48 kHz `audio/mixer.zig` bounce serves both `dolly render` and `dolly open` playback—no divergent realtime DSP graph.
+2. **Deterministic Pixels, Audio & Time:** All animation, transitions, camera motion, film grain, procedural stems, and camera-driven audio modulation are pure functions of `(stage_state, frame_index_or_sample_index, fps, meta.seed)`. Wall-clock time never enters shaders, DSP, or timeline evaluation.
 3. **Lossless UI Input Textures:** UI captures are uploaded as uncompressed 8-bit `GL_RGBA8` (explicit linear decode + linear-light mip generation) or `GL_SRGB8_ALPHA8`. Lossy 4×4 block compression (`ETC2`/`BCn`) is **prohibited** on UI planes to avoid ringing on 1px typography, hairlines, and subpixel cursors.
 4. **Two-Way Sync Without Fighting:** In `dolly open`, dragging a slider mutates in-memory `Stage` immediately at 60fps and debounces (~150ms) an atomic `.tmp` + rename write to `stage.json` tagged with an internal write-epoch. An OS file watcher reloads external edits (from a human editor or coding agent) whenever the file's content hash differs from the last written hash.
 
@@ -325,56 +333,209 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
 
 ## 5. CLI, Export & Agent MCP Contracts
 
-### 5.1 4-Command CLI + MCP
+### 5.1 CLI + MCP
 - `dolly init <dir> [--preset macro_reveal]`
-  - Scaffolds `<dir>/stage.json` + generates a crisp, high-contrast procedural `@4x` (`3840×2160`) sample UI PNG (`frames/01-sample.png`) with hairline typography, code/metrics cards, and an accent glow so first launch and first 4K render work immediately out of the box.
+  - Scaffolds `<dir>/stage.json` + generates a crisp, high-contrast procedural `@4x` (`3840×2160`) sample UI PNG (`frames/01-sample.png`) with hairline typography, code/metrics cards, and an accent glow so first launch and first 4K render work immediately out of the box (and ships a procedural scored soundtrack preset in M4 with zero binary audio assets).
 - `dolly capture <url> --out <dir>/frames [--script capture.json] [--scale 4]`
   - Optional Playwright-backed `@4x` (`deviceScaleFactor: 4`) state capturer for localhost/staging URLs; writes lossless PNGs and appends/updates `states[]` in `stage.json`.
 - `dolly open <dir>`
-  - Launches native 60fps Kiln Studio UI with **Film / Stage / Passes** viewports, 4 shot presets, click-to-focus, 12-slider inspector, timeline (States / Keyframes / Cues / Audio Waveform), and live two-way `stage.json` sync.
-- `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--verify-cues]`
-  - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg` (optional mux of `stage.audio`).
-  - Automatically runs **post-export cue-sync verification** (enabled by default whenever `cues[]` is non-empty) and writes `verify-cues.json`.
+  - Launches native 60fps Kiln Studio UI with **Film / Stage / Passes** viewports (+ **Sound** view in M4), 4 shot presets, click-to-focus, 12-slider inspector, timeline (States / Keyframes / labelled Cue markers / Audio & Camera-Ride lanes), and live two-way `stage.json` sync.
+- `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux] [--stems] [--verify-cues]`
+  - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
+  - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present) and writes `verify-cues.json`.
+- `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
+  - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
+- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` *(M4)*
+  - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
 - `dolly mcp <dir>`
-  - Lightweight native stdio JSON-RPC MCP server (<10ms cold start) exposing:
-    - `snapshot` — full semantic stage state + 3D framing metrics (UI plane screen coverage %, focus-plane world/UV intersection, CoC at focus target, active UI state, active cues) + optional PNG render of Film/Stage/Passes.
-    - `act` — mutate sliders, apply shot presets, click-to-focus at normalized UV, add/update/delete keyframes or states, switch viewport mode (writes through to `stage.json`).
+  - Lightweight native stdio JSON-RPC MCP server (<10ms cold start) exposing 5 tools (extended in M4 without adding a second server):
+    - `snapshot` — full semantic stage state + 3D framing & camera telemetry metrics (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `state.transition_mix`, UI plane screen coverage %, focus-plane UV intersection, CoC, active cues, plus playhead audio levels & ride values in M4) + optional PNG render (`film`, `stage`, `passes`, or M4 `sound` sheet).
+    - `act` — mutate sliders, apply shot presets, click-to-focus at normalized UV, add/update/delete keyframes/states/markers, switch viewport mode, and in M4 edit stem gain/pan/send/filter/mute/active take/rides/master targets (writes through to `stage.json`; `solo` is never persisted).
     - `seek` — set virtual playhead to exact `t_sec` or `frame_index`.
-    - `render` — render a single still PNG (at preview or 4K quality, any mode/pass) or full video clip via `ffmpeg`.
-    - `verify-cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues.
+    - `render` — render a single still PNG (at preview or 4K quality, any mode including `sound` sheet), audio-only bounce, or full video clip via `ffmpeg`.
+    - `verify-cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues and EBU R128 loudness/true-peak targets.
 
-### 5.2 Post-Export Cue-Sync Verification (`verify_cues.zig`)
+### 5.2 Post-Export Cue-Sync & Loudness Verification (`verify_cues.zig`)
 Closes the exported-video-cue gap documented in `crumb-coding`'s `projects/agent-headless-loop-catalog.md`:
 1. Probes the **actual delivered media file** (`ffprobe` stream PTS/fps/duration + `ffmpeg` frame/audio analysis—never trusts internal render counters alone).
 2. For each `state_cut` / `camera_hit` cue at `t_sec`: measures visual change onset around `[t_sec - 250ms, t_sec + 250ms]` via frame-to-frame normalized pixel delta / `scdet`, recording `actual_t_sec` and `delta_ms`.
-3. For each `audio_beat` cue (when audio is muxed): extracts decoded PCM around the window, detects transient onset, and flags AAC priming/padding drift (e.g., Remotion #7099-style 21–46ms shift) exceeding `tol_ms` (default `34 ms`, ~2 frames at 60fps).
-4. Outputs structured `verify-cues.json` mapping every failure back to its exact `cue.id` in `stage.json`.
+3. For each `audio_beat` / `hit` cue (when audio is muxed): extracts decoded PCM around the window, detects transient onset (per-stem in WAV + delivered media), and reports AAC priming/padding drift (e.g., Remotion #7099-style 21–46ms shift) against `tol_ms` (default `34 ms`, ~2 frames at 60fps).
+4. Runs `ffmpeg ebur128=peak=true` on the decoded delivered audio to verify Integrated LUFS, LRA, and True Peak (`dBTP`)—informational in M3, gated against `audio.master` targets in M4.
+5. Outputs sectioned `verify-cues.json` (`cues`, `loudness`, `audio`) mapping every failure back to its exact `cue.id` or `stem.id` in `stage.json`.
 
 ---
 
-## 6. Tight v0.1 → v0.3 Milestone Plan
+## 6. Deterministic Sound Engine & Camera Modulation (`Dolly Sound`, M4)
 
-### Milestone 1 — First Macro Subpixel + DoF 4K Frame *(Proof of Visual Quality)*
+Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound`) while preserving Dolly's **Zig + `stage.json` + `ffmpeg`** invariants—specifically **without** turning Dolly into a general-purpose DAW or introducing Web Audio.
+
+### 6.1 Core Sound Invariants
+1. **One Audio Engine, Two Hosts (Offline Cached Bounce Only):** `src/audio/mixer.zig` renders deterministic **48 kHz 32-bit float stereo** buffers for exactly `totalFrames() * (48000 / fps)` samples (`fps ∈ {24, 30, 60}` divides `48000` cleanly into `2000`, `1600`, or `800` integer samples/frame). Both `dolly render` and `dolly open` consume this exact bounce—never a divergent realtime DSP graph.
+   - `mixer.zig` caches per-stem dry buffers + the shared reverb-return buffer. In `dolly open`, Mute/Solo/Gain edits are instant buffer gain-sums through the same master limiter; DSP, source, or keyframe edits trigger a ~150 ms debounced background re-bounce (~50–250 ms for a typical 4–10 s film, < 2 s for 60 s) and crossfade cleanly.
+   - **Studio playback backend (`dolly open` only):** Thin **SDL3 audio stream** (`SDL_INIT_AUDIO` + `SDL_AudioStream`) riding on Kiln's existing SDL3 desktop host (PipeWire / PulseAudio / ALSA / CoreAudio with zero new C dependencies). During playback, the audio stream sample counter is the master clock driving the playhead. `dolly render`, `dolly bounce`, and `dolly mcp` never open an audio device.
+2. **Fixed Channel Strip & Shared Room Bus:** Mirroring the fixed 5-pass shader pipeline, there are no arbitrary insert chains, plugin hosts, or user buses. Every stem passes through one fixed strip:
+   - `Source` → `High-Pass` (TPT SVF) → `Low-Pass` (TPT SVF, `cutoff_hz`, `q`) → optional static 2–3 band EQ → `gain_db` → `pan` (constant-power) → `reverb_send` (`0..1`).
+   - **TPT State-Variable Filters (Zavalishin):** Mandatory everywhere a parameter can be modulated, preventing the instability and zipper clicks of direct-form RBJ biquads under fast camera motion.
+   - **Single Shared Room Reverb:** Summed post-fader sends pass through one **offline overlap-add radix-2 FFT convolution** (~150 lines of pure Zig, no partitioned realtime scheduler needed). Default impulse is seeded procedural decaying noise (`rt60_sec`, `predelay_ms`, `damping_hz`, zero binary assets); an optional custom 48 kHz WAV IR is supported.
+   - **Master Bus:** Fixed 22 Hz high-pass → optional 2-pass loudness normalize to `target_lufs` (or explicit `gain_db` when `normalize: false`) → **4× oversampled true-peak lookahead limiter** (default ceiling `-1.5 dBTP` to leave ~0.5 dB headroom for AAC overshoot so delivered MP4 stays `≤ -1.0 dBTP`) → optional `fade_out_sec`. No master glue compressor.
+3. **Closed Source Set (WAV + 3 Procedural Primitives):**
+   - `wav`: 48 kHz f32 WAV on disk (external music or AI-generated stems like ACE-Step imported via `dolly audio import`), with optional `takes[]` + `active_take` (max 8) and `provenance` metadata (`tool`, `prompt`, `seed`, `sha256`) for A/B auditioning. Dolly never executes generative models internally.
+   - `hit`: Sample-accurate one-shot transient (WAV sample or built-in seeded noise-burst + pitch-drop knock) triggered directly by `cue:<id>` or `state:*` IDs—guaranteed to stay locked when the film is retimed.
+   - `tone`: Lightweight saw/sine/triangle oscillator + optional sub-octave + detune + AR envelope, enabling camera-ridden bass pulls (`rexdr`'s signature) and letting `dolly init` ship a scored preset with zero binary audio files.
+   - `noise`: Seeded filtered room tone / bed.
+   - Per-stem PRNG seeds derive from `meta.seed ^ hash(stem.id)` so adding/reordering stems never perturbs other stems' noise.
+4. **Camera-Driven Modulation (`f rides the camera`):**
+   - Because `timeline.evaluate()` is already a pure function of continuous `f64` time, `modulation.zig` samples closed camera telemetry signals at **control rate (750 Hz, 1 sample per 64 audio samples)** independent of `meta.fps`:
+     - `camera.speed` (central difference of `camera_pos` with fixed `dt = 1/240 s`, in m/s)
+     - `camera.distance_m` (`|camera_pos - camera_target|`)
+     - `lens.focus_distance_m`
+     - `lens.aperture_fstop`
+     - `state.transition_mix`
+   - Per-segment keyframe easing (`cubic_out`, `expo_out`, etc.) produces step discontinuities in raw speed at keyframes. Every ride therefore runs a deterministic **asymmetric one-pole envelope follower** (`attack_sec`, `release_sec`, 10–90% times, e.g. `0.33 s` up / `2.0 s` down) in normalized `[0, 1]` space, **always baked from `t = 0`**, before mapping to `out: [lo, hi]` (`lin`, `exp` log-Hz, or `db`).
+   - Baked control tables are cached by hash of `(keyframes, states, lens, ride_spec)` and linearly interpolated per audio sample into SVF `g = tan(π·fc/fs)`—zero zipper noise and identical output at any seek position.
+5. **Single Canonical Duration:** `meta.duration_sec` stays the only timeline length (no hidden `tail_sec` video-padding). To let a 5.5 s reverb tail ring out over black or a held frame, extend `meta.duration_sec` (`timeline.evaluate()` already clamps past the last keyframe). The verifier flags `tail_truncated` if energy in the final 100 ms exceeds `-50 dBFS` without `fade_out_sec`.
+6. **Determinism Boundary:** Bit-exact SHA-256 parity for identical target + build mode (and identical across `meta.fps ∈ {24, 30, 60}`), using `f64` phase accumulators, no fast-math, and fixed summation order. Cross-architecture verification uses a null-test residual `≤ -100 dBFS`.
+
+### 6.2 Schema Evolution (`stage.json` v0.1 → v0.2)
+- **Version Policy (land in M2):** Loader accepts an explicit version set (`0.1`, `0.2`) and upgrades legacy structures in memory; `saveAtomic` preserves `0.1` for untouched v0.1 projects and writes `0.2` when multi-stem audio is present.
+- **Markers Are Cues (land in M2):** Add optional `label` to `cues[]` (and allow `kind: "marker"` with no `expect`) instead of introducing a parallel `markers[]` array that drifts from `cues[]`.
+- **Session vs. Persisted State:** `mute` is persisted on each stem; **`solo` is studio-session-only and is never written to `stage.json` or exported.**
+- **v0.2 `audio` Shape (legacy `{ path, offset_sec, gain_db }` upgrades to one `wav` stem in memory):**
+```json
+"audio": {
+  "master": {
+    "normalize": true,
+    "target_lufs": -16.0,
+    "gain_db": 0.0,
+    "ceiling_dbtp": -1.5,
+    "highpass_hz": 22.0,
+    "fade_out_sec": 0.35
+  },
+  "reverb": {
+    "ir": { "noise": { "rt60_sec": 5.5, "predelay_ms": 12.0, "damping_hz": 4500.0 } },
+    "return_db": -3.0
+  },
+  "stems": [
+    {
+      "id": "ticks",
+      "label": "Ticks",
+      "color": "#9AA4B2",
+      "source": { "hit": { "at": ["cue:palette_open", "state:*"], "voice": "click", "decay_ms": 30.0 } },
+      "highpass_hz": 900.0,
+      "gain_db": -9.0,
+      "pan": 0.0,
+      "send": 0.25,
+      "mute": false
+    },
+    {
+      "id": "pull",
+      "label": "Pull",
+      "color": "#E07A3D",
+      "source": { "tone": { "wave": "saw", "notes": ["A1", "A0"], "detune_cents": 7.0, "attack_sec": 0.6, "release_sec": 1.8 } },
+      "lowpass_hz": 84.0,
+      "lowpass_q": 2.5,
+      "gain_db": -6.0,
+      "send": 0.45,
+      "rides": [
+        {
+          "param": "lowpass_hz",
+          "from": "camera.speed",
+          "enabled": true,
+          "in": [0.0, 2.5],
+          "out": [70.0, 450.0],
+          "curve": "exp",
+          "attack_sec": 0.33,
+          "release_sec": 2.0
+        }
+      ]
+    },
+    {
+      "id": "bed",
+      "label": "Music Bed",
+      "source": {
+        "wav": {
+          "path": "audio/stems/bed.wav",
+          "offset_sec": 0.0,
+          "takes": [
+            { "id": "t1", "path": "audio/stems/bed-t1.wav", "provenance": { "tool": "ace-step-1.5", "prompt": "...", "seed": 42, "sha256": "..." } }
+          ],
+          "active_take": "t1"
+        }
+      },
+      "gain_db": -4.0,
+      "send": 0.0
+    }
+  ]
+}
+```
+
+### 6.3 Agent Observability Without Ears (`audio-report.json` + Sound Sheet PNG)
+Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
+- **Master & Per-Stem Metrics:** Integrated/short-term (10 Hz)/momentary LUFS, true peak (`dBTP`), LRA, crest factor, active ranges, DC/clip counts, and 5-band energy (`sub`, `low`, `mid`, `high`, `air`) per marker segment.
+- **Telemetry Percentiles:** Min / P50 / P90 / Max of each camera signal (`camera.speed`, `camera.distance_m`, etc.) so agents calibrate `rides[].in` ranges from real numbers rather than guessing blind.
+- **Ride Utilization & Hit Salience:** Per-ride actual `min`/`max`/`pct_clamped`, plus **per-hit salience** (stem energy vs. rest of mix in its dominant band at each onset) as the quantitative check for "are the ticks audible?".
+- **Lint Flags & Bounce Delta:** Structured warnings (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`, `reverb_louder_than_dry`) plus `delta` against the previous bounce.
+- **Sound Sheet PNG (`--mode sound`):** Headless composite of aligned waveforms, labelled markers, baked ride curves, and the short-term LUFS curve—the audio counterpart to `--mode passes` for multimodal inspection.
+
+### 6.4 Kiln Studio UI Integration (`dolly open`)
+- **One Unified Sound View (No Separate Mix Desk):** Avoid skeuomorphic console knobs, vertical faders, live FFT analyzers, and musical BPM/bar/key grids. Reuse the M2 horizontal slider inspector grammar, marking camera-modulated parameters with an orange **`f` badge** (showing the live value + editing the ride `out` range).
+- **Timeline & Meters:** Color-coded stem rows with Mute/Solo (`M`/`S`), collapsible baked camera-ride lane under modulated stems, playhead level meters via Kiln's existing `SdfRect.fill_fraction`, and a master loudness panel displaying the latest bounce's Momentary / Short-Term / Integrated LUFS, True Peak, and short-term rolling graph.
+- **Kiln Primitives:** Prototype min/max waveform & ride-curve strips through Kiln's existing `app_custom` hook first (upstreaming a single instanced anti-aliased polyline/data-strip primitive to Kiln once proven).
+
+### 6.5 Explicit Non-Goals (Cut From Scope)
+- Web Audio or any browser/JS audio runtime.
+- Realtime DSP mixing graph or live seek-state filter replay.
+- BPM / bar-beat-tick / musical key / MIDI / piano roll / sequencer.
+- Arbitrary per-stem insert chains, VST/LV2/CLAP plugin hosting, user buses, sidechain, or per-stem/master compressors.
+- In-app AI audio generation or stem separation (external tools produce WAVs; Dolly tracks provenance & takes).
+- 44.1 kHz mixing, live microphone recording, surround sound, or in-engine resampling/codec decoding (convert once at import via `ffmpeg`).
+- Rotary knobs, vertical console faders, separate Mix view, live FFT spectrum widget, persisted `solo`, or `tail_sec` video-padding.
+
+---
+
+## 7. Tight v0.1 → v0.4 Milestone Plan
+
+### Milestone 1 — First Macro Subpixel + DoF 4K Frame *(Landed — Proof of Visual Quality)*
 **Goal:** Produce a genuine, Rex-grade `3840×2160` macro still & 3-second 60fps MP4 clip on disk—validating the fixed shader pipeline, `RGBA16F` depth-in-alpha CoC DoF (`256` taps), RGB subpixel mask + `fwidth` anti-shimmer pullback, overhead Gaussian light pool, Fresnel sheen, quarter-res bloom, and filmic composite.
 - **Deliverables:**
   - `build.zig` + `stage.json` v0.1 parser/serializer + `dolly init` (with crisp procedural `@4x` sample UI frame).
   - Fixed 5-pass GLES 3.1/3.2 pipeline (`renderer/pipeline.zig`, `shaders.zig`, `camera.zig`, `textures.zig`).
   - Headless EGL runner + `dolly render --4k` piping deterministic frames into native `ffmpeg` (`MP4` + `ProRes 4444` alpha).
   - Golden-frame test + 6-up **Passes** diagnostic contact sheet render (`--mode passes`) to visually verify `Scene`, `Depth`, `CoC`, `DoF`, `Bloom`, and `Final`.
-- **Kiln Dependency:** Uses Kiln's headless EGL + `ShaderCache` + `json_cursor` (can start immediately even while Kiln's desktop window host is still landing!).
 
-### Milestone 2 — Live Film / Stage / Passes Studio UI (`dolly open`)
+### Milestone 2 — Live Film / Stage / Passes Studio UI (`dolly open`) *(Landed)*
 **Goal:** Interactive 60fps native desktop cinematography studio built on Kiln's desktop host + `GpuViewport` custom element hook.
 - **Deliverables:**
   - Kiln `GpuViewport` integration (`on_render_offscreen` pre-composite hook + viewport-local input routing).
   - All 3 live viewport modes (**Film** @ 56-tap DoF, **Stage** 3D orbit + frustum/focus-ring/light gizmos, **Passes** live 6-up grid).
   - Direct **click-to-focus** raycasting on the 3D UI plane + 4 built-in shot presets (*Macro Reveal*, *Cinematic Orbit*, *Focus Rack*, *Hero Tilt*).
-  - Right-hand 12-slider inspector (**Lens & Focus**, **Display Surface**, **Film**) + bottom timeline (**States**, **Camera Keyframes** with easing presets, optional **Audio Waveform** beat-snapping).
+  - Right-hand 12-slider inspector (**Lens & Focus**, **Display Surface**, **Film**) + bottom timeline (**States**, **Camera Keyframes**, **Cue markers**).
   - Two-way `stage.json` live sync (debounced atomic save + external edit hot-reload) + Kiln 4 Hz idle pacing when paused.
 
-### Milestone 3 — `dolly mcp`, FFmpeg Cue Verifier & `@4x` URL Capture
+### Milestone 3 — `dolly mcp`, FFmpeg Cue Verifier & `@4x` URL Capture *(Landed)*
 **Goal:** Close the full agentic observe → act → render → verify loop end-to-end.
 - **Deliverables:**
-  - `dolly mcp` native stdio server (`snapshot`, `act`, `seek`, `render`, `verify-cues`) returning semantic 3D framing/focus/CoC metrics alongside optional stills.
-  - Automated post-export FFmpeg cue-sync verifier (`verify_cues.zig`) integrated into `dolly render` and `dolly mcp verify-cues`, validated with synthetic flash/tone + real state-cut fixtures.
-  - `dolly capture <url>` Playwright `@4x` state capture CLI feeding directly into `frames/` and `stage.json`.
+  - `dolly mcp` native stdio JSON-RPC 2.0 server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues`) returning semantic 3D framing/focus/CoC metrics alongside optional stills.
+  - Automated post-export FFmpeg cue-sync verifier (`verify_cues.zig`) integrated into `dolly render`, `dolly verify-cues`, and `dolly mcp`, validated with synthetic flash/tone + real state-cut fixtures.
+  - `dolly capture <url>` headless CDP `@3x`/`@4x` URL & scripted multi-state capture CLI feeding directly into `frames/` and `stage.json`.
+
+### Milestone 4 — Dolly Sound *(Next — Picture-Locked Stems, Camera Rides & Loudness Gate)*
+**Goal:** Deterministic, camera-coupled stem audio authored in `stage.json`, rendered by one pure-CPU Zig 48 kHz bounce engine, audited without ears via structured reports + sound sheets, and previewed in `dolly open`.
+- **Split for clean execution:**
+  - **M4a — Headless Engine, Schema, Mux Fixes & Verification:**
+    - Schema & evaluator prep: version-set loader (`0.1` + `0.2`, v0.1 single-`path` round-trip safe), optional `cues[].label` / `kind: "marker"`, PNG-header `plane_aspect` lookup (decoupling `timeline.evaluate()` from GL), and `timeline.telemetry(t)` (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `lens.aperture_fstop`, `state.transition_mix`).
+    - Audio mux fixes in `render_4k.zig`: honor `offset_sec` & `gain_db`, drop `-shortest`, lock `-ar 48000`, use `pcm_s24le` for ProRes `.mov`, and route all audio through the deterministic 48 kHz bounce.
+    - `src/audio/` pure-CPU engine (`wav`, `sources` [`wav`, `hit`, `tone`, `noise`], `dsp` [TPT SVF, static EQ, offline FFT convolution reverb with seeded procedural or WAV IR, 4× oversampled true-peak lookahead limiter], `modulation` [750 Hz control track + asymmetric one-pole follower baked from `t=0`], `mixer`, `loudness` [native BS.1770-4 + `report.json` with telemetry percentiles, ride stats, hit salience, lint flags, bounce delta]).
+    - CLI: `dolly bounce`, `dolly audio import`, `dolly render --remux` / `--stems`, plus scored `dolly init` preset with zero binary audio assets.
+    - Verifier & MCP: EBU R128 loudness (`ffmpeg ebur128=peak=true`) + `stem_id` onset gating in `verify_cues.zig`; audio mutations in `act`, sound-sheet PNG in `render` (`--mode sound`), playhead levels/telemetry/rides in `snapshot`.
+  - **M4b — Studio Sound View & SDL3 Playback (`dolly open`):**
+    - Unified **Sound** view in Kiln: stem lanes (`M`/`S` with session-only solo, gain/send sliders), baked camera-ride lane, selected-stem inspector with orange `f` badges, playhead `SdfRect.fill_fraction` meters, and master EBU R128 loudness panel + rolling short-term graph.
+    - SDL3 audio stream playback from cached dry-stem + reverb buffers (instant live gain/mute/solo sum; ~150 ms debounced re-bounce on DSP/keyframe edits; audio stream sample clock drives playhead).
+- **Verification Gates:**
+  1. **Determinism & FPS Independence:** Two bounces produce identical `master.wav` SHA-256 on the same target; bouncing the same stage at `24` vs. `60` fps produces an identical audio hash; playback from any `t` matches the offline bounce slice.
+  2. **Exact Length:** Sample count equals `totalFrames() * (48000 / fps)` exactly.
+  3. **Stem Null Test:** Sum of dry stem WAVs + reverb return nulls against pre-master bus at `≤ -120 dBFS`.
+  4. **Loudness & True-Peak Gate:** Native Zig BS.1770-4 agrees with `ffmpeg ebur128` within `±0.1 LU` on `master.wav`; delivered MP4 lands within `±0.5 LU` of `target_lufs` with true peak `≤ -1.0 dBTP` after AAC decode.
+  5. **Cue Sync & Modulation Stability:** `hit` onsets land within `±1 ms` in WAV and within `tol_ms` in delivered MP4; stepped camera-speed fixture produces zero clicks and no zipper spur above `-90 dB` at multiples of 750 Hz.
+  6. **Legacy & Session Safety:** v0.1 single-`path` projects load and round-trip cleanly; `solo` never appears in `stage.json` written by `saveAtomic`.
+  7. **Headless & Performance:** `dolly bounce`, `dolly render`, and `dolly mcp` run with no audio device present; bounce completes in `< 250 ms` for the 4 s init preset and `< 2 s` for a 60 s film.

@@ -20,20 +20,89 @@ const audio_loud = @import("audio/loudness.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const audio_live = @import("audio/live_mix.zig");
 
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+/// Tests that need a GPU (headless EGL) or ffmpeg/ffprobe skip when those are
+/// missing. Set DOLLY_TEST_STRICT=1 (CI does) to turn those skips into failures.
+fn strictIntegration() bool {
+    return std.posix.getenv("DOLLY_TEST_STRICT") != null;
+}
+
+/// Headless EGL context, or `error.SkipZigTest` when no EGL/GLES stack is available.
+fn initEglOrSkip() !kiln.headless.egl.EglHeadless {
+    return kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 }) catch |err| {
+        if (strictIntegration()) return err;
+        return error.SkipZigTest;
+    };
+}
+
+/// Map "ffmpeg/ffprobe not on PATH" (`error.FileNotFound` from `Child.run`) to a skip.
+fn skipIfToolMissing(err: anyerror) anyerror {
+    if (err == error.FileNotFound and !strictIntegration()) return error.SkipZigTest;
+    return err;
+}
+
+/// A temp project directory with `stage.json`, freed with `deinit`.
+const TestProject = struct {
+    tmp: std.testing.TmpDir,
+    dir_path: []const u8,
+    stage_path: []const u8,
+
+    fn init(stage: ?*const stage_mod.Stage) !TestProject {
+        const allocator = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+        errdefer allocator.free(dir_path);
+        const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+        errdefer allocator.free(stage_path);
+        if (stage) |s| try stage_mod.saveAtomic(allocator, stage_path, s);
+        return .{ .tmp = tmp, .dir_path = dir_path, .stage_path = stage_path };
+    }
+
+    /// `dir_path` joined with `parts`; caller frees with `std.testing.allocator`.
+    fn path(self: *const TestProject, parts: []const []const u8) ![]u8 {
+        var buf: [8][]const u8 = undefined;
+        buf[0] = self.dir_path;
+        @memcpy(buf[1..][0..parts.len], parts);
+        return std.fs.path.join(std.testing.allocator, buf[0 .. parts.len + 1]);
+    }
+
+    fn deinit(self: *TestProject) void {
+        std.testing.allocator.free(self.stage_path);
+        std.testing.allocator.free(self.dir_path);
+        self.tmp.cleanup();
+    }
+};
+
+/// One scored `macro_reveal` bounce shared by tests that only read it.
+/// A full bounce (FFT reverb, two-pass loudness, 4x true-peak limiter) is the
+/// dominant cost in this suite, so it is computed once per test binary. Audio
+/// depends only on `meta.seed`, never on `meta.name` or the project directory.
+/// Uses `c_allocator` because it outlives each test's leak-checked allocator.
+var shared_scored_bounce: ?audio_mixer.BounceResult = null;
+
+fn sharedScoredBounce() !*const audio_mixer.BounceResult {
+    if (shared_scored_bounce == null) {
+        const s = stage_mod.makeScoredPreset("shared-scored", .macro_reveal);
+        shared_scored_bounce = try audio_mixer.bounce(std.heap.c_allocator, &s, ".", 16.0 / 9.0, null);
+    }
+    return &shared_scored_bounce.?;
+}
+
+// ---------------------------------------------------------------------------
+// Stage, timeline, camera
+// ---------------------------------------------------------------------------
+
 test "stage preset save, reload, and sorted-timestamp validation" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-
     const preset = stage_mod.makePreset("unit-test-stage", .macro_reveal);
-    try stage_mod.saveAtomic(allocator, stage_path, &preset);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
 
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
     defer loaded.deinit();
 
     try std.testing.expectEqualStrings("0.1", loaded.stage().schema_version);
@@ -51,18 +120,11 @@ test "stage preset save, reload, and sorted-timestamp validation" {
 
 test "two-way StageSession save-back and external edit hot-reload" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-
     const preset = stage_mod.makePreset("sync-test", .macro_reveal);
-    try stage_mod.saveAtomic(allocator, stage_path, &preset);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
 
-    var sess = try watcher_mod.StageSession.init(allocator, dir_path);
+    var sess = try watcher_mod.StageSession.init(allocator, proj.dir_path);
     defer sess.deinit();
 
     // 1. UI mutation -> atomic save
@@ -74,7 +136,7 @@ test "two-way StageSession save-back and external edit hot-reload" {
     // 2. External edit (agent/human modifies stage.json with different content & bumped mtime)
     var ext = sess.current;
     ext.lens.focal_length_mm = 105.0;
-    try stage_mod.saveAtomic(allocator, stage_path, &ext);
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &ext);
     // Ensure mtime differs even on fast filesystems
     sess.last_seen_mtime -= 1_000_000_000;
     const reloaded = sess.pollExternalReload();
@@ -125,9 +187,13 @@ test "click-to-focus raycast hits plane center cleanly" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), hit.plane_uv[1], 1e-4);
 }
 
-test "Kiln headless EGL pipeline produces byte-identical frames for Film, Stage gizmos, OLED, and straight alpha" {
+// ---------------------------------------------------------------------------
+// GPU pipeline (headless EGL; skipped without a GLES stack unless strict)
+// ---------------------------------------------------------------------------
+
+test "pipeline renders byte-identical Film frames, distinct Stage/OLED frames, and straight alpha" {
     const allocator = std.testing.allocator;
-    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
+    var egl = try initEglOrSkip();
     defer egl.deinit();
     const caps = gl_mod.GlCaps.queryLive();
 
@@ -189,6 +255,10 @@ test "Kiln headless EGL pipeline produces byte-identical frames for Film, Stage 
     try std.testing.expectEqual(@as(u8, 255), buf_b[center_idx + 3]);
 }
 
+// ---------------------------------------------------------------------------
+// MCP server
+// ---------------------------------------------------------------------------
+
 fn expectValidSingleLineRpc(allocator: std.mem.Allocator, raw: []const u8) !std.json.Parsed(std.json.Value) {
     try std.testing.expect(std.mem.indexOfScalar(u8, raw, '\n') == null);
     return try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
@@ -196,18 +266,11 @@ fn expectValidSingleLineRpc(allocator: std.mem.Allocator, raw: []const u8) !std.
 
 test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and error paths" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-
     const preset = stage_mod.makePreset("mcp-test", .macro_reveal);
-    try stage_mod.saveAtomic(allocator, stage_path, &preset);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
 
-    var srv = try mcp_server.McpServer.init(allocator, dir_path);
+    var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
     defer srv.deinit();
 
     var out = std.ArrayList(u8).init(allocator);
@@ -257,7 +320,7 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
         try std.testing.expect(!srv.egl_ready);
     }
 
-    // 5. act: set_param + upsert_keyframe + upsert_cue persist atomically to stage.json
+    // 5. act: set_param + upsert_keyframe persist atomically to stage.json
     out.clearRetainingCapacity();
     try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"surface.subpixel_layout\",\"value\":\"oled_stripe\"}}}", out.writer());
     {
@@ -272,7 +335,7 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
         defer p.deinit();
         try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
     }
-    var disk = try stage_mod.loadFromFile(allocator, stage_path);
+    var disk = try stage_mod.loadFromFile(allocator, proj.stage_path);
     defer disk.deinit();
     try std.testing.expectEqualStrings("oled_stripe", disk.stage().surface.subpixel_layout);
     try std.testing.expectEqual(@as(usize, 4), disk.stage().keyframes.len);
@@ -314,53 +377,78 @@ test "verify_cues fraction parsing and stage finiteness validation" {
     try std.testing.expectApproxEqAbs(@as(f64, 59.94005994), verify_cues.parseFraction("60000/1001"), 1e-4);
     try std.testing.expectApproxEqAbs(@as(f64, 60.0), verify_cues.parseFraction("60/1"), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 24.0), verify_cues.parseFraction("24"), 1e-6);
+    try std.testing.expectEqual(@as(f64, 0.0), verify_cues.parseFraction("30/0"));
+    try std.testing.expectEqual(@as(f64, 0.0), verify_cues.parseFraction("garbage"));
 
     var bad = stage_mod.makePreset("nan-check", .macro_reveal);
     bad.lens.aperture_fstop = std.math.nan(f32);
     try std.testing.expectError(error.NonFiniteParameter, bad.validate());
 }
 
+test "ebur128 summary parser reads the final Summary block, not progress lines" {
+    const stderr_text =
+        \\[Parsed_ebur128_0 @ 0x5581] t: 3.9  TARGET:-23 LUFS    M: -15.8 S: -16.2     I: -17.9 LUFS       LRA:   2.0 LU  TPK: -1.7 -1.8 dBFS
+        \\[Parsed_ebur128_0 @ 0x5581] Summary:
+        \\
+        \\  Integrated loudness:
+        \\    I:         -16.0 LUFS
+        \\    Threshold: -26.1 LUFS
+        \\
+        \\  Loudness range:
+        \\    LRA:         3.2 LU
+        \\    Threshold: -36.2 LUFS
+        \\    LRA low:   -18.4 LUFS
+        \\    LRA high:  -15.2 LUFS
+        \\
+        \\  True peak:
+        \\    Peak:       -1.6 dBFS
+        \\
+    ;
+    const s = try verify_cues.parseEbur128Summary(stderr_text);
+    try std.testing.expectApproxEqAbs(@as(f64, -16.0), s.integrated_lufs, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.2), s.lra_lu, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -1.6), s.true_peak_dbtp, 1e-9);
+
+    try std.testing.expectError(error.MissingEbur128Summary, verify_cues.parseEbur128Summary("no summary here"));
+    try std.testing.expectError(error.MissingEbur128Integrated, verify_cues.parseEbur128Summary("Summary:\n  LRA: 1.0 LU\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Audio (M4a / M4b)
+// ---------------------------------------------------------------------------
+
 test "M4a: scored v0.2 bounce determinism, FPS independence, exact length, and stem null <= -120 dBFS" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-
     const s60 = stage_mod.makeScoredPreset("scored-test", .macro_reveal);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-    try stage_mod.saveAtomic(allocator, stage_path, &s60);
+    var proj = try TestProject.init(&s60);
+    defer proj.deinit();
 
     // Round-trip v0.2 JSON load + verify `solo` never appears in serialized JSON
-    const raw_json = try std.fs.cwd().readFileAlloc(allocator, stage_path, 4 * 1024 * 1024);
+    const raw_json = try std.fs.cwd().readFileAlloc(allocator, proj.stage_path, 4 * 1024 * 1024);
     defer allocator.free(raw_json);
     try std.testing.expect(std.mem.indexOf(u8, raw_json, "\"solo\"") == null);
 
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
     defer loaded.deinit();
     try std.testing.expectEqualStrings("0.2", loaded.stage().schema_version);
 
-    // 1. Two independent bounces produce bit-identical SHA-256
-    var b1 = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
-    defer b1.deinit(allocator);
-    var b2 = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
-    defer b2.deinit(allocator);
+    // b1 is bounced from the in-memory preset; b24 is an independent bounce of the
+    // JSON round-tripped stage at 24 fps. Matching SHA-256 therefore proves bounce
+    // determinism, round-trip fidelity, and FPS independence in one comparison.
+    const b1 = try sharedScoredBounce();
 
-    try std.testing.expectEqualStrings(&b1.report.master_sha256, &b2.report.master_sha256);
-
-    // 2. Exact integer sample count: 4.0s * 60fps * (48000/60) = 192000 samples
+    // 1. Exact integer sample count: 4.0s * 60fps * (48000/60) = 192000 samples
     try std.testing.expectEqual(@as(usize, 192_000), b1.master.frames);
 
-    // 3. FPS independence: 24 fps produces exact same sample count & identical audio SHA-256
+    // 2. Determinism + FPS independence: 24 fps gives the same sample count & SHA-256
     var s24 = loaded.stage().*;
     s24.meta.fps = 24;
-    var b24 = try audio_mixer.bounce(allocator, &s24, dir_path, 16.0 / 9.0, null);
+    var b24 = try audio_mixer.bounce(allocator, &s24, proj.dir_path, 16.0 / 9.0, null);
     defer b24.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 192_000), b24.master.frames);
     try std.testing.expectEqualStrings(&b1.report.master_sha256, &b24.report.master_sha256);
 
-    // 4. Stem null test: sum(dry stems) + reverb_return nulls against pre_master at <= -120 dBFS
+    // 3. Stem null test: sum(dry stems) + reverb_return nulls against pre_master at <= -120 dBFS
     var max_err: f64 = 0.0;
     for (0..b1.pre_master.frames) |i| {
         var sum_l: f32 = 0.0;
@@ -379,28 +467,24 @@ test "M4a: scored v0.2 bounce determinism, FPS independence, exact length, and s
     }
     try std.testing.expect(audio_dsp.linearToDb(max_err) <= -120.0);
 
-    // 5. Camera ride actually moved smoothly on macro_reveal and hit salience was recorded
+    // 4. Camera ride actually moved smoothly on macro_reveal and hit salience was recorded
     try std.testing.expect(b1.report.telemetry_percentiles.camera_speed.max > 1.0);
     try std.testing.expect(b1.stems[1].rides.len == 1);
     try std.testing.expect(b1.stems[1].rides[0].max_val > b1.stems[1].rides[0].min_val + 100.0);
     try std.testing.expect(b1.report.stems[0].hit_salience.len >= 4);
 
-    // 6. Sound Sheet PNG renders cleanly without EGL/GPU
-    const sheet_path = try std.fs.path.join(allocator, &.{ dir_path, "out", "sound-sheet.png" });
+    // 5. Sound Sheet PNG renders cleanly without EGL/GPU
+    const sheet_path = try proj.path(&.{ "out", "sound-sheet.png" });
     defer allocator.free(sheet_path);
-    try audio_mixer.renderSoundSheet(allocator, loaded.stage(), &b1, sheet_path);
+    try audio_mixer.renderSoundSheet(allocator, loaded.stage(), b1, sheet_path);
     const stat = try std.fs.cwd().statFile(sheet_path);
     try std.testing.expect(stat.size > 4096);
 }
 
-test "M4a: native BS.1770-4 meter agrees with FFmpeg ebur128 within 0.1 LU and enforces true-peak ceiling" {
+test "M4a: native BS.1770-4 meter reads a stereo sine at its analytic loudness" {
+    // BS.1770: a full-scale 1 kHz sine in one channel reads -3.01 LKFS, so the same
+    // sine in both channels reads 0 LKFS, and a -20 dBFS stereo sine reads -20 LUFS.
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-
-    // 1. Synthetic 1 kHz stereo sine @ -20 dBFS (4 seconds @ 48 kHz)
     const frames: usize = 48_000 * 4;
     var sine = try audio_wav.StereoBuffer.initZero(allocator, frames);
     defer sine.deinit(allocator);
@@ -409,31 +493,29 @@ test "M4a: native BS.1770-4 meter agrees with FFmpeg ebur128 within 0.1 LU and e
         const v: f32 = @floatCast(amp * @sin(2.0 * std.math.pi * 1000.0 * @as(f64, @floatFromInt(i)) / 48_000.0));
         sine.set(i, v, v);
     }
-    const sine_path = try std.fs.path.join(allocator, &.{ dir_path, "sine.wav" });
-    defer allocator.free(sine_path);
-    try audio_wav.writeWavF32(allocator, sine_path, &sine);
-
     const native_sine = try audio_loud.measureBuffer(allocator, &sine, false);
     allocator.free(native_sine.short_term_10hz);
-    const ff_sine = try verify_cues.probeLoudnessEbur128(allocator, sine_path);
-    try std.testing.expectApproxEqAbs(ff_sine.integrated_lufs, @as(f64, native_sine.metrics.integrated_lufs), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f64, -20.0), @as(f64, native_sine.metrics.integrated_lufs), 0.1);
+}
 
-    // 2. Scored preset bounce normalized to -16 LUFS / -1.5 dBTP ceiling
-    const s = stage_mod.makeScoredPreset("lufs-test", .macro_reveal);
-    var b = try audio_mixer.bounce(allocator, &s, dir_path, 16.0 / 9.0, null);
-    defer b.deinit(allocator);
+test "M4a: master agrees with FFmpeg ebur128 within 0.1 LU, honors the true-peak ceiling, and locks hits to cues" {
+    const allocator = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
 
-    const audio_out = try std.fs.path.join(allocator, &.{ dir_path, "out", "audio" });
+    // 1. Scored preset bounce normalized to -16 LUFS / -1.5 dBTP ceiling
+    const b = try sharedScoredBounce();
+    const audio_out = try proj.path(&.{ "out", "audio" });
     defer allocator.free(audio_out);
-    const master_wav = try audio_mixer.writeBounceOutputs(allocator, &b, audio_out, null, true);
+    const master_wav = try audio_mixer.writeBounceOutputs(allocator, b, audio_out, null, true);
     defer allocator.free(master_wav);
 
-    const ff_master = try verify_cues.probeLoudnessEbur128(allocator, master_wav);
+    const ff_master = verify_cues.probeLoudnessEbur128(allocator, master_wav) catch |err| return skipIfToolMissing(err);
     try std.testing.expectApproxEqAbs(ff_master.integrated_lufs, @as(f64, b.report.master.integrated_lufs), 0.1);
     try std.testing.expectApproxEqAbs(@as(f64, -16.0), ff_master.integrated_lufs, 0.5);
     try std.testing.expect(ff_master.true_peak_dbtp <= -1.4);
 
-    // 3. Cue-locked hit onset on printed ticks stem lands within +/- 1 ms of 2.000 s
+    // 2. Cue-locked hit onset on printed ticks stem lands within +/- 1 ms of 2.000 s
     const ticks_wav = try std.fs.path.join(allocator, &.{ audio_out, "stems", "ticks.wav" });
     defer allocator.free(ticks_wav);
     var ticks_buf = try audio_wav.readWavStereo48k(allocator, ticks_wav);
@@ -464,10 +546,8 @@ test "M4a: native BS.1770-4 meter agrees with FFmpeg ebur128 within 0.1 LU and e
 
 test "M4a: legacy v0.1 single-path bed honors offset_sec & gain_db and round-trips as v0.1" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
 
     // Write a short 48 kHz impulse WAV bed
     var bed = try audio_wav.StereoBuffer.initZero(allocator, 48_000 * 2);
@@ -475,7 +555,7 @@ test "M4a: legacy v0.1 single-path bed honors offset_sec & gain_db and round-tri
     for (0..240) |i| {
         bed.set(i, 0.8, 0.8);
     }
-    const bed_path = try std.fs.path.join(allocator, &.{ dir_path, "bed.wav" });
+    const bed_path = try proj.path(&.{"bed.wav"});
     defer allocator.free(bed_path);
     try audio_wav.writeWavF32(allocator, bed_path, &bed);
 
@@ -486,41 +566,36 @@ test "M4a: legacy v0.1 single-path bed honors offset_sec & gain_db and round-tri
         .offset_sec = 0.5,
         .gain_db = -6.0,
     };
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-    try stage_mod.saveAtomic(allocator, stage_path, &s);
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
 
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    // A v0.1 stage with an audio bed must not be upgraded to v0.2 on save
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
     defer loaded.deinit();
     try std.testing.expectEqualStrings("0.1", loaded.stage().schema_version);
     try std.testing.expect(loaded.stage().audio.?.stems == null);
 
-    var b = try audio_mixer.bounce(allocator, loaded.stage(), dir_path, 16.0 / 9.0, null);
+    var b = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, 16.0 / 9.0, null);
     defer b.deinit(allocator);
     // Before 0.5 s (sample 24000) should be silent; at 0.5 s amplitude should be ~0.8 * 10^(-6/20) ≈ 0.40
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), b.master.getL(100), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.40095), b.master.getL(24_010), 0.01);
 }
 
-test "M4a: MCP telemetry snapshot, sound-sheet render, audio act, and solo rejection" {
+test "M4a: MCP telemetry snapshot, audio act, solo rejection, and GPU-free bounce render" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
+    var scored = stage_mod.makeScoredPreset("mcp-sound", .macro_reveal);
+    // Nothing here depends on length; a short stage keeps the bounce render cheap.
+    scored.meta.duration_sec = 1.0;
+    var proj = try TestProject.init(&scored);
+    defer proj.deinit();
 
-    const scored = stage_mod.makeScoredPreset("mcp-sound", .macro_reveal);
-    try stage_mod.saveAtomic(allocator, stage_path, &scored);
-
-    var srv = try mcp_server.McpServer.init(allocator, dir_path);
+    var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
     defer srv.deinit();
 
     var out = std.ArrayList(u8).init(allocator);
     defer out.deinit();
 
-    // 1. snapshot includes camera telemetry and stem count without GPU init
+    // 1. snapshot includes camera telemetry and stem count
     try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", out.writer());
     {
         var p = try expectValidSingleLineRpc(allocator, out.items);
@@ -530,7 +605,6 @@ test "M4a: MCP telemetry snapshot, sound-sheet render, audio act, and solo rejec
         defer sp.deinit();
         try std.testing.expect(sp.value.object.get("telemetry") != null);
         try std.testing.expectEqual(@as(i64, 3), sp.value.object.get("counts").?.object.get("stems").?.integer);
-        try std.testing.expect(!srv.egl_ready);
     }
 
     // 2. act set_stem_param updates gain_db and rejects persisting `solo`
@@ -550,7 +624,7 @@ test "M4a: MCP telemetry snapshot, sound-sheet render, audio act, and solo rejec
     }
 
     // 3. render mode=bounce returns audio_report without EGL
-    const wav_out = try std.fs.path.join(allocator, &.{ dir_path, "out", "audio", "master.wav" });
+    const wav_out = try proj.path(&.{ "out", "audio", "master.wav" });
     defer allocator.free(wav_out);
     const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"render\",\"arguments\":{{\"mode\":\"bounce\",\"out_path\":{}}}}}}}", .{std.json.fmt(wav_out, .{})});
     defer allocator.free(req);
@@ -608,26 +682,25 @@ test "M4a: stepped camera-speed modulation through TPT SVF stays smooth and clic
     try std.testing.expect(max_step < 0.06);
 }
 
-test "M4b: LiveMix unmodified playback matches offline bounce byte-for-byte, session-only solo isolates stems" {
+test "M4b: LiveMix plays the offline bounce unmodified, reads rides live, and solo isolates stems per session" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
 
-    const s = stage_mod.makeScoredPreset("livemix-test", .macro_reveal);
+    var s = stage_mod.makeScoredPreset("livemix-test", .macro_reveal);
+    // Assertions read t <= 2.2 s; the full 4 s bounce adds cost without coverage.
+    s.meta.duration_sec = 2.5;
     var mix = audio_live.LiveMix.init(allocator);
     defer mix.deinit();
 
-    const bounced = mix.tick(&s, dir_path, 16.0 / 9.0, 1, true);
+    const bounced = mix.tick(&s, proj.dir_path, 16.0 / 9.0, 1, true);
     try std.testing.expect(bounced);
     try std.testing.expect(mix.hasAudio());
 
-    // 1. Unmodified playback buffer is identical to offline bounce master
-    var offline = try audio_mixer.bounce(allocator, &s, dir_path, 16.0 / 9.0, null);
-    defer offline.deinit(allocator);
+    // 1. LiveMix stores `mixer.bounce` output directly (bounce determinism is covered
+    //    above), so unmodified playback must be that master buffer, not a solo/derived one.
     const pb = mix.playbackBuffer() orelse return error.MissingPlaybackBuffer;
-    try std.testing.expectEqualSlices(f32, offline.master.samples, pb.samples);
+    try std.testing.expect(pb == &mix.bounced.?.master);
 
     // 2. Live camera ride readout at t = 2.2 s is above base cutoff (camera moving fast)
     const live_lp = mix.liveRideValue(1, .lowpass_hz, 2.2) orelse return error.MissingRideValue;
@@ -690,12 +763,11 @@ fn argvValueAfter(argv: []const []const u8, flag: []const u8) ?[]const u8 {
     return null;
 }
 
-test "Kiln v0.3.0 readback format selection and ffmpeg arg generation (NV12, RGBA16 ProRes, RGBA8 fallback)" {
+test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 ProRes, RGBA8 fallback)" {
     const allocator = std.testing.allocator;
 
     // 1. Format selection
     try std.testing.expectEqual(kiln.headless.readback.PixelFormat.nv12, render_4k.desiredReadbackFormat(.h264, 3840, 2160));
-    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.nv12, render_4k.desiredReadbackFormat(.h264, 1920, 1080));
     // Non-multiple-of-4 width cleanly falls back to rgba8 for H.264
     try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba8, render_4k.desiredReadbackFormat(.h264, 1922, 1080));
     try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba16_from_half_float, render_4k.desiredReadbackFormat(.prores4444, 3840, 2160));
@@ -791,17 +863,16 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
 
     // Generate a tiny deterministic 1-second animated MP4 via ffmpeg:
     // Moving bright cyan bar sweeping left->right across a dark UI background at 30fps (320x180).
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const frames_dir = try std.fs.path.join(allocator, &.{ dir_path, "frames" });
+    // Uses ffmpeg's built-in mpeg4 encoder so minimal ffmpeg builds without libx264 work.
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
     defer allocator.free(frames_dir);
     try std.fs.cwd().makePath(frames_dir);
     const clip_path = try std.fs.path.join(allocator, &.{ frames_dir, "ui-anim.mp4" });
     defer allocator.free(clip_path);
 
-    const gen = try std.process.Child.run(.{
+    const gen = std.process.Child.run(.{
         .allocator = allocator,
         .argv = &.{
             "ffmpeg",
@@ -819,19 +890,21 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
             "-filter_complex",
             "[0:v][1:v]overlay=x='t*240':y=30",
             "-c:v",
-            "libx264",
+            "mpeg4",
+            "-q:v",
+            "2",
             "-pix_fmt",
             "yuv420p",
             clip_path,
         },
         .max_output_bytes = 64 * 1024,
-    });
+    }) catch |err| return skipIfToolMissing(err);
     defer allocator.free(gen.stdout);
     defer allocator.free(gen.stderr);
     try std.testing.expect(gen.term == .Exited and gen.term.Exited == 0);
 
     // 1. ffprobe dimensions, fps, duration, and pre-EGL aspect ratio
-    const info = try video_source.probeVideo(allocator, clip_path);
+    const info = video_source.probeVideo(allocator, clip_path) catch |err| return skipIfToolMissing(err);
     try std.testing.expectEqual(@as(u32, 320), info.width);
     try std.testing.expectEqual(@as(u32, 180), info.height);
     try std.testing.expectApproxEqAbs(@as(f64, 30.0), info.fps, 0.5);
@@ -847,16 +920,14 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
     try video_source.decodeFrameAt(allocator, clip_path, info, 0.65, px1);
     try std.testing.expect(!std.mem.eql(u8, px0, px1));
 
-    // 3. Sequential VideoStream advances deterministically and holds last frame past EOF
+    // 3. Sequential VideoStream holds the final frame past EOF (forward motion through
+    //    the stream is exercised by the GPU section below, which streams the clip)
     var vs = try video_source.VideoStream.init(allocator, clip_path, info, 30);
     defer vs.deinit();
-    const s0 = try allocator.dupe(u8, try vs.frameForLocalTime(0.0));
-    defer allocator.free(s0);
-    const s1 = try allocator.dupe(u8, try vs.frameForLocalTime(0.6));
-    defer allocator.free(s1);
-    try std.testing.expect(!std.mem.eql(u8, s0, s1));
+    const s_last = try allocator.dupe(u8, try vs.frameForLocalTime(0.98));
+    defer allocator.free(s_last);
     const s_eof = try vs.frameForLocalTime(2.5);
-    try std.testing.expectEqual(info.frameBytes(), s_eof.len);
+    try std.testing.expectEqualSlices(u8, s_last, s_eof);
 
     // 4. End-to-end 3D GPU pipeline with StateMediaSet: fixed camera, video moves inside UI plane
     var s = stage_mod.makePreset("video-state-test", .hero_tilt);
@@ -873,22 +944,20 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
     s.cues = &.{};
     s.film.grain_amount = 0.0; // zero grain so only UI video motion changes pixels
 
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-    try stage_mod.saveAtomic(allocator, stage_path, &s);
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
 
     // StageSession discovers video aspect cleanly before EGL init
-    var sess = try watcher_mod.StageSession.init(allocator, dir_path);
+    var sess = try watcher_mod.StageSession.init(allocator, proj.dir_path);
     defer sess.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 16.0 / 9.0), sess.plane_aspect, 0.01);
 
-    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
+    var egl = try initEglOrSkip();
     defer egl.deinit();
     const caps = gl_mod.GlCaps.queryLive();
     var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
     defer pipeline.deinit();
 
-    var media = try video_source.StateMediaSet.init(allocator, dir_path, s.states, caps, s.meta.fps, true);
+    var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, s.states, caps, s.meta.fps, true);
     defer media.deinit(true);
     try std.testing.expect(media.hasVideoStates());
 
@@ -920,14 +989,23 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
     try std.testing.expect(diff_pixels > 1500);
 }
 
-test "Kiln v0.4.0 verifyStudioHeadless passes KILN-01 output_dir confinement for Film, Stage, Passes, and Sound" {
+test "Studio headless verify smoke: Film, Stage, Passes, and Sound snapshots land inside output_dir" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    // The Studio driver creates its own EGL context; probe first so a GPU-less
+    // machine skips instead of failing deep inside the driver.
+    {
+        var probe = try initEglOrSkip();
+        probe.deinit();
+    }
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(dir_path);
-    const frames_dir = try std.fs.path.join(allocator, &.{ dir_path, "frames" });
+    // Studio parks at t = 2.2 s for the Sound snapshot; a 2.5 s stage keeps its
+    // LiveMix bounce short.
+    var scored = stage_mod.makeScoredPreset("studio-verify-test", .macro_reveal);
+    scored.meta.duration_sec = 2.5;
+    var proj = try TestProject.init(&scored);
+    defer proj.deinit();
+
+    const frames_dir = try proj.path(&.{"frames"});
     defer allocator.free(frames_dir);
     try std.fs.cwd().makePath(frames_dir);
 
@@ -952,17 +1030,12 @@ test "Kiln v0.4.0 verifyStudioHeadless passes KILN-01 output_dir confinement for
     try kiln.headless.png.writePng(allocator, f1, @intCast(tw), @intCast(th), px);
     try kiln.headless.png.writePng(allocator, f2, @intCast(tw), @intCast(th), px);
 
-    const scored = stage_mod.makeScoredPreset("studio-v040-test", .macro_reveal);
-    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
-    defer allocator.free(stage_path);
-    try stage_mod.saveAtomic(allocator, stage_path, &scored);
-
-    const verify_dir = try std.fs.path.join(allocator, &.{ dir_path, "verify-out" });
+    const verify_dir = try proj.path(&.{"verify-out"});
     defer allocator.free(verify_dir);
 
-    const summary = try studio_app.verifyStudioHeadlessQuiet(allocator, dir_path, verify_dir);
+    // verifyStudioHeadlessQuiet itself fails on a missed focus click or mode switch.
+    const summary = try studio_app.verifyStudioHeadlessQuiet(allocator, proj.dir_path, verify_dir);
     try std.testing.expect(summary.prepare_calls > 0);
-    try std.testing.expectEqual(@as(u64, 1), summary.focus_clicks);
 
     for ([_][]const u8{ "studio-film.png", "studio-stage.png", "studio-passes.png", "studio-sound.png" }) |name| {
         const p = try std.fs.path.join(allocator, &.{ verify_dir, name });

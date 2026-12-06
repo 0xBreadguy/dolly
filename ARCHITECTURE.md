@@ -46,11 +46,9 @@ dolly/
 │   │   └── verify_cues.zig        # Post-export FFmpeg media probe, cue-sync & EBU R128 loudness verifier
 │   ├── capture/
 │   │   └── playwright.zig         # Optional `@4x` scripted URL state capture driver
-│   └── mcp/
-│       └── server.zig             # Stdio JSON-RPC MCP server (snapshot, act, seek, render, verify-cues)
-└── tests/
-    ├── golden/                    # Deterministic reference frames + checksums
-    └── fixtures/                  # Sample stage.json projects & cue verification fixtures
+│   ├── mcp/
+│   │   └── server.zig             # Stdio JSON-RPC MCP server (snapshot, act, seek, render, verify-cues)
+│   └── tests.zig                  # Whole test suite (`zig build test`); GPU/ffmpeg tests skip unless DOLLY_TEST_STRICT=1
 ```
 
 ### Core Architectural Invariants

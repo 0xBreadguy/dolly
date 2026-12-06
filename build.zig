@@ -49,7 +49,10 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run dolly CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit + Headless EGL/Studio integration tests (no SDL3 window required)
+    // Unit, audio, and headless EGL/Studio/ffmpeg integration tests (no SDL3 window
+    // required). GPU/ffmpeg tests skip when unavailable; DOLLY_TEST_STRICT=1 makes
+    // them fail instead (CI sets it). `-Dtest-filter=<substring>` runs a subset.
+    const test_filters = b.option([]const []const u8, "test-filter", "Only run tests whose names contain this substring") orelse &.{};
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -61,6 +64,7 @@ pub fn build(b: *std.Build) void {
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
+        .filters = test_filters,
     });
     kiln_build.linkHeadless(unit_tests, target);
     linkPng(unit_tests);

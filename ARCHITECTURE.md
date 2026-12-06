@@ -209,7 +209,7 @@ my-launch-film/
 └── out/                       # gitignored renders & verify-cues.json
 ```
 
-The formal JSON Schema lives at [schemas/stage.v0.schema.json](file:///home/elden/.t3/projects/dolly/schemas/stage.v0.schema.json).
+The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) (v0.1) and [schemas/stage.v0.2.schema.json](schemas/stage.v0.2.schema.json) (current).
 
 ### Minimal Example `stage.json`
 ```json
@@ -281,9 +281,9 @@ The formal JSON Schema lives at [schemas/stage.v0.schema.json](file:///home/elde
 
 ---
 
-## 4. Kiln GPU Viewport & Headless Contract (`../kiln`)
+## 4. Kiln GPU Viewport & Headless Contract
 
-Dolly depends on Kiln via a local path dependency in `build.zig.zon` (`../kiln`). This section is **aligned directly with Kiln's drafted contract** in [kiln/ARCHITECTURE.md](file:///home/elden/.t3/projects/kiln/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
+Dolly depends on [Kiln](https://github.com/0xBreadguy/kiln) as a pinned git dependency in `build.zig.zon` (currently `v0.4.0`). This section is **aligned directly with Kiln's contract** in [kiln/ARCHITECTURE.md](https://github.com/0xBreadguy/kiln/blob/v0.4.0/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
 
 ### 4.1 Locked Two-Phase Custom GPU Viewport (`kiln.gfx.viewport`)
 Aligned with Kiln's tagged `CustomElement.payload` pattern (preserving the Zig 0.14.1 `ReleaseFast` tagged-union guardrail):
@@ -354,7 +354,7 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
     - `verify-cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues and EBU R128 loudness/true-peak targets.
 
 ### 5.2 Post-Export Cue-Sync & Loudness Verification (`verify_cues.zig`)
-Closes the exported-video-cue gap documented in `crumb-coding`'s `projects/agent-headless-loop-catalog.md`:
+Closes the exported-video-cue gap: agents can't trust internal render counters to prove that cuts and hits landed in the delivered file, so Dolly checks the file itself:
 1. Probes the **actual delivered media file** (`ffprobe` stream PTS/fps/duration + `ffmpeg` frame/audio analysis—never trusts internal render counters alone).
 2. For each `state_cut` / `camera_hit` cue at `t_sec`: measures visual change onset around `[t_sec - 250ms, t_sec + 250ms]` via frame-to-frame normalized pixel delta / `scdet`, recording `actual_t_sec` and `delta_ms`.
 3. For each `audio_beat` / `hit` cue (when audio is muxed): extracts decoded PCM around the window, detects transient onset (per-stem in WAV + delivered media), and reports AAC priming/padding drift (e.g., Remotion #7099-style 21–46ms shift) against `tol_ms` (default `34 ms`, ~2 frames at 60fps).

@@ -19,13 +19,15 @@ Everything runs locally. A project is just a folder you can commit (`stage.json`
 
 ## Quickstart
 
+Dolly is Linux-only for now. Headless rendering goes through EGL and the shaders are GLES 3.x, so macOS and Windows would need a port.
+
 You'll need:
 
-- Zig `0.14.1`
+- Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/) or use a version manager like `zigup` or `mise`
 - Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16` and zlib
 - `ffmpeg` and `ffprobe` on your `PATH`
 - SDL3, for the desktop binary and `dolly open`
-- Node 26 + Chromium or Chrome, only if you want `dolly capture`
+- Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't on `PATH` as `chromium` or `google-chrome`)
 
 [Kiln](https://github.com/0xBreadguy/kiln) (the UI and GPU host) is pinned in `build.zig.zon`, so Zig fetches it on the first build.
 

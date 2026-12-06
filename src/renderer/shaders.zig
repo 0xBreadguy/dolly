@@ -214,7 +214,8 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\vec3 sampleStudioEnv(vec3 R, float roughness) {
     \\    float overhead = smoothstep(0.05 - roughness * 0.2, 0.85, R.y);
-    \\    float softboxX = exp(-pow(R.x * (2.0 - roughness * 0.9), 2.0));
+    \\    float softboxDelta = R.x * (2.0 - roughness * 0.9);
+    \\    float softboxX = exp(-softboxDelta * softboxDelta);
     \\    vec3 keyCol = vec3(0.95, 0.97, 1.04) * overhead * (0.25 + 0.75 * softboxX) * 0.45;
     \\    vec3 horizon = vec3(0.04, 0.05, 0.065) * exp(-abs(R.y) * 4.5);
     \\    return keyCol + horizon;
@@ -247,18 +248,18 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    float d = sdRoundedBox(boxP, halfExt, uCornerRadiusNorm);
     \\    float aa = max(fwidth(d), 0.0005);
     \\    float edgeAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
-    \\    if (edgeAlpha <= 0.002) discard;
     \\
     \\    // Virtual display pixel grid + anti-shimmer pullback fade
     \\    vec2 px = vUv * uVirtualRes;
     \\    vec2 fw = max(fwidth(px), vec2(0.0005));
+    \\    vec2 dUdx = dFdx(vUv);
+    \\    vec2 dUdy = dFdy(vUv);
+    \\    if (edgeAlpha <= 0.002) discard;
     \\    float pxFootprint = max(fw.x, fw.y);
     \\    float subpixelVis = 1.0 - smoothstep(0.10, 0.30, pxFootprint);
     \\
     \\    // Snap sampling toward virtual pixel centers when magnified so each emitter cell is crisp
     \\    // while keeping continuous derivatives for clean hardware trilinear + anisotropic mip selection.
-    \\    vec2 dUdx = dFdx(vUv);
-    \\    vec2 dUdy = dFdy(vUv);
     \\    vec2 snappedUv = (floor(px) + 0.5) / uVirtualRes;
     \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
     \\
@@ -279,7 +280,8 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    // Anodized glass bezel + overhead directional chamfer catchlight (strictly ascending smoothstep)
     \\    if (uBezelNorm > 0.0001) {
     \\        float bezelMask = smoothstep(-uBezelNorm - aa, -uBezelNorm + aa, d);
-    \\        float innerRim = exp(-pow((d + uBezelNorm * 0.42) / max(aa * 1.4, uBezelNorm * 0.22), 2.0));
+    \\        float rimDist = (d + uBezelNorm * 0.42) / max(aa * 1.4, uBezelNorm * 0.22);
+    \\        float innerRim = exp(-rimDist * rimDist);
     \\        float topCatch = (1.0 - smoothstep(-0.45, 0.35, boxP.y)) * 0.16 + 0.04;
     \\        vec3 bezelCol = vec3(0.026, 0.029, 0.036) + vec3(innerRim * topCatch) * uLightPoolColor;
     \\        panelLin = mix(panelLin, bezelCol, bezelMask * 0.92);
@@ -474,7 +476,7 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\        vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
     \\        vec2 sampleUv = clamp(vUv + offset, vec2(0.0005), vec2(0.9995));
     \\
-    \\        vec4 s = texture(uSceneTex, sampleUv);
+    \\        vec4 s = textureLod(uSceneTex, sampleUv, 0.0);
     \\        float sCoc = computeSignedCocRadiusPx(s.a);
     \\        float absSCoc = abs(sCoc);
     \\
@@ -491,7 +493,7 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\        if (uTransparentBg != 0) {
     \\            float wg = w3.g;
     \\            if (wg > 0.0001) {
-    \\                accCov += texture(uCoverageTex, sampleUv).r * wg;
+    \\                accCov += textureLod(uCoverageTex, sampleUv, 0.0).r * wg;
     \\                totalCovW += wg;
     \\            }
     \\        }
@@ -727,27 +729,28 @@ pub const PASSES_FRAG = GLSL_HEADER ++
     \\
     \\    vec3 rgb = vec3(0.0);
     \\    if (cellIdx == 0) {
-    \\        rgb = tonemapQuick(texture(uSceneTex, cellUv).rgb);
+    \\        rgb = tonemapQuick(textureLod(uSceneTex, cellUv, 0.0).rgb);
     \\    } else if (cellIdx == 1) {
-    \\        float depth = texture(uSceneTex, cellUv).a;
+    \\        float depth = textureLod(uSceneTex, cellUv, 0.0).a;
     \\        float dNear = max(0.05, uFocusDistanceM * 0.72);
     \\        float dFar  = uFocusDistanceM * 1.38;
     \\        float v = 1.0 - clamp((depth - dNear) / max(0.05, dFar - dNear), 0.0, 1.0);
     \\        rgb = vec3(v * 0.92, v * 0.95, v);
     \\    } else if (cellIdx == 2) {
-    \\        float coc = texture(uDofTex, cellUv).a;
+    \\        float coc = textureLod(uDofTex, cellUv, 0.0).a;
     \\        float nearAmt = clamp(-coc, 0.0, 1.0);
     \\        float farAmt  = clamp( coc, 0.0, 1.0);
-    \\        float sharpRing = exp(-pow(coc * 18.0, 2.0));
+    \\        float cocDist = coc * 18.0;
+    \\        float sharpRing = exp(-cocDist * cocDist);
     \\        rgb = vec3(0.10, 0.72, 0.98) * nearAmt +
     \\              vec3(0.98, 0.54, 0.14) * farAmt +
     \\              vec3(0.16, 0.92, 0.56) * sharpRing * 0.55;
     \\    } else if (cellIdx == 3) {
-    \\        rgb = tonemapQuick(texture(uDofTex, cellUv).rgb);
+    \\        rgb = tonemapQuick(textureLod(uDofTex, cellUv, 0.0).rgb);
     \\    } else if (cellIdx == 4) {
-    \\        rgb = linearToSrgb(texture(uBloomTex, cellUv).rgb * 2.5);
+    \\        rgb = linearToSrgb(textureLod(uBloomTex, cellUv, 0.0).rgb * 2.5);
     \\    } else {
-    \\        rgb = texture(uFinalTex, cellUv).rgb;
+    \\        rgb = textureLod(uFinalTex, cellUv, 0.0).rgb;
     \\    }
     \\
     \\    outColor = vec4(rgb, 1.0);

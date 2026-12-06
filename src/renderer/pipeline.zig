@@ -179,11 +179,6 @@ pub const Pipeline = struct {
     final_tex: gl.GLuint = 0,
     final_depth_rb: gl.GLuint = 0,
     final_hdr: bool = false,
-    /// Apple's OpenGL Software Renderer (`GLRendererFloat`) compiles optimized LLVM
-    /// variants of newly-linked shader programs after their first draw, which can cause
-    /// 1-LSB rounding shifts between frame 1 and frame 2+. One warmup frame + `glFinish`
-    /// on the first render keeps frame 1 byte-identical to every subsequent frame.
-    needs_sw_warmup: bool = false,
 
     passes_fbo: gl.GLuint = 0,
     passes_tex: gl.GLuint = 0,
@@ -219,8 +214,6 @@ pub const Pipeline = struct {
 
         var self = Pipeline{
             .final_hdr = high_precision_output,
-            .needs_sw_warmup = gl_mod.is_macos and
-                std.mem.indexOf(u8, caps.renderer, "Software") != null,
         };
         errdefer self.teardown(true);
 
@@ -439,11 +432,6 @@ pub const Pipeline = struct {
         transparent_override: bool,
         stage_cam_opt: ?gizmos_mod.StageCamera,
     ) RenderOutput {
-        if (self.needs_sw_warmup) {
-            self.needs_sw_warmup = false;
-            _ = self.renderFrameWithStageCam(s, eval, state_textures, mode, quality, transparent_override, stage_cam_opt);
-            gl.glFinish();
-        }
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
         const aspect: f32 = w_f / @max(1.0, h_f);

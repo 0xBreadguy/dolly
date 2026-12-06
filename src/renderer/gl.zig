@@ -14,6 +14,26 @@ pub const GL_HALF_FLOAT: c.GLenum = kiln.gfx.gl.GL_HALF_FLOAT;
 pub const GL_R8: c.GLint = 0x8229;
 pub const GL_SRGB8_ALPHA8: c.GLint = 0x8C43;
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Makes Apple's OpenGL Software Renderer (`GLRendererFloat`, the only GL on GitHub's
+/// arm64 macOS runners and other GPU-less Macs) deterministic.
+///
+/// By default `libCVMSPluginSupport` builds each shader variant with LLVM on the
+/// `com.apple.opengl.cvmDoWork` GCD queue (`cvmBuildModularFunctionDeferred`) and runs
+/// draws through the GLVM interpreter (`glvmInterpretFPTransformFour`) until the JIT
+/// result is swapped in. Interpreter and JIT round differently, and the swap can land
+/// mid-frame, so identical draws drift by 1 LSB depending on CPU load. A warmup frame
+/// plus `glFinish` cannot fix this because `glFinish` does not wait for that queue.
+/// `GLLLVM_SYNC_JIT=1` makes the plugin compile synchronously before the first draw.
+///
+/// The variable is read once per process, so call this before the first CGL context
+/// is created. It does not override an explicit value and is ignored by GPU renderers.
+pub fn preferSyncSoftwareJit() void {
+    if (comptime !is_macos) return;
+    _ = setenv("GLLLVM_SYNC_JIT", "1", 0);
+}
+
 pub const GlCaps = struct {
     vendor: []const u8 = "unknown",
     renderer: []const u8 = "unknown",

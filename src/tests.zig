@@ -39,6 +39,7 @@ fn strictIntegration() bool {
 
 /// Headless EGL context, or `error.SkipZigTest` when no EGL/GLES stack is available.
 fn initEglOrSkip() !kiln.headless.egl.EglHeadless {
+    gl_mod.preferSyncSoftwareJit();
     return kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 }) catch |err| {
         if (strictIntegration()) return err;
         return error.SkipZigTest;
@@ -203,6 +204,12 @@ test "pipeline renders byte-identical Film frames, distinct Stage/OLED frames, a
     var egl = try initEglOrSkip();
     defer egl.deinit();
     const caps = gl_mod.GlCaps.queryLive();
+    if (gl_mod.is_macos and std.mem.indexOf(u8, caps.renderer, "Software") != null) {
+        // Deferred LLVM JIT on Apple's Software Renderer makes identical draws drift by
+        // 1 LSB; byte-identical frames need GLLLVM_SYNC_JIT=1 before the first context.
+        const v = std.posix.getenv("GLLLVM_SYNC_JIT") orelse "";
+        try std.testing.expectEqualStrings("1", v);
+    }
 
     var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
     defer pipeline.deinit();
@@ -1317,6 +1324,7 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
     const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
     defer app.deinit();
 
+    gl_mod.preferSyncSoftwareJit();
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
         .width = 2400,
         .height = 1440,

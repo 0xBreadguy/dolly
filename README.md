@@ -49,13 +49,13 @@ Direct shots in the native desktop studio or let an AI agent frame, render, and 
 
 ## Quickstart
 
-Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (Apple Silicon and Intel; OpenGL 4.1 Core + CGL).
+Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (OpenGL 4.1 Core + CGL; tested on Apple Silicon in CI, with `/usr/local` Homebrew paths wired for Intel).
 
 You'll need:
 
 - Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
 - **Linux:** Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, zlib, and SDL3 (for the desktop binary and `dolly open`)
-- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`
+- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`. On Apple Silicon, Zig `0.14.1` requires a macOS 15 SDK (Xcode 16.x, e.g. `export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), because macOS 26+ SDK `.tbd` stubs dropped the `arm64-macos` slice in favor of `arm64e-macos`.
 - `ffmpeg` and `ffprobe` on your `PATH`
 - Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't in standard system paths or on `PATH`)
 
@@ -79,7 +79,7 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/dolly render demo --4k --out demo/out/film-4k.mp4
 ```
 
-Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run headless via CGL on macOS or EGL on Linux (including over SSH or in CI on Mesa's software renderer with `LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
+Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run headless via CGL on macOS or EGL on Linux (including over SSH on Linux or in CI on Mesa's software renderer with `LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
 
 ## Commands
 

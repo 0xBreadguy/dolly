@@ -55,7 +55,7 @@ dolly/
     │   ├── live_mix.zig           # Studio-side cached bounce, session-only solo, waveform/ride bins
     │   └── playback.zig           # Thin SDL3 audio stream bridge (`dolly open` only)
     ├── export/
-    │   ├── render_4k.zig          # Headless EGL virtual-clock loop, GPU readback -> ffmpeg, audio mux/remux
+    │   ├── render_4k.zig          # Headless EGL/CGL virtual-clock loop, GPU readback -> ffmpeg, audio mux/remux
     │   └── verify_cues.zig        # Post-export ffmpeg probe: cue sync + EBU R128 loudness verifier
     ├── capture/
     │   └── capture.zig            # Embedded Node CDP harness driving headless Chromium for `dolly capture`
@@ -353,7 +353,7 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
   - Undo is a stack of whole-stage JSON snapshots held by `StageSession` (`checkpoint` once per action or drag). Edits that build new slices re-home the stage through `StageSession.rebuild()` (serialize, parse, swap) so nothing outlives a temporary buffer.
   - Export never renders in the UI process. The studio writes the current stage to `out/.export-stage.json` and runs `dolly render <dir> --4k --stage-file <snapshot> --progress --out out/<name>.rendering.mp4`, renaming the result over the previous export only on success. This keeps one render graph (rule 1) and leaves the studio editable while it runs.
 - `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux <existing_video>] [--stems] [--verify-cues] [--stage-file <path>] [--progress]`
-  - Deterministic headless EGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
+  - Deterministic headless EGL/CGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
   - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present) and writes `verify-cues.json`.
 - `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.

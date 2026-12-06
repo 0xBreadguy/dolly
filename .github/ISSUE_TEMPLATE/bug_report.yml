@@ -46,8 +46,8 @@ body:
       description: Commit, OS, GPU and driver, ffmpeg version.
       value: |
         - Dolly version (`dolly --version`) / commit:
-        - OS:
-        - GPU / driver (`glxinfo -B` or `eglinfo -B`):
+        - OS (and Xcode/SDK version on macOS):
+        - GPU / driver (Linux: `glxinfo -B` or `eglinfo -B`; macOS: `dolly inspect`):
         - ffmpeg (`ffmpeg -version | head -1`):
     validations:
       required: true

@@ -2,7 +2,7 @@
 
 `dolly mcp <dir>` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can inspect the shot, change it, render stills or a full film, and check the delivered file without anyone watching or listening. Every change it makes is saved to `stage.json`, so you can open the same project in `dolly open` and keep going by hand.
 
-The server speaks JSON-RPC 2.0, one message per line, MCP protocol version `2024-11-05`. It needs EGL but no display or audio device.
+The server speaks JSON-RPC 2.0, one message per line, MCP protocol version `2024-11-05`. It needs a headless GPU context (EGL on Linux, CGL on macOS) for visual tools, with no display or audio device required.
 
 ## Hook it up
 
@@ -37,7 +37,7 @@ command = "/path/to/dolly/zig-out/bin/dolly"
 args = ["mcp", "/path/to/my-stage"]
 ```
 
-On a machine without a GPU, add `LIBGL_ALWAYS_SOFTWARE=1` and `EGL_PLATFORM=surfaceless` to the server's environment (`-e` in `claude mcp add`, an `env` object/table in the configs above).
+On Linux without a GPU, add `LIBGL_ALWAYS_SOFTWARE=1` and `EGL_PLATFORM=surfaceless` to the server's environment (`-e` in `claude mcp add`, an `env` object/table in the configs above).
 
 ## The loop
 

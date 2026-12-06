@@ -172,6 +172,10 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
     var audio_full_path: ?[]u8 = null;
     defer if (audio_full_path) |p| allocator.free(p);
+    var audio_filter: ?[]u8 = null;
+    defer if (audio_filter) |p| allocator.free(p);
+    var dur_str: ?[]u8 = null;
+    defer if (dur_str) |p| allocator.free(p);
     if (s.audio) |aud| {
         audio_full_path = try std.fs.path.join(allocator, &.{ opts.project_dir, aud.path });
         try argv.appendSlice(&.{ "-i", audio_full_path.? });
@@ -211,8 +215,37 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         },
     }
 
-    if (s.audio != null) {
-        try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k", "-shortest" });
+    if (s.audio) |aud| {
+        const exact_dur = @as(f64, @floatFromInt(total_frames)) / @as(f64, @floatFromInt(s.meta.fps));
+        dur_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{exact_dur});
+        if (aud.offset_sec > 0.0005) {
+            const delay_ms: u64 = @intFromFloat(@round(aud.offset_sec * 1000.0));
+            audio_filter = try std.fmt.allocPrint(
+                allocator,
+                "[1:a]adelay={d}:all=1,volume={d:.2}dB,apad[a]",
+                .{ delay_ms, aud.gain_db },
+            );
+        } else if (aud.offset_sec < -0.0005) {
+            audio_filter = try std.fmt.allocPrint(
+                allocator,
+                "[1:a]atrim=start={d:.6},asetpts=PTS-STARTPTS,volume={d:.2}dB,apad[a]",
+                .{ -aud.offset_sec, aud.gain_db },
+            );
+        } else {
+            audio_filter = try std.fmt.allocPrint(
+                allocator,
+                "[1:a]volume={d:.2}dB,apad[a]",
+                .{aud.gain_db},
+            );
+        }
+        try argv.appendSlice(&.{
+            "-filter_complex", audio_filter.?,
+            "-map",            "0:v:0",
+            "-map",            "[a]",
+            "-c:a",            "aac",
+            "-b:a",            "256k",
+            "-t",              dur_str.?,
+        });
     } else {
         try argv.append("-an");
     }
@@ -221,7 +254,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
     var child = std.process.Child.init(argv.items, allocator);
     child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Inherit;
+    child.stdout_behavior = .Ignore;
     child.stderr_behavior = .Inherit;
 
     try child.spawn();

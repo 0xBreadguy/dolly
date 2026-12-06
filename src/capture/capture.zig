@@ -1,0 +1,425 @@
+const std = @import("std");
+const stage_mod = @import("../project/stage.zig");
+
+pub const CaptureOptions = struct {
+    url: []const u8,
+    project_dir: []const u8,
+    width: u32 = 1280,
+    height: u32 = 720,
+    scale: u32 = 3, // 1280x720 @3x -> 3840x2160 crisp 4K; @4x -> 5120x2880
+    wait_ms: u32 = 800,
+    script_path: ?[]const u8 = null,
+    state_interval_sec: f64 = 2.0,
+    update_stage: bool = true,
+};
+
+pub const CapturedState = struct {
+    id: []const u8,
+    label: []const u8,
+    rel_path: []const u8,
+    t_sec: f64,
+};
+
+/// Embedded zero-dependency Node 26 CDP (Chrome DevTools Protocol) capture harness.
+/// Piped directly into `node --input-type=module -` (no temp driver file collision).
+/// Drives local `chromium` / `google-chrome-stable` with isolated `--user-data-dir`,
+/// `Emulation.setDeviceMetricsOverride` (@3x/@4x HiDPI), `document.fonts.ready` + 2 rAF settle,
+/// real CDP `Input.dispatchMouseEvent` clicks (Radix/shadcn-safe), React-safe native input setter,
+/// signal cleanup, and hard per-step timeouts so it never hangs or orphans Chromium.
+const CDP_CAPTURE_MJS =
+    \\import { spawn } from 'node:child_process';
+    \\import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+    \\import { tmpdir } from 'node:os';
+    \\import { join } from 'node:path';
+    \\
+    \\const cfg = JSON.parse(process.argv[2]);
+    \\const browserBins = [
+    \\  process.env.DOLLY_BROWSER,
+    \\  'chromium',
+    \\  'google-chrome-stable',
+    \\  'google-chrome',
+    \\  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    \\].filter(Boolean);
+    \\
+    \\const profileDir = mkdtempSync(join(tmpdir(), 'dolly-cdp-'));
+    \\let chrome = null;
+    \\let ws = null;
+    \\let cleaned = false;
+    \\
+    \\function cleanup() {
+    \\  if (cleaned) return;
+    \\  cleaned = true;
+    \\  try { ws?.close(); } catch {}
+    \\  try { chrome?.kill('SIGKILL'); } catch {}
+    \\  try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    \\}
+    \\process.on('exit', cleanup);
+    \\for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    \\  process.on(sig, () => { cleanup(); process.exit(130); });
+    \\}
+    \\
+    \\function excMsg(details, fallback) {
+    \\  return details?.exception?.description || details?.text || fallback;
+    \\}
+    \\
+    \\async function launchChrome() {
+    \\  const needNoSandbox = (typeof process.getuid === 'function' && process.getuid() === 0) || process.env.DOLLY_NO_SANDBOX === '1';
+    \\  for (const bin of browserBins) {
+    \\    let child = null;
+    \\    try {
+    \\      const flags = [
+    \\        '--headless=new',
+    \\        ...(needNoSandbox ? ['--no-sandbox'] : []),
+    \\        '--disable-gpu',
+    \\        '--disable-dev-shm-usage',
+    \\        '--hide-scrollbars',
+    \\        '--no-first-run',
+    \\        '--no-default-browser-check',
+    \\        '--remote-debugging-port=0',
+    \\        `--user-data-dir=${profileDir}`,
+    \\        'about:blank',
+    \\      ];
+    \\      child = spawn(bin, flags, { stdio: ['ignore', 'ignore', 'pipe'] });
+    \\
+    \\      const wsUrl = await new Promise((resolve, reject) => {
+    \\        const timer = setTimeout(() => reject(new Error('CDP launch timeout')), 12000);
+    \\        let errBuf = '';
+    \\        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    \\        child.on('exit', (c) => { clearTimeout(timer); reject(new Error(`Browser exited ${c}: ${errBuf}`)); });
+    \\        child.stderr.on('data', (chunk) => {
+    \\          errBuf += chunk.toString();
+    \\          const m = errBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    \\          if (m) { clearTimeout(timer); resolve(m[1]); }
+    \\        });
+    \\      });
+    \\      return { child, wsUrl };
+    \\    } catch {
+    \\      try { child?.kill('SIGKILL'); } catch {}
+    \\    }
+    \\  }
+    \\  throw new Error('No Chromium/Chrome binary found. Set DOLLY_BROWSER or install chromium.');
+    \\}
+    \\
+    \\function createCdpClient(wsUrl) {
+    \\  return new Promise((resolve, reject) => {
+    \\    const sock = new WebSocket(wsUrl);
+    \\    let nextId = 1;
+    \\    const pending = new Map();
+    \\    const listeners = new Map();
+    \\    sock.addEventListener('open', () => resolve({
+    \\      sock,
+    \\      send(method, params = {}, sessionId = undefined) {
+    \\        const id = nextId++;
+    \\        const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    \\        return new Promise((res, rej) => {
+    \\          const t = setTimeout(() => { pending.delete(id); rej(new Error(`CDP timeout: ${method}`)); }, 15000);
+    \\          pending.set(id, { res: (v) => { clearTimeout(t); res(v); }, rej: (e) => { clearTimeout(t); rej(e); } });
+    \\          sock.send(JSON.stringify(msg));
+    \\        });
+    \\      },
+    \\      waitEvent(method, timeoutMs = 15000) {
+    \\        return new Promise((res, rej) => {
+    \\          const t = setTimeout(() => rej(new Error(`Event timeout: ${method}`)), timeoutMs);
+    \\          const arr = listeners.get(method) || [];
+    \\          arr.push((p) => { clearTimeout(t); res(p); });
+    \\          listeners.set(method, arr);
+    \\        });
+    \\      },
+    \\    }));
+    \\    sock.addEventListener('error', reject);
+    \\    sock.addEventListener('message', (ev) => {
+    \\      const m = JSON.parse(ev.data.toString());
+    \\      if (m.id && pending.has(m.id)) {
+    \\        const p = pending.get(m.id);
+    \\        pending.delete(m.id);
+    \\        if (m.error) p.rej(new Error(m.error.message || JSON.stringify(m.error)));
+    \\        else p.res(m.result);
+    \\      } else if (m.method && listeners.has(m.method)) {
+    \\        const arr = listeners.get(m.method);
+    \\        listeners.delete(m.method);
+    \\        for (const fn of arr) fn(m.params);
+    \\      }
+    \\    });
+    \\  });
+    \\}
+    \\
+    \\const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    \\
+    \\async function settlePaint(cdp, sessionId) {
+    \\  await cdp.send('Runtime.evaluate', {
+    \\    expression: `(async () => {
+    \\      if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch {} }
+    \\      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    \\      return true;
+    \\    })()`,
+    \\    awaitPromise: true,
+    \\  }, sessionId);
+    \\}
+    \\
+    \\async function main() {
+    \\  const overallGuard = setTimeout(() => {
+    \\    process.stderr.write('dolly capture error: overall capture timeout (90s)\n');
+    \\    cleanup();
+    \\    process.exit(1);
+    \\  }, 90000);
+    \\  overallGuard.unref();
+    \\
+    \\  mkdirSync(cfg.framesDir, { recursive: true });
+    \\  const launched = await launchChrome();
+    \\  chrome = launched.child;
+    \\  const cdp = await createCdpClient(launched.wsUrl);
+    \\  ws = cdp.sock;
+    \\
+    \\  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    \\  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    \\
+    \\  await cdp.send('Page.enable', {}, sessionId);
+    \\  await cdp.send('Runtime.enable', {}, sessionId);
+    \\  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    \\    width: cfg.width,
+    \\    height: cfg.height,
+    \\    deviceScaleFactor: cfg.scale,
+    \\    mobile: false,
+    \\  }, sessionId);
+    \\
+    \\  const loadDone = cdp.waitEvent('Page.loadEventFired', 15000).catch(() => {});
+    \\  const nav = await cdp.send('Page.navigate', { url: cfg.url }, sessionId);
+    \\  if (nav && nav.errorText) {
+    \\    throw new Error(`Navigation failed for ${cfg.url}: ${nav.errorText}`);
+    \\  }
+    \\  await loadDone;
+    \\  await sleep(cfg.waitMs);
+    \\  await settlePaint(cdp, sessionId);
+    \\
+    \\  const steps = cfg.scriptPath
+    \\    ? JSON.parse(readFileSync(cfg.scriptPath, 'utf8')).steps
+    \\    : [{ action: 'screenshot', id: 'state_01', label: 'Captured UI', file: '01-capture.png' }];
+    \\  if (!Array.isArray(steps) || steps.length === 0) {
+    \\    throw new Error('capture script must contain a non-empty `steps` array');
+    \\  }
+    \\
+    \\  const captured = [];
+    \\  let idx = 0;
+    \\  for (const step of steps) {
+    \\    if (step.action === 'wait_ms') {
+    \\      await sleep(step.ms || 300);
+    \\    } else if (step.action === 'click') {
+    \\      const expr = `(() => {
+    \\        const el = document.querySelector(${JSON.stringify(step.selector)});
+    \\        if (!el) throw new Error('Selector not found: ' + ${JSON.stringify(step.selector)});
+    \\        el.scrollIntoView({ block: 'center', inline: 'center' });
+    \\        const r = el.getBoundingClientRect();
+    \\        if (r.width > 0 && r.height > 0) return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    \\        el.click();
+    \\        return null;
+    \\      })()`;
+    \\      const r = await cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, sessionId);
+    \\      if (r.exceptionDetails) throw new Error(excMsg(r.exceptionDetails, 'click failed'));
+    \\      const pt = r.result?.value;
+    \\      if (pt && typeof pt.x === 'number' && typeof pt.y === 'number') {
+    \\        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, sessionId);
+    \\        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
+    \\        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
+    \\      }
+    \\      await sleep(step.wait_ms ?? 250);
+    \\    } else if (step.action === 'fill') {
+    \\      const expr = `(() => {
+    \\        const el = document.querySelector(${JSON.stringify(step.selector)});
+    \\        if (!el) throw new Error('Selector not found: ' + ${JSON.stringify(step.selector)});
+    \\        el.focus();
+    \\        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    \\        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    \\        if (setter) setter.call(el, ${JSON.stringify(step.value ?? '')});
+    \\        else el.value = ${JSON.stringify(step.value ?? '')};
+    \\        el.dispatchEvent(new Event('input', { bubbles: true }));
+    \\        el.dispatchEvent(new Event('change', { bubbles: true }));
+    \\        return true;
+    \\      })()`;
+    \\      const r = await cdp.send('Runtime.evaluate', { expression: expr }, sessionId);
+    \\      if (r.exceptionDetails) throw new Error(excMsg(r.exceptionDetails, 'fill failed'));
+    \\      await sleep(step.wait_ms ?? 150);
+    \\    } else if (step.action === 'eval') {
+    \\      const r = await cdp.send('Runtime.evaluate', { expression: step.js, awaitPromise: true }, sessionId);
+    \\      if (r.exceptionDetails) throw new Error(excMsg(r.exceptionDetails, 'eval failed'));
+    \\      await sleep(step.wait_ms ?? 150);
+    \\    } else if (step.action === 'screenshot') {
+    \\      await settlePaint(cdp, sessionId);
+    \\      idx++;
+    \\      const file = step.file || `${String(idx).padStart(2, '0')}-${step.id || 'state'}.png`;
+    \\      const outFile = join(cfg.framesDir, file);
+    \\      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
+    \\      writeFileSync(outFile, Buffer.from(shot.data, 'base64'));
+    \\      captured.push({
+    \\        id: step.id || `state_${idx}`,
+    \\        label: step.label || step.id || `State ${idx}`,
+    \\        rel_path: `frames/${file}`,
+    \\        t_sec: typeof step.t_sec === 'number' ? step.t_sec : (captured.length * cfg.stateIntervalSec),
+    \\      });
+    \\    } else {
+    \\      throw new Error(`Unknown capture step action: ${JSON.stringify(step.action)}`);
+    \\    }
+    \\  }
+    \\
+    \\  process.stdout.write(JSON.stringify({ ok: true, captured }) + '\n');
+    \\  cleanup();
+    \\  process.exit(0);
+    \\}
+    \\
+    \\main().catch((err) => {
+    \\  process.stderr.write(`dolly capture error: ${err?.message || err}\n`);
+    \\  cleanup();
+    \\  process.exit(1);
+    \\});
+;
+
+const CaptureOutput = struct {
+    ok: bool,
+    captured: []CapturedState,
+};
+
+pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
+    const frames_dir = try std.fs.path.join(allocator, &.{ opts.project_dir, "frames" });
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+
+    const cfg = .{
+        .url = opts.url,
+        .framesDir = frames_dir,
+        .width = opts.width,
+        .height = opts.height,
+        .scale = opts.scale,
+        .waitMs = opts.wait_ms,
+        .scriptPath = opts.script_path,
+        .stateIntervalSec = opts.state_interval_sec,
+    };
+
+    var cfg_buf = std.ArrayList(u8).init(allocator);
+    defer cfg_buf.deinit();
+    try std.json.stringify(cfg, .{}, cfg_buf.writer());
+
+    // Pipe embedded ESM driver directly via stdin (`node --input-type=module - <cfg>`) so
+    // concurrent captures never collide on a shared temporary driver file.
+    var child = std.process.Child.init(&.{ "node", "--input-type=module", "-", cfg_buf.items }, allocator);
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+
+    try child.spawn();
+    errdefer _ = child.kill() catch {};
+
+    {
+        const stdin_file = child.stdin.?;
+        try stdin_file.writeAll(CDP_CAPTURE_MJS);
+        stdin_file.close();
+        child.stdin = null;
+    }
+
+    var stdout_list: std.ArrayListUnmanaged(u8) = .{};
+    defer stdout_list.deinit(allocator);
+    var stderr_list: std.ArrayListUnmanaged(u8) = .{};
+    defer stderr_list.deinit(allocator);
+    try child.collectOutput(allocator, &stdout_list, &stderr_list, 4 * 1024 * 1024);
+
+    const term = try child.wait();
+    if (term != .Exited or term.Exited != 0) {
+        std.log.err("{s}", .{stderr_list.items});
+        return error.CaptureFailed;
+    }
+
+    var parsed = try std.json.parseFromSlice(CaptureOutput, allocator, std.mem.trim(u8, stdout_list.items, " \r\n\t"), .{});
+    defer parsed.deinit();
+
+    const captured = parsed.value.captured;
+    if (captured.len == 0) return error.NoFramesCaptured;
+
+    // Validate unique IDs and non-decreasing timestamps
+    for (captured, 0..) |cap, i| {
+        if (cap.t_sec < 0.0 or !std.math.isFinite(cap.t_sec)) return error.InvalidCaptureTimestamp;
+        if (i > 0 and cap.t_sec < captured[i - 1].t_sec) return error.UnsortedCaptureStates;
+        for (captured[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.id, cap.id)) return error.DuplicateCaptureStateId;
+        }
+    }
+
+    if (opts.update_stage) {
+        try syncCapturedStatesIntoStage(allocator, opts.project_dir, opts.width, opts.height, captured);
+    }
+    return captured.len;
+}
+
+fn syncCapturedStatesIntoStage(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    logical_w: u32,
+    logical_h: u32,
+    captured: []const CapturedState,
+) !void {
+    const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+    defer allocator.free(stage_path);
+
+    // Only scaffold a fresh preset if stage.json does not exist; never silently wipe a broken stage.json!
+    var loaded_opt: ?stage_mod.LoadedStage = stage_mod.loadFromFile(allocator, stage_path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (loaded_opt) |*l| l.deinit();
+
+    var s: stage_mod.Stage = if (loaded_opt) |*l|
+        l.stage().*
+    else
+        stage_mod.makePreset(std.fs.path.basename(project_dir), .macro_reveal);
+
+    var new_states = try allocator.alloc(stage_mod.UiState, captured.len);
+    defer allocator.free(new_states);
+    var new_cues = std.ArrayList(stage_mod.Cue).init(allocator);
+    defer new_cues.deinit();
+
+    // Preserve existing non-state_cut cues (e.g., audio_beat, camera_hit, custom)
+    for (s.cues) |existing| {
+        if (!std.mem.eql(u8, existing.kind, "state_cut")) {
+            try new_cues.append(existing);
+        }
+    }
+
+    var max_state_t: f64 = 0.0;
+    for (captured, 0..) |cap, i| {
+        max_state_t = @max(max_state_t, cap.t_sec);
+        new_states[i] = .{
+            .id = cap.id,
+            .label = cap.label,
+            .t_sec = cap.t_sec,
+            .source = cap.rel_path,
+            .transition = if (i == 0)
+                .{ .type = "cut", .duration_sec = 0.0 }
+            else
+                .{ .type = "crossfade", .duration_sec = 0.16 },
+        };
+        if (i > 0) {
+            try new_cues.append(.{
+                .id = cap.id,
+                .t_sec = cap.t_sec,
+                .kind = "state_cut",
+                .expect = .{
+                    .state_id = cap.id,
+                    .luma_delta_min = 0.012,
+                    .tol_ms = 34.0,
+                },
+            });
+        }
+    }
+
+    std.mem.sort(stage_mod.Cue, new_cues.items, {}, struct {
+        fn lessThan(_: void, a: stage_mod.Cue, b: stage_mod.Cue) bool {
+            return a.t_sec < b.t_sec;
+        }
+    }.lessThan);
+
+    if (max_state_t + 1.0 > s.meta.duration_sec) {
+        s.meta.duration_sec = max_state_t + 2.0;
+    }
+
+    s.states = new_states;
+    s.cues = new_cues.items;
+    s.surface.virtual_resolution = .{ logical_w, logical_h };
+    try stage_mod.saveAtomic(allocator, stage_path, &s);
+}

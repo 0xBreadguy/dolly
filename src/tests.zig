@@ -7,6 +7,8 @@ const cam_mod = @import("renderer/camera.zig");
 const gl_mod = @import("renderer/gl.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const tex_mod = @import("renderer/textures.zig");
+const mcp_server = @import("mcp/server.zig");
+const verify_cues = @import("export/verify_cues.zig");
 
 test "stage preset save, reload, and sorted-timestamp validation" {
     const allocator = std.testing.allocator;
@@ -175,4 +177,135 @@ test "Kiln headless EGL pipeline produces byte-identical frames for Film, Stage 
     try std.testing.expectEqual(@as(u8, 0), buf_b[3]);
     const center_idx = (90 * 320 + 160) * 4;
     try std.testing.expectEqual(@as(u8, 255), buf_b[center_idx + 3]);
+}
+
+fn expectValidSingleLineRpc(allocator: std.mem.Allocator, raw: []const u8) !std.json.Parsed(std.json.Value) {
+    try std.testing.expect(std.mem.indexOfScalar(u8, raw, '\n') == null);
+    return try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+}
+
+test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and error paths" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+
+    const preset = stage_mod.makePreset("mcp-test", .macro_reveal);
+    try stage_mod.saveAtomic(allocator, stage_path, &preset);
+
+    var srv = try mcp_server.McpServer.init(allocator, dir_path);
+    defer srv.deinit();
+
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+
+    // 1. initialize (valid single-line JSON + instructions)
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expect(p.value.object.get("result").?.object.get("instructions") != null);
+    }
+
+    // 2. tools/list exposes all 6 MCP tools on a single NDJSON line
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        const tools = p.value.object.get("result").?.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 6), tools.len);
+    }
+
+    // 3. get_stage returns stage + parameter catalog
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        const res = p.value.object.get("result").?.object;
+        try std.testing.expectEqual(false, res.get("isError").?.bool);
+        const inner = res.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, inner, "\"parameters\":[") != null);
+    }
+
+    // 4. semantic snapshot returns raycasted framing & optics telemetry without GPU init
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        const inner = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        var sp = try std.json.parseFromSlice(std.json.Value, allocator, inner, .{});
+        defer sp.deinit();
+        const cov = sp.value.object.get("framing").?.object.get("screen_coverage").?.float;
+        try std.testing.expect(cov > 0.2 and cov <= 1.0);
+        try std.testing.expect(!srv.egl_ready);
+    }
+
+    // 5. act: set_param + upsert_keyframe + upsert_cue persist atomically to stage.json
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"surface.subpixel_layout\",\"value\":\"oled_stripe\"}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"upsert_keyframe\",\"id\":\"mid_beat\",\"t_sec\":1.5,\"aperture_fstop\":1.8}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    var disk = try stage_mod.loadFromFile(allocator, stage_path);
+    defer disk.deinit();
+    try std.testing.expectEqualStrings("oled_stripe", disk.stage().surface.subpixel_layout);
+    try std.testing.expectEqual(@as(usize, 4), disk.stage().keyframes.len);
+
+    // 6. seek by cue_id moves playhead to exact cue timestamp (2.0s)
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"cue_id\":\"palette_open\"}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), srv.playhead_sec, 1e-6);
+    }
+
+    // 7. Error paths: negative width (no panic!), unknown tool (-32602), missing method with id (-32600)
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{\"png_path\":\"/tmp/never.png\",\"width\":-50}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus_tool\",\"arguments\":{}}}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(i64, -32602), p.value.object.get("error").?.object.get("code").?.integer);
+    }
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":\"req-10\"}", out.writer());
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.items);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(i64, -32600), p.value.object.get("error").?.object.get("code").?.integer);
+    }
+}
+
+test "verify_cues fraction parsing and stage finiteness validation" {
+    try std.testing.expectApproxEqAbs(@as(f64, 59.94005994), verify_cues.parseFraction("60000/1001"), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f64, 60.0), verify_cues.parseFraction("60/1"), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 24.0), verify_cues.parseFraction("24"), 1e-6);
+
+    var bad = stage_mod.makePreset("nan-check", .macro_reveal);
+    bad.lens.aperture_fstop = std.math.nan(f32);
+    try std.testing.expectError(error.NonFiniteParameter, bad.validate());
 }

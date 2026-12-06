@@ -235,11 +235,18 @@ pub const Stage = struct {
         if (self.meta.fps != 24 and self.meta.fps != 30 and self.meta.fps != 60) {
             return error.InvalidFps;
         }
-        if (self.meta.duration_sec <= 0.0 or self.meta.duration_sec > 600.0) {
+        if (!std.math.isFinite(self.meta.duration_sec) or self.meta.duration_sec <= 0.0 or self.meta.duration_sec > 600.0) {
             return error.InvalidDuration;
         }
         if (self.meta.resolution[0] < 320 or self.meta.resolution[1] < 240) {
             return error.InvalidResolution;
+        }
+        if (!std.math.isFinite(self.lens.focal_length_mm) or !std.math.isFinite(self.lens.aperture_fstop) or
+            !std.math.isFinite(self.lens.focus_distance_m) or !std.math.isFinite(self.lens.max_coc_px) or
+            !std.math.isFinite(self.surface.subpixel_strength) or !std.math.isFinite(self.surface.subpixel_peak) or
+            !std.math.isFinite(self.film.exposure_ev) or !std.math.isFinite(self.film.bloom_intensity))
+        {
+            return error.NonFiniteParameter;
         }
         _ = try BackgroundMode.fromString(self.stage.background_mode);
         _ = try SubpixelLayout.fromString(self.surface.subpixel_layout);
@@ -247,12 +254,12 @@ pub const Stage = struct {
         if (self.keyframes.len == 0) return error.NoKeyframes;
         for (self.states, 0..) |st, i| {
             _ = try TransitionKind.fromString(st.transition.type);
-            if (st.t_sec < 0.0) return error.NegativeTimestamp;
+            if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and st.t_sec < self.states[i - 1].t_sec) return error.UnsortedStates;
         }
         for (self.keyframes, 0..) |kf, i| {
             _ = try EasingKind.fromString(kf.easing);
-            if (kf.t_sec < 0.0) return error.NegativeTimestamp;
+            if (!std.math.isFinite(kf.t_sec) or kf.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and kf.t_sec < self.keyframes[i - 1].t_sec) return error.UnsortedKeyframes;
         }
     }
@@ -288,6 +295,19 @@ pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !LoadedStage
     return .{ .parsed = parsed };
 }
 
+/// Cross-process-safe atomic write using a unique random temp file in the target directory.
+pub fn writeBytesAtomic(path: []const u8, bytes: []const u8) !void {
+    const dir_name = std.fs.path.dirname(path) orelse ".";
+    const base_name = std.fs.path.basename(path);
+    var dir = try std.fs.cwd().openDir(dir_name, .{});
+    defer dir.close();
+
+    var af = try dir.atomicFile(base_name, .{});
+    defer af.deinit();
+    try af.file.writeAll(bytes);
+    try af.finish();
+}
+
 pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
     try s.validate();
 
@@ -300,15 +320,7 @@ pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stag
     }, buf.writer());
     try buf.append('\n');
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
-    defer allocator.free(tmp_path);
-
-    {
-        var f = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true });
-        defer f.close();
-        try f.writeAll(buf.items);
-    }
-    try std.fs.cwd().rename(tmp_path, path);
+    try writeBytesAtomic(path, buf.items);
 }
 
 // ---------------------------------------------------------------------------

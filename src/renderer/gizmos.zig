@@ -21,10 +21,11 @@ pub const LINE_VERT =
 pub const LINE_FRAG =
     \\#version 300 es
     \\precision highp float;
+    \\uniform float uAlphaScale;
     \\in vec4 vColor;
     \\out vec4 outColor;
     \\void main() {
-    \\    outColor = vColor;
+    \\    outColor = vec4(vColor.rgb, vColor.a * uAlphaScale);
     \\}
 ;
 
@@ -37,7 +38,7 @@ pub const LineVertex = extern struct {
 pub const StageCamera = struct {
     yaw_deg: f32 = -28.0,
     pitch_deg: f32 = 18.0,
-    distance: f32 = 3.1,
+    distance: f32 = 4.2,
     target: [3]f32 = .{ 0.0, -0.02, 0.28 },
 
     pub fn eye(self: StageCamera) cam_mod.Vec3 {
@@ -192,12 +193,17 @@ pub const GizmoBatch = struct {
         const frustum_col = [4]f32{ 0.30, 0.78, 0.98, 0.90 };
         const focus_col = [4]f32{ 0.24, 0.92, 0.60, 0.95 };
 
-        // Camera body marker + up chevron
-        self.diamond(eval.camera_pos, 0.045, frustum_col);
+        // Camera body marker + up chevron above the near frustum
+        self.diamond(eval.camera_pos, 0.042, frustum_col);
         const near_c = cam_mod.add(eval.camera_pos, cam_mod.scale(fwd, near_d));
         const nh = near_d * half_tan_y;
         const nw = nh * film_aspect;
         self.rect3(near_c, right, up, nw, nh, frustum_col);
+        const chev_l = cam_mod.add(cam_mod.sub(near_c, cam_mod.scale(right, nw * 0.42)), cam_mod.scale(up, nh * 1.15));
+        const chev_r = cam_mod.add(cam_mod.add(near_c, cam_mod.scale(right, nw * 0.42)), cam_mod.scale(up, nh * 1.15));
+        const chev_t = cam_mod.add(near_c, cam_mod.scale(up, nh * 1.65));
+        self.line(chev_l, chev_t, frustum_col);
+        self.line(chev_r, chev_t, frustum_col);
 
         // Focus plane rectangle + optical center reticle ring
         const focus_c = cam_mod.add(eval.camera_pos, cam_mod.scale(fwd, focus_d));
@@ -236,12 +242,12 @@ pub const GizmoBatch = struct {
             self.diamond(kf.camera.position, 0.032, .{ 1.0, 0.85, 0.40, 1.0 });
         }
 
-        // 5. Overhead softbox light pool gizmo
+        // 5. Overhead softbox light pool gizmo (neutral white so it never competes with amber track)
         const lp = eval.light_pool_pos;
-        const light_col = [4]f32{ 1.0, 0.88, 0.68, 0.85 };
+        const light_col = [4]f32{ 0.92, 0.94, 0.98, 0.42 };
         self.rect3(lp, .{ 1, 0, 0 }, .{ 0, 1, 0 }, s.surface.light_pool_spread[0] * 0.5, s.surface.light_pool_spread[1] * 0.5, light_col);
-        self.line(lp, .{ lp[0], lp[1], 0.0 }, .{ 1.0, 0.88, 0.68, 0.32 });
-        self.diamond(lp, 0.028, light_col);
+        self.line(lp, .{ lp[0], lp[1], 0.0 }, .{ 0.92, 0.94, 0.98, 0.18 });
+        self.diamond(lp, 0.024, light_col);
     }
 
     pub fn draw(self: *const GizmoBatch, prog: gl.GLuint, view_proj: *const cam_mod.Mat4) void {
@@ -254,12 +260,23 @@ pub const GizmoBatch = struct {
         gl.glUseProgram(prog);
         const loc = gl.glGetUniformLocation(prog, "uViewProj");
         if (loc >= 0) gl.glUniformMatrix4fv(loc, 1, gl.GL_FALSE, view_proj);
+        const alpha_loc = gl.glGetUniformLocation(prog, "uAlphaScale");
 
         gl.glBindVertexArray(self.vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.vbo);
         gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(self.count * @sizeOf(LineVertex)), &self.verts);
+
+        // Pass 1: visible gizmos in front of the UI slab
+        gl.glDepthFunc(gl.GL_LEQUAL);
+        if (alpha_loc >= 0) gl.glUniform1f(alpha_loc, 1.0);
         gl.glDrawArrays(gl.GL_LINES, 0, @intCast(self.count));
 
+        // Pass 2: ghosted occluded gizmos behind the UI slab (keeps focus plane & track legible)
+        gl.glDepthFunc(gl.GL_GREATER);
+        if (alpha_loc >= 0) gl.glUniform1f(alpha_loc, 0.25);
+        gl.glDrawArrays(gl.GL_LINES, 0, @intCast(self.count));
+
+        gl.glDepthFunc(gl.GL_LESS);
         gl.glDepthMask(gl.GL_TRUE);
         gl.glDisable(gl.GL_BLEND);
         gl.glBindVertexArray(0);

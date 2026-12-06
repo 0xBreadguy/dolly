@@ -205,10 +205,13 @@ pub const WINDOW_FRAG =
     \\    float t = (uLightPoolPos.z - P.z) / R.z;
     \\    if (t <= 0.0) return vec3(0.0);
     \\    vec2 hit = (P + R * t).xy;
-    \\    vec2 q = abs(hit - uLightPoolPos.xy) - uLightPoolSpread * 0.5;
+    \\    vec2 halfSpread = max(uLightPoolSpread * 0.5, vec2(0.05));
+    \\    vec2 q = abs(hit - uLightPoolPos.xy) - halfSpread;
     \\    float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
     \\    float pen = mix(0.05, 0.45, rough) * t;
-    \\    return uLightPoolColor * (1.0 - smoothstep(-pen, pen, sd));
+    \\    vec2 qn = (hit - uLightPoolPos.xy) / halfSpread;
+    \\    float hotspot = mix(0.45, 1.0, exp(-dot(qn, qn) * 0.9));
+    \\    return uLightPoolColor * hotspot * (1.0 - smoothstep(-pen, pen, sd));
     \\}
     \\
     \\vec3 sampleStudioEnv(vec3 R, float roughness) {
@@ -733,13 +736,20 @@ pub const PASSES_FRAG =
     \\        return;
     \\    }
     \\
+    \\    // Preserve full 16:9 frame aspect inside each 3x2 cell (cell aspect = 2/3 of viewport aspect)
+    \\    cellUv.y = (cellUv.y - 0.5) * 1.5 + 0.5;
+    \\    if (cellUv.y < 0.0 || cellUv.y > 1.0) {
+    \\        outColor = vec4(0.045, 0.050, 0.062, 1.0);
+    \\        return;
+    \\    }
+    \\
     \\    vec3 rgb = vec3(0.0);
     \\    if (cellIdx == 0) {
     \\        rgb = tonemapQuick(texture(uSceneTex, cellUv).rgb);
     \\    } else if (cellIdx == 1) {
     \\        float depth = texture(uSceneTex, cellUv).a;
-    \\        float dNear = max(0.05, uFocusDistanceM * 0.45);
-    \\        float dFar  = uFocusDistanceM * 1.95;
+    \\        float dNear = max(0.05, uFocusDistanceM * 0.72);
+    \\        float dFar  = uFocusDistanceM * 1.38;
     \\        float v = 1.0 - clamp((depth - dNear) / max(0.05, dFar - dNear), 0.0, 1.0);
     \\        rgb = vec3(v * 0.92, v * 0.95, v);
     \\    } else if (cellIdx == 2) {

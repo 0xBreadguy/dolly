@@ -24,6 +24,12 @@ pub const StageSession = struct {
     /// Optional 96-bin normalized audio waveform peaks (0..1) for the bottom timeline.
     audio_peaks: [96]f32 = .{0.0} ** 96,
     has_audio_peaks: bool = false,
+    /// True aspect ratio of `states[0]` read from its 24-byte PNG IHDR header (available before EGL init).
+    plane_aspect: f32 = 16.0 / 9.0,
+    /// Content/mtime hash of `states[].source` so GPU textures reload if a frame PNG changes in-place.
+    sources_hash: u64 = 0,
+    /// Scratch buffer for duration-scaled preset keyframes.
+    preset_kf_buf: [8]stage_mod.Keyframe = undefined,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
         const dir_copy = try allocator.dupe(u8, project_dir);
@@ -43,6 +49,7 @@ pub const StageSession = struct {
             .current = cur,
         };
         self.refreshDiskFingerprint();
+        self.refreshAssetMetadata();
         self.loadAudioPeaksIfPresent();
         return self;
     }
@@ -65,7 +72,13 @@ pub const StageSession = struct {
 
     pub fn applyPreset(self: *StageSession, preset: stage_mod.PresetKind) void {
         const p = stage_mod.makePreset(self.current.meta.name, preset);
-        self.current.keyframes = p.keyframes;
+        const n = @min(p.keyframes.len, self.preset_kf_buf.len);
+        const scale = if (p.meta.duration_sec > 0.01) self.current.meta.duration_sec / p.meta.duration_sec else 1.0;
+        for (0..n) |i| {
+            self.preset_kf_buf[i] = p.keyframes[i];
+            self.preset_kf_buf[i].t_sec = p.keyframes[i].t_sec * scale;
+        }
+        self.current.keyframes = self.preset_kf_buf[0..n];
         self.current.lens = p.lens;
         self.markDirty();
     }
@@ -76,6 +89,12 @@ pub const StageSession = struct {
         const now = std.time.nanoTimestamp();
         if (self.dirty and (force_flush or (now - self.dirty_since_ns) >= 150 * std.time.ns_per_ms)) {
             self.flushSave() catch |err| {
+                if (err == error.ExternalConflict) {
+                    self.dirty = false;
+                    _ = self.pollExternalReload();
+                    self.status_label = "CONFLICT";
+                    return true;
+                }
                 std.log.warn("stage.json atomic save failed: {}", .{err});
                 self.status_label = "SAVE ERR";
                 return false;
@@ -90,21 +109,60 @@ pub const StageSession = struct {
     }
 
     pub fn flushSave(self: *StageSession) !void {
+        // Detect concurrent external edits before overwriting (e.g. MCP + Studio open simultaneously)
+        if (std.fs.cwd().statFile(self.stage_path)) |st| {
+            if (st.mtime != self.last_seen_mtime and self.last_seen_mtime != 0) {
+                if (std.fs.cwd().readFileAlloc(self.allocator, self.stage_path, 8 * 1024 * 1024)) |raw| {
+                    defer self.allocator.free(raw);
+                    if (std.hash.Wyhash.hash(0, raw) != self.last_written_hash) {
+                        return error.ExternalConflict;
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+
         try stage_mod.saveAtomic(self.allocator, self.stage_path, &self.current);
         self.dirty = false;
         self.status_label = "SYNCED";
         self.refreshDiskFingerprint();
+        self.refreshAssetMetadata();
+    }
+
+    /// Saves unconditionally (reloads after save so arena owns any freshly mutated slices cleanly).
+    pub fn forceSaveAndReload(self: *StageSession) !void {
+        try stage_mod.saveAtomic(self.allocator, self.stage_path, &self.current);
+        const next_loaded = try stage_mod.loadFromFile(self.allocator, self.stage_path);
+        self.loaded.deinit();
+        self.loaded = next_loaded;
+        self.current = self.loaded.stage().*;
+        self.dirty = false;
+        self.status_label = "SYNCED";
+        self.revision += 1;
+        self.refreshDiskFingerprint();
+        self.refreshAssetMetadata();
     }
 
     pub fn pollExternalReload(self: *StageSession) bool {
+        if (self.dirty) return false;
         const stat = std.fs.cwd().statFile(self.stage_path) catch return false;
-        if (stat.mtime == self.last_seen_mtime) return false;
-        self.last_seen_mtime = stat.mtime;
+        if (stat.mtime == self.last_seen_mtime) {
+            // Still refresh asset mtime hash so in-place PNG recaptures trigger texture reloads
+            const prev_src = self.sources_hash;
+            self.refreshAssetMetadata();
+            if (self.sources_hash != prev_src) {
+                self.revision += 1;
+                return true;
+            }
+            return false;
+        }
 
         const raw = std.fs.cwd().readFileAlloc(self.allocator, self.stage_path, 8 * 1024 * 1024) catch return false;
         defer self.allocator.free(raw);
         const h = std.hash.Wyhash.hash(0, raw);
-        if (h == self.last_written_hash) return false;
+        if (h == self.last_written_hash) {
+            self.last_seen_mtime = stat.mtime;
+            return false;
+        }
 
         const next_loaded = stage_mod.loadFromFile(self.allocator, self.stage_path) catch |err| {
             std.log.warn("Ignoring invalid external stage.json edit: {}", .{err});
@@ -112,14 +170,50 @@ pub const StageSession = struct {
             return false;
         };
 
+        self.last_seen_mtime = stat.mtime;
         self.loaded.deinit();
         self.loaded = next_loaded;
         self.current = self.loaded.stage().*;
         self.last_written_hash = h;
         self.status_label = "RELOADED";
         self.revision += 1;
+        self.refreshAssetMetadata();
         self.loadAudioPeaksIfPresent();
         return true;
+    }
+
+    fn refreshAssetMetadata(self: *StageSession) void {
+        var hasher = std.hash.Wyhash.init(0xD011_7001);
+        for (self.current.states, 0..) |st, i| {
+            hasher.update(st.source);
+            hasher.update(&[_]u8{0});
+            const full = std.fs.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
+            defer self.allocator.free(full);
+            if (std.fs.cwd().statFile(full)) |fstat| {
+                const mt: i64 = @truncate(fstat.mtime);
+                hasher.update(std.mem.asBytes(&mt));
+                hasher.update(std.mem.asBytes(&fstat.size));
+            } else |_| {}
+            if (i == 0) {
+                if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+            }
+        }
+        self.sources_hash = hasher.final();
+    }
+
+    fn readPngAspect(path: []const u8) ?f32 {
+        var f = std.fs.cwd().openFile(path, .{}) catch return null;
+        defer f.close();
+        var hdr: [24]u8 = undefined;
+        const n = f.readAll(&hdr) catch return null;
+        if (n < 24) return null;
+        const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+        if (!std.mem.eql(u8, hdr[0..8], &sig)) return null;
+        if (!std.mem.eql(u8, hdr[12..16], "IHDR")) return null;
+        const w = std.mem.readInt(u32, hdr[16..20], .big);
+        const h = std.mem.readInt(u32, hdr[20..24], .big);
+        if (w == 0 or h == 0) return null;
+        return @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
     }
 
     fn refreshDiskFingerprint(self: *StageSession) void {

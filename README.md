@@ -18,7 +18,7 @@ No hosted SaaS. Just a Git-native project folder (`stage.json` + `frames/*.png`)
 
 ## Quickstart
 
-Requires Zig `0.14.1`, `ffmpeg`, Mesa/EGL + GLES3 (`libEGL`, `libGLESv2`), and `libpng16`.
+Requires Zig `0.14.1`, `ffmpeg`, SDL3, Mesa/EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, and `node` + Chromium (optional, for `dolly capture`).
 
 ```bash
 # Build dolly
@@ -40,10 +40,11 @@ zig build -Doptimize=ReleaseFast
 | Command | Status | What it does |
 | :--- | :---: | :--- |
 | `dolly init <dir>` | Live | Scaffolds `stage.json` + crisp procedural `@4x` UI sample frames |
+| `dolly capture <url>` | Live | Headless `@3x`/`@4x` CDP URL & scripted multi-state UI capture into `frames/` + `stage.json` |
 | `dolly open <dir>` | Live | Native 60fps Kiln studio UI (`Film` / `Stage` / `Passes`, 3D Stage gizmos, 12-slider inspector, click-to-focus, two-way `stage.json` sync) |
-| `dolly render <dir>` | Live | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|stage\|passes`, BT.709 `MP4` / `ProRes 4444`) |
-| `dolly mcp <dir>` | M3 | Native stdio MCP (`snapshot` / `act` / `seek` / `render` / `verify-cues`) |
-| `dolly capture <url>` | M3 | Optional Playwright `@4x` URL state capture into `frames/` |
+| `dolly render <dir>` | Live | Headless deterministic virtual-clock render (`--4k`, `--still`, `--mode film\|stage\|passes`, BT.709 `MP4` / `ProRes 4444`) + auto cue verification |
+| `dolly verify-cues <dir> <media>` | Live | Independent FFmpeg post-export visual cut & audio-beat sync verifier (`verify-cues.json`) |
+| `dolly mcp <dir>` | Live | Native stdio JSON-RPC 2.0 MCP (`get_stage` / `snapshot` / `act` / `seek` / `render` / `verify_cues`) |
 
 ## Architecture
 

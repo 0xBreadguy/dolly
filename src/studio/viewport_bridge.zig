@@ -42,6 +42,7 @@ pub const DollyViewport = struct {
     pipeline_ready: bool = false,
     state_textures: std.ArrayListUnmanaged(tex_mod.UiTexture) = .{},
     loaded_revision: u64 = 0,
+    loaded_sources_hash: u64 = 0,
     plane_aspect: f32 = 16.0 / 9.0,
     last_eval: timeline_mod.EvaluatedFrame = undefined,
     has_eval: bool = false,
@@ -53,6 +54,7 @@ pub const DollyViewport = struct {
         var self = DollyViewport{
             .allocator = allocator,
             .session = session,
+            .plane_aspect = session.plane_aspect,
         };
         const ev = timeline_mod.evaluate(&session.current, 0.0, 0, self.plane_aspect);
         self.focus_spring = kiln.motion.Spring.init(ev.focus_distance_m);
@@ -164,8 +166,11 @@ pub const DollyViewport = struct {
 
     fn reloadStateTextures(self: *DollyViewport, caps: gl_mod.GlCaps) !void {
         const s = &self.session.current;
-        // Only reload GPU textures if count changed or first load; slider tweaks skip PNG decode!
-        if (self.state_textures.items.len == s.states.len and self.loaded_revision != 0) {
+        // Skip PNG re-decode for slider edits, but reload whenever state count, paths, or file mtimes change!
+        if (self.state_textures.items.len == s.states.len and
+            self.loaded_revision != 0 and
+            self.loaded_sources_hash == self.session.sources_hash)
+        {
             self.loaded_revision = self.session.revision;
             return;
         }
@@ -184,6 +189,7 @@ pub const DollyViewport = struct {
             self.plane_aspect = @as(f32, @floatFromInt(t0.width)) / @max(1.0, @as(f32, @floatFromInt(t0.height)));
         }
         self.loaded_revision = self.session.revision;
+        self.loaded_sources_hash = self.session.sources_hash;
     }
 
     fn releaseGl(self: *DollyViewport, gl_valid: bool) void {

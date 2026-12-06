@@ -143,8 +143,8 @@ pub const StudioApp = struct {
         const s = &self.session.current;
         return switch (id) {
             .focal_length => s.lens.focal_length_mm,
-            .aperture => s.lens.aperture_fstop,
-            .focus_dist => if (self.vp.focus_override_active) self.vp.focus_spring.value else s.lens.focus_distance_m,
+            .aperture => if (self.vp.has_eval) self.vp.last_eval.aperture_fstop else s.lens.aperture_fstop,
+            .focus_dist => if (self.vp.focus_override_active) self.vp.focus_spring.value else if (self.vp.has_eval) self.vp.last_eval.focus_distance_m else s.lens.focus_distance_m,
             .max_coc => s.lens.max_coc_px,
             .subpixel_str => s.surface.subpixel_strength,
             .subpixel_peak => s.surface.subpixel_peak,
@@ -155,6 +155,25 @@ pub const StudioApp = struct {
             .vignette => s.film.vignette,
             .grain => s.film.grain_amount,
         };
+    }
+
+    fn sliderValToFrac(spec: SliderSpec, val: f32) f32 {
+        if (spec.id == .aperture) {
+            const lo = @log2(@max(0.5, spec.min));
+            const hi = @log2(@max(spec.min + 0.1, spec.max));
+            return std.math.clamp((@log2(@max(0.5, val)) - lo) / @max(1e-5, hi - lo), 0.0, 1.0);
+        }
+        return std.math.clamp((val - spec.min) / @max(1e-5, spec.max - spec.min), 0.0, 1.0);
+    }
+
+    fn sliderFracToVal(spec: SliderSpec, frac: f32) f32 {
+        const f = std.math.clamp(frac, 0.0, 1.0);
+        if (spec.id == .aperture) {
+            const lo = @log2(@max(0.5, spec.min));
+            const hi = @log2(@max(spec.min + 0.1, spec.max));
+            return std.math.pow(f32, 2.0, lo + (hi - lo) * f);
+        }
+        return spec.min + (spec.max - spec.min) * f;
     }
 
     fn setSliderVal(self: *StudioApp, id: SliderId, v: f32) void {
@@ -185,7 +204,7 @@ pub const StudioApp = struct {
         const idx = @intFromEnum(id);
         const spec = SLIDERS[idx];
         const frac = self.slider_rects[idx].fracX(x);
-        const v = spec.min + (spec.max - spec.min) * frac;
+        const v = sliderFracToVal(spec, frac);
         self.setSliderVal(id, v);
     }
 
@@ -395,9 +414,10 @@ pub const StudioApp = struct {
             .cornerRadius = clay_mod.cornerRadius(8),
             .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
         });
-        const id_mode_film = drawPillButton(sem, "mode.film", "Film", self.vp.mode == .film, COL_ACCENT_BLUE);
-        const id_mode_stage = drawPillButton(sem, "mode.stage", "Stage", self.vp.mode == .stage, COL_ACCENT_EMERALD);
-        const id_mode_passes = drawPillButton(sem, "mode.passes", "Passes", self.vp.mode == .passes, COL_ACCENT_AMBER);
+        const mode_active_col = clay_mod.rgba(46, 54, 70, 255);
+        const id_mode_film = drawPillButton(sem, "mode.film", "Film", self.vp.mode == .film, mode_active_col);
+        const id_mode_stage = drawPillButton(sem, "mode.stage", "Stage", self.vp.mode == .stage, mode_active_col);
+        const id_mode_passes = drawPillButton(sem, "mode.passes", "Passes", self.vp.mode == .passes, mode_active_col);
         clay_mod.closeElement();
 
         // Flexible spacer
@@ -416,10 +436,11 @@ pub const StudioApp = struct {
             id_presets[i] = drawPillButton(sem, preset_ids[i], preset_labels[i], self.active_preset == preset_kinds[i], COL_SURFACE_ALT);
         }
 
-        // Play/Pause + Timecode + Export 4K
-        const id_play = drawPillButton(sem, "transport.play", if (self.vp.playing) "Pause" else "Play", self.vp.playing, COL_ACCENT_EMERALD);
+        // Play/Pause (distinct transport pill) + uniform Timecode + Export 4K
+        const play_bg = if (self.vp.playing) COL_ACCENT_EMERALD else clay_mod.rgba(22, 46, 40, 255);
+        const id_play = drawPillButton(sem, "transport.play", if (self.vp.playing) "Pause" else "Play", true, play_bg);
         clay_mod.text(
-            layout.fmt("{d:.2}s / {d:.1}s", .{ self.vp.playhead_sec, s.meta.duration_sec }),
+            layout.fmt("{d:.2}s / {d:.2}s", .{ self.vp.playhead_sec, s.meta.duration_sec }),
             .{ .textColor = COL_TEXT, .fontId = 2, .fontSize = 13 },
         );
         const id_export = drawPillButton(sem, "export.render_4k", self.export_status, true, COL_ACCENT_BLUE);
@@ -500,8 +521,8 @@ pub const StudioApp = struct {
         clay_mod.closeElement();
         const hint = switch (self.vp.mode) {
             .film => "Click UI plane to focus  |  Keys 1-3 switch mode  |  Space play",
-            .stage => "Drag to orbit 3D Stage  |  Scroll to zoom  |  Cyan=Frustum  Green=Focus  Amber=Track",
-            .passes => "Top: Scene / Depth / CoC    Bottom: DoF / Bloom / Final",
+            .stage => "Drag orbit  |  Scroll zoom  |  Cyan=Frustum  Green=Focus  Amber=Track  White=Softbox",
+            .passes => "Top: Scene / Depth / CoC (cyan near · green sharp · orange far)    Bottom: DoF / Bloom / Final",
         };
         clay_mod.text(hint, .{ .textColor = COL_TEXT_DIM, .fontId = 0, .fontSize = 13 });
         clay_mod.closeElement(); // viewport.hud
@@ -572,14 +593,31 @@ pub const StudioApp = struct {
             .border = .{ .color = COL_BORDER, .width = clay_mod.borderAll(1) },
         });
 
-        // Scrubbable playhead bar
+        // Scrubbable playhead bar aligned to the exact same 78px label gutter as all tracks below
         const id_ruler = clay_mod.id("timeline.ruler");
-        const play_frac: f32 = @floatCast(std.math.clamp(self.vp.playhead_sec / @max(0.01, s.meta.duration_sec), 0.0, 1.0));
+        const dur_safe = @max(0.01, s.meta.duration_sec);
+        const play_frac: f32 = @floatCast(std.math.clamp(self.vp.playhead_sec / dur_safe, 0.0, 1.0));
+        clay_mod.openElement(.{
+            .id = clay_mod.id("timeline.ruler_row"),
+            .layout = .{
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(22) },
+                .childGap = 6,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+        });
+        clay_mod.openElement(.{
+            .id = clay_mod.id("lbl.time"),
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(78), .height = clay_mod.sizingGrow() }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER } },
+        });
+        clay_mod.text(layout.fmt("{d:.2}s", .{self.vp.playhead_sec}), .{ .textColor = COL_ACCENT_BLUE, .fontId = 2, .fontSize = 12 });
+        clay_mod.closeElement();
+
         clay_mod.openElement(.{
             .id = id_ruler,
             .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(22) },
-                .padding = clay_mod.paddingAll(3),
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
+                .padding = clay_mod.paddingAll(2),
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
@@ -591,11 +629,32 @@ pub const StudioApp = struct {
             clay_mod.openElement(.{
                 .id = clay_mod.id("timeline.progress"),
                 .layout = .{ .sizing = .{ .width = clay_mod.sizingPercent(play_frac), .height = clay_mod.sizingGrow() } },
-                .backgroundColor = COL_ACCENT_BLUE,
-                .cornerRadius = clay_mod.cornerRadius(4),
+                .backgroundColor = clay_mod.rgba(46, 118, 224, 155),
+                .cornerRadius = clay_mod.cornerRadius(3),
             });
             clay_mod.closeElement();
         }
+        // Always-visible 3px playhead marker (even at t = 0.00s)
+        clay_mod.openElement(.{
+            .id = clay_mod.id("timeline.playhead"),
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(3), .height = clay_mod.sizingGrow() } },
+            .backgroundColor = clay_mod.rgba(148, 210, 255, 255),
+            .cornerRadius = clay_mod.cornerRadius(2),
+        });
+        clay_mod.closeElement();
+        // Remaining ruler space with subtle end-duration label
+        clay_mod.openElement(.{
+            .id = clay_mod.id("timeline.ruler_rem"),
+            .layout = .{
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
+                .padding = .{ .left = 6, .right = 6, .top = 0, .bottom = 0 },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+        });
+        clay_mod.text(layout.fmt("{d:.1}s", .{s.meta.duration_sec}), .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 11 });
+        clay_mod.closeElement();
+
         sem.annotate(id_ruler, .{
             .id = "timeline.ruler",
             .role = .slider,
@@ -603,9 +662,10 @@ pub const StudioApp = struct {
             .value = layout.fmt("{d:.2}s", .{self.vp.playhead_sec}),
             .actions = .{ .click = true, .drag = true },
         });
-        clay_mod.closeElement();
+        clay_mod.closeElement(); // id_ruler
+        clay_mod.closeElement(); // ruler_row
 
-        // Track 1: UI STATES
+        // Track 1: UI STATES (time-proportional widths)
         var state_ids: [16]clay.Clay_ElementId = undefined;
         const s_count = @min(s.states.len, state_ids.len);
         clay_mod.openElement(.{
@@ -623,14 +683,31 @@ pub const StudioApp = struct {
         });
         clay_mod.text("STATES", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
         clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = clay_mod.id("timeline.states_lane"),
+            .layout = .{
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
+                .childGap = 4,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+        });
+        var state_w: [16]f32 = undefined;
+        var state_w_sum: f32 = 0.0;
         for (0..s_count) |i| {
             const st = s.states[i];
+            const next_t = if (i + 1 < s_count) s.states[i + 1].t_sec else s.meta.duration_sec;
+            state_w[i] = @floatCast(@max(0.08, (next_t - st.t_sec) / dur_safe));
+            state_w_sum += state_w[i];
+        }
+        for (0..s_count) |i| {
+            const st = s.states[i];
+            const span_frac = state_w[i] / @max(0.01, state_w_sum);
             const active = (eval.curr_state_idx == i);
             state_ids[i] = clay_mod.idIndexed("state.clip", @intCast(i));
             clay_mod.openElement(.{
                 .id = state_ids[i],
                 .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
+                    .sizing = .{ .width = if (i + 1 == s_count) clay_mod.sizingGrow() else clay_mod.sizingPercent(span_frac), .height = clay_mod.sizingGrow() },
                     .padding = .{ .left = 10, .right = 10, .top = 4, .bottom = 4 },
                     .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
                 },
@@ -639,14 +716,15 @@ pub const StudioApp = struct {
                 .border = .{ .color = if (active) COL_BORDER_HI else COL_BORDER, .width = clay_mod.borderAll(1) },
             });
             clay_mod.text(
-                layout.fmt("{s}  ({d:.1}s)", .{ st.label orelse st.id, st.t_sec }),
-                .{ .textColor = if (active) COL_TEXT else COL_TEXT_MUTED, .fontId = 0, .fontSize = 13 },
+                layout.fmt("{s} ({d:.1}s)", .{ st.label orelse st.id, st.t_sec }),
+                .{ .textColor = if (active) COL_TEXT else COL_TEXT_MUTED, .fontId = 2, .fontSize = 12 },
             );
             clay_mod.closeElement();
         }
+        clay_mod.closeElement(); // states_lane
         clay_mod.closeElement();
 
-        // Track 2: CAMERA KEYFRAMES
+        // Track 2: CAMERA KEYFRAMES (normalized time-proportional segment widths)
         var kf_ids: [16]clay.Clay_ElementId = undefined;
         const k_count = @min(s.keyframes.len, kf_ids.len);
         clay_mod.openElement(.{
@@ -664,15 +742,33 @@ pub const StudioApp = struct {
         });
         clay_mod.text("CAMERA", .{ .textColor = COL_TEXT_DIM, .fontId = 2, .fontSize = 12 });
         clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = clay_mod.id("timeline.kfs_lane"),
+            .layout = .{
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
+                .childGap = 4,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+        });
+        var kf_w: [16]f32 = undefined;
+        var kf_w_sum: f32 = 0.0;
         for (0..k_count) |i| {
             const kf = s.keyframes[i];
+            const next_t = if (i + 1 < k_count) s.keyframes[i + 1].t_sec else s.meta.duration_sec;
+            const raw_span = @max(0.0, next_t - kf.t_sec) / dur_safe;
+            kf_w[i] = @floatCast(if (raw_span < 0.02) 0.16 else std.math.clamp(raw_span, 0.14, 0.84));
+            kf_w_sum += kf_w[i];
+        }
+        for (0..k_count) |i| {
+            const kf = s.keyframes[i];
+            const span_frac = kf_w[i] / @max(0.01, kf_w_sum);
             const near = @abs(self.vp.playhead_sec - kf.t_sec) < 0.08;
             kf_ids[i] = clay_mod.idIndexed("kf.item", @intCast(i));
             clay_mod.openElement(.{
                 .id = kf_ids[i],
                 .layout = .{
-                    .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                    .padding = .{ .left = 10, .right = 10, .top = 3, .bottom = 3 },
+                    .sizing = .{ .width = if (i + 1 == k_count) clay_mod.sizingGrow() else clay_mod.sizingPercent(span_frac), .height = clay_mod.sizingGrow() },
+                    .padding = .{ .left = 8, .right = 8, .top = 3, .bottom = 3 },
                     .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
                 },
                 .backgroundColor = if (near) clay_mod.rgba(68, 52, 22, 255) else COL_BG,
@@ -680,11 +776,12 @@ pub const StudioApp = struct {
                 .border = .{ .color = if (near) COL_ACCENT_AMBER else COL_BORDER, .width = clay_mod.borderAll(1) },
             });
             clay_mod.text(
-                layout.fmt("{s} · {d:.1}s · {s}", .{ kf.id, kf.t_sec, kf.easing }),
+                layout.fmt("{s} · {d:.1}s", .{ kf.id, kf.t_sec }),
                 .{ .textColor = if (near) COL_ACCENT_AMBER else COL_TEXT_MUTED, .fontId = 2, .fontSize = 12 },
             );
             clay_mod.closeElement();
         }
+        clay_mod.closeElement(); // kfs_lane
         clay_mod.closeElement();
 
         // Track 3: CUES & AUDIO WAVEFORM
@@ -764,7 +861,7 @@ pub const StudioApp = struct {
 
     fn drawSlider(self: *const StudioApp, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree, spec: SliderSpec) clay.Clay_ElementId {
         const val = self.getSliderVal(spec.id);
-        const frac = std.math.clamp((val - spec.min) / @max(1e-5, spec.max - spec.min), 0.0, 1.0);
+        const frac = sliderValToFrac(spec, val);
         const row_id = clay_mod.id(spec.sem_id);
 
         clay_mod.openElement(.{
@@ -777,12 +874,13 @@ pub const StudioApp = struct {
         });
 
         const sid_u32: u32 = @intCast(@intFromEnum(spec.id));
-        // Label + monospace value readout
+        // Label + right-aligned monospace value readout (bottom-aligned baselines)
         clay_mod.openElement(.{
             .id = clay_mod.idIndexed("sl.hdr", sid_u32),
             .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(15) },
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(16) },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_BOTTOM },
             },
         });
         clay_mod.text(spec.label, .{ .textColor = COL_TEXT_MUTED, .fontId = 0, .fontSize = 13 });
@@ -803,13 +901,15 @@ pub const StudioApp = struct {
         clay_mod.text(val_str, .{ .textColor = COL_TEXT, .fontId = 2, .fontSize = 12 });
         clay_mod.closeElement();
 
-        // Track + fill bar
+        // Inset track + fill bar + crisp thumb cap
         const track_id = clay_mod.idIndexed("sl.track", sid_u32);
         clay_mod.openElement(.{
             .id = track_id,
             .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(8) },
+                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(9) },
+                .padding = clay_mod.paddingAll(1),
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
             .backgroundColor = COL_BG,
             .cornerRadius = clay_mod.cornerRadius(4),
@@ -820,10 +920,17 @@ pub const StudioApp = struct {
                 .id = clay_mod.idIndexed("sl.fill", sid_u32),
                 .layout = .{ .sizing = .{ .width = clay_mod.sizingPercent(frac), .height = clay_mod.sizingGrow() } },
                 .backgroundColor = spec.color,
-                .cornerRadius = clay_mod.cornerRadius(4),
+                .cornerRadius = clay_mod.cornerRadius(3),
             });
             clay_mod.closeElement();
         }
+        clay_mod.openElement(.{
+            .id = clay_mod.idIndexed("sl.thumb", sid_u32),
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(3), .height = clay_mod.sizingGrow() } },
+            .backgroundColor = clay_mod.rgba(235, 240, 248, 235),
+            .cornerRadius = clay_mod.cornerRadius(2),
+        });
+        clay_mod.closeElement();
         clay_mod.closeElement();
 
         sem.annotate(row_id, .{
@@ -842,11 +949,12 @@ fn drawSectionHeader(title: []const u8) void {
     clay_mod.openElement(.{
         .id = clay_mod.id(title),
         .layout = .{
-            .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(18) },
-            .padding = .{ .left = 0, .right = 0, .top = 2, .bottom = 0 },
+            .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(24) },
+            .padding = .{ .left = 0, .right = 0, .top = 8, .bottom = 0 },
+            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_BOTTOM },
         },
     });
-    clay_mod.text(title, .{ .textColor = COL_TEXT_DIM, .fontId = 1, .fontSize = 13 });
+    clay_mod.text(title, .{ .textColor = COL_TEXT_MUTED, .fontId = 1, .fontSize = 12 });
     clay_mod.closeElement();
 }
 
@@ -985,16 +1093,17 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             try app.session.flushSave();
             const out_mp4 = try std.fs.path.join(allocator, &.{ project_dir, "out", "film-4k.mp4" });
             defer allocator.free(out_mp4);
-            _ = render_4k.run(allocator, .{
+            if (render_4k.run(allocator, .{
                 .project_dir = project_dir,
                 .out_path = out_mp4,
                 .width = 3840,
                 .height = 2160,
-            }) catch |err| {
+            })) |_| {
+                app.export_status = "EXPORTED";
+            } else |err| {
                 std.log.err("Export 4K failed: {}", .{err});
                 app.export_status = "EXPORT ERR";
-            };
-            app.export_status = "EXPORT 4K";
+            }
         }
 
         const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lap())) / 1_000_000_000.0);

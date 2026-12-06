@@ -3,24 +3,27 @@ const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
 const sample_assets = @import("project/sample_assets.zig");
 const render_4k = @import("export/render_4k.zig");
+const verify_cues = @import("export/verify_cues.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const gl_mod = @import("renderer/gl.zig");
 const studio_app = @import("studio/app.zig");
+const mcp_server = @import("mcp/server.zig");
+const capture_mod = @import("capture/capture.zig");
 
 const USAGE =
     \\dolly — 3D UI Cinema Stage & Deterministic 4K Renderer (v0.1)
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt]
+    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
-    \\                     [--codec h264|prores4444] [--transparent] [--out <path>]
+    \\                     [--codec h264|prores4444] [--transparent]
+    \\                     [--verify-cues | --no-verify-cues] [--out <path>]
+    \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
+    \\  dolly mcp <dir>
     \\  dolly inspect <dir>
-    \\
-    \\Upcoming Milestone 3:
-    \\  dolly mcp <dir>       (Semantic snapshot/act/seek/render/verify-cues MCP)
-    \\  dolly capture <url>   (Scripted @4x Playwright state capture)
     \\
 ;
 
@@ -46,19 +49,131 @@ pub fn main() !void {
         return;
     } else if (std.mem.eql(u8, cmd, "init")) {
         try cmdInit(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "capture")) {
+        try cmdCapture(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "open")) {
         try cmdOpen(allocator, args[2..], stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "verify-cues")) {
+        try cmdVerifyCues(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "mcp")) {
+        try cmdMcp(allocator, args[2..], stderr);
     } else if (std.mem.eql(u8, cmd, "inspect")) {
         try cmdInspect(allocator, args[2..], stdout, stderr);
-    } else if (std.mem.eql(u8, cmd, "mcp") or std.mem.eql(u8, cmd, "capture")) {
-        try stderr.print("`dolly {s}` is scheduled for Milestone 3 (see ARCHITECTURE.md).\n", .{cmd});
-        std.process.exit(2);
     } else {
         try stderr.print("Unknown command '{s}'.\n\n{s}", .{ cmd, USAGE });
         std.process.exit(1);
     }
+}
+
+fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: anytype) !void {
+    if (args.len < 1) {
+        try stderr.writeAll("Usage: dolly mcp <dir>\n");
+        std.process.exit(1);
+    }
+    var srv = try mcp_server.McpServer.init(allocator, args[0]);
+    defer srv.deinit();
+    try srv.runStdio();
+}
+
+fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len < 1) {
+        try stderr.writeAll("Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json]\n");
+        std.process.exit(1);
+    }
+    const url = args[0];
+    var project_dir: []const u8 = ".";
+    var width: u32 = 1280;
+    var height: u32 = 720;
+    var scale: u32 = 3;
+    var wait_ms: u32 = 800;
+    var script_path: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if ((std.mem.eql(u8, arg, "--dir") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
+            i += 1;
+            project_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--scale") and i + 1 < args.len) {
+            i += 1;
+            scale = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--wait-ms") and i + 1 < args.len) {
+            i += 1;
+            wait_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--script") and i + 1 < args.len) {
+            i += 1;
+            script_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--size") and i + 1 < args.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], 'x');
+            const ws = it.next() orelse return error.InvalidSize;
+            const hs = it.next() orelse return error.InvalidSize;
+            width = try std.fmt.parseInt(u32, ws, 10);
+            height = try std.fmt.parseInt(u32, hs, 10);
+        } else {
+            try stderr.print("Unknown flag '{s}' for `dolly capture`.\n", .{arg});
+            std.process.exit(1);
+        }
+    }
+
+    const count = try capture_mod.run(allocator, .{
+        .url = url,
+        .project_dir = project_dir,
+        .width = width,
+        .height = height,
+        .scale = scale,
+        .wait_ms = wait_ms,
+        .script_path = script_path,
+    });
+    try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px) into {s}/frames\n", .{
+        count,
+        url,
+        width,
+        height,
+        scale,
+        width * scale,
+        height * scale,
+        project_dir,
+    });
+}
+
+fn cmdVerifyCues(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len < 2) {
+        try stderr.writeAll("Usage: dolly verify-cues <dir> <media_path> [--out verify-cues.json]\n");
+        std.process.exit(1);
+    }
+    const dir = args[0];
+    const media_path = args[1];
+    var out_json: ?[]const u8 = null;
+
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            out_json = args[i];
+        } else {
+            try stderr.print("Unknown flag '{s}' for `dolly verify-cues`.\n", .{args[i]});
+            std.process.exit(1);
+        }
+    }
+
+    const stage_path = try std.fs.path.join(allocator, &.{ dir, "stage.json" });
+    defer allocator.free(stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+
+    var report = try verify_cues.verifyMedia(allocator, loaded.stage(), media_path);
+    defer report.deinit(allocator);
+
+    if (out_json) |p| {
+        try report.saveAtomic(allocator, p);
+    }
+
+    try report.writeJson(stdout);
+    try stdout.writeByte('\n');
+    if (!report.ok) std.process.exit(1);
 }
 
 fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: anytype) !void {
@@ -140,6 +255,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
     var still_frame: ?u64 = null;
     var codec: render_4k.VideoCodec = .h264;
     var transparent = false;
+    var verify_override: ?bool = null;
     var out_path_opt: ?[]const u8 = null;
 
     var i: usize = 1;
@@ -191,6 +307,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
             }
         } else if (std.mem.eql(u8, arg, "--transparent")) {
             transparent = true;
+        } else if (std.mem.eql(u8, arg, "--verify-cues")) {
+            verify_override = true;
+        } else if (std.mem.eql(u8, arg, "--no-verify-cues")) {
+            verify_override = false;
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
@@ -200,10 +320,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
         }
     }
 
+    const is_still = still_sec != null or still_frame != null;
     var default_out: ?[]u8 = null;
     defer if (default_out) |p| allocator.free(p);
     const out_path = out_path_opt orelse blk: {
-        const is_still = still_sec != null or still_frame != null;
         const fname = if (is_still)
             (switch (mode) {
                 .film => "still.png",
@@ -240,6 +360,34 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
     });
     try stdout.print("  gpu:   {s}\n", .{summary.gpuRenderer()});
     try stdout.print("  time:  {d:.1} ms total ({d:.2} ms/frame)\n", .{ summary.elapsed_ms, ms_per_frame });
+
+    // Automated post-export cue-sync verification for rendered video clips
+    if (!is_still) {
+        const stage_path = try std.fs.path.join(allocator, &.{ dir, "stage.json" });
+        defer allocator.free(stage_path);
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+
+        const should_verify = verify_override orelse (loaded.stage().cues.len > 0);
+        if (should_verify) {
+            var report = try verify_cues.verifyMedia(allocator, loaded.stage(), out_path);
+            defer report.deinit(allocator);
+
+            const out_dir = std.fs.path.dirname(out_path) orelse ".";
+            const report_path = try std.fs.path.join(allocator, &.{ out_dir, "verify-cues.json" });
+            defer allocator.free(report_path);
+            try report.saveAtomic(allocator, report_path);
+
+            try stdout.print("  cues:  {s} ({d}/{d} passed, max |delta|={d:.1} ms) -> {s}\n", .{
+                if (report.ok) "PASS" else "FAIL",
+                report.passed_cues,
+                report.total_cues,
+                report.max_abs_delta_ms,
+                report_path,
+            });
+            if (!report.ok) std.process.exit(1);
+        }
+    }
 }
 
 fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {

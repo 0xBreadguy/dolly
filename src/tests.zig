@@ -7,7 +7,11 @@ const cam_mod = @import("renderer/camera.zig");
 const gl_mod = @import("renderer/gl.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const tex_mod = @import("renderer/textures.zig");
+const video_source = @import("renderer/video_source.zig");
 const mcp_server = @import("mcp/server.zig");
+const capture_mod = @import("capture/capture.zig");
+const render_4k = @import("export/render_4k.zig");
+const studio_app = @import("studio/app.zig");
 const verify_cues = @import("export/verify_cues.zig");
 const audio_wav = @import("audio/wav.zig");
 const audio_dsp = @import("audio/dsp.zig");
@@ -642,4 +646,328 @@ test "M4b: LiveMix unmodified playback matches offline bounce byte-for-byte, ses
     const lv_full = mix.levelsAt(2.0);
     try std.testing.expect(lv_full.stem_db[1] > -30.0);
     try std.testing.expect(lv_full.reverb_db > -45.0);
+}
+
+test "capture CLI flags default use_gpu=false and enable --gpu cleanly" {
+    const allocator = std.testing.allocator;
+
+    const default_args = [_][]const u8{ "https://example.com", "--dir", "/tmp/d", "--scale", "3", "--wait-ms", "1500" };
+    const d_opts = try capture_mod.parseCliArgs(&default_args);
+    try std.testing.expectEqual(false, d_opts.use_gpu);
+    try std.testing.expectEqual(@as(u32, 3), d_opts.scale);
+    try std.testing.expectEqual(@as(u32, 1500), d_opts.wait_ms);
+    const d_json = try capture_mod.serializeConfigJson(allocator, d_opts, "/tmp/d/frames");
+    defer allocator.free(d_json);
+    try std.testing.expect(std.mem.indexOf(u8, d_json, "\"useGpu\":false") != null);
+
+    const gpu_args = [_][]const u8{ "https://variant.com/", "--dir", "/tmp/v", "--gpu", "--size", "1440x900", "--scale", "4" };
+    const g_opts = try capture_mod.parseCliArgs(&gpu_args);
+    try std.testing.expectEqual(true, g_opts.use_gpu);
+    try std.testing.expectEqual(@as(u32, 1440), g_opts.width);
+    try std.testing.expectEqual(@as(u32, 900), g_opts.height);
+    try std.testing.expectEqual(@as(u32, 4), g_opts.scale);
+    const g_json = try capture_mod.serializeConfigJson(allocator, g_opts, "/tmp/v/frames");
+    defer allocator.free(g_json);
+    try std.testing.expect(std.mem.indexOf(u8, g_json, "\"useGpu\":true") != null);
+
+    const bad_args = [_][]const u8{ "https://example.com", "--bogus" };
+    try std.testing.expectError(error.UnknownFlag, capture_mod.parseCliArgs(&bad_args));
+}
+
+fn argvContainsPair(argv: []const []const u8, flag: []const u8, val: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], flag) and std.mem.eql(u8, argv[i + 1], val)) return true;
+    }
+    return false;
+}
+
+fn argvValueAfter(argv: []const []const u8, flag: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 1 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], flag)) return argv[i + 1];
+    }
+    return null;
+}
+
+test "Kiln v0.3.0 readback format selection and ffmpeg arg generation (NV12, RGBA16 ProRes, RGBA8 fallback)" {
+    const allocator = std.testing.allocator;
+
+    // 1. Format selection
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.nv12, render_4k.desiredReadbackFormat(.h264, 3840, 2160));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.nv12, render_4k.desiredReadbackFormat(.h264, 1920, 1080));
+    // Non-multiple-of-4 width cleanly falls back to rgba8 for H.264
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba8, render_4k.desiredReadbackFormat(.h264, 1922, 1080));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba16_from_half_float, render_4k.desiredReadbackFormat(.prores4444, 3840, 2160));
+
+    // 2. H.264 GPU NV12: raw nv12 input, BT.709 setparams, NO vflip, NO software RGB->YUV scale
+    {
+        var argv = std.ArrayList([]const u8).init(allocator);
+        defer argv.deinit();
+        try render_4k.appendFfmpegArgs(&argv, .{
+            .readback_path = .nv12_gpu,
+            .codec = .h264,
+            .transparent = false,
+            .size_str = "3840x2160",
+            .fps_str = "60",
+            .audio_master_wav = "/tmp/master.wav",
+            .out_path = "/tmp/out.mp4",
+        });
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "nv12"));
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "yuv420p"));
+        try std.testing.expect(argvContainsPair(argv.items, "-colorspace", "bt709"));
+        try std.testing.expect(argvContainsPair(argv.items, "-c:a", "aac"));
+        const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
+        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip") == null);
+        try std.testing.expect(std.mem.indexOf(u8, vf, "scale=") == null);
+        try std.testing.expect(std.mem.indexOf(u8, vf, "setparams=") != null);
+    }
+
+    // 3. ProRes 4444 transparent (rgba16_gpu): raw rgba64le input, yuva444p10le output, pcm_s24le audio, NO vflip
+    {
+        var argv = std.ArrayList([]const u8).init(allocator);
+        defer argv.deinit();
+        try render_4k.appendFfmpegArgs(&argv, .{
+            .readback_path = .rgba16_gpu,
+            .codec = .prores4444,
+            .transparent = true,
+            .size_str = "1920x1080",
+            .fps_str = "60",
+            .audio_master_wav = "/tmp/master.wav",
+            .out_path = "/tmp/out.mov",
+        });
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "rgba64le"));
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "yuva444p10le"));
+        try std.testing.expect(argvContainsPair(argv.items, "-c:a", "pcm_s24le"));
+        const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
+        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip") == null);
+        try std.testing.expect(std.mem.indexOf(u8, vf, "scale=out_color_matrix=bt709") != null);
+    }
+
+    // 4. ProRes 4444 opaque: yuv444p10le output
+    {
+        var argv = std.ArrayList([]const u8).init(allocator);
+        defer argv.deinit();
+        try render_4k.appendFfmpegArgs(&argv, .{
+            .readback_path = .rgba16_gpu,
+            .codec = .prores4444,
+            .transparent = false,
+            .size_str = "1920x1080",
+            .fps_str = "60",
+            .out_path = "/tmp/out.mov",
+        });
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "yuv444p10le"));
+    }
+
+    // 5. H.264 RGBA8 fallback still keeps vflip + scale
+    {
+        var argv = std.ArrayList([]const u8).init(allocator);
+        defer argv.deinit();
+        try render_4k.appendFfmpegArgs(&argv, .{
+            .readback_path = .rgba8_cpu,
+            .codec = .h264,
+            .transparent = false,
+            .size_str = "1922x1080",
+            .fps_str = "60",
+            .out_path = "/tmp/out.mp4",
+        });
+        try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "rgba"));
+        const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
+        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip,") != null);
+    }
+}
+
+test "animated video UI states: probe, deterministic seek/stream decode, and 3D GPU motion" {
+    const allocator = std.testing.allocator;
+
+    // Extension & timing helpers
+    try std.testing.expect(video_source.isVideoPath("frames/demo.mp4"));
+    try std.testing.expect(video_source.isVideoPath("frames/CLIP.MOV"));
+    try std.testing.expect(video_source.isVideoPath("frames/screen.webm"));
+    try std.testing.expect(!video_source.isVideoPath("frames/01-studio.png"));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), video_source.stateLocalTime(0.5, 1.0), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), video_source.stateLocalTime(1.75, 1.0), 1e-9);
+    try std.testing.expectEqual(@as(u64, 15), video_source.videoFrameIndex(0.5, 30.0));
+
+    // Generate a tiny deterministic 1-second animated MP4 via ffmpeg:
+    // Moving bright cyan bar sweeping left->right across a dark UI background at 30fps (320x180).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const frames_dir = try std.fs.path.join(allocator, &.{ dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+    const clip_path = try std.fs.path.join(allocator, &.{ frames_dir, "ui-anim.mp4" });
+    defer allocator.free(clip_path);
+
+    const gen = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#101828:s=320x180:r=30:d=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#38bdf8:s=60x120:r=30:d=1.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=x='t*240':y=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip_path,
+        },
+        .max_output_bytes = 64 * 1024,
+    });
+    defer allocator.free(gen.stdout);
+    defer allocator.free(gen.stderr);
+    try std.testing.expect(gen.term == .Exited and gen.term.Exited == 0);
+
+    // 1. ffprobe dimensions, fps, duration, and pre-EGL aspect ratio
+    const info = try video_source.probeVideo(allocator, clip_path);
+    try std.testing.expectEqual(@as(u32, 320), info.width);
+    try std.testing.expectEqual(@as(u32, 180), info.height);
+    try std.testing.expectApproxEqAbs(@as(f64, 30.0), info.fps, 0.5);
+    try std.testing.expect(info.duration_sec >= 0.9);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0 / 9.0), info.aspect(), 0.01);
+
+    // 2. Frame-exact single-frame decode shows clear pixel motion between t=0.05s and t=0.65s
+    const px0 = try allocator.alloc(u8, info.frameBytes());
+    defer allocator.free(px0);
+    const px1 = try allocator.alloc(u8, info.frameBytes());
+    defer allocator.free(px1);
+    try video_source.decodeFrameAt(allocator, clip_path, info, 0.05, px0);
+    try video_source.decodeFrameAt(allocator, clip_path, info, 0.65, px1);
+    try std.testing.expect(!std.mem.eql(u8, px0, px1));
+
+    // 3. Sequential VideoStream advances deterministically and holds last frame past EOF
+    var vs = try video_source.VideoStream.init(allocator, clip_path, info, 30);
+    defer vs.deinit();
+    const s0 = try allocator.dupe(u8, try vs.frameForLocalTime(0.0));
+    defer allocator.free(s0);
+    const s1 = try allocator.dupe(u8, try vs.frameForLocalTime(0.6));
+    defer allocator.free(s1);
+    try std.testing.expect(!std.mem.eql(u8, s0, s1));
+    const s_eof = try vs.frameForLocalTime(2.5);
+    try std.testing.expectEqual(info.frameBytes(), s_eof.len);
+
+    // 4. End-to-end 3D GPU pipeline with StateMediaSet: fixed camera, video moves inside UI plane
+    var s = stage_mod.makePreset("video-state-test", .hero_tilt);
+    s.meta.fps = 30;
+    s.meta.duration_sec = 1.0;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "anim", .label = "Animated UI", .t_sec = 0.0, .source = "frames/ui-anim.mp4" },
+    };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "fixed", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.5 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &.{};
+    s.film.grain_amount = 0.0; // zero grain so only UI video motion changes pixels
+
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    // StageSession discovers video aspect cleanly before EGL init
+    var sess = try watcher_mod.StageSession.init(allocator, dir_path);
+    defer sess.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0 / 9.0), sess.plane_aspect, 0.01);
+
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var media = try video_source.StateMediaSet.init(allocator, dir_path, s.states, caps, s.meta.fps, true);
+    defer media.deinit(true);
+    try std.testing.expect(media.hasVideoStates());
+
+    const out_a = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(out_a);
+    const out_b = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(out_b);
+
+    const eval0 = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+    try media.updateForEval(s.states, &eval0);
+    const r0 = pipeline.renderFrame(&s, &eval0, media.textures, .film, .{ .dof_taps = 32 }, false);
+    pipeline.readbackRgba8(r0.fbo, out_a);
+
+    const eval1 = timeline_mod.evaluate(&s, 0.6, 18, media.planeAspect());
+    try media.updateForEval(s.states, &eval1);
+    const r1 = pipeline.renderFrame(&s, &eval1, media.textures, .film, .{ .dof_taps = 32 }, false);
+    pipeline.readbackRgba8(r1.fbo, out_b);
+
+    // Measure actual pixel difference inside the rendered 3D UI plane (must be substantial!)
+    var diff_pixels: usize = 0;
+    var p_i: usize = 0;
+    while (p_i < 320 * 180) : (p_i += 1) {
+        const idx = p_i * 4;
+        const dr = @abs(@as(i32, out_a[idx + 0]) - @as(i32, out_b[idx + 0]));
+        const dg = @abs(@as(i32, out_a[idx + 1]) - @as(i32, out_b[idx + 1]));
+        const db = @abs(@as(i32, out_a[idx + 2]) - @as(i32, out_b[idx + 2]));
+        if (dr + dg + db > 40) diff_pixels += 1;
+    }
+    try std.testing.expect(diff_pixels > 1500);
+}
+
+test "Kiln v0.4.0 verifyStudioHeadless passes KILN-01 output_dir confinement for Film, Stage, Passes, and Sound" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const frames_dir = try std.fs.path.join(allocator, &.{ dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+
+    // Create two fast synthetic 320x180 PNG frames for the scored preset
+    const tw: u32 = 320;
+    const th: u32 = 180;
+    const px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(px);
+    for (0..th) |y| {
+        for (0..tw) |x| {
+            const idx = (y * tw + x) * 4;
+            px[idx + 0] = @intCast((x * 255) / tw);
+            px[idx + 1] = @intCast((y * 255) / th);
+            px[idx + 2] = 180;
+            px[idx + 3] = 255;
+        }
+    }
+    const f1 = try std.fs.path.join(allocator, &.{ frames_dir, "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try std.fs.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
+    defer allocator.free(f2);
+    try kiln.headless.png.writePng(allocator, f1, @intCast(tw), @intCast(th), px);
+    try kiln.headless.png.writePng(allocator, f2, @intCast(tw), @intCast(th), px);
+
+    const scored = stage_mod.makeScoredPreset("studio-v040-test", .macro_reveal);
+    const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &scored);
+
+    const verify_dir = try std.fs.path.join(allocator, &.{ dir_path, "verify-out" });
+    defer allocator.free(verify_dir);
+
+    const summary = try studio_app.verifyStudioHeadlessQuiet(allocator, dir_path, verify_dir);
+    try std.testing.expect(summary.prepare_calls > 0);
+    try std.testing.expectEqual(@as(u64, 1), summary.focus_clicks);
+
+    for ([_][]const u8{ "studio-film.png", "studio-stage.png", "studio-passes.png", "studio-sound.png" }) |name| {
+        const p = try std.fs.path.join(allocator, &.{ verify_dir, name });
+        defer allocator.free(p);
+        const st = try std.fs.cwd().statFile(p);
+        try std.testing.expect(st.size > 4096);
+    }
 }

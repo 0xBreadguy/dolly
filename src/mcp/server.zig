@@ -7,7 +7,7 @@ const cam_mod = @import("../renderer/camera.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gizmos_mod = @import("../renderer/gizmos.zig");
-const tex_mod = @import("../renderer/textures.zig");
+const video_source = @import("../renderer/video_source.zig");
 const render_4k = @import("../export/render_4k.zig");
 const verify_cues = @import("../export/verify_cues.zig");
 const audio_mixer = @import("../audio/mixer.zig");
@@ -87,7 +87,7 @@ pub const McpServer = struct {
     prog_cache: kiln.gfx.shaders.ProgramCache = undefined,
     pipeline: pipe_mod.Pipeline = .{},
     pipeline_ready: bool = false,
-    state_textures: std.ArrayListUnmanaged(tex_mod.UiTexture) = .{},
+    media: ?video_source.StateMediaSet = null,
     tex_sources_hash: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !McpServer {
@@ -100,7 +100,6 @@ pub const McpServer = struct {
 
     pub fn deinit(self: *McpServer) void {
         self.releaseGpu();
-        self.state_textures.deinit(self.allocator);
         self.session.deinit();
     }
 
@@ -111,9 +110,11 @@ pub const McpServer = struct {
             self.pipeline.deinit();
             self.pipeline_ready = false;
         }
+        if (self.media) |*m| {
+            m.deinit(self.egl_ready);
+            self.media = null;
+        }
         if (self.egl_ready) {
-            for (self.state_textures.items) |*t| t.deinit();
-            self.state_textures.clearRetainingCapacity();
             self.prog_cache.deinit(true);
             self.egl.deinit();
             self.egl_ready = false;
@@ -313,10 +314,13 @@ pub const McpServer = struct {
                 const taps = try getClampedU32(args, "dof_taps", 64, 1, 256);
                 try self.ensureGpu(w, h);
                 const eval = self.currentEval();
+                if (self.media) |*m| {
+                    try m.updateForEval(self.session.current.states, &eval);
+                }
                 const out = self.pipeline.renderFrameWithStageCam(
                     &self.session.current,
                     &eval,
-                    self.state_textures.items,
+                    self.media.?.textures,
                     req_mode,
                     .{ .dof_taps = taps },
                     false,
@@ -967,19 +971,21 @@ pub const McpServer = struct {
         } else if (self.pipeline.width != w or self.pipeline.height != h) {
             try self.pipeline.resize(w, h);
         }
-        if (self.state_textures.items.len == 0 or self.tex_sources_hash != self.session.sources_hash) {
-            for (self.state_textures.items) |*t| t.deinit();
-            self.state_textures.clearRetainingCapacity();
-            for (self.session.current.states) |st| {
-                const p = try std.fs.path.join(self.allocator, &.{ self.session.project_dir, st.source });
-                defer self.allocator.free(p);
-                const t = try tex_mod.UiTexture.uploadFromPng(self.allocator, p, self.caps);
-                try self.state_textures.append(self.allocator, t);
+        if (self.media == null or self.tex_sources_hash != self.session.sources_hash) {
+            if (self.media) |*m| {
+                m.deinit(true);
+                self.media = null;
             }
-            if (self.state_textures.items.len > 0) {
-                const t0 = self.state_textures.items[0];
-                self.session.plane_aspect = @as(f32, @floatFromInt(t0.width)) / @max(1.0, @as(f32, @floatFromInt(t0.height)));
-            }
+            const next_media = try video_source.StateMediaSet.init(
+                self.allocator,
+                self.session.project_dir,
+                self.session.current.states,
+                self.caps,
+                self.session.current.meta.fps,
+                false,
+            );
+            self.session.plane_aspect = next_media.planeAspect();
+            self.media = next_media;
             self.tex_sources_hash = self.session.sources_hash;
         }
     }

@@ -4,13 +4,127 @@ const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
-const tex_mod = @import("../renderer/textures.zig");
+const video_source = @import("../renderer/video_source.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 
 pub const VideoCodec = enum {
     h264,
     prores4444,
 };
+
+pub const ReadbackPath = enum {
+    still_png,
+    nv12_gpu,
+    rgba16_gpu,
+    rgba16_cpu,
+    rgba8_cpu,
+};
+
+pub fn desiredReadbackFormat(codec: VideoCodec, width: u32, height: u32) kiln.headless.readback.PixelFormat {
+    return switch (codec) {
+        .h264 => if ((width & 3) == 0 and (height & 1) == 0) .nv12 else .rgba8,
+        .prores4444 => .rgba16_from_half_float,
+    };
+}
+
+pub const FfmpegArgsConfig = struct {
+    readback_path: ReadbackPath,
+    codec: VideoCodec,
+    transparent: bool,
+    size_str: []const u8,
+    fps_str: []const u8,
+    audio_master_wav: ?[]const u8 = null,
+    out_path: []const u8,
+};
+
+pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig) !void {
+    try argv.appendSlice(&.{
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+    });
+
+    switch (cfg.readback_path) {
+        .nv12_gpu => {
+            try argv.appendSlice(&.{
+                "-pix_fmt",        "nv12",
+                "-color_range",    "tv",
+                "-colorspace",     "bt709",
+                "-color_primaries", "bt709",
+                "-color_trc",      "bt709",
+            });
+        },
+        .rgba16_gpu, .rgba16_cpu => {
+            try argv.appendSlice(&.{ "-pix_fmt", "rgba64le" });
+        },
+        .rgba8_cpu, .still_png => {
+            try argv.appendSlice(&.{ "-pix_fmt", "rgba" });
+        },
+    }
+
+    try argv.appendSlice(&.{
+        "-s", cfg.size_str,
+        "-r", cfg.fps_str,
+        "-i", "pipe:0",
+    });
+
+    if (cfg.audio_master_wav) |aud_p| {
+        try argv.appendSlice(&.{ "-i", aud_p });
+    }
+
+    // Explicit BT.709 color/VUI tags so UI brand colors never shift.
+    // - nv12_gpu: already top-down BT.709 studio-range from GPU shader -> zero vflip, zero swscale RGB->YUV!
+    // - rgba16_gpu / rgba16_cpu: already top-down rgba64le from Kiln ReadbackRing -> zero vflip!
+    // - rgba8_cpu fallback: bottom-up OpenGL RGBA8 -> vflip + BT.709 RGB->YUV.
+    const vf_str: []const u8 = switch (cfg.readback_path) {
+        .nv12_gpu => "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        .rgba16_gpu, .rgba16_cpu => "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        .rgba8_cpu, .still_png => "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+    };
+
+    try argv.appendSlice(&.{
+        "-vf",              vf_str,
+        "-colorspace",      "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc",       "bt709",
+        "-color_range",     "tv",
+    });
+
+    switch (cfg.codec) {
+        .h264 => {
+            try argv.appendSlice(&.{
+                "-c:v",      "libx264",
+                "-preset",   "medium",
+                "-crf",      "16",
+                "-pix_fmt",  "yuv420p",
+                "-movflags", "+faststart",
+            });
+        },
+        .prores4444 => {
+            try argv.appendSlice(&.{
+                "-c:v",       "prores_ks",
+                "-profile:v", "4",
+                "-vendor",    "apl0",
+                "-pix_fmt",   if (cfg.transparent) "yuva444p10le" else "yuv444p10le",
+            });
+        },
+    }
+
+    if (cfg.audio_master_wav != null) {
+        try argv.appendSlice(&.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
+        switch (cfg.codec) {
+            .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k" }),
+            .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+        }
+    } else {
+        try argv.append("-an");
+    }
+
+    try argv.append(cfg.out_path);
+}
 
 pub const RenderOptions = struct {
     project_dir: []const u8,
@@ -31,6 +145,7 @@ pub const RenderSummary = struct {
     height: u32,
     frames_rendered: u64,
     elapsed_ms: f64,
+    readback_path: ReadbackPath = .still_png,
     gpu_renderer_buf: [160]u8 = .{0} ** 160,
     gpu_renderer_len: usize = 0,
 
@@ -38,12 +153,13 @@ pub const RenderSummary = struct {
         return self.gpu_renderer_buf[0..self.gpu_renderer_len];
     }
 
-    fn init(width: u32, height: u32, frames: u64, elapsed_ms: f64, gpu_name: []const u8) RenderSummary {
+    fn init(width: u32, height: u32, frames: u64, elapsed_ms: f64, readback_path: ReadbackPath, gpu_name: []const u8) RenderSummary {
         var s = RenderSummary{
             .width = width,
             .height = height,
             .frames_rendered = frames,
             .elapsed_ms = elapsed_ms,
+            .readback_path = readback_path,
         };
         const n = @min(gpu_name.len, s.gpu_renderer_buf.len);
         @memcpy(s.gpu_renderer_buf[0..n], gpu_name[0..n]);
@@ -83,35 +199,14 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var prog_cache = kiln.gfx.shaders.ProgramCache.init(allocator, kiln.gfx.gl.GlCaps.probe());
     defer prog_cache.deinit(true);
 
-    var pipeline = try pipe_mod.Pipeline.initWithCache(caps, &prog_cache, width, height);
+    const high_precision_output = !is_still and opts.codec == .prores4444;
+    var pipeline = try pipe_mod.Pipeline.initWithCacheAndPrecision(caps, &prog_cache, width, height, high_precision_output);
     defer pipeline.deinit();
 
-    var state_textures = try allocator.alloc(tex_mod.UiTexture, s.states.len);
-    var uploaded_count: usize = 0;
-    defer {
-        for (state_textures[0..uploaded_count]) |*t| t.deinit();
-        allocator.free(state_textures);
-    }
+    var media = try video_source.StateMediaSet.init(allocator, opts.project_dir, s.states, caps, s.meta.fps, !is_still);
+    defer media.deinit(true);
 
-    for (s.states, 0..) |st, i| {
-        const img_path = try std.fs.path.join(allocator, &.{ opts.project_dir, st.source });
-        defer allocator.free(img_path);
-        state_textures[i] = try tex_mod.UiTexture.uploadFromPng(allocator, img_path, caps);
-        uploaded_count += 1;
-        if (i > 0 and (state_textures[i].width != state_textures[0].width or state_textures[i].height != state_textures[0].height)) {
-            std.log.err("State '{s}' dimensions ({d}x{d}) do not match state 0 ({d}x{d}).", .{
-                st.id,
-                state_textures[i].width,
-                state_textures[i].height,
-                state_textures[0].width,
-                state_textures[0].height,
-            });
-            return error.MismatchedStateDimensions;
-        }
-    }
-
-    const plane_aspect: f32 = @as(f32, @floatFromInt(state_textures[0].width)) /
-        @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
+    const plane_aspect = media.planeAspect();
 
     const quality = pipe_mod.RenderQuality{
         .dof_taps = opts.dof_taps,
@@ -128,7 +223,8 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         const time_sec: f64 = opts.still_sec orelse timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
 
         const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
-        const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
+        try media.updateForEval(s.states, &eval);
+        const out = pipeline.renderFrame(s, &eval, media.textures, opts.mode, quality, opts.transparent);
         try kiln.headless.png.captureFramebufferPng(allocator, out.fbo, @intCast(width), @intCast(height), opts.out_path);
 
         return RenderSummary.init(
@@ -136,41 +232,50 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             height,
             1,
             @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
+            .still_png,
             caps.renderer,
         );
     }
 
-    // Full deterministic video export via Kiln's async double-PBO ReadbackRing -> native ffmpeg
-    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+    // Full deterministic video export via Kiln v0.3.0 async double-PBO ReadbackRing -> native ffmpeg.
+    // - H.264: GPU-native BT.709 NV12 (1.5 B/px, -81% BW, zero CPU RGB->YUV, GPU Y-flip) with RGBA8 fallback.
+    // - ProRes 4444: GPU 16-bit RGBA16 quant pack from RGBA16F target (rgba64le -> yuva444p10le / yuv444p10le)
+    //   with persistent-pool CPU half-float fallback.
+    const desired_fmt = desiredReadbackFormat(opts.codec, width, height);
+    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), desired_fmt);
+    var readback_path: ReadbackPath = .rgba8_cpu;
+    var fallback_to_rgba8 = false;
+    switch (desired_fmt) {
+        .nv12 => {
+            ring.setFlipY(true);
+            if (ring.enableGpuQuantPack()) {
+                readback_path = .nv12_gpu;
+            } else {
+                fallback_to_rgba8 = true;
+            }
+        },
+        .rgba16_from_half_float => {
+            ring.setFlipY(true);
+            readback_path = if (ring.enableGpuQuantPack()) .rgba16_gpu else .rgba16_cpu;
+        },
+        .rgba8, .p010 => {
+            ring.setFlipY(false);
+            readback_path = .rgba8_cpu;
+        },
+    }
+    if (fallback_to_rgba8) {
+        ring.deinit();
+        ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+        ring.setFlipY(false);
+        readback_path = .rgba8_cpu;
+    }
     defer ring.deinit();
-    // Skip CPU flip: ffmpeg's filtergraph already performs `vflip` alongside BT.709 color conversion
-    ring.setFlipY(false);
 
     const total_frames = s.totalFrames();
     const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
     defer allocator.free(size_str);
     const fps_str = try std.fmt.allocPrint(allocator, "{d}", .{s.meta.fps});
     defer allocator.free(fps_str);
-
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
-
-    try argv.appendSlice(&.{
-        "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        size_str,
-        "-r",
-        fps_str,
-        "-i",
-        "pipe:0",
-    });
 
     var audio_master_wav: ?[]u8 = null;
     defer if (audio_master_wav) |p| allocator.free(p);
@@ -185,54 +290,19 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         defer bounced.deinit(allocator);
 
         audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
-        try argv.appendSlice(&.{ "-i", audio_master_wav.? });
     }
 
-    // Explicit BT.709 RGB->YUV conversion + VUI/container color tags so UI brand colors never shift
-    try argv.appendSlice(&.{
-        "-vf",
-        "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
+    var argv = std.ArrayList([]const u8).init(allocator);
+    defer argv.deinit();
+    try appendFfmpegArgs(&argv, .{
+        .readback_path = readback_path,
+        .codec = opts.codec,
+        .transparent = opts.transparent,
+        .size_str = size_str,
+        .fps_str = fps_str,
+        .audio_master_wav = audio_master_wav,
+        .out_path = opts.out_path,
     });
-
-    switch (opts.codec) {
-        .h264 => {
-            try argv.appendSlice(&.{
-                "-c:v",      "libx264",
-                "-preset",   "medium",
-                "-crf",      "16",
-                "-pix_fmt",  "yuv420p",
-                "-movflags", "+faststart",
-            });
-        },
-        .prores4444 => {
-            try argv.appendSlice(&.{
-                "-c:v",       "prores_ks",
-                "-profile:v", "4",
-                "-vendor",    "apl0",
-                "-pix_fmt",   if (opts.transparent) "yuva444p10le" else "yuv444p10le",
-            });
-        },
-    }
-
-    if (audio_master_wav != null) {
-        try argv.appendSlice(&.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
-        switch (opts.codec) {
-            .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k" }),
-            .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
-        }
-    } else {
-        try argv.append("-an");
-    }
-
-    try argv.append(opts.out_path);
 
     var child = std.process.Child.init(argv.items, allocator);
     child.stdin_behavior = .Pipe;
@@ -247,13 +317,24 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     while (frame_idx < total_frames) : (frame_idx += 1) {
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        const out = pipeline.renderFrame(s, &eval, state_textures, opts.mode, quality, opts.transparent);
-        if (try ring.pushAndPop(out.fbo)) |ready_rgba| {
-            try stdin_file.writeAll(ready_rgba);
+        try media.updateForEval(s.states, &eval);
+        const out = pipeline.renderFrame(s, &eval, media.textures, opts.mode, quality, opts.transparent);
+        switch (readback_path) {
+            .nv12_gpu, .rgba16_gpu => {
+                if (try ring.pushTextureAndMap(out.tex)) |mapped| {
+                    defer mapped.release();
+                    try stdin_file.writeAll(mapped.bytes);
+                }
+            },
+            .rgba16_cpu, .rgba8_cpu, .still_png => {
+                if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
+                    try stdin_file.writeAll(ready_bytes);
+                }
+            },
         }
     }
-    if (try ring.flushLast()) |last_rgba| {
-        try stdin_file.writeAll(last_rgba);
+    if (try ring.flushLast()) |last_bytes| {
+        try stdin_file.writeAll(last_bytes);
     }
 
     stdin_file.close();
@@ -272,6 +353,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         height,
         total_frames,
         @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
+        readback_path,
         caps.renderer,
     );
 }

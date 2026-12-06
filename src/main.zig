@@ -17,7 +17,7 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
-    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N]
+    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
@@ -88,63 +88,25 @@ fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: anytyp
 
 fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
     if (args.len < 1) {
-        try stderr.writeAll("Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json]\n");
+        try stderr.writeAll("Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]\n");
         std.process.exit(1);
     }
-    const url = args[0];
-    var project_dir: []const u8 = ".";
-    var width: u32 = 1280;
-    var height: u32 = 720;
-    var scale: u32 = 3;
-    var wait_ms: u32 = 800;
-    var script_path: ?[]const u8 = null;
+    const opts = capture_mod.parseCliArgs(args) catch |err| {
+        try stderr.print("Invalid `dolly capture` arguments: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if ((std.mem.eql(u8, arg, "--dir") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
-            i += 1;
-            project_dir = args[i];
-        } else if (std.mem.eql(u8, arg, "--scale") and i + 1 < args.len) {
-            i += 1;
-            scale = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--wait-ms") and i + 1 < args.len) {
-            i += 1;
-            wait_ms = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--script") and i + 1 < args.len) {
-            i += 1;
-            script_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--size") and i + 1 < args.len) {
-            i += 1;
-            var it = std.mem.splitScalar(u8, args[i], 'x');
-            const ws = it.next() orelse return error.InvalidSize;
-            const hs = it.next() orelse return error.InvalidSize;
-            width = try std.fmt.parseInt(u32, ws, 10);
-            height = try std.fmt.parseInt(u32, hs, 10);
-        } else {
-            try stderr.print("Unknown flag '{s}' for `dolly capture`.\n", .{arg});
-            std.process.exit(1);
-        }
-    }
-
-    const count = try capture_mod.run(allocator, .{
-        .url = url,
-        .project_dir = project_dir,
-        .width = width,
-        .height = height,
-        .scale = scale,
-        .wait_ms = wait_ms,
-        .script_path = script_path,
-    });
-    try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px) into {s}/frames\n", .{
+    const count = try capture_mod.run(allocator, opts);
+    try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px{s}) into {s}/frames\n", .{
         count,
-        url,
-        width,
-        height,
-        scale,
-        width * scale,
-        height * scale,
-        project_dir,
+        opts.url,
+        opts.width,
+        opts.height,
+        opts.scale,
+        opts.width * opts.scale,
+        opts.height * opts.scale,
+        if (opts.use_gpu) ", gpu" else "",
+        opts.project_dir,
     });
 }
 
@@ -584,7 +546,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: any
         dof_taps,
         out_path,
     });
-    try stdout.print("  gpu:   {s}\n", .{summary.gpuRenderer()});
+    try stdout.print("  gpu:   {s} (readback={s})\n", .{ summary.gpuRenderer(), @tagName(summary.readback_path) });
     try stdout.print("  time:  {d:.1} ms total ({d:.2} ms/frame)\n", .{ summary.elapsed_ms, ms_per_frame });
 
     // Automated post-export cue-sync verification for rendered video clips

@@ -21,6 +21,8 @@ pub const GlCaps = struct {
     max_texture_size: i32 = 4096,
 
     pub fn fromKiln(k: kiln.gfx.gl.GlCaps) GlCaps {
+        // Inside `zig test`, Kiln's `GlCaps.probe()` returns a stub; query the live EGL context instead.
+        if (@import("builtin").is_test) return queryLive();
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);

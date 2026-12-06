@@ -2,7 +2,7 @@
 
 **Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
-- **Stack:** Zig `0.14.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v0.4.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL) + native `ffmpeg` (`MP4` / `ProRes 4444`).
+- **Stack:** Zig `0.14.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v0.4.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL on Linux, OpenGL 4.1 Core + CGL on macOS) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
 - **Project Format:** Git-native folder (`stage.json` + `frames/*.png` + optional audio), two-way synced between the live Kiln UI and disk.
 
@@ -29,7 +29,7 @@ dolly/
     │   └── sample_assets.zig      # Procedural @4x sample UI frames for `dolly init`
     ├── renderer/
     │   ├── pipeline.zig           # Fixed 5-pass HDR render graph (Scene -> DoF -> Bloom -> Composite -> Mode)
-    │   ├── shaders.zig            # GLSL ES 3.00 sources
+    │   ├── shaders.zig            # GLSL ES 3.00 (Linux) / GLSL 410 Core (macOS) sources
     │   ├── camera.zig             # Physical lens math (focal length, f-stop, CoC, click-to-focus raycast)
     │   ├── gizmos.zig             # Stage-mode director camera + 3D overlays (frustum, focus ring, light pool)
     │   ├── textures.zig           # Lossless RGBA UI textures + CPU linear-light mip pyramid (no ETC2/BCn)
@@ -71,7 +71,7 @@ dolly/
 
 ---
 
-## 2. Fixed Multi-Pass Shader Pipeline (`GLES 3.1/3.2` / `#version 300 es`)
+## 2. Fixed Multi-Pass Shader Pipeline (`GLES 3.1/3.2` / `OpenGL 4.1 Core`)
 
 Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph compiler in v1). Every pass runs in linear light inside half-float `GL_RGBA16F` render targets (requiring `GL_EXT_color_buffer_float`; startup verifies capability and reports a clear error if missing).
 

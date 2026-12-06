@@ -10,11 +10,14 @@ Thanks for wanting to help. Bug reports, fixes, new shots and presets, docs, and
 
 ## Setup
 
-Dolly is Linux-only for now and needs **Zig 0.14.1 exactly**. If you use [mise](https://mise.jdx.dev), run `mise install` in the repo (it'll ask you to `mise trust` the config the first time). Otherwise download 0.14.1 from [ziglang.org](https://ziglang.org/download/).
+Dolly runs natively on Linux and macOS and needs **Zig 0.14.1 exactly**. If you use [mise](https://mise.jdx.dev), run `mise install` in the repo (it'll ask you to `mise trust` the config the first time). Otherwise download 0.14.1 from [ziglang.org](https://ziglang.org/download/).
 
 System packages:
 
 ```bash
+# macOS (Homebrew)
+brew install libpng sdl3 ffmpeg
+
 # Arch
 sudo pacman -S mesa libpng zlib ffmpeg sdl3
 
@@ -22,7 +25,7 @@ sudo pacman -S mesa libpng zlib ffmpeg sdl3
 sudo apt install libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libpng-dev zlib1g-dev ffmpeg pkg-config
 ```
 
-SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubuntu 25.04+ package it as `libsdl3-dev`; on Ubuntu 24.04, build it from source the way [CI does](.github/workflows/ci.yml). For `dolly capture` you'll also want Node 26 and Chromium.
+SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubuntu 25.04+ package it as `libsdl3-dev`; on Ubuntu 24.04, build it from source the way [CI does](.github/workflows/ci.yml). On macOS, Xcode Command Line Tools provide `OpenGL.framework` (OpenGL 4.1 Core + CGL); note that Zig 0.14.1's Mach-O linker expects `arm64-macos` entries in SDK `.tbd` stubs (present in macOS 13–15 SDKs / Xcode 16). For `dolly capture` you'll also want Node 26 and Chromium or Chrome.
 
 ## Build, test, format
 
@@ -34,7 +37,7 @@ zig build -Doptimize=ReleaseFast              # desktop binary
 zig fmt build.zig build.zig.zon src           # CI checks formatting
 ```
 
-GPU tests skip when there's no EGL/GLES stack and ffmpeg tests skip without `ffmpeg` on `PATH`, so use strict mode when you change rendering or audio. No GPU? `export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless` runs everything on Mesa's software renderer, which is what CI does.
+GPU tests skip when there's no headless EGL/CGL context and ffmpeg tests skip without `ffmpeg` on `PATH`, so use strict mode when you change rendering or audio. On Linux without a GPU, `export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless` runs everything on Mesa's software renderer, which is what Linux CI does.
 
 ## Making a change
 

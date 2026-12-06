@@ -6,15 +6,17 @@ If you want to *use* Dolly to make a film from an agent rather than change its c
 
 ## What this is
 
-Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
+Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
 
-Linux only for now (EGL + GLES 3.x).
+Supports **Linux** (EGL + GLES 3.x) and **macOS** (Apple Silicon and Intel; CGL + OpenGL 4.1 Core).
 
 ## Toolchain
 
 - **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first.
-- System libraries: EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
-- Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium only for `dolly capture`.
+- System libraries:
+  - **Linux:** EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
+  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
+- Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium/Chrome only for `dolly capture`.
 
 ## Commands
 
@@ -89,7 +91,8 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 
 ## Gotchas
 
-- GPU and ffmpeg tests **skip** when EGL or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
+- GPU and ffmpeg tests **skip** when a headless EGL/CGL context or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
+- On macOS, OpenGL 4.1 Core shaders use `#version 410 core` (via `shaders.GLSL_HEADER`), and `textures.zig` allocates mip chains with `glTexImage2D` instead of `glTexStorage2D` (OpenGL 4.2). Keep every fullscreen draw bound to a VAO, and avoid duplicate `LC_RPATH` entries in `build.zig` (macOS `dyld` aborts on duplicates).
 - The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
 - Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.

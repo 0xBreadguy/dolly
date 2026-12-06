@@ -4,8 +4,9 @@ on:
   push:
     branches: [master]
     paths-ignore: ['**/*.md', 'LICENSE', 'assets/**', 'licenses/**']
+  # No paths-ignore on PRs: master requires these checks, and a required check
+  # that never runs would block docs-only PRs forever.
   pull_request:
-    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**', 'licenses/**']
   workflow_dispatch:
 
 concurrency:
@@ -69,15 +70,12 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Install EGL / GLES3, libpng, ffmpeg and SDL3 build deps
+      - name: Install EGL / GLES3, libpng and ffmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
-            libpng-dev zlib1g-dev ffmpeg \
-            cmake ninja-build pkg-config \
-            libx11-dev libxext-dev libwayland-dev libxkbcommon-dev wayland-protocols \
-            libpulse-dev libasound2-dev
+            libpng-dev zlib1g-dev ffmpeg pkg-config
 
       - name: Set SDL3 install prefix
         run: echo "SDL3_PREFIX=$HOME/sdl3-prefix" >> "$GITHUB_ENV"
@@ -88,6 +86,20 @@ jobs:
         with:
           path: ~/sdl3-prefix
           key: sdl3-${{ env.SDL3_TAG }}-${{ runner.os }}-ubuntu-24.04
+
+      # Only needed to compile SDL3. SDL's CMake fails on any enabled backend whose
+      # headers are missing, so this is the "all available features" list from
+      # SDL's docs/README-linux.md (Ubuntu, plus its 22.04+ additions).
+      - name: Install SDL3 build deps
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            libasound2-dev libpulse-dev libaudio-dev libfribidi-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libusb-1.0-0-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
 
       - name: Build SDL3 from source
         if: steps.sdl3-cache.outputs.cache-hit != 'true'

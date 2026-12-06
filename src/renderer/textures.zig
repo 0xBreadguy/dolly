@@ -46,8 +46,6 @@ pub const UiTexture = struct {
         // Uncompressed SRGB8_ALPHA8 storage (zero ETC2/BCn ringing + hardware linear
         // filtering across bilinear, trilinear, and 16x anisotropic taps).
         // Immutable glTexStorage2D on GLES 3.x; mutable glTexImage2D per mip on macOS GL 4.1 Core.
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
         if (comptime gl_mod.has_tex_storage) {
             gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
             // Level 0 upload (top-down: v=0 is top of UI window)
@@ -63,6 +61,8 @@ pub const UiTexture = struct {
                 rgba_top_down.ptr,
             );
         } else {
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
             gl.glTexImage2D(
                 gl.GL_TEXTURE_2D,
                 0,
@@ -192,11 +192,11 @@ pub const UiTexture = struct {
         var tex: gl.GLuint = 0;
         gl.glGenTextures(1, &tex);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
         if (comptime gl_mod.has_tex_storage) {
             gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), @intCast(gl_mod.GL_SRGB8_ALPHA8), @intCast(width), @intCast(height));
         } else {
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
             var mw: u32 = width;
             var mh: u32 = height;
             var lvl: u32 = 0;

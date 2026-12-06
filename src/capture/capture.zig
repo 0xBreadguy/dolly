@@ -85,17 +85,20 @@ pub const CapturedState = struct {
 const CDP_CAPTURE_MJS =
     \\import { spawn } from 'node:child_process';
     \\import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
-    \\import { tmpdir } from 'node:os';
+    \\import { homedir, tmpdir } from 'node:os';
     \\import { join, resolve, sep } from 'node:path';
     \\
     \\const cfg = JSON.parse(process.argv[2]);
+    \\const home = homedir();
     \\const browserBins = [
     \\  process.env.DOLLY_BROWSER,
     \\  'chromium',
     \\  'google-chrome-stable',
     \\  'google-chrome',
     \\  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    \\  join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
     \\  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    \\  join(home, 'Applications/Chromium.app/Contents/MacOS/Chromium'),
     \\  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
     \\  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     \\].filter(Boolean);

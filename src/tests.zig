@@ -1334,6 +1334,23 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
     try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.5,0.5]}", resp.writer());
     try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
     try std.testing.expectEqual(@as(u64, 1), app.vp.focus_clicks);
+    const click_uv = app.vp.last_click_uv orelse return error.ExpectedClickUv;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), click_uv[0], 0.02);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), click_uv[1], 0.02);
+    const eval0 = timeline_mod.evaluate(&preset, 0.0, 0, app.vp.plane_aspect);
+    const plane_w = preset.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, app.vp.plane_aspect);
+    const expected_hit = cam_mod.raycastUiPlane(
+        eval0.camera_pos,
+        eval0.camera_target,
+        eval0.roll_deg,
+        eval0.focal_length_mm,
+        app.vp.last_vp_aspect,
+        click_uv,
+        plane_w,
+        plane_h,
+    ) orelse return error.ExpectedHit;
+    try std.testing.expectApproxEqAbs(expected_hit.distance_m, app.vp.focus_spring.target, 1e-3);
 
     const png_path = try std.fs.path.join(allocator, &.{ out_dir, "hidpi-film.png" });
     defer allocator.free(png_path);

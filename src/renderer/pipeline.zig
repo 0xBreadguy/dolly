@@ -532,6 +532,7 @@ pub const Pipeline = struct {
             self.gizmos.buildStageGizmos(s, eval, plane_w, plane_h, film_aspect);
             const vp_mat = cam_mod.mulMat4(proj, view);
             self.gizmos.draw(self.line_prog, &vp_mat);
+            gl.glBindVertexArray(0);
             return .{ .fbo = self.final_fbo, .tex = self.final_tex };
         }
 

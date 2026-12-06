@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="Dolly — Macro 3D product films from UI screenshots">
+  <defs>
+    <!-- Neutral cinema dark card background -->
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111113"/>
+      <stop offset="55%" stop-color="#0B0B0C"/>
+      <stop offset="100%" stop-color="#0E0E10"/>
+    </linearGradient>
+
+    <!-- Subtle warm focus glow behind the viewfinder reticle -->
+    <radialGradient id="amberGlow" cx="0.86" cy="0.5" r="0.32">
+      <stop offset="0%" stop-color="#E9B44C" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#E9B44C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#E9B44C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle RGB subpixel stripe motif on the right -->
+    <pattern id="subpixels" width="9" height="12" patternUnits="userSpaceOnUse">
+      <rect x="0" y="1" width="2" height="9" rx="0.5" fill="#E5566F" fill-opacity="0.22"/>
+      <rect x="3" y="1" width="2" height="9" rx="0.5" fill="#3FC07A" fill-opacity="0.22"/>
+      <rect x="6" y="1" width="2" height="9" rx="0.5" fill="#5CA4EA" fill-opacity="0.22"/>
+    </pattern>
+
+    <!-- Radial mask to fade the subpixel texture gently -->
+    <radialGradient id="pixelMaskGrad" cx="0.84" cy="0.5" r="0.28">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="pixelMask">
+      <rect width="1200" height="220" fill="url(#pixelMaskGrad)"/>
+    </mask>
+
+    <!-- Clip rounded card -->
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="1198" height="218" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Base card fill -->
+    <rect width="1200" height="220" fill="url(#bg)"/>
+
+    <!-- Subtle amber focus pool on right -->
+    <rect width="1200" height="220" fill="url(#amberGlow)"/>
+
+    <!-- Macro RGB subpixel field fading into the focus plane -->
+    <rect width="1200" height="220" fill="url(#subpixels)" mask="url(#pixelMask)"/>
+
+    <!-- Subtle horizontal cinema hairline -->
+    <line x1="0" y1="176" x2="1200" y2="176" stroke="#222226" stroke-width="1"/>
+
+    <!-- Left optical viewfinder / lens mark -->
+    <g transform="translate(56, 46)">
+      <!-- Outer frame -->
+      <rect x="0" y="0" width="92" height="92" rx="18" fill="#18181B" stroke="#2A2A30" stroke-width="1.5"/>
+      <!-- Viewfinder corner brackets -->
+      <path d="M 16 26 L 16 16 L 26 16" fill="none" stroke="#6E6E76" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M 66 16 L 76 16 L 76 26" fill="none" stroke="#6E6E76" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M 16 66 L 16 76 L 26 76" fill="none" stroke="#6E6E76" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M 66 76 L 76 76 L 76 66" fill="none" stroke="#6E6E76" stroke-width="1.5" stroke-linecap="round"/>
+      <!-- Optical lens ring -->
+      <circle cx="46" cy="46" r="22" fill="none" stroke="#ECECEC" stroke-width="2" stroke-opacity="0.9"/>
+      <circle cx="46" cy="46" r="14" fill="none" stroke="#585862" stroke-width="1.2"/>
+      <!-- Warm amber keyframe diamond at focal center -->
+      <polygon points="46,38 54,46 46,54 38,46" fill="#E9B44C"/>
+      <!-- Subtle specular glint -->
+      <circle cx="38" cy="36" r="2.2" fill="#F4F4F5" fill-opacity="0.75"/>
+    </g>
+
+    <!-- Wordmark & tagline -->
+    <g transform="translate(176, 86)">
+      <text x="0" y="0" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="48" font-weight="700" letter-spacing="4">DOLLY</text>
+      <text x="2" y="34" fill="#A9A9AE" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="400" letter-spacing="0.2">Turn UI screenshots into macro 3D product films.</text>
+    </g>
+
+    <!-- Right-side macro camera optical diagram (focus plane & camera path) -->
+    <g transform="translate(880, 26)" opacity="0.92">
+      <!-- Angled virtual UI display outline -->
+      <path d="M 90 18 L 244 4 L 258 106 L 104 120 Z" fill="#141418" fill-opacity="0.72" stroke="#3A3A42" stroke-width="1.2"/>
+      <!-- Tiny UI skeleton lines inside virtual display -->
+      <path d="M 106 34 L 180 28" stroke="#5CA4EA" stroke-width="2" stroke-linecap="round" stroke-opacity="0.8"/>
+      <path d="M 109 50 L 228 40" stroke="#E9B44C" stroke-width="3" stroke-linecap="round" stroke-opacity="0.9"/>
+      <path d="M 111 66 L 204 58" stroke="#3FC07A" stroke-width="2" stroke-linecap="round" stroke-opacity="0.75"/>
+      <path d="M 114 82 L 190 76" stroke="#8B8B91" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.5"/>
+      <path d="M 116 96 L 166 92" stroke="#8B8B91" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.4"/>
+
+      <!-- Green in-focus crop bracket -->
+      <path d="M 142 36 L 194 31 L 198 64 L 146 69 Z" fill="none" stroke="#3FC07A" stroke-width="1.3" stroke-opacity="0.85"/>
+
+      <!-- Amber dolly camera spline path with keyframe diamonds -->
+      <path d="M 20 116 Q 92 104 168 50" fill="none" stroke="#E9B44C" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.85"/>
+      <polygon points="20,111 25,116 20,121 15,116" fill="#E9B44C"/>
+      <polygon points="94,92 99,97 94,102 89,97" fill="#0B0B0C" stroke="#E9B44C" stroke-width="1.6"/>
+      <polygon points="168,45 173,50 168,55 163,50" fill="#E9B44C"/>
+    </g>
+
+    <!-- Bottom cinema telemetry strip -->
+    <g transform="translate(56, 202)" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" letter-spacing="0.8">
+      <!-- Amber keyframe indicator + lens readout -->
+      <polygon points="4,-8 9,-3 4,2 -1,-3" fill="#E9B44C"/>
+      <text x="18" y="0" fill="#E9B44C">85 mm  f/1.4  focus 0.44 m</text>
+
+      <!-- Divider dots & product capabilities -->
+      <text x="272" y="0" fill="#3A3A42">•</text>
+      <text x="304" y="0" fill="#8B8B91">4K 60fps HDR</text>
+      <text x="438" y="0" fill="#3A3A42">•</text>
+      <text x="470" y="0" fill="#8B8B91">RGB LCD &amp; OLED SUBPIXELS</text>
+      <text x="706" y="0" fill="#3A3A42">•</text>
+      <text x="738" y="0" fill="#8B8B91">48 kHz DETERMINISTIC SOUND</text>
+      <text x="990" y="0" fill="#3A3A42">•</text>
+      <text x="1088" y="0" text-anchor="end" fill="#8B8B91">100% LOCAL</text>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="0.75" y="0.75" width="1198.5" height="218.5" rx="14" fill="none" stroke="#26262B" stroke-width="1.5"/>
+</svg>

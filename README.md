@@ -1,10 +1,4 @@
-```text
-     __      ____
- ___/ /___  / / /_ __
-/ _  / _ \/ / / // /
-\_,_/\___/_/_/\_, /
-             /___/
-```
+![Dolly — Turn UI screenshots into macro 3D product films](docs/images/dolly-banner.svg)
 
 # Dolly
 
@@ -13,9 +7,45 @@
 [![Kiln v0.4.0](https://img.shields.io/badge/kiln-v0.4.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v0.4.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-Dolly turns UI screenshots into macro 3D product films. You give it `@2x`/`@4x` frames of your app (or short screen recordings), and it puts them on a virtual display, then shoots that display up close with real depth of field. You get visible RGB LCD or OLED subpixels, glass sheen, bloom and a filmic grade, rendered deterministically at 4K.
+**Turn flat screenshots of your app into close-up 3D product films.**
 
-Everything runs locally. A project is just a folder you can commit (`stage.json` plus the frames and clips it points at). Rendering uses a native GLES 3.1/3.2 HDR shader pipeline, and output goes through your own `ffmpeg`. Sound is part of the project too: stems, hits and camera-driven modulation get bounced to 48 kHz by a deterministic Zig engine and muxed into the film.
+Drop in crisp `@2x`/`@4x` frames of your interface (or short screen recordings), and Dolly mounts them on a virtual display and shoots it up close with a real camera lens. You get shallow depth of field, visible RGB LCD or OLED subpixels, subtle glass sheen, bloom, and a synced soundtrack that moves with the camera — rendered deterministically at 4K 60fps.
+
+Direct shots in the native desktop studio or let an AI agent frame, render, and verify them over MCP. Everything runs locally on your own GPU, lives in a plain folder you can commit to Git (`stage.json` plus your frames), and exports through your own `ffmpeg`.
+
+<p align="center">
+  <img src="docs/images/dolly-preview.webp" alt="Dolly 3D macro reveal render preview" width="840" />
+  <br />
+  <sub>Rendered directly by <code>dolly render</code> from the built-in <code>macro_reveal</code> preset: RGB subpixel close-up pulling back into a shallow-DoF focus rack.</sub>
+</p>
+
+## Why Dolly?
+
+- **Real macro optics, not CSS card tilts.** A 5-pass `RGBA16F` HDR shader pipeline renders real lens blur, anti-shimmer RGB LCD or OLED subpixels, glass sheen, bloom, and filmic grading with zero block compression on UI text.
+- **One-window 60fps studio.** Frame your shot live, click anywhere on the picture to pull focus, edit camera keyframes and sound in one unified timeline, undo anything, and export 4K video in the background while you keep working.
+- **Sound built into the project.** Stems, hits, and camera-driven filter rides live alongside your keyframes, bounced by a deterministic 48 kHz Zig audio engine with EBU R128 loudness leveling and cue-sync verification.
+- **Scriptable, headless, and agent-ready.** Capture `@4x` screens straight from a live URL (`dolly capture`), render headlessly over SSH or in CI, verify every cut and audio onset with FFmpeg, or drive the whole loop from Claude Code or Codex over `dolly mcp`.
+
+## Inside the studio
+
+`dolly open <dir>` puts the picture, the settings panel, and one timeline for screens, camera keyframes, and sound in a single native window.
+
+<p align="center">
+  <img src="docs/images/studio-audio.webp" alt="Dolly Studio with unified timeline, sound rows, live level meters and EBU R128 loudness readout" width="100%" />
+  <br />
+  <sub>The one-timeline studio with sound rows expanded, real-time meters beside the picture, camera-ride modulation, and live EBU R128 loudness targets.</sub>
+</p>
+
+| | |
+| :---: | :---: |
+| ![Dolly Studio Film view with macro lens controls](docs/images/studio-film.webp)<br />**Film view** — Live 60fps preview with click-to-focus and Lens, Screen surface, and Film look controls. | ![Dolly Studio 3D Stage view with camera frustum and path](docs/images/studio-stage.webp)<br />**3D Stage view** — Orbit the virtual display to inspect the camera frustum, focus plane, and amber keyframe path. |
+| ![Dolly Studio keyframe editor and camera curves](docs/images/studio-key.webp)<br />**Keyframe & curve editing** — Edit keyframe timing, easing, exact coordinates, and animated camera curves. | ![Dolly Studio 6-up shader pass breakdown](docs/images/studio-passes.webp)<br />**6-up Passes view** — Inspect every step of the render pipeline live: Scene, Depth, Blur amount, Lens blur, Glow, and Final. |
+
+## What comes out
+
+| | |
+| :---: | :---: |
+| ![Macro 3D render still showing RGB LCD subpixels and shallow depth of field](docs/images/render-macro.webp)<br />**4K macro stills & 60fps films** — Lossless UI planes, physical RGB subpixel stripes, and smooth optical bokeh. | ![Deterministic Dolly Sound Sheet showing waveforms, cues, camera ride and loudness](docs/images/sound-sheet.png)<br />**Inspectable Sound Sheet** — `dolly bounce --sound-sheet` draws every stem waveform, sync cue, camera-ride curve, and loudness trace so you (or an agent) can review the mix without listening. |
 
 ## Quickstart
 
@@ -38,15 +68,15 @@ zig build -Doptimize=ReleaseFast
 # Scaffold a project with built-in @4x sample frames and a starter score
 ./zig-out/bin/dolly init demo --scored
 
-# 4K macro still, plus the 6-up shader breakdown
+# Open the live studio and frame the shot by hand
+./zig-out/bin/dolly open demo
+
+# Or render straight from the CLI: 4K macro still + 6-up shader breakdown
 ./zig-out/bin/dolly render demo --4k --still 0.0 --out demo/out/macro-4k.png
 ./zig-out/bin/dolly render demo --4k --mode passes --still 0.0 --out demo/out/passes-4k.png
 
 # Full 4K 60fps film with the bounced soundtrack, cue sync checked automatically
 ./zig-out/bin/dolly render demo --4k --out demo/out/film-4k.mp4
-
-# Or open the live studio and frame it by hand
-./zig-out/bin/dolly open demo
 ```
 
 Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run headless, so they work fine over SSH or in CI on Mesa's software renderer (`LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).

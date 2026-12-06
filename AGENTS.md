@@ -1,0 +1,93 @@
+# AGENTS.md
+
+Working notes for coding agents (and humans) changing Dolly. Read this before editing. [ARCHITECTURE.md](ARCHITECTURE.md) has the full spec; this file is the short version plus the rules that are easy to break by accident.
+
+If you want to *use* Dolly to make a film from an agent rather than change its code, see [docs/mcp.md](docs/mcp.md).
+
+## What this is
+
+Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
+
+Linux only for now (EGL + GLES 3.x).
+
+## Toolchain
+
+- **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first.
+- System libraries: EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
+- Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium only for `dolly capture`.
+
+## Commands
+
+```bash
+zig build test                    # all tests (src/tests.zig); needs EGL + ffmpeg, no display
+zig build -Doptimize=ReleaseFast  # desktop binary at zig-out/bin/dolly (needs SDL3)
+zig fmt --check build.zig build.zig.zon src   # CI fails on unformatted code
+```
+
+No GPU or display? Use Mesa's software renderer, same as CI:
+
+```bash
+export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless
+```
+
+Quick end-to-end smoke after building:
+
+```bash
+./zig-out/bin/dolly init /tmp/stage --scored
+./zig-out/bin/dolly bounce /tmp/stage --sound-sheet /tmp/stage/out/sound-sheet.png
+./zig-out/bin/dolly render /tmp/stage --1080p --still 0.0 --taps 32 --out /tmp/stage/out/still.png
+./zig-out/bin/dolly open /tmp/stage --verify-studio /tmp/stage/out/studio   # headless studio screenshots
+```
+
+## Where things live
+
+| Path | What's there |
+| :--- | :--- |
+| `src/main.zig` | CLI parsing and dispatch for every subcommand |
+| `src/project/` | `stage.json` model and schema upgrades (`stage.zig`), timeline evaluation (`timeline.zig`), two-way file sync (`watcher.zig`) |
+| `src/renderer/` | The fixed 5-pass pipeline, shaders, lens math, gizmos, textures, video-as-state decoding |
+| `src/studio/` | `dolly open`: the Kiln app, viewport bridge, Sound view, `--verify-studio` |
+| `src/audio/` | Sources, DSP, camera-ride modulation, the offline mixer, BS.1770-4 loudness, SDL3 playback |
+| `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
+| `src/capture/` | Embedded Node CDP script for `dolly capture` |
+| `src/mcp/server.zig` | The stdio MCP server; tool schemas are the JSON strings at the top of the file |
+| `src/tests.zig` | Every test. There are no separate test files or golden-image directories |
+| `schemas/` | JSON Schemas for `stage.json` v0.1 and v0.2 |
+
+## Rules that matter
+
+These are the project's invariants. Breaking one usually passes the compiler and fails much later, so treat them as hard constraints.
+
+1. **One render graph.** `dolly open` and `dolly render` run the same `renderer/pipeline.zig`. Preview and final differ only in resolution, DoF tap count and clock stepping. Don't add a preview-only or export-only shading path.
+2. **Determinism.** Pixels, audio and timeline are pure functions of `(stage, frame or sample index, fps, meta.seed)`. Never read wall-clock time in shaders, DSP or timeline code. Keep `f64` phase accumulators and fixed summation order, and don't enable fast-math. Per-stem seeds come from `meta.seed ^ hash(stem.id)`; keep it that way so adding a stem doesn't change the others.
+3. **One audio engine.** `audio/mixer.zig`'s offline bounce feeds both export and studio playback. No realtime DSP graph, and no audio device in `render`, `bounce` or `mcp`.
+4. **Lossless UI textures.** UI planes stay uncompressed RGBA8/sRGB8. Block compression (ETC2/BCn) is banned on them because it rings on 1px text.
+5. **Schema changes are migrations.** `stage.zig` loads a fixed version set and upgrades old shapes in memory, and `saveAtomic` must not rewrite an untouched older project into a newer version. If you change the format, update the matching file in `schemas/`, §3/§6.2 of `ARCHITECTURE.md`, and add a round-trip test. `solo` is session-only and must never be written to `stage.json`.
+6. **Kiln is pinned.** Bump it with `zig fetch --save=kiln "git+https://github.com/0xBreadguy/kiln#<tag>"`, which rewrites both the `url` and the `hash` in `build.zig.zon`. For local Kiln work you can temporarily use `.path = "../kiln"`, but never commit that.
+7. **Headless writes go through Kiln's output dir.** Since Kiln v0.4.0, `HeadlessDriver` writes are confined to `SessionConfig.output_dir` and reject absolute paths. Pass the directory and relative file names.
+8. **Respect the non-goals.** No Web Audio, plugin hosting, MIDI or BPM grids, arbitrary node graphs, or in-app AI generation. The full list is in `ARCHITECTURE.md` §6.5. If a change needs one of these, raise it before building it.
+
+## Checking your work
+
+Dolly is built so agents can verify output without eyes or ears. Use the artifacts, not just the exit code:
+
+- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots every studio view. Open the PNGs.
+- **Read the audio report.** `dolly bounce` writes `out/audio/report.json` with LUFS, true peak, per-stem energy, ride utilisation, hit salience and lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`...). `--sound-sheet` / `--mode sound` draws the waveforms and ride curves.
+- **Verify the delivered file.** `dolly verify-cues <dir> <media>` checks the actual MP4/MOV with ffmpeg and writes `verify-cues.json`.
+- **Prove determinism when you touch audio or rendering.** Two bounces of the same stage must produce the same `master_sha256`; the existing tests cover this, so keep them green rather than loosening them.
+
+Add a test in `src/tests.zig` for behaviour you change. Name it after the area or milestone, like the existing ones (`"M4a: ..."`, `"capture CLI flags ..."`). Prefer tests that assert outcomes (hashes, loudness, cue timing, round-trips) over tests that restate the implementation.
+
+## Commits and PRs
+
+- Conventional commits, scoped by milestone or area: `feat(m4b): ...`, `fix(render): ...`, `docs(roadmap): ...`, `chore(kiln): ...`.
+- Keep `zig build test` and `zig fmt --check` green; CI runs both, plus a release build and smoke render.
+- Fill in the PR template's checklist, and attach stills, sound sheets or reports when output changes.
+- Update `README.md` when you add or change a CLI flag, and `docs/mcp.md` when you change an MCP tool.
+
+## Gotchas
+
+- The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
+- Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
+- MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.
+- `dolly capture` adds `--no-sandbox` only when running as root or when `DOLLY_NO_SANDBOX=1` is set; set `DOLLY_BROWSER` if Chromium isn't on `PATH`.

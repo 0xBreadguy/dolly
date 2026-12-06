@@ -23,7 +23,7 @@ Dolly is Linux-only for now. Headless rendering goes through EGL and the shaders
 
 You'll need:
 
-- Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/) or use a version manager like `zigup` or `mise`
+- Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
 - Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16` and zlib
 - `ffmpeg` and `ffprobe` on your `PATH`
 - SDL3, for the desktop binary and `dolly open`
@@ -67,14 +67,19 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 
 Run `dolly` with no arguments for the full flag list.
 
-## Development
+## Using Dolly from an agent
+
+`dolly mcp <dir>` gives an agent the whole loop: inspect the shot, change it, render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
+
+## Contributing
 
 ```bash
 zig build test                          # unit + headless EGL/studio tests (needs ffmpeg)
 zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
+zig fmt --check build.zig build.zig.zon src
 ```
 
-CI runs both on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounce` and a 1080p still render. To work against a local Kiln checkout, temporarily point `build.zig.zon` at it with `.path = "../kiln"`.
+CI runs all three on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs (Claude Code loads it through `CLAUDE.md`). Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 
@@ -83,4 +88,4 @@ CI runs both on Ubuntu 24.04 with Mesa llvmpipe, then smoke-tests `init`, `bounc
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Bundled fonts and vendored code are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

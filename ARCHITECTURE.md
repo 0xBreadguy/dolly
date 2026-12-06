@@ -2,7 +2,7 @@
 
 **Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into Rex-style macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
-- **Stack:** Zig `0.14.1` + **Kiln** (`../kiln`, Zig + Clay v0.14 + instanced GLES 3.1/3.2 + EGL) + native `ffmpeg` (`MP4` / `ProRes 4444`).
+- **Stack:** Zig `0.14.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v0.4.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
 - **Project Format:** Git-native folder (`stage.json` + `frames/*.png` + optional audio), two-way synced between the live Kiln UI and disk.
 
@@ -12,43 +12,50 @@
 
 ```text
 dolly/
-├── build.zig / build.zig.zon      # Path dep on ../kiln during v0.1 co-dev
+├── build.zig / build.zig.zon      # Kiln pinned as a git dependency (url + hash)
 ├── ARCHITECTURE.md                # This spec
+├── AGENTS.md / CLAUDE.md          # Working rules for coding agents
+├── docs/mcp.md                    # Driving Dolly from an agent over MCP
 ├── schemas/
-│   └── stage.v0.schema.json       # Formal JSON Schema for stage.json v0.1
-├── src/
-│   ├── main.zig                   # CLI dispatcher (init, capture, open, render, mcp)
-│   ├── project/
-│   │   ├── stage.zig              # stage.json v0.1 model, validation, presets, atomic save
-│   │   ├── loader.zig             # Streaming JSON loader (reusing Kiln json_cursor) + hot-reload watcher
-│   │   ├── timeline.zig           # Keyframe interpolation (easing/bezier/spring), state lookup, cue clock
-│   │   └── sample_assets.zig      # Embedded @4x synthetic sample UI generator for `dolly init`
-│   ├── renderer/
-│   │   ├── pipeline.zig           # Fixed 5-pass GLES 3.1/3.2 HDR render graph (Scene -> DoF -> Bloom -> Composite -> Mode)
-│   │   ├── shaders.zig            # GLSL ES 3.00 sources + Kiln glProgramBinary cache integration
-│   │   ├── camera.zig             # Physical lens math (focal length, f-stop, CoC, raycast click-to-focus)
-│   │   ├── gizmos.zig             # Stage-mode 3D overlays (frustum, focus ring, spline, light pool)
-│   │   └── textures.zig           # Lossless RGBA/sRGB @4x frame upload + linear mip generation (NO ETC2)
-│   ├── studio/
-│   │   ├── app.zig                # Kiln desktop app: Film / Stage / Passes / Sound views
-│   │   ├── inspector.zig          # Right-hand 12-slider inspector (+ selected stem strip in M4)
-│   │   └── timeline_ui.zig        # States, Camera Keyframes, labelled Cue markers, Stem & Ride lanes
-│   ├── audio/                     # M3 seam -> M4 deterministic 48 kHz f32 sound engine (pure CPU)
-│   │   ├── wav.zig                # 48 kHz f32/PCM24 WAV I/O & ffmpeg import helper
-│   │   ├── sources.zig            # Closed source set: wav, hit (cue-locked), tone (osc/sub), noise
-│   │   ├── dsp.zig                # Zavalishin TPT SVF, static EQ, offline FFT convolution, 4x true-peak limiter
-│   │   ├── modulation.zig         # Camera-ride telemetry sampler + asymmetric one-pole follower baked from t=0
-│   │   ├── mixer.zig              # Single deterministic offline bounce (dry stems + room return + master)
-│   │   ├── loudness.zig           # Native BS.1770-4 (LUFS/LRA/dBTP) + audio-report.json & salience metrics
-│   │   └── playback.zig           # Thin SDL3 audio stream bridge (dolly open only; never linked in headless CI)
-│   ├── export/
-│   │   ├── render_4k.zig          # Headless EGL virtual-clock loop + async PBO readback -> ffmpeg stdin pipe
-│   │   └── verify_cues.zig        # Post-export FFmpeg media probe, cue-sync & EBU R128 loudness verifier
-│   ├── capture/
-│   │   └── playwright.zig         # Optional `@4x` scripted URL state capture driver
-│   ├── mcp/
-│   │   └── server.zig             # Stdio JSON-RPC MCP server (snapshot, act, seek, render, verify-cues)
-│   └── tests.zig                  # Whole test suite (`zig build test`); GPU/ffmpeg tests skip unless DOLLY_TEST_STRICT=1
+│   ├── stage.v0.schema.json       # stage.json v0.1
+│   └── stage.v0.2.schema.json     # stage.json v0.2 (multi-stem audio, labelled cues)
+└── src/
+    ├── main.zig                   # CLI dispatcher (init, capture, open, render, bounce, audio, verify-cues, mcp, inspect)
+    ├── tests.zig                  # All unit + headless EGL/studio/audio tests (`zig build test`)
+    ├── project/
+    │   ├── stage.zig              # stage.json model, v0.1/v0.2 load + upgrade, validation, presets, saveAtomic
+    │   ├── timeline.zig           # Keyframe interpolation, state lookup, camera/lens telemetry at continuous t
+    │   ├── watcher.zig            # Two-way stage.json sync (debounced atomic save + external edit hot-reload)
+    │   └── sample_assets.zig      # Procedural @4x sample UI frames for `dolly init`
+    ├── renderer/
+    │   ├── pipeline.zig           # Fixed 5-pass HDR render graph (Scene -> DoF -> Bloom -> Composite -> Mode)
+    │   ├── shaders.zig            # GLSL ES 3.00 sources
+    │   ├── camera.zig             # Physical lens math (focal length, f-stop, CoC, click-to-focus raycast)
+    │   ├── gizmos.zig             # Stage-mode director camera + 3D overlays (frustum, focus ring, light pool)
+    │   ├── textures.zig           # Lossless RGBA UI textures + CPU linear-light mip pyramid (no ETC2/BCn)
+    │   ├── video_source.zig       # Video files as UI states (ffprobe metadata, deterministic frame decode)
+    │   ├── gl.zig                 # Live GL capability queries
+    │   └── png_io.zig             # PNG read/write helpers
+    ├── studio/
+    │   ├── app.zig                # `dolly open`: Kiln desktop app, Film / Stage / Passes / Sound, --verify-studio
+    │   ├── viewport_bridge.zig    # Pipeline -> Kiln two-phase GpuViewport bridge + viewport-local input
+    │   └── sound_view.zig         # Sound view: stem lanes, ride lane, inspector, meters, loudness panel
+    ├── audio/                     # Deterministic 48 kHz f32 sound engine (pure CPU)
+    │   ├── wav.zig                # WAV I/O + exact sample-count math
+    │   ├── sources.zig            # Closed source set: wav, hit, tone, noise (seeded per stem)
+    │   ├── dsp.zig                # TPT SVF, static EQ, offline FFT convolution reverb, true-peak limiter
+    │   ├── modulation.zig         # 750 Hz camera-ride control tracks + asymmetric one-pole follower
+    │   ├── mixer.zig              # The single offline bounce (dry stems + room return + master) + sound sheet
+    │   ├── loudness.zig           # Native BS.1770-4 (LUFS / LRA / dBTP) + report.json metrics and lint flags
+    │   ├── live_mix.zig           # Studio-side cached bounce, session-only solo, waveform/ride bins
+    │   └── playback.zig           # Thin SDL3 audio stream bridge (`dolly open` only)
+    ├── export/
+    │   ├── render_4k.zig          # Headless EGL virtual-clock loop, GPU readback -> ffmpeg, audio mux/remux
+    │   └── verify_cues.zig        # Post-export ffmpeg probe: cue sync + EBU R128 loudness verifier
+    ├── capture/
+    │   └── capture.zig            # Embedded Node CDP harness driving headless Chromium for `dolly capture`
+    └── mcp/
+        └── server.zig             # Stdio JSON-RPC MCP server (get_stage, snapshot, act, seek, render, verify_cues)
 ```
 
 ### Core Architectural Invariants

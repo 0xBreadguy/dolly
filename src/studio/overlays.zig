@@ -147,7 +147,10 @@ pub fn exportButton(app: *StudioApp, ui: *Ui) void {
     const caption: []const u8 = switch (phase) {
         .done => "Exported",
         .failed => "Export failed",
-        else => ui.fmt("Exporting {d}%", .{@as(u32, @intFromFloat(@round(app.export_job.fraction() * 100.0)))}),
+        else => if (app.export_job.isCancelling())
+            "Cancelling\u{2026}"
+        else
+            ui.fmt("Exporting {d}%", .{@as(u32, @intFromFloat(@round(app.export_job.fraction() * 100.0)))}),
     };
     ui_mod.open(.{
         .id = eid,
@@ -467,7 +470,8 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
         .starting, .audio, .frames, .encode, .verify => {
             const pct: u32 = @intFromFloat(@round(job.fraction() * 100.0));
             ui_mod.open(.{ .layout = ui_mod.row(8) });
-            ui_mod.text("Exporting", ui_mod.FONT_BOLD, 14, col.text);
+            const stopping = job.isCancelling();
+            ui_mod.text(if (stopping) "Cancelling\u{2026}" else "Exporting", ui_mod.FONT_BOLD, 14, col.text);
             ui_mod.spacer();
             ui_mod.text(ui.fmt("{d}%", .{pct}), ui_mod.FONT_MONO, 14, col.text);
             ui_mod.close();
@@ -503,7 +507,7 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.paragraph("This is the film as it was when you pressed Render. Keep editing: changes you make now are not in this file.", ui_mod.FONT_UI, 12, col.muted);
             buttonsOpen();
             _ = ui_mod.button(ui, "export.hide", "Hide", .export_toggle, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.cancel", "Cancel export", .export_cancel, .{ .style = .danger, .height = 28 });
+            _ = ui_mod.button(ui, "export.cancel", "Cancel export", .export_cancel, .{ .style = if (stopping) .plain else .danger, .height = 28, .disabled = stopping });
             ui_mod.close();
         },
         .done => {

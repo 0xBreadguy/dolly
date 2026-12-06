@@ -57,8 +57,8 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 | :--- | :--- |
 | `dolly init <dir>` | Scaffolds `stage.json` and sample `@4x` frames. `--preset` picks a starting shot (`macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`); `--scored` adds a procedural soundtrack. |
 | `dolly capture <url> --dir <dir>` | Captures a live URL at `@3x`/`@4x` through headless Chromium, optionally running a multi-state `--script`, and writes the frames and states into the project. `--gpu` turns on GPU rasterization for WebGL-heavy pages. |
-| `dolly open <dir>` | The 60fps studio: Film, Stage, Passes and Sound views, 3D gizmos, click-to-focus, the inspector, the timeline and SDL3 stem playback. Edits sync both ways with `stage.json`. `--verify-studio <out>` screenshots each view headlessly. |
-| `dolly render <dir>` | Deterministic virtual-clock render. Stills (`--still`, `--frame`) or film, `--4k`/`--1080p`/`--size`, `--mode film\|stage\|passes\|sound`, H.264 or ProRes 4444 (`--transparent` for alpha), `--stems`, `--remux`. When the stage has cues, sync is checked after export (`--verify-cues`/`--no-verify-cues` override that). |
+| `dolly open <dir>` | The 60fps studio: the picture (Film, Stage or Passes), a settings panel, and one timeline for screens, camera keyframes and sound. Click the picture to focus, drag keyframes, undo anything, and export in the background. Edits sync both ways with `stage.json`. `--verify-studio <out>` screenshots each studio state headlessly. See [The studio](#the-studio). |
+| `dolly render <dir>` | Deterministic virtual-clock render. Stills (`--still`, `--frame`) or film, `--4k`/`--1080p`/`--size`, `--mode film\|stage\|passes\|sound`, H.264 or ProRes 4444 (`--transparent` for alpha), `--stems`, `--remux`. When the stage has cues, sync is checked after export (`--verify-cues`/`--no-verify-cues` override that). `--stage-file <path>` renders a stage file other than `<dir>/stage.json` against the project's assets, and `--progress` prints one machine-readable progress line per step; the studio's Export uses both. |
 | `dolly bounce <dir>` | Bounces the score to a 48 kHz `master.wav` with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet` for a PNG you can read without listening. |
 | `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` and records its SHA-256 and provenance (`--prompt`, `--tool`). |
 | `dolly verify-cues <dir> <media>` | Checks a delivered video independently with FFmpeg: visual cuts, audio onsets and loudness against the stage's cues. Writes `verify-cues.json` and exits non-zero on a miss. |
@@ -66,6 +66,35 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 | `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |
 
 Run `dolly` with no arguments for the full flag list.
+
+## The studio
+
+`dolly open <dir>` is one window: the picture, a settings panel on the right, and a timeline along the bottom.
+
+- **The picture** shows Film (the finished frame), Stage (where the camera is, in 3D) or Passes (the six steps that build a frame). In Film, click anywhere to focus there.
+- **The settings panel** shows whatever is selected. Nothing selected: the look of the whole film. A keyframe: its time, camera position and how the camera arrives. A sound: its level, filters and camera ride.
+- **The timeline** has one playhead for everything: time and sync cues, the screens the film shows, the camera's keyframes, and the sound. Open the Camera row for curves, and the Audio row for one row per sound with levels beside the picture.
+- **Amber means "this changes over time".** A setting with an amber diamond is stored on keyframes. Changing it records the new value at the playhead, on the keyframe there or on a new one. Click a grey diamond to start storing a setting on keyframes.
+- **Everything can be undone.** Presets apply on one click and offer Undo.
+- **Export** renders in the background from the film as it was when you pressed Render, so you can keep editing. It shows progress and time left, can be cancelled, never replaces your last export until the new one is finished, and ends with the sync-cue and loudness results.
+
+| Key | Does |
+| :--- | :--- |
+| `Space` | Play or pause |
+| `1` `2` `3` | Film, Stage, Passes |
+| `4` | Open or close the sound rows |
+| `←` `→` | Back or forward one frame (`Shift` for ten) |
+| `↑` `↓` or `PageUp` `PageDown` | Previous or next keyframe |
+| `Home` `End` | Start or end of the film |
+| `K` | Add a keyframe at the playhead |
+| `Delete` | Delete the selected keyframe |
+| `L` `M` | Loop on or off, speakers on or off |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
+| `Ctrl+E` | Open the export panel |
+| `Esc` | Close a menu or panel, or clear the selection |
+| `Ctrl+Q` | Quit |
+
+Numbers can be dragged sideways or clicked and typed. Hold `Shift` while dragging for fine steps, and double-click a setting's name to put it back to its default.
 
 ## Using Dolly from an agent
 

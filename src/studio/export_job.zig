@@ -298,6 +298,11 @@ pub const ExportJob = struct {
         };
     }
 
+    /// True between pressing Cancel and the export actually stopping.
+    pub fn isCancelling(self: *const ExportJob) bool {
+        return self.isRunning() and self.cancel_requested.load(.acquire);
+    }
+
     /// Asks a running export to stop. Returns at once; `poll` reports `.cancelled` when it has.
     pub fn cancel(self: *ExportJob) void {
         if (!self.isRunning()) return;
@@ -396,6 +401,18 @@ pub const ExportJob = struct {
         if (self.snapshot_path) |p| std.fs.cwd().deleteFile(p) catch {};
     }
 
+    /// The checks ran on the temporary file, so the saved report names it. Now that the film
+    /// has its real name, make the report name that instead.
+    fn pointReportAtFinalFile(self: *ExportJob, a: std.mem.Allocator) void {
+        const path = self.report_path orelse return;
+        const text = std.fs.cwd().readFileAlloc(a, path, 4 * 1024 * 1024) catch return;
+        const fixed = std.mem.replaceOwned(u8, a, text, self.tmp_path.?, self.out_path.?) catch return;
+        if (std.mem.eql(u8, text, fixed)) return;
+        var f = std.fs.cwd().createFile(path, .{ .truncate = true }) catch return;
+        defer f.close();
+        f.writeAll(fixed) catch {};
+    }
+
     fn runChild(self: *ExportJob) !void {
         // The worker allocates from its own arena so it never shares the UI thread's allocator.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -430,6 +447,10 @@ pub const ExportJob = struct {
         var read_buf: [1024]u8 = undefined;
 
         while (open_count > 0) {
+            // Once cancelled, stop listening. The encoder the renderer started can hold these
+            // pipes open for a few more seconds while it winds down, and there is nothing
+            // left to hear.
+            if (self.cancel_requested.load(.acquire)) break;
             _ = std.posix.poll(&fds, 250) catch break;
             for (&fds, 0..) |*pfd, which| {
                 if (pfd.fd < 0) continue;
@@ -474,6 +495,7 @@ pub const ExportJob = struct {
         const film_exists = if (std.fs.cwd().access(self.tmp_path.?, .{})) |_| true else |_| false;
         if (film_exists and (code == 0 or (code == 1 and report_exists))) {
             try std.fs.cwd().rename(self.tmp_path.?, self.out_path.?);
+            if (report_exists) self.pointReportAtFinalFile(a);
             self.setPhase(.done);
             return;
         }

@@ -24,6 +24,7 @@ const USAGE =
     \\                     [--codec h264|prores4444] [--transparent] [--stems]
     \\                     [--remux <existing_video>]
     \\                     [--verify-cues | --no-verify-cues] [--out <path>]
+    \\                     [--stage-file <path>] [--progress]
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]

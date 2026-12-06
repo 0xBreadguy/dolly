@@ -395,7 +395,7 @@ pub const StudioApp = struct {
         self.selected_key = null;
         self.vp.playing = false;
         self.seek(0.0);
-        self.setNotice(true, "{s} applied \u{00B7} replaced {d} keyframe{s} and the lens, kept frames and sound", .{
+        self.setNotice(true, "{s} applied \u{00B7} replaced {d} keyframe{s} and the lens, kept screens and sound", .{
             info.name,
             replaced,
             if (replaced == 1) "" else "s",
@@ -1214,6 +1214,8 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         .vsync = true,
     });
     defer win.deinit();
+    // Below this the timeline's label column and the settings panel leave no room for the picture.
+    _ = sdl.SDL_SetWindowMinimumSize(win.window, 1100, 680);
 
     _ = sdl.SDL_AddEventWatch(textWatch, app);
     defer sdl.SDL_RemoveEventWatch(textWatch, app);

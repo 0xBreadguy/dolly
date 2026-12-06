@@ -1,4 +1,5 @@
 const std = @import("std");
+const safe_fs = @import("safe_fs.zig");
 
 pub const SCHEMA_VERSION = "0.1";
 pub const SCHEMA_VERSION_V2 = "0.2";
@@ -368,6 +369,22 @@ pub const Stage = struct {
     audio: ?AudioSpec = null,
     cues: []const Cue = &.{},
 
+    fn isFiniteVec2(v: [2]f32) bool {
+        return std.math.isFinite(v[0]) and std.math.isFinite(v[1]);
+    }
+
+    fn isFiniteVec3(v: [3]f32) bool {
+        return std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]);
+    }
+
+    fn isFiniteOptF32(v: ?f32) bool {
+        return if (v) |x| std.math.isFinite(x) else true;
+    }
+
+    fn isFiniteOptF64(v: ?f64) bool {
+        return if (v) |x| std.math.isFinite(x) else true;
+    }
+
     pub fn validate(self: *const Stage) !void {
         if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION) and
             !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2))
@@ -383,10 +400,22 @@ pub const Stage = struct {
         if (self.meta.resolution[0] < 320 or self.meta.resolution[1] < 240) {
             return error.InvalidResolution;
         }
-        if (!std.math.isFinite(self.lens.focal_length_mm) or !std.math.isFinite(self.lens.aperture_fstop) or
+        if (!isFiniteVec3(self.stage.background_color) or !isFiniteVec3(self.stage.cyclorama_inner) or
+            !isFiniteVec3(self.stage.cyclorama_outer) or !std.math.isFinite(self.stage.plane_width_m) or
+            self.stage.plane_width_m <= 0.0 or !std.math.isFinite(self.stage.bezel_mm) or
+            !std.math.isFinite(self.stage.corner_radius_px) or
+            !std.math.isFinite(self.lens.focal_length_mm) or !std.math.isFinite(self.lens.aperture_fstop) or
             !std.math.isFinite(self.lens.focus_distance_m) or !std.math.isFinite(self.lens.max_coc_px) or
             !std.math.isFinite(self.surface.subpixel_strength) or !std.math.isFinite(self.surface.subpixel_peak) or
-            !std.math.isFinite(self.film.exposure_ev) or !std.math.isFinite(self.film.bloom_intensity))
+            !std.math.isFinite(self.surface.pixel_gap) or !std.math.isFinite(self.surface.glass_reflectivity) or
+            !std.math.isFinite(self.surface.glass_roughness) or !std.math.isFinite(self.surface.light_pool_intensity) or
+            !isFiniteVec3(self.surface.light_pool_pos) or !isFiniteVec2(self.surface.light_pool_spread) or
+            !isFiniteVec3(self.surface.light_pool_color) or
+            !std.math.isFinite(self.film.bloom_intensity) or !std.math.isFinite(self.film.bloom_threshold) or
+            !std.math.isFinite(self.film.bloom_radius) or !std.math.isFinite(self.film.exposure_ev) or
+            !std.math.isFinite(self.film.highlight_shoulder) or !std.math.isFinite(self.film.vignette) or
+            !std.math.isFinite(self.film.grain_amount) or !std.math.isFinite(self.film.grain_size) or
+            !std.math.isFinite(self.film.chromatic_aberration) or !std.math.isFinite(self.film.axial_ca))
         {
             return error.NonFiniteParameter;
         }
@@ -396,6 +425,7 @@ pub const Stage = struct {
         if (self.keyframes.len == 0) return error.NoKeyframes;
         for (self.states, 0..) |st, i| {
             _ = try TransitionKind.fromString(st.transition.type);
+            if (!std.math.isFinite(st.transition.duration_sec) or st.transition.duration_sec < 0.0) return error.NonFiniteParameter;
             if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and st.t_sec < self.states[i - 1].t_sec) return error.UnsortedStates;
         }
@@ -403,6 +433,32 @@ pub const Stage = struct {
             _ = try EasingKind.fromString(kf.easing);
             if (!std.math.isFinite(kf.t_sec) or kf.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and kf.t_sec < self.keyframes[i - 1].t_sec) return error.UnsortedKeyframes;
+            if (!isFiniteVec3(kf.camera.position) or !isFiniteVec3(kf.camera.target) or
+                !std.math.isFinite(kf.camera.roll_deg) or !isFiniteOptF32(kf.camera.fov_deg))
+            {
+                return error.NonFiniteParameter;
+            }
+            if (kf.bezier) |bz| {
+                for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            }
+            if (kf.overrides) |ov| {
+                if (!isFiniteOptF32(ov.focus_distance_m) or !isFiniteOptF32(ov.aperture_fstop) or
+                    !isFiniteOptF32(ov.exposure_ev) or !isFiniteOptF32(ov.light_pool_intensity))
+                {
+                    return error.NonFiniteParameter;
+                }
+                if (ov.focus_point_uv) |uv| if (!isFiniteVec2(uv)) return error.NonFiniteParameter;
+                if (ov.light_pool_pos) |lp| if (!isFiniteVec3(lp)) return error.NonFiniteParameter;
+            }
+        }
+        for (self.cues) |cue| {
+            if (!std.math.isFinite(cue.t_sec) or cue.t_sec < 0.0) return error.NegativeTimestamp;
+            if (cue.expect) |ex| {
+                if (!std.math.isFinite(ex.tol_ms) or ex.tol_ms < 0.0 or !isFiniteOptF32(ex.luma_delta_min)) {
+                    return error.NonFiniteParameter;
+                }
+                if (ex.focus_uv) |uv| if (!isFiniteVec2(uv)) return error.NonFiniteParameter;
+            }
         }
         if (self.audio) |aud| {
             try validateAudio(&aud);
@@ -410,19 +466,72 @@ pub const Stage = struct {
     }
 
     fn validateAudio(aud: *const AudioSpec) !void {
+        if (!isFiniteOptF64(aud.offset_sec) or !isFiniteOptF32(aud.gain_db)) {
+            return error.NonFiniteParameter;
+        }
+        if (aud.offset_sec) |off| {
+            if (@abs(off) > 3600.0) return error.NonFiniteParameter;
+        }
+        if (aud.beats_sec) |beats| {
+            for (beats) |b| if (!std.math.isFinite(b) or b < 0.0) return error.NonFiniteParameter;
+        }
+        if (aud.reverb) |rev| {
+            if (!std.math.isFinite(rev.return_db)) return error.NonFiniteParameter;
+            switch (rev.ir) {
+                .noise => |n| {
+                    if (!std.math.isFinite(n.rt60_sec) or n.rt60_sec <= 0.0 or
+                        !std.math.isFinite(n.predelay_ms) or n.predelay_ms < 0.0 or
+                        !std.math.isFinite(n.damping_hz) or n.damping_hz <= 0.0)
+                    {
+                        return error.NonFiniteParameter;
+                    }
+                },
+                .wav => {},
+            }
+        }
         if (aud.stems) |stems| {
             if (stems.len > 16) return error.TooManyAudioStems;
             for (stems) |st| {
                 if (st.id.len == 0) return error.EmptyStemId;
-                if (!std.math.isFinite(st.gain_db) or !std.math.isFinite(st.pan) or !std.math.isFinite(st.send)) {
+                if (!std.math.isFinite(st.gain_db) or !std.math.isFinite(st.pan) or !std.math.isFinite(st.send) or
+                    !isFiniteOptF32(st.highpass_hz) or !isFiniteOptF32(st.lowpass_hz) or !std.math.isFinite(st.lowpass_q))
+                {
                     return error.NonFiniteParameter;
                 }
                 if (st.eq.len > 3) return error.TooManyEqBands;
+                for (st.eq) |band| {
+                    if (!std.math.isFinite(band.freq_hz) or !std.math.isFinite(band.gain_db) or !std.math.isFinite(band.q)) {
+                        return error.NonFiniteParameter;
+                    }
+                }
                 switch (st.source) {
                     .wav => |w| {
+                        if (!std.math.isFinite(w.offset_sec) or @abs(w.offset_sec) > 3600.0) return error.NonFiniteParameter;
                         if (w.takes.len > 8) return error.TooManyAudioTakes;
                     },
-                    else => {},
+                    .hit => |h| {
+                        if (!std.math.isFinite(h.decay_ms) or h.decay_ms <= 0.0 or
+                            !std.math.isFinite(h.pitch_hz) or !std.math.isFinite(h.pitch_end_hz))
+                        {
+                            return error.NonFiniteParameter;
+                        }
+                    },
+                    .tone => |t| {
+                        if (!std.math.isFinite(t.detune_cents) or !std.math.isFinite(t.start_sec) or
+                            !isFiniteOptF64(t.end_sec) or !std.math.isFinite(t.attack_sec) or
+                            !std.math.isFinite(t.release_sec) or t.attack_sec < 0.0 or t.release_sec < 0.0)
+                        {
+                            return error.NonFiniteParameter;
+                        }
+                    },
+                    .noise => |n| {
+                        if (!std.math.isFinite(n.start_sec) or !isFiniteOptF64(n.end_sec) or
+                            !std.math.isFinite(n.attack_sec) or !std.math.isFinite(n.release_sec) or
+                            n.attack_sec < 0.0 or n.release_sec < 0.0)
+                        {
+                            return error.NonFiniteParameter;
+                        }
+                    },
                 }
                 for (st.rides) |r| {
                     if (!isValidRideParam(r.param)) return error.InvalidRideParam;
@@ -510,17 +619,10 @@ pub fn loadFromSlice(allocator: std.mem.Allocator, data: []const u8) !LoadedStag
     return .{ .parsed = parsed };
 }
 
-/// Cross-process-safe atomic write using a unique random temp file in the target directory.
+/// Cross-process-safe atomic write using an exclusively created temp file (`O_EXCL | O_NOFOLLOW`),
+/// rejecting existing symlink targets.
 pub fn writeBytesAtomic(path: []const u8, bytes: []const u8) !void {
-    const dir_name = std.fs.path.dirname(path) orelse ".";
-    const base_name = std.fs.path.basename(path);
-    var dir = try std.fs.cwd().openDir(dir_name, .{});
-    defer dir.close();
-
-    var af = try dir.atomicFile(base_name, .{});
-    defer af.deinit();
-    try af.file.writeAll(bytes);
-    try af.finish();
+    try safe_fs.writeFileAtomicNoSymlink(path, bytes);
 }
 
 /// Serialises `s` exactly as `saveAtomic` writes it (caller owns the bytes). Does not validate,

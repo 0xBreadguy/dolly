@@ -6,22 +6,24 @@ If you want to *use* Dolly to make a film from an agent rather than change its c
 
 ## What this is
 
-Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
+Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
 
-Linux only for now (EGL + GLES 3.x).
+Supports **Linux** (EGL + GLES 3.x) and **macOS** (CGL + OpenGL 4.1 Core; tested on Apple Silicon arm64 in CI).
 
 ## Toolchain
 
-- **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first.
-- System libraries: EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
-- Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium only for `dolly capture`.
+- **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first. On Apple Silicon, Zig 0.14.1 requires a macOS 15 SDK (Xcode 16.x, e.g. `DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), since macOS 26+ SDK `.tbd` stubs omit `arm64-macos`.
+- System libraries:
+  - **Linux:** EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
+  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools / Xcode 16), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
+- Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium/Chrome only for `dolly capture`.
 
 ## Commands
 
 ```bash
 zig build test                    # all tests (src/tests.zig), no display needed
 zig build test -Dtest-filter=M4a  # only tests whose names contain "M4a"
-DOLLY_TEST_STRICT=1 zig build test --summary all   # what CI runs: missing EGL/ffmpeg fails instead of skipping
+DOLLY_TEST_STRICT=1 zig build test --summary all   # what CI runs: missing GPU context or ffmpeg fails instead of skipping
 zig build -Doptimize=ReleaseFast  # desktop binary at zig-out/bin/dolly (needs SDL3)
 zig fmt --check build.zig build.zig.zon src   # CI fails on unformatted code
 ```
@@ -65,7 +67,7 @@ These are the project's invariants. Breaking one usually passes the compiler and
 3. **One audio engine.** `audio/mixer.zig`'s offline bounce feeds both export and studio playback. No realtime DSP graph, and no audio device in `render`, `bounce` or `mcp`.
 4. **Lossless UI textures.** UI planes stay uncompressed RGBA8/sRGB8. Block compression (ETC2/BCn) is banned on them because it rings on 1px text.
 5. **Schema changes are migrations.** `stage.zig` loads a fixed version set and upgrades old shapes in memory, and `saveAtomic` must not rewrite an untouched older project into a newer version. If you change the format, update the matching file in `schemas/`, §3/§6.2 of `ARCHITECTURE.md`, and add a round-trip test. `solo` is session-only and must never be written to `stage.json`.
-6. **Kiln is pinned.** Bump it with `zig fetch --save=kiln "git+https://github.com/0xBreadguy/kiln#<tag>"`, which rewrites both the `url` and the `hash` in `build.zig.zon`. For local Kiln work you can temporarily use `.path = "../kiln"`, but never commit that.
+6. **Kiln is pinned.** Bump it with `zig fetch --save=kiln "git+https://github.com/0xBreadguy/kiln#<tag>"`, which rewrites both the `url` and the `hash` in `build.zig.zon`. For local Kiln work you can temporarily use `.path = "../kiln"`, but never commit that. When bumping Kiln, re-check `build.zig`'s macOS `addMacosSearchPaths` assumption (it avoids duplicating `/opt/homebrew` and `/usr/local` already added by `kiln_build.linkDesktop`).
 7. **Headless writes go through Kiln's output dir.** Since Kiln v0.4.0, `HeadlessDriver` writes are confined to `SessionConfig.output_dir` and reject absolute paths. Pass the directory and relative file names.
 8. **Respect the non-goals.** No Web Audio, plugin hosting, MIDI or BPM grids, arbitrary node graphs, or in-app AI generation. The full list is in `ARCHITECTURE.md` §6.5. If a change needs one of these, raise it before building it.
 
@@ -89,7 +91,8 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 
 ## Gotchas
 
-- GPU and ffmpeg tests **skip** when EGL or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
+- GPU and ffmpeg tests **skip** when a headless EGL/CGL context or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
+- On macOS, OpenGL 4.1 Core shaders use `#version 410 core` (via `shaders.GLSL_HEADER`), and `textures.zig` allocates mip chains with `glTexImage2D` instead of `glTexStorage2D` (OpenGL 4.2). Keep every fullscreen draw bound to a VAO, and avoid duplicate `LC_RPATH` entries in `build.zig` (macOS `dyld` aborts on duplicates).
 - The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
 - Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.

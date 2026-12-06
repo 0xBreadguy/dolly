@@ -1,6 +1,7 @@
 const std = @import("std");
 const kiln = @import("kiln");
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
@@ -214,9 +215,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         return error.OddVideoDimensions;
     }
 
-    if (std.fs.path.dirname(opts.out_path)) |dir| {
-        if (dir.len > 0) try std.fs.cwd().makePath(dir);
-    }
+    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, opts.project_dir, opts.out_path);
 
     // Use Kiln's cross-platform headless EGL/CGL host (16x16 dummy surface; Dolly owns 4K FBOs)
     var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
@@ -407,8 +406,8 @@ pub fn remuxAudio(
     const s = loaded.stage();
     if (s.audio == null) return error.NoAudioConfigured;
 
+    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, out_path);
     const out_dir = std.fs.path.dirname(out_path) orelse ".";
-    if (out_dir.len > 0) try std.fs.cwd().makePath(out_dir);
     const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
     defer allocator.free(audio_out_dir);
     const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
@@ -419,13 +418,14 @@ pub fn remuxAudio(
     const master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, write_stems);
     defer allocator.free(master_wav);
 
-    // If remuxing in-place, write to a temp sibling then atomically rename
+    // If remuxing in-place, write to an unpredictable temp sibling then atomically rename
     const same_path = std.mem.eql(u8, video_path, out_path);
     const target_path = if (same_path)
-        try std.fmt.allocPrint(allocator, "{s}.remux.tmp.{s}", .{ out_path, if (codec == .prores4444) "mov" else "mp4" })
+        try std.fmt.allocPrint(allocator, "{s}.remux-{s}.{s}", .{ out_path, safe_fs.randomHex16(), if (codec == .prores4444) "mov" else "mp4" })
     else
         try allocator.dupe(u8, out_path);
     defer allocator.free(target_path);
+    try safe_fs.rejectSymlinkPath(target_path);
 
     var argv = std.ArrayList([]const u8).init(allocator);
     defer argv.deinit();

@@ -150,6 +150,8 @@ pub fn readWavStereo48k(allocator: std.mem.Allocator, path: []const u8) !StereoB
     if (bytes_per_sample == 0) return error.UnsupportedBitDepth;
     const frame_bytes = bytes_per_sample * @as(usize, num_channels);
     const total_frames = raw.len / frame_bytes;
+    // Cap decoded stereo f32 frames to 600s (~230 MiB) so crafted PCM16 mono files can't OOM.
+    if (total_frames > @as(usize, SAMPLE_RATE) * 600) return error.AudioTooLong;
 
     var buf = try StereoBuffer.initZero(allocator, total_frames);
     errdefer buf.deinit(allocator);

@@ -1,13 +1,12 @@
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
+const shaders = @import("shaders.zig");
 const cam_mod = @import("camera.zig");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 
-pub const LINE_VERT =
-    \\#version 300 es
-    \\precision highp float;
+pub const LINE_VERT = shaders.GLSL_HEADER ++
     \\layout(location = 0) in vec3 aPos;
     \\layout(location = 1) in vec4 aColor;
     \\uniform mat4 uViewProj;
@@ -18,9 +17,7 @@ pub const LINE_VERT =
     \\}
 ;
 
-pub const LINE_FRAG =
-    \\#version 300 es
-    \\precision highp float;
+pub const LINE_FRAG = shaders.GLSL_HEADER ++
     \\uniform float uAlphaScale;
     \\in vec4 vColor;
     \\out vec4 outColor;

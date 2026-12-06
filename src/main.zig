@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
+const safe_fs = @import("project/safe_fs.zig");
 const sample_assets = @import("project/sample_assets.zig");
 const render_4k = @import("export/render_4k.zig");
 const verify_cues = @import("export/verify_cues.zig");
@@ -327,10 +328,13 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyt
         try stderr.print("Invalid stem id '{s}': must be a single path segment without '/', '\\', or '..'.\n", .{id});
         std.process.exit(1);
     }
+    var stems_dir_handle = try safe_fs.ensureSubdirNoSymlink(dir, &.{ "audio", "stems" });
+    stems_dir_handle.close();
     const rel_wav = try std.fmt.allocPrint(allocator, "audio/stems/{s}.wav", .{id});
     defer allocator.free(rel_wav);
     const dst_wav = try std.fs.path.join(allocator, &.{ dir, rel_wav });
     defer allocator.free(dst_wav);
+    try safe_fs.rejectSymlinkPath(dst_wav);
 
     const sha_hex = try audio_wav.importWithFfmpeg(allocator, src_file, dst_wav);
 

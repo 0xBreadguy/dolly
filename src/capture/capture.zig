@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 
 pub const CaptureOptions = struct {
     url: []const u8,
@@ -84,17 +85,24 @@ pub const CapturedState = struct {
 /// signal cleanup, and hard per-step timeouts so it never hangs or orphans Chromium.
 const CDP_CAPTURE_MJS =
     \\import { spawn } from 'node:child_process';
-    \\import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
-    \\import { tmpdir } from 'node:os';
+    \\import { randomBytes } from 'node:crypto';
+    \\import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, lstatSync, openSync, writeSync, closeSync, renameSync, unlinkSync } from 'node:fs';
+    \\import { homedir, tmpdir } from 'node:os';
     \\import { join, resolve, sep } from 'node:path';
     \\
     \\const cfg = JSON.parse(process.argv[2]);
+    \\const home = homedir();
     \\const browserBins = [
     \\  process.env.DOLLY_BROWSER,
     \\  'chromium',
     \\  'google-chrome-stable',
     \\  'google-chrome',
     \\  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    \\  join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+    \\  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    \\  join(home, 'Applications/Chromium.app/Contents/MacOS/Chromium'),
+    \\  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    \\  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     \\].filter(Boolean);
     \\
     \\const profileDir = mkdtempSync(join(tmpdir(), 'dolly-cdp-'));
@@ -319,12 +327,34 @@ const CDP_CAPTURE_MJS =
     \\        throw new Error(`Unsafe capture output filename: ${JSON.stringify(file)}`);
     \\      }
     \\      const framesRoot = resolve(cfg.framesDir);
+    \\      if (lstatSync(framesRoot).isSymbolicLink()) {
+    \\        throw new Error(`Refusing to write into symlinked frames directory: ${framesRoot}`);
+    \\      }
     \\      const outFile = resolve(framesRoot, file);
     \\      if (!outFile.startsWith(framesRoot + sep)) {
     \\        throw new Error(`Capture output escapes frames directory: ${JSON.stringify(file)}`);
     \\      }
+    \\      try {
+    \\        if (lstatSync(outFile).isSymbolicLink()) {
+    \\          throw new Error(`Refusing to overwrite symlink capture output: ${outFile}`);
+    \\        }
+    \\      } catch (e) {
+    \\        if (e && e.code !== 'ENOENT') throw e;
+    \\      }
     \\      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
-    \\      writeFileSync(outFile, Buffer.from(shot.data, 'base64'));
+    \\      const tmpFile = join(framesRoot, `.dolly-cap-${randomBytes(8).toString('hex')}.tmp`);
+    \\      const fd = openSync(tmpFile, 'wx', 0o644);
+    \\      try {
+    \\        const buf = Buffer.from(shot.data, 'base64');
+    \\        let off = 0;
+    \\        while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+    \\      } catch (e) {
+    \\        try { closeSync(fd); } catch {}
+    \\        try { unlinkSync(tmpFile); } catch {}
+    \\        throw e;
+    \\      }
+    \\      closeSync(fd);
+    \\      renameSync(tmpFile, outFile);
     \\      captured.push({
     \\        id: step.id || `state_${idx}`,
     \\        label: step.label || step.id || `State ${idx}`,
@@ -354,9 +384,10 @@ const CaptureOutput = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
+    var frames_handle = try safe_fs.ensureSubdirNoSymlink(opts.project_dir, &.{"frames"});
+    frames_handle.close();
     const frames_dir = try std.fs.path.join(allocator, &.{ opts.project_dir, "frames" });
     defer allocator.free(frames_dir);
-    try std.fs.cwd().makePath(frames_dir);
 
     const cfg_json = try serializeConfigJson(allocator, opts, frames_dir);
     defer allocator.free(cfg_json);

@@ -2,11 +2,15 @@ const std = @import("std");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
+const safe_fs = @import("project/safe_fs.zig");
 const timeline_mod = @import("project/timeline.zig");
 const watcher_mod = @import("project/watcher.zig");
 const cam_mod = @import("renderer/camera.zig");
 const gl_mod = @import("renderer/gl.zig");
+const shaders_mod = @import("renderer/shaders.zig");
+const gizmos_mod = @import("renderer/gizmos.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
+const png_io = @import("renderer/png_io.zig");
 const tex_mod = @import("renderer/textures.zig");
 const video_source = @import("renderer/video_source.zig");
 const mcp_server = @import("mcp/server.zig");
@@ -1236,4 +1240,262 @@ test "release hardening: version build option and safe stem path segments" {
     const out_audio = try proj.path(&.{ "out", "audio" });
     defer allocator.free(out_audio);
     try std.testing.expectError(error.UnsafeStemId, audio_mixer.writeBounceOutputs(allocator, &res, out_audio, null, true));
+}
+
+test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, and Retina dpr=2 click-to-focus" {
+    const allocator = std.testing.allocator;
+    const expected_prefix = if (gl_mod.is_macos) "#version 410 core\n" else "#version 300 es\n";
+    const all_shaders = [_][]const u8{
+        shaders_mod.FULLSCREEN_VERT,
+        shaders_mod.BG_FRAG,
+        shaders_mod.WINDOW_VERT,
+        shaders_mod.WINDOW_FRAG,
+        shaders_mod.DOF_TILE_BUILD_FRAG,
+        shaders_mod.DOF_TILE_DILATE_FRAG,
+        shaders_mod.DOF_FRAG,
+        shaders_mod.BLOOM_PREFILTER_FRAG,
+        shaders_mod.BLOOM_DOWN_FRAG,
+        shaders_mod.BLOOM_BLUR_FRAG,
+        shaders_mod.COMPOSITE_FRAG,
+        shaders_mod.PASSES_FRAG,
+        gizmos_mod.LINE_VERT,
+        gizmos_mod.LINE_FRAG,
+    };
+    for (all_shaders) |src| {
+        try std.testing.expect(std.mem.startsWith(u8, src, expected_prefix));
+    }
+
+    // Verify lossless UI texture upload + video storage/update leave zero GL errors on both GLES3 and macOS GL 4.1 Core.
+    {
+        var egl = try initEglOrSkip();
+        defer egl.deinit();
+        const caps = gl_mod.GlCaps.queryLive();
+        try std.testing.expectEqual(!gl_mod.is_macos, caps.is_gles);
+        try std.testing.expect(caps.has_color_buffer_float);
+
+        const gl = gl_mod.c;
+        while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+        const tw: u32 = 64;
+        const th: u32 = 36;
+        const px = try allocator.alloc(u8, tw * th * 4);
+        defer allocator.free(px);
+        @memset(px, 200);
+
+        var static_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, px, caps);
+        defer static_tex.deinit();
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        var dyn_tex = try tex_mod.UiTexture.initStorage(tw, th, caps);
+        defer dyn_tex.deinit();
+        try dyn_tex.updateRgba(px);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
+
+    // Verify Retina HiDPI (dpr = 2.0) studio rendering and normalized click-to-focus coordinates.
+    var preset = stage_mod.makePreset("hidpi-test", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try std.fs.cwd().makePath(frames_dir);
+
+    const px = try allocator.alloc(u8, 160 * 90 * 4);
+    defer allocator.free(px);
+    @memset(px, 180);
+    for ([_][]const u8{ "01-studio.png", "02-command-palette.png" }) |fname| {
+        const fp = try std.fs.path.join(allocator, &.{ frames_dir, fname });
+        defer allocator.free(fp);
+        try kiln.headless.png.writePng(allocator, fp, 160, 90, px);
+    }
+
+    const out_dir = try proj.path(&.{"hidpi-out"});
+    defer allocator.free(out_dir);
+    try std.fs.cwd().makePath(out_dir);
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+        .width = 2400,
+        .height = 1440,
+        .dpr = 2.0,
+        .output_dir = out_dir,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer driver.deinit();
+
+    var resp = std.ArrayList(u8).init(allocator);
+    defer resp.deinit();
+    driver.stepOne();
+    driver.stepOne();
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"hidpi-film.png\"}", resp.writer());
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.5,0.5]}", resp.writer());
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u64, 1), app.vp.focus_clicks);
+    const click_uv = app.vp.last_click_uv orelse return error.ExpectedClickUv;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), click_uv[0], 0.02);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), click_uv[1], 0.02);
+    const eval0 = timeline_mod.evaluate(&preset, 0.0, 0, app.vp.plane_aspect);
+    const plane_w = preset.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, app.vp.plane_aspect);
+    const expected_hit = cam_mod.raycastUiPlane(
+        eval0.camera_pos,
+        eval0.camera_target,
+        eval0.roll_deg,
+        eval0.focal_length_mm,
+        app.vp.last_vp_aspect,
+        click_uv,
+        plane_w,
+        plane_h,
+    ) orelse return error.ExpectedHit;
+    try std.testing.expectApproxEqAbs(expected_hit.distance_m, app.vp.focus_spring.target, 1e-3);
+
+    const png_path = try std.fs.path.join(allocator, &.{ out_dir, "hidpi-film.png" });
+    defer allocator.free(png_path);
+    const st = try std.fs.cwd().statFile(png_path);
+    try std.testing.expect(st.size > 4096);
+}
+
+test "security hardening: symlink overwrites, PNG dimension cap, non-finite floats, and audio budget" {
+    const allocator = std.testing.allocator;
+
+    // 1. External sentinel dir + project dir with symlinked `out` and leaf symlinks
+    var ext_dir = std.testing.tmpDir(.{});
+    defer ext_dir.cleanup();
+    const ext_path = try ext_dir.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(ext_path);
+
+    const sentinel_text = "DO_NOT_CLOBBER_SENTINEL";
+    const sentinel_path = try std.fs.path.join(allocator, &.{ ext_path, "sentinel.txt" });
+    defer allocator.free(sentinel_path);
+    {
+        var f = try std.fs.cwd().createFile(sentinel_path, .{});
+        defer f.close();
+        try f.writeAll(sentinel_text);
+    }
+
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+
+    // Parent-directory symlink: <proj>/out -> <ext_path>
+    const out_link = try proj.path(&.{"out"});
+    defer allocator.free(out_link);
+    try std.posix.symlink(ext_path, out_link);
+
+    try std.testing.expectError(error.SymlinkNotAllowed, safe_fs.ensureSubdirNoSymlink(proj.dir_path, &.{"out"}));
+    const escaped_film = try proj.path(&.{ "out", "sentinel.txt" });
+    defer allocator.free(escaped_film);
+    try std.testing.expectError(error.SymlinkNotAllowed, safe_fs.ensureParentUnderProjectNoSymlink(allocator, proj.dir_path, escaped_film));
+
+    var job = export_job.ExportJob.init(allocator);
+    defer job.deinit();
+    try std.testing.expectError(error.SymlinkNotAllowed, job.start(proj.dir_path, "sentinel.txt", "{}"));
+
+    // Leaf symlinks: <proj>/stage.json -> sentinel, <proj>/still.png -> sentinel
+    try std.posix.symlink(sentinel_path, proj.stage_path);
+    const preset = stage_mod.makePreset("sym-test", .macro_reveal);
+    try std.testing.expectError(error.SymlinkNotAllowed, stage_mod.saveAtomic(allocator, proj.stage_path, &preset));
+
+    const png_link = try proj.path(&.{"still.png"});
+    defer allocator.free(png_link);
+    try std.posix.symlink(sentinel_path, png_link);
+    const px = [_]u8{ 255, 0, 0, 255 };
+    try std.testing.expectError(error.SymlinkNotAllowed, png_io.savePng(allocator, png_link, 1, 1, &px, false));
+
+    // Sentinel file must remain byte-identical
+    const after = try std.fs.cwd().readFileAlloc(allocator, sentinel_path, 1024);
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings(sentinel_text, after);
+
+    // 2. Huge-dimension PNG header rejected before allocation
+    const huge_png_path = try proj.path(&.{"huge.png"});
+    defer allocator.free(huge_png_path);
+    {
+        var ihdr: [17]u8 = undefined;
+        @memcpy(ihdr[0..4], "IHDR");
+        std.mem.writeInt(u32, ihdr[4..8], 65536, .big); // width > MAX_PNG_DIM
+        std.mem.writeInt(u32, ihdr[8..12], 65536, .big); // height > MAX_PNG_DIM
+        ihdr[12] = 8; // bit depth
+        ihdr[13] = 6; // RGBA
+        ihdr[14] = 0;
+        ihdr[15] = 0;
+        ihdr[16] = 0;
+        const crc = std.hash.Crc32.hash(&ihdr);
+        var f = try std.fs.cwd().createFile(huge_png_path, .{});
+        defer f.close();
+        try f.writeAll("\x89PNG\r\n\x1a\n");
+        var len_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_be, 13, .big);
+        try f.writeAll(&len_be);
+        try f.writeAll(&ihdr);
+        var crc_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc_be, crc, .big);
+        try f.writeAll(&crc_be);
+    }
+    const png_res = png_io.loadPng(allocator, huge_png_path);
+    try std.testing.expect(std.meta.isError(png_res));
+
+    // 3. Non-finite / overflow float exponent in stage.json (`offset_sec: 1e999`) rejected cleanly
+    const bad_json =
+        \\{
+        \\  "schema_version": "0.2",
+        \\  "meta": { "name": "bad", "duration_sec": 2.0, "fps": 60, "resolution": [1280, 720] },
+        \\  "states": [{ "id": "s1", "t_sec": 0.0, "source": "frames/01.png" }],
+        \\  "keyframes": [{ "id": "k1", "t_sec": 0.0, "camera": { "position": [0, 0, 1], "target": [0, 0, 0] } }],
+        \\  "audio": {
+        \\    "stems": [{ "id": "bed", "source": { "wav": { "path": "audio/bed.wav", "offset_sec": 1e999 } } }]
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.NonFiniteParameter, stage_mod.loadFromSlice(allocator, bad_json));
+
+    // 4. Excessive audio bounce memory budget (600s x 16 stems -> >4 GiB) rejected cleanly
+    var big_stage = stage_mod.makePreset("budget-test", .macro_reveal);
+    big_stage.meta.duration_sec = 600.0;
+    var stems16: [16]stage_mod.AudioStem = undefined;
+    for (&stems16) |*st| {
+        st.* = .{ .id = "s", .source = .{ .tone = .{} } };
+    }
+    big_stage.audio = .{ .master = .{}, .stems = &stems16 };
+    try std.testing.expectError(error.AudioMemoryBudgetExceeded, audio_mixer.bounce(allocator, &big_stage, proj.dir_path, null, null));
+}
+
+test "pipeline clipQuadToNearPlane preserves unclipped quad, clips grazing corners, and culls behind-camera plane" {
+    const plane_w: f32 = 1.6;
+    const plane_h: f32 = 0.9;
+
+    // 1. Unclipped front-facing view: exact 6 vertices matching BASE_PLANE_QUAD fan
+    const front_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 0 }, 0.0);
+    const unclipped = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &front_view);
+    try std.testing.expectEqual(@as(usize, 6), unclipped.count);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[0]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[1], unclipped.verts[1]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[2]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[3]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[4]);
+    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[3], unclipped.verts[5]);
+
+    // 2. Grazing macro_reveal t=0 camera (one corner sits behind near plane -> 5-gon -> 3 tris = 9 verts)
+    const s = stage_mod.makePreset("clip-test", .macro_reveal);
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const grazing_view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+    const clipped = pipe_mod.clipQuadToNearPlane(s.stage.plane_width_m, s.stage.plane_width_m / (16.0 / 9.0), &grazing_view);
+    try std.testing.expectEqual(@as(usize, 9), clipped.count);
+    for (clipped.verts[0..clipped.count]) |v| {
+        const wx = v.x * s.stage.plane_width_m;
+        const wy = v.y * (s.stage.plane_width_m / (16.0 / 9.0));
+        const depth = -(grazing_view[2] * wx + grazing_view[6] * wy + grazing_view[14]);
+        try std.testing.expect(depth >= pipe_mod.NEAR_PLANE_M);
+        try std.testing.expectApproxEqAbs(v.x + 0.5, v.u, 1e-5);
+        try std.testing.expectApproxEqAbs(0.5 - v.y, v.v, 1e-5);
+    }
+
+    // 3. Camera looking away from the plane: all 4 corners behind near plane -> 0 verts
+    const away_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 3.0 }, 0.0);
+    const culled = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &away_view);
+    try std.testing.expectEqual(@as(usize, 0), culled.count);
 }

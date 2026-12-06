@@ -110,6 +110,7 @@ fn renderWav(
     defer src.deinit(allocator);
 
     if (src.frames == 0) return out;
+    if (!std.math.isFinite(w.offset_sec) or @abs(w.offset_sec) > 3600.0) return error.InvalidAudioOffset;
 
     const offset_samples: isize = @intFromFloat(@round(w.offset_sec * wav_mod.SAMPLE_RATE_F64));
     for (0..total_frames) |i| {

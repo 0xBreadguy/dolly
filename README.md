@@ -49,15 +49,15 @@ Direct shots in the native desktop studio or let an AI agent frame, render, and 
 
 ## Quickstart
 
-Dolly is Linux-only for now. Headless rendering goes through EGL and the shaders are GLES 3.x, so macOS and Windows would need a port.
+Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (OpenGL 4.1 Core + CGL; tested on Apple Silicon in CI, with `/usr/local` Homebrew paths wired for Intel).
 
 You'll need:
 
 - Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
-- Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16` and zlib
+- **Linux:** Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, zlib, and SDL3 (for the desktop binary and `dolly open`)
+- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`. On Apple Silicon, Zig `0.14.1` requires a macOS 15 SDK (Xcode 16.x, e.g. `export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), because macOS 26+ SDK `.tbd` stubs dropped the `arm64-macos` slice in favor of `arm64e-macos`.
 - `ffmpeg` and `ffprobe` on your `PATH`
-- SDL3, for the desktop binary and `dolly open`
-- Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't on `PATH` as `chromium` or `google-chrome`)
+- Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't in standard system paths or on `PATH`)
 
 [Kiln](https://github.com/0xBreadguy/kiln) (the UI and GPU host) is pinned in `build.zig.zon`, so Zig fetches it on the first build.
 
@@ -79,7 +79,7 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/dolly render demo --4k --out demo/out/film-4k.mp4
 ```
 
-Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run headless, so they work fine over SSH or in CI on Mesa's software renderer (`LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
+Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run headless via CGL on macOS or EGL on Linux (including over SSH on Linux or in CI on Mesa's software renderer with `LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
 
 ## Commands
 
@@ -119,10 +119,10 @@ Run `dolly` with no arguments for the full flag list.
 | `K` | Add a keyframe at the playhead |
 | `Delete` | Delete the selected keyframe |
 | `L` `M` | Loop on or off, speakers on or off |
-| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
-| `Ctrl+E` | Open the export panel |
+| `Ctrl+Z` / `Cmd+Z`, `Shift` to redo | Undo, redo |
+| `Ctrl+E` / `Cmd+E` | Open the export panel |
 | `Esc` | Close a menu or panel, or clear the selection |
-| `Ctrl+Q` | Quit |
+| `Ctrl+Q` / `Cmd+Q` | Quit |
 
 Numbers can be dragged sideways or clicked and typed. Hold `Shift` while dragging for fine steps, and double-click a setting's name to put it back to its default.
 
@@ -135,12 +135,12 @@ Numbers can be dragged sideways or clicked and typed. Hold `Shift` while draggin
 ```bash
 zig build test                          # whole suite (src/tests.zig)
 zig build test -Dtest-filter=M4a        # only tests whose names contain "M4a"
-DOLLY_TEST_STRICT=1 zig build test      # fail, don't skip, when EGL or ffmpeg is missing
+DOLLY_TEST_STRICT=1 zig build test      # fail, don't skip, when GPU context or ffmpeg is missing
 zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
 zig fmt --check build.zig build.zig.zon src
 ```
 
-GPU tests skip without a headless EGL/GLES stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Mesa llvmpipe, checks formatting, then builds the release binary and smoke-tests `init`, `bounce` and a 1080p still render. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
+GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Linux (Mesa llvmpipe) and macOS (`macos-15` arm64), checks formatting, then builds the release binary and smoke-tests `init`, `bounce`, a 1080p still render, and `--verify-studio`. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 

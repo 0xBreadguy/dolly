@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 
 pub const StreamInfo = struct {
     width: u32 = 0,
@@ -237,14 +238,16 @@ fn evaluateSingleCue(
         // If `expect.stem_id` is set and the printed stem WAV sits beside the delivered media,
         // verify onset cleanly on the isolated stem (zero music/reverb bleed).
         if (expect.stem_id) |sid| {
-            const media_dir = std.fs.path.dirname(media_path) orelse ".";
-            const stem_fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{sid});
-            defer allocator.free(stem_fname);
-            const stem_path = try std.fs.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
-            defer allocator.free(stem_path);
-            if (std.fs.cwd().statFile(stem_path)) |_| {
-                return verifyAudioBeat(allocator, stem_path, cue, tol_ms);
-            } else |_| {}
+            if (safe_fs.isSafePathSegment(sid)) {
+                const media_dir = std.fs.path.dirname(media_path) orelse ".";
+                const stem_fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{sid});
+                defer allocator.free(stem_fname);
+                const stem_path = try std.fs.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
+                defer allocator.free(stem_path);
+                if (std.fs.cwd().statFile(stem_path)) |_| {
+                    return verifyAudioBeat(allocator, stem_path, cue, tol_ms);
+                } else |_| {}
+            }
         }
         return verifyAudioBeat(allocator, media_path, cue, tol_ms);
     }

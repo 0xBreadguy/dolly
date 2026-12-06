@@ -2,6 +2,11 @@ const std = @import("std");
 const kiln = @import("kiln");
 
 pub const c = kiln.gfx.gl.c;
+pub const is_macos = kiln.gfx.gl.is_macos;
+/// OpenGL 4.1 Core on macOS does not guarantee `glTexStorage2D` (OpenGL 4.2 / ARB_texture_storage),
+/// even though Apple's `OpenGL/gl3ext.h` declares the prototype. Use mutable `glTexImage2D` mip
+/// allocation on macOS and keep immutable `glTexStorage2D` on GLES 3.x.
+pub const has_tex_storage = !is_macos and @hasDecl(c, "glTexStorage2D");
 pub const GL_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_TEXTURE_MAX_ANISOTROPY_EXT;
 pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT;
 pub const GL_RGBA16F: c.GLint = @intCast(kiln.gfx.gl.GL_RGBA16F);
@@ -15,13 +20,14 @@ pub const GlCaps = struct {
     version: []const u8 = "unknown",
     gl_major: i32 = 3,
     gl_minor: i32 = 0,
+    is_gles: bool = !is_macos,
     has_color_buffer_float: bool = true,
     has_anisotropy: bool = false,
     max_anisotropy: f32 = 1.0,
     max_texture_size: i32 = 4096,
 
     pub fn fromKiln(k: kiln.gfx.gl.GlCaps) GlCaps {
-        // Inside `zig test`, Kiln's `GlCaps.probe()` returns a stub; query the live EGL context instead.
+        // Inside `zig test`, Kiln's `GlCaps.probe()` returns a stub; query the live GL/EGL/CGL context instead.
         if (@import("builtin").is_test) return queryLive();
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
@@ -33,6 +39,7 @@ pub const GlCaps = struct {
             .version = version,
             .gl_major = k.gl_major,
             .gl_minor = k.gl_minor,
+            .is_gles = k.is_gles,
             .has_color_buffer_float = cbf,
             .has_anisotropy = k.ext_texture_filter_anisotropic,
             .max_anisotropy = @min(k.max_anisotropy, 16.0),
@@ -45,6 +52,7 @@ pub const GlCaps = struct {
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);
+        const is_gles = std.mem.indexOf(u8, version, "OpenGL ES") != null;
 
         var major: c.GLint = 3;
         var minor: c.GLint = 0;
@@ -54,7 +62,7 @@ pub const GlCaps = struct {
         var num_exts: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_EXTENSIONS, &num_exts);
 
-        var has_cbf = (major > 3) or (major == 3 and minor >= 2);
+        var has_cbf = (!is_gles and major >= 3) or (major > 3) or (major == 3 and minor >= 2);
         var has_aniso = false;
         var i: c.GLint = 0;
         while (i < num_exts) : (i += 1) {
@@ -87,6 +95,7 @@ pub const GlCaps = struct {
             .version = version,
             .gl_major = major,
             .gl_minor = minor,
+            .is_gles = is_gles,
             .has_color_buffer_float = has_cbf,
             .has_anisotropy = has_aniso,
             .max_anisotropy = @min(max_aniso, 16.0),

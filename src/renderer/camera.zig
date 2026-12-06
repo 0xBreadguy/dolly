@@ -63,9 +63,9 @@ pub fn perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) Mat4 {
     const f = 1.0 / @tan(fov_y_rad * 0.5);
     const nf = 1.0 / (near - far);
     return .{
-        f / aspect, 0, 0,                    0,
-        0,          f, 0,                    0,
-        0,          0, (far + near) * nf,    -1,
+        f / aspect, 0, 0,                     0,
+        0,          f, 0,                     0,
+        0,          0, (far + near) * nf,     -1,
         0,          0, 2.0 * far * near * nf, 0,
     };
 }
@@ -90,10 +90,10 @@ pub fn lookAtWithRoll(eye: Vec3, target: Vec3, roll_deg: f32) Mat4 {
     }
 
     return .{
-        right[0],            up[0],            -fwd[0],           0,
-        right[1],            up[1],            -fwd[1],           0,
-        right[2],            up[2],            -fwd[2],           0,
-        -dot(right, eye),    -dot(up, eye),    dot(fwd, eye),     1,
+        right[0],         up[0],         -fwd[0],       0,
+        right[1],         up[1],         -fwd[1],       0,
+        right[2],         up[2],         -fwd[2],       0,
+        -dot(right, eye), -dot(up, eye), dot(fwd, eye), 1,
     };
 }
 

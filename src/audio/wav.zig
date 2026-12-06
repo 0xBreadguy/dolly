@@ -125,7 +125,7 @@ pub fn readWavStereo48k(allocator: std.mem.Allocator, path: []const u8) !StereoB
         if (pos + chunk_sz > data.len) break;
 
         if (std.mem.eql(u8, chunk_id, "fmt ") and chunk_sz >= 16) {
-            audio_format = std.mem.readInt(u16, data[pos ..][0..2], .little);
+            audio_format = std.mem.readInt(u16, data[pos..][0..2], .little);
             num_channels = std.mem.readInt(u16, data[pos + 2 ..][0..2], .little);
             sample_rate = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
             bits_per_sample = std.mem.readInt(u16, data[pos + 14 ..][0..2], .little);

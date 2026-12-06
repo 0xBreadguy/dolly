@@ -1,0 +1,21 @@
+name: Feature idea
+description: A shot, control, export or workflow Dolly should support.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to make?
+      description: The film, shot or workflow you're after, and where Dolly gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help
+      description: Rough idea is fine. New flag, `stage.json` field, studio control, MCP tool...
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Reference films, stills or products that do this well.

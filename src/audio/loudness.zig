@@ -196,7 +196,7 @@ pub fn measureBuffer(
     // Tail energy in final 100 ms (4800 samples)
     const tail_samples = @min(n, 4800);
     var tail_sq: f64 = 0.0;
-    for (n - tail_samples .. n) |i| {
+    for (n - tail_samples..n) |i| {
         const l: f64 = buf.getL(i);
         const r: f64 = buf.getR(i);
         tail_sq += 0.5 * (l * l + r * r);
@@ -384,7 +384,7 @@ fn compute5BandEnergy(allocator: std.mem.Allocator, buf: *const wav_mod.StereoBu
 
         const bin_hz = wav_mod.SAMPLE_RATE_F64 / @as(f64, @floatFromInt(N));
         const scale = 2.0 / (@as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(N)) * 0.375);
-        for (1 .. N / 2) |k| {
+        for (1..N / 2) |k| {
             const hz = @as(f64, @floatFromInt(k)) * bin_hz;
             const pwr = (fft_buf[k].re * fft_buf[k].re + fft_buf[k].im * fft_buf[k].im) * scale;
             const b: usize = if (hz < 60.0) 0 else if (hz < 250.0) 1 else if (hz < 2000.0) 2 else if (hz < 8000.0) 3 else 4;

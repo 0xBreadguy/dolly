@@ -1,0 +1,53 @@
+name: Bug report
+description: Something renders, sounds or behaves wrong.
+labels: [bug]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - render (stills / video / passes)
+        - open (studio UI)
+        - sound (bounce / mix / loudness)
+        - capture
+        - mcp
+        - verify-cues
+        - stage.json / schema
+        - build / install
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+      placeholder: |
+        Ran `dolly render demo --4k --still 1.5`, expected the focus ring on the palette, got...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands. Attach or paste the relevant part of `stage.json` if it matters.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Terminal output, `report.json`, `verify-cues.json`, or attach the render / sound sheet.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Commit, OS, GPU and driver, ffmpeg version.
+      value: |
+        - Dolly commit:
+        - OS:
+        - GPU / driver (`glxinfo -B` or `eglinfo -B`):
+        - ffmpeg (`ffmpeg -version | head -1`):
+    validations:
+      required: true

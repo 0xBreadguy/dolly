@@ -231,7 +231,7 @@ fn renderHits(
             continue;
         }
 
-        // Built-in deterministic transient voice (`click`, `knock`, or rexdr-style `tick` = burst + knock)
+        // Built-in deterministic transient voice (`click`, `knock`, or `tick` = burst + knock)
         var bp_l = dsp_mod.TptSvf{};
         var bp_r = dsp_mod.TptSvf{};
         var phase: f64 = 0.0;

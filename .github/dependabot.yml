@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep the CI actions current. Zig, Kiln and SDL3 are pinned by hand on purpose.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

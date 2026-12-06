@@ -50,11 +50,11 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
     switch (cfg.readback_path) {
         .nv12_gpu => {
             try argv.appendSlice(&.{
-                "-pix_fmt",        "nv12",
-                "-color_range",    "tv",
-                "-colorspace",     "bt709",
+                "-pix_fmt",         "nv12",
+                "-color_range",     "tv",
+                "-colorspace",      "bt709",
                 "-color_primaries", "bt709",
-                "-color_trc",      "bt709",
+                "-color_trc",       "bt709",
             });
         },
         .rgba16_gpu, .rgba16_cpu => {
@@ -400,10 +400,10 @@ pub fn remuxAudio(
     var argv = std.ArrayList([]const u8).init(allocator);
     defer argv.deinit();
     try argv.appendSlice(&.{
-        "ffmpeg", "-y",         "-loglevel", "error",
-        "-i",     video_path,   "-i",        master_wav,
-        "-map",   "0:v:0",      "-map",      "1:a:0",
-        "-c:v",   "copy",       "-ar",       "48000",
+        "ffmpeg", "-y",       "-loglevel", "error",
+        "-i",     video_path, "-i",        master_wav,
+        "-map",   "0:v:0",    "-map",      "1:a:0",
+        "-c:v",   "copy",     "-ar",       "48000",
     });
     switch (codec) {
         .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),

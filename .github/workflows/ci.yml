@@ -3,42 +3,147 @@ name: CI
 on:
   push:
     branches: [master]
-    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**']
+    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**', 'licenses/**']
+  # No paths-ignore on PRs: master requires these checks, and a required check
+  # that never runs would block docs-only PRs forever.
   pull_request:
-    paths-ignore: ['**/*.md', 'LICENSE', 'assets/**']
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push cancels an older PR run; master runs always finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.14.1
+  # Same SDL3 release as the main dev box. Ubuntu 24.04 has no SDL3 package yet,
+  # so the build job compiles it once and caches the install prefix.
+  SDL3_TAG: release-3.4.18
+  # Headless GLES3 on Mesa llvmpipe, no display server.
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  EGL_PLATFORM: surfaceless
 
 jobs:
   test:
     # One Debug run on Linux. Kiln's own CI already covers its backends, optimize
     # modes, and macOS/Android/wasm; Dolly's test step never runs Kiln's suite.
+    # Kiln is fetched by `zig build` from the URL+hash pin in build.zig.zon.
     name: Linux (Mesa llvmpipe EGL, ffmpeg)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # Kiln is fetched by `zig build` from the URL+hash pin in build.zig.zon.
-      - name: Install Zig 0.14.1
-        uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: ${{ env.ZIG_VERSION }}
 
-      - name: Install EGL/GLES, libpng, zlib, ffmpeg
+      - name: Install EGL / GLES3, libpng and ffmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
             libpng-dev zlib1g-dev ffmpeg
 
+      - name: zig fmt --check
+        run: zig fmt --check build.zig build.zig.zon src
+
       - name: Unit, audio, and headless EGL/Studio/ffmpeg tests
         env:
-          LIBGL_ALWAYS_SOFTWARE: "1"
-          EGL_PLATFORM: surfaceless
           # Fail (don't skip) GPU/ffmpeg tests if the runner lacks them
           DOLLY_TEST_STRICT: "1"
         run: zig build test --summary all
+
+  build:
+    # The test step never links SDL3 or runs the CLI, so this job builds the
+    # binary people actually ship and drives it end to end.
+    name: Build + smoke (Linux, SDL3 desktop binary)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install EGL / GLES3, libpng and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libpng-dev zlib1g-dev ffmpeg pkg-config
+
+      # SDL3 is configured for /usr/local but installed into a staging dir that
+      # gets cached. It has to end up in /usr/local, not a custom prefix:
+      # pkg-config's -I only reaches Dolly's root module, while Kiln's
+      # @cImport("SDL3/SDL.h") relies on Zig's native include dirs.
+      - name: Set SDL3 staging dir
+        run: echo "SDL3_STAGE=$HOME/sdl3-stage" >> "$GITHUB_ENV"
+
+      - name: Restore SDL3 build
+        id: sdl3-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/sdl3-stage
+          key: sdl3-${{ env.SDL3_TAG }}-${{ runner.os }}-ubuntu-24.04-usrlocal
+
+      # Only needed to compile SDL3. SDL's CMake fails on any enabled backend whose
+      # headers are missing, so this is the "all available features" list from
+      # SDL's docs/README-linux.md (Ubuntu, plus its 22.04+ additions).
+      - name: Install SDL3 build deps
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            libasound2-dev libpulse-dev libaudio-dev libfribidi-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libusb-1.0-0-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Build SDL3 from source
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SDL3_TAG" https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF
+          cmake --build "$RUNNER_TEMP/SDL/build"
+          DESTDIR="$SDL3_STAGE" cmake --install "$RUNNER_TEMP/SDL/build"
+
+      - name: Install SDL3 into /usr/local
+        run: |
+          sudo cp -a "$SDL3_STAGE/usr/local/." /usr/local/
+          sudo ldconfig
+          pkg-config --modversion sdl3
+          test -f /usr/local/include/SDL3/SDL.h
+
+      - name: zig build -Doptimize=ReleaseFast
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Smoke — init a scored stage
+        run: ./zig-out/bin/dolly init "$RUNNER_TEMP/ci-stage" --scored
+
+      - name: Smoke — deterministic bounce + sound sheet
+        run: |
+          ./zig-out/bin/dolly bounce "$RUNNER_TEMP/ci-stage" \
+            --sound-sheet "$RUNNER_TEMP/ci-stage/out/sound-sheet.png"
+
+      - name: Smoke — 1080p still render
+        run: |
+          ./zig-out/bin/dolly render "$RUNNER_TEMP/ci-stage" \
+            --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/ci-stage/out/still-1080p.png"
+
+      - name: Upload smoke output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-output
+          path: ${{ runner.temp }}/ci-stage/out/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -263,7 +263,7 @@ fn presetsMenu(ui: *Ui) void {
     // Opens upward from the Presets button in the camera row.
     const f = anchored("camera.presets", clay.CLAY_ATTACH_POINT_LEFT_BOTTOM, clay.CLAY_ATTACH_POINT_LEFT_TOP, 0, -6);
     const eid = panelOpen(ui, "presets.menu", 340, f);
-    ui.sem.annotate(eid, .{ .id = "presets.menu", .role = .dialog, .label = "Camera moves" });
+    ui.sem.annotate(eid, .{ .id = "presets.menu", .role = .dialog, .label = "Camera moves", .modal = true });
 
     ui_mod.open(.{ .layout = .{
         .sizing = .{ .width = grow(), .height = fit() },
@@ -324,7 +324,7 @@ fn easingMenu(app: *StudioApp, ui: *Ui) void {
     const current = stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out;
     const f = anchored("key.easing", clay.CLAY_ATTACH_POINT_RIGHT_TOP, clay.CLAY_ATTACH_POINT_RIGHT_BOTTOM, 0, 6);
     const eid = panelOpen(ui, "easing.menu", 268, f);
-    ui.sem.annotate(eid, .{ .id = "easing.menu", .role = .dialog, .label = "How the camera arrives" });
+    ui.sem.annotate(eid, .{ .id = "easing.menu", .role = .dialog, .label = "How the camera arrives", .modal = true });
 
     for (app_mod.EASINGS, 0..) |kind, i| {
         const item = clay_mod.idIndexed("easing.item", @intCast(i));
@@ -589,11 +589,12 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
 
 /// Called last in the layout pass, with `ui.overlay` set, so these draw and hit-test on top.
 pub fn draw(app: *StudioApp, ui: *Ui, m: Metrics) void {
-    notice(app, ui, m);
     switch (app.menu) {
         .none => {},
         .presets => presetsMenu(ui),
         .easing => easingMenu(app, ui),
     }
     if (app.export_open) exportPanel(app, ui);
+    // Emit the notice after modal menus so semantic occlusion matches pointer hit-testing.
+    notice(app, ui, m);
 }

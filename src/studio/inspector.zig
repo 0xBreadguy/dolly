@@ -224,7 +224,7 @@ fn sliderRow(app: *StudioApp, ui: *Ui, p: Param, tag: ?[]const u8) void {
         .role = .slider,
         .label = sp.label,
         .value = ui.fmt("{s}{s}{s}", .{ shown, if (sp.unit.suffix().len > 0) " " else "", sp.unit.suffix() }),
-        .actions = .{ .adjust = true, .drag = true },
+        .actions = .{ .click = true, .adjust = true, .drag = true },
     });
 
     ui_mod.close();

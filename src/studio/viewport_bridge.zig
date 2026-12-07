@@ -50,6 +50,9 @@ pub const DollyViewport = struct {
     last_eval: timeline_mod.EvaluatedFrame = undefined,
     has_eval: bool = false,
     last_vp_aspect: f32 = 16.0 / 9.0,
+    last_logical: kiln.gfx.viewport.LogicalRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    pointer_blocked_ctx: ?*anyopaque = null,
+    pointer_blocked_fn: ?*const fn (ctx: *anyopaque, x: f32, y: f32) bool = null,
     prepare_calls: u64 = 0,
     focus_clicks: u64 = 0,
     /// Set when a click on the picture changed a focus that moves over time, so the studio
@@ -223,6 +226,7 @@ pub const DollyViewport = struct {
 
     fn prepareCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        self.last_logical = vp.logical;
         if (!self.ensureGl(vp)) return .skip;
         self.prepare_calls += 1;
 
@@ -254,6 +258,16 @@ pub const DollyViewport = struct {
 
     fn onInputCb(raw: *anyopaque, input: kiln.gfx.viewport.ViewportInput) bool {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        // Local shim (https://github.com/0xBreadguy/kiln/issues/29): Kiln's AgentSession.dispatchPointer
+        // routes to GpuViewport before app.on_event even when a floating/modal overlay sits above the
+        // viewport. Decline input when the studio owns the pointer at this logical position.
+        if (input.kind == .pointer_down or input.kind == .wheel or !self.dragging_orbit) {
+            if (self.pointer_blocked_fn) |blocked| {
+                const lx = self.last_logical.x + input.uv[0] * self.last_logical.w;
+                const ly = self.last_logical.y + input.uv[1] * self.last_logical.h;
+                if (blocked(self.pointer_blocked_ctx.?, lx, ly)) return false;
+            }
+        }
         switch (self.mode) {
             .stage => {
                 switch (input.kind) {
@@ -327,6 +341,7 @@ pub const DollyViewport = struct {
 
     fn describeCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        self.last_logical = vp.logical;
         const eval = if (self.has_eval) self.last_eval else self.currentEval();
         var val_buf: [128]u8 = undefined;
         const val = std.fmt.bufPrint(

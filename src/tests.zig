@@ -1515,3 +1515,156 @@ test "pipeline clipQuadToNearPlane preserves unclipped quad, clips grazing corne
     const culled = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &away_view);
     try std.testing.expectEqual(@as(usize, 0), culled.count);
 }
+
+test "Kiln 1.0 parity: StudioApp Notice expiration, text_input/paste, and modal occlusion under CpuDriver" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makePreset("kiln1-cpu", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var driver = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 1600,
+        .height = 960,
+        .dpr = 1.0,
+        .fps_num = 60,
+        .fps_den = 1,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer driver.deinit();
+
+    driver.stepOne();
+
+    // 1. Notice expires strictly by VirtualClock `time_secs` (not wall-clock time).
+    app.setNotice(true, "Applied preset", .{});
+    try std.testing.expect(app.notice != null);
+    driver.seekFrames(300); // +5.0 s < 9.0 s undo-notice lifetime
+    try std.testing.expect(app.notice != null);
+    driver.seekFrames(300); // +10.0 s > 9.0 s lifetime -> deterministically expired
+    try std.testing.expect(app.notice == null);
+
+    // 2. Semantic `text` & `adjust` actions route through `AppCallbacks.on_action`, and interactive
+    //    `text_input` / `paste` events filter numeric characters and commit on Enter.
+    app.perform(.{ .select_key = 1 });
+    driver.stepOne();
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+
+    // Direct semantic `text` action on `key.time` (without prior click).
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"text\",\"target\":\"key.time\",\"text\":\"2,5x\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), app.session.current.keyframes[1].t_sec, 1e-3);
+
+    // Direct semantic `adjust` action on `lens.focal_length`.
+    const focal_before = app.session.current.lens.focal_length_mm;
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":5.0}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+    try std.testing.expectApproxEqAbs(focal_before + 5.0, app.session.current.lens.focal_length_mm, 1e-3);
+
+    // Interactive click -> `text_input` + `paste` -> Enter commit.
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"key.time\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+    try std.testing.expect(app.edit != null);
+    app.callbacks().on_event.?(app, .{ .text_input = .{ .text = "1,2", .source = .agent } });
+    app.callbacks().on_event.?(app, .{ .paste = .{ .text = "5abc", .source = .agent } });
+    try std.testing.expectEqualStrings("1.25", app.edit.?.text());
+
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"key\",\"key\":\"Enter\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+    try std.testing.expect(app.edit == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), app.session.current.keyframes[1].t_sec, 1e-3);
+
+    // Focus loss clears active orbit drag and shift state cleanly.
+    app.vp.dragging_orbit = true;
+    app.shift_down = true;
+    app.callbacks().on_event.?(app, .{ .window_focus = .{ .focused = false } });
+    try std.testing.expect(!app.vp.dragging_orbit);
+    try std.testing.expect(!app.shift_down);
+
+    // 3. Modal presets menu blocks background controls (`target_occluded`) while keeping menu items clickable.
+    app.perform(.presets_toggle);
+    driver.stepOne();
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"target_occluded\"") != null);
+
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.hero_tilt\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(studio_app.Menu.none, app.menu);
+}
+
+test "Kiln 1.0 parity: stage.json v0.1/v0.2 round-trip preserves untouched v0.1 and AudioReport writes determinism_epoch" {
+    const allocator = std.testing.allocator;
+
+    // 1. Hand-authored legacy v0.1 project (minimal v0.1 fields, no v0.2 audio/cues) loads,
+    //    upgrades defaults in memory, and saves without rewriting schema_version to v0.2.
+    {
+        var proj = try TestProject.init(null);
+        defer proj.deinit();
+
+        const raw_v01 =
+            \\{
+            \\  "schema_version": "0.1",
+            \\  "meta": { "name": "hand-v01", "fps": 60, "duration_sec": 2.0, "resolution": [1920, 1080], "seed": 42 },
+            \\  "states": [{ "id": "s1", "t_sec": 0.0, "source": "frames/01.png" }],
+            \\  "keyframes": [{ "id": "k1", "t_sec": 0.0, "camera": { "position": [0.0, 0.0, 1.2], "target": [0.0, 0.0, 0.0] } }]
+            \\}
+            \\
+        ;
+        try stage_mod.writeBytesAtomic(proj.stage_path, raw_v01);
+
+        var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION, loaded.stage().schema_version);
+        try std.testing.expectEqualStrings("hand-v01", loaded.stage().meta.name);
+        try std.testing.expect(loaded.stage().audio == null);
+        try stage_mod.saveAtomic(allocator, proj.stage_path, loaded.stage());
+
+        const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(saved);
+        try std.testing.expect(std.mem.find(u8, saved, "\"schema_version\": \"0.1\"") != null);
+
+        var reloaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer reloaded.deinit();
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION, reloaded.stage().schema_version);
+        try std.testing.expectEqual(@as(u32, 42), reloaded.stage().meta.seed);
+    }
+
+    // 2. Scored v0.2 project round-trips byte-for-byte and emits `determinism_epoch` in report.json.
+    {
+        var v2 = stage_mod.makeScoredPreset("v02-scored", .macro_reveal);
+        v2.meta.duration_sec = 1.0;
+        var proj = try TestProject.init(&v2);
+        defer proj.deinit();
+
+        const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(before);
+        try std.testing.expect(std.mem.find(u8, before, "\"schema_version\": \"0.2\"") != null);
+
+        var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V2, loaded.stage().schema_version);
+        try stage_mod.saveAtomic(allocator, proj.stage_path, loaded.stage());
+
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+
+        var bounced = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, 16.0 / 9.0, null);
+        defer bounced.deinit(allocator);
+        try std.testing.expectEqualStrings(audio_loud.DETERMINISM_EPOCH, bounced.report.determinism_epoch);
+
+        const rep_path = try proj.path(&.{ "out", "audio", "report.json" });
+        defer allocator.free(rep_path);
+        try bounced.report.saveAtomic(allocator, rep_path);
+
+        const rep_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, rep_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(rep_raw);
+        try std.testing.expect(std.mem.find(u8, rep_raw, "\"determinism_epoch\": \"" ++ audio_loud.DETERMINISM_EPOCH ++ "\"") != null);
+    }
+}

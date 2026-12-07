@@ -3,6 +3,7 @@ const kiln = @import("kiln");
 const sdl = kiln.host.sdl3.sdl;
 const wav_mod = @import("wav.zig");
 
+// Local shim (https://github.com/0xBreadguy/kiln/issues/33): `kiln.host.sdl3.sdl` omits `SDL_SetAudioStreamGain`.
 extern "c" fn SDL_SetAudioStreamGain(stream: ?*sdl.SDL_AudioStream, gain: f32) bool;
 
 /// Thin SDL3 audio stream bridge for `dolly open` interactive desktop playback ONLY.

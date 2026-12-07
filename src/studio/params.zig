@@ -126,6 +126,27 @@ pub fn spec(p: Param) Spec {
     };
 }
 
+/// Resolves a semantic node ID (`spec(p).sem_id`) back to its `Param`, if any.
+pub fn fromSemId(sem_id: []const u8) ?Param {
+    for (LOOK_SPECS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .look = @fromBackingInt(@as(@typeInfo(LookId).@"enum".tag_type, @intCast(i))) };
+    }
+    for (STEM_SPECS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .stem = @fromBackingInt(@as(@typeInfo(StemParam).@"enum".tag_type, @intCast(i))) };
+    }
+    if (std.mem.eql(u8, KEY_TIME.sem_id, sem_id)) return .key_time;
+    for (KEY_POS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .key_pos = @intCast(i) };
+    }
+    for (KEY_TARGET, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .key_target = @intCast(i) };
+    }
+    if (std.mem.eql(u8, KEY_ROLL.sem_id, sem_id)) return .key_roll;
+    if (std.mem.eql(u8, KEY_FOCUS_U.sem_id, sem_id)) return .key_focus_u;
+    if (std.mem.eql(u8, KEY_FOCUS_V.sem_id, sem_id)) return .key_focus_v;
+    return null;
+}
+
 pub fn toFrac(s: Spec, val: f32) f32 {
     if (s.log) {
         const lo = @log2(@max(1e-3, s.min));

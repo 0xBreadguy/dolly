@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const kiln_mod = kiln_dep.module("kiln");
+    const kiln_behaviors_mod = kiln_dep.module("kiln-behaviors");
+    const kiln_agent_mod = kiln_dep.module("kiln-agent");
     const kiln_baker = kiln_dep.artifact("kiln-bake-atlas");
 
     // Bake Dolly's Studio UI KLA1 font atlas at build time from Kiln's bundled OFL fonts
@@ -36,6 +38,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     exe_mod.addImport("kiln", kiln_mod);
+    exe_mod.addImport("kiln-behaviors", kiln_behaviors_mod);
+    exe_mod.addImport("kiln-agent", kiln_agent_mod);
     exe_mod.addOptions("build_options", build_options);
     exe_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
 
@@ -64,6 +68,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     test_mod.addImport("kiln", kiln_mod);
+    test_mod.addImport("kiln-behaviors", kiln_behaviors_mod);
+    test_mod.addImport("kiln-agent", kiln_agent_mod);
     test_mod.addOptions("build_options", build_options);
     test_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
 

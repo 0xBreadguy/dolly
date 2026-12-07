@@ -111,7 +111,10 @@ pub const BounceDelta = struct {
     true_peak_dbtp_delta: f32,
 };
 
+pub const DETERMINISM_EPOCH: []const u8 = "zig-0.17.1-kiln-1.0";
+
 pub const AudioReport = struct {
+    determinism_epoch: []const u8 = DETERMINISM_EPOCH,
     sample_rate: u32 = wav_mod.SAMPLE_RATE,
     total_samples: usize = 0,
     duration_sec: f64 = 0.0,

@@ -668,6 +668,7 @@ fn curveRows(app: *StudioApp, ui: *Ui, m: Metrics) void {
             .role = .custom,
             .label = row.name,
             .value = ui.fmt("{s} at the playhead, {s}", .{ value_text, if (moving) "changes over time" else "fixed" }),
+            .actions = .{ .click = true, .drag = true },
         });
         ui_mod.close();
     }
@@ -779,7 +780,7 @@ fn audioRows(app: *StudioApp, ui: *Ui, m: Metrics) void {
             .role = .list_item,
             .label = name,
             .value = if (st.mute) "left out of the film" else if (selected) "selected" else "in the film",
-            .actions = .{ .click = true },
+            .actions = .{ .click = true, .drag = true },
         });
         ui_mod.close();
 

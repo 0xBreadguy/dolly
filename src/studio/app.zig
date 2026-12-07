@@ -59,7 +59,7 @@ pub const Notice = struct {
     len: usize = 0,
     /// Offer an Undo link next to the message.
     undo: bool = false,
-    shown_ns: i128 = 0,
+    shown_sec: f64 = 0.0,
     life_sec: f32 = 7.0,
 
     pub fn text(self: *const Notice) []const u8 {
@@ -157,7 +157,9 @@ pub const StudioApp = struct {
     edit: ?TextEdit = null,
     /// True in the desktop window, where typed characters arrive through SDL directly.
     text_from_watch: bool = false,
-    last_down_ns: i128 = 0,
+    /// Monotonic simulation clock driven by `AppCallbacks.update`'s `time_secs` (VirtualClock when headless).
+    clock_sec: f64 = 0.0,
+    last_down_sec: f64 = -1.0,
     last_down_id: u32 = 0,
     notice: ?Notice = null,
 
@@ -180,6 +182,8 @@ pub const StudioApp = struct {
             .export_job = export_job_mod.ExportJob.init(allocator),
         };
         self.vp = vp_bridge.DollyViewport.init(allocator, &self.session);
+        self.vp.pointer_blocked_ctx = self;
+        self.vp.pointer_blocked_fn = viewportPointerBlockedCb;
         self.eval = self.vp.currentEval();
         if (self.session.current.audio != null) {
             _ = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, true);
@@ -201,6 +205,7 @@ pub const StudioApp = struct {
             .update = updateCb,
             .layout = layoutCb,
             .on_event = onEventCb,
+            .on_action = onActionCb,
         };
     }
 
@@ -330,7 +335,7 @@ pub const StudioApp = struct {
     // -----------------------------------------------------------------------
 
     pub fn setNotice(self: *StudioApp, undo: bool, comptime format: []const u8, args: anytype) void {
-        var n = Notice{ .undo = undo, .shown_ns = safe_fs.nowNs(), .life_sec = if (undo) 9.0 else 4.0 };
+        var n = Notice{ .undo = undo, .shown_sec = self.clock_sec, .life_sec = if (undo) 9.0 else 4.0 };
         const out = std.fmt.bufPrint(&n.buf, format, args) catch n.buf[0..0];
         n.len = out.len;
         self.notice = n;
@@ -647,6 +652,18 @@ pub const StudioApp = struct {
         }
     }
 
+    /// Filters UTF-8 text or paste payloads down to characters accepted by numeric fields.
+    pub fn typeText(self: *StudioApp, bytes: []const u8) void {
+        if (self.edit == null) return;
+        for (bytes) |ch| {
+            switch (ch) {
+                '0'...'9', '.', '-' => self.typeChar(ch),
+                ',' => self.typeChar('.'),
+                else => {},
+            }
+        }
+    }
+
     fn noticeKeyAdded(self: *StudioApp) void {
         const t = self.snappedTime(self.vp.playhead_sec);
         self.setNotice(true, "Added a keyframe at {d:.2} s to hold that change", .{t});
@@ -678,6 +695,11 @@ pub const StudioApp = struct {
             }
         }
         return null;
+    }
+
+    fn viewportPointerBlockedCb(raw: *anyopaque, x: f32, y: f32) bool {
+        const self: *StudioApp = @ptrCast(@alignCast(raw));
+        return self.wantsPointer(x, y);
     }
 
     /// True when the studio's own controls should get this pointer press, rather than the
@@ -742,10 +764,10 @@ pub const StudioApp = struct {
         }
 
         const f = found orelse return;
-        const now = safe_fs.nowNs();
-        const double = f.hit.id.id == self.last_down_id and (now - self.last_down_ns) < 400 * std.time.ns_per_ms;
+        const now = self.clock_sec;
+        const double = f.hit.id.id == self.last_down_id and now >= self.last_down_sec and (now - self.last_down_sec) < 0.4;
         self.last_down_id = f.hit.id.id;
-        self.last_down_ns = now;
+        self.last_down_sec = now;
 
         switch (f.hit.action) {
             .slider => |p| {
@@ -860,6 +882,8 @@ pub const StudioApp = struct {
                         self.typeChar('0' + digit);
                     }
                 },
+                .minus => if (!self.text_from_watch) self.typeChar('-'),
+                .period, .comma => if (!self.text_from_watch) self.typeChar('.'),
                 else => {},
             }
             return;
@@ -911,16 +935,59 @@ pub const StudioApp = struct {
         return true;
     }
 
+    fn onActionCb(raw: *anyopaque, act_in: kiln.headless.driver.SemanticAction) kiln.headless.driver.ActionResult {
+        const self: *StudioApp = @ptrCast(@alignCast(raw));
+        const p = params.fromSemId(act_in.target) orelse return .{ .err = "unknown_target" };
+        const sp = self.spec(p);
+        if (std.mem.eql(u8, act_in.action, "text")) {
+            const txt = act_in.value orelse return .{ .err = "missing_text" };
+            const v = params.parseTyped(sp, txt) orelse return .{ .err = "invalid_number" };
+            self.edit = null;
+            if (@abs(v - self.paramGet(p)) >= 1e-6) {
+                self.session.checkpoint("Type a value");
+                const inserted = self.paramSet(p, v);
+                if (inserted) self.noticeKeyAdded();
+            }
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "adjust")) {
+            const next_val: f32 = if (act_in.value) |txt|
+                params.parseTyped(sp, txt) orelse return .{ .err = "invalid_number" }
+            else if (act_in.delta) |d| blk: {
+                if (!std.math.isFinite(d)) return .{ .err = "invalid_delta" };
+                break :blk std.math.clamp(self.paramGet(p) + d, sp.min, sp.max);
+            } else return .{ .err = "missing_delta" };
+            if (@abs(next_val - self.paramGet(p)) >= 1e-6) {
+                self.session.checkpoint("Change a setting");
+                const inserted = self.paramSet(p, next_val);
+                if (inserted) self.noticeKeyAdded();
+            }
+            return .ok;
+        }
+        return .{ .err = "action_not_handled" };
+    }
+
     fn onEventCb(raw: *anyopaque, ev: host_types.Event) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         switch (ev) {
+            .quit, .resize, .file_drop => {},
+            .window_focus => |wf| {
+                if (!wf.focused) {
+                    self.shift_down = false;
+                    self.drag = .none;
+                    self.vp.dragging_orbit = false;
+                }
+            },
             .pointer_down => |p| self.pointerDown(p.x, p.y, p.mods),
             .pointer_move => |p| self.pointerMove(p.x),
             .pointer_up => self.pointerUp(),
             .key_down => |k| self.keyDown(k.key, k.mods),
             .key_up => |k| self.shift_down = k.mods.shift,
             .wheel => |w| _ = self.wheel(w.x, w.y, w.dy),
-            else => {},
+            .text_input => |ti| {
+                if (!self.text_from_watch) self.typeText(ti.text);
+            },
+            .paste => |pa| self.typeText(pa.text),
         }
     }
 
@@ -928,8 +995,9 @@ pub const StudioApp = struct {
     // Per-frame update
     // -----------------------------------------------------------------------
 
-    fn updateCb(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
+    fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
+        self.clock_sec = time_secs;
         const reloaded = self.session.tick(false);
         if (reloaded) self.afterHistory();
         const bounced = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, false);
@@ -948,8 +1016,9 @@ pub const StudioApp = struct {
         if (export_ended and self.export_job.getPhase() != .cancelled) self.export_open = true;
 
         var notice_live = false;
-        if (self.notice) |n| {
-            const age = @as(f64, @floatFromInt(safe_fs.nowNs() - n.shown_ns)) / 1e9;
+        if (self.notice) |*n| {
+            if (time_secs < n.shown_sec) n.shown_sec = time_secs;
+            const age = time_secs - n.shown_sec;
             if (age > n.life_sec) self.notice = null else notice_live = true;
         }
 
@@ -1175,7 +1244,9 @@ pub const StudioApp = struct {
 const sdl = kiln.host.sdl3.sdl;
 
 const SdlEventFilter = *const fn (userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool;
+// Local shim (https://github.com/0xBreadguy/kiln/issues/33): `kiln.host.sdl3.sdl` omits `SDL_SetWindowMinimumSize`.
 extern "c" fn SDL_SetWindowMinimumSize(window: ?*sdl.SDL_Window, min_w: c_int, min_h: c_int) bool;
+// Temporary desktop text watcher; Phase 2 replaces this with Kiln 1.0 `startTextInput()` + `.text_input`.
 extern "c" fn SDL_AddEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) bool;
 extern "c" fn SDL_RemoveEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) void;
 
@@ -1268,10 +1339,16 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         if (win.nextEvent(wait_ms)) |first_ev| {
             var ev: ?host_types.Event = first_ev;
             while (ev) |cur| : (ev = win.pollEvent()) {
+                // Keep event-time clock fresh across 4 Hz idle waits so double-click detection stays accurate.
+                app.clock_sec = elapsed + @as(f64, @floatFromInt(timer.readNs())) / 1_000_000_000.0;
                 pacer.invalidate();
                 switch (cur) {
                     .quit => running = false,
                     .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
+                    .window_focus => |wf| {
+                        if (!wf.focused) picture_drag = false;
+                        StudioApp.onEventCb(app, cur);
+                    },
                     .pointer_move => |p| {
                         app.shift_down = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
                         layout.setPointerState(p.x, p.y, app.isDragging() or picture_drag);
@@ -1313,6 +1390,8 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         if (k.key == .q and (k.mods.ctrl or k.mods.super)) running = false else StudioApp.onEventCb(app, cur);
                     },
                     .key_up => StudioApp.onEventCb(app, cur),
+                    .text_input, .paste => StudioApp.onEventCb(app, cur),
+                    .file_drop => {},
                 }
             }
         }
@@ -1419,7 +1498,8 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     try stdout.flush();
 }
 
-/// Kiln's headless layout holds 2048 elements; staying under it keeps every state drawable.
+/// Kiln's headless layout currently hardcodes 2048 elements (https://github.com/0xBreadguy/kiln/issues/34);
+/// staying under it keeps every state drawable.
 const HEADLESS_ELEMENT_BUDGET: i32 = 2000;
 
 fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, comptime name: []const u8) !void {
@@ -1505,24 +1585,30 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     if (std.mem.find(u8, resp.written(), "\"id\":\"key.time\"") == null) return error.MissingKeyframeInspector;
     if (app.selected_key != mid_key) return error.KeySelectFailed;
 
-    // 5. The presets menu, then apply one and undo it.
+    // 5. The presets menu (modal: background controls report occluded), then apply one and undo it.
     app.perform(.camera_toggle);
     app.perform(.deselect);
     app.perform(.presets_toggle);
     try snapshot(&driver, &resp, "studio-presets.png");
     {
+        // Background controls must be blocked by the modal presets menu under Kiln 1.0 semantics.
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}", &resp.writer);
+        if (std.mem.find(u8, resp.written(), "\"target_occluded\"") == null) return error.ModalOcclusionNotEnforced;
+
         const before = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(before);
-        app.perform(.{ .preset_apply = .cinematic_orbit });
+        try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.cinematic_orbit\"}");
         if (app.notice == null or !app.notice.?.undo) return error.PresetNoticeMissing;
         const applied = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(applied);
         if (std.mem.eql(u8, before, applied)) return error.PresetDidNothing;
-        app.perform(.notice_undo);
+        try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"notice.undo\"}");
         const restored = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(restored);
         if (!std.mem.eql(u8, before, restored)) return error.PresetUndoMismatch;
         app.notice = null;
+        driver.stepOne();
     }
 
     // 6. Stage and Passes views.

@@ -211,17 +211,10 @@ pub const McpServer = struct {
             },
         };
 
-        const transport: agent_bridge.Transport = if (self.live_socket_path) |sock|
-            .{ .unix_socket = .{
-                .socket_path = sock,
-                .timeout_ms = self.socket_timeout_ms,
-                .max_line_bytes = agent_bridge.MAX_LINE_BYTES,
-            } }
-        else
-            .{ .in_process = .{
-                .ctx = self,
-                .handle = handleInProcessKilnOp,
-            } };
+        const transport: agent_bridge.Transport = .{ .in_process = .{
+            .ctx = self,
+            .handle = handleKilnOp,
+        } };
 
         return agent_bridge.McpHost.init(self.allocator, .{
             .server_name = "dolly",
@@ -323,8 +316,25 @@ pub const McpServer = struct {
         return &self.cpu_driver.?;
     }
 
-    fn handleInProcessKilnOp(raw: *anyopaque, line: []const u8, writer: *std.Io.Writer) anyerror!void {
+    fn handleKilnOp(raw: *anyopaque, line: []const u8, writer: *std.Io.Writer) anyerror!void {
         const self: *McpServer = @ptrCast(@alignCast(raw));
+        if (self.live_socket_path) |sock| {
+            const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+            const resp = agent_bridge.sendSocketLine(self.allocator, sock, trimmed, self.socket_timeout_ms) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try writeSocketErrJson(writer, err);
+                try writer.writeByte('\n');
+                return;
+            };
+            defer self.allocator.free(resp);
+            try writer.writeAll(resp);
+            if (!std.mem.endsWith(u8, resp, "\n")) try writer.writeByte('\n');
+            return;
+        }
+        return self.handleInProcessKilnOp(line, writer);
+    }
+
+    fn handleInProcessKilnOp(self: *McpServer, line: []const u8, writer: *std.Io.Writer) anyerror!void {
         const is_act = blk: {
             var p = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch break :blk false;
             defer p.deinit();
@@ -349,9 +359,25 @@ pub const McpServer = struct {
         app.vp.mode = self.mode;
 
         if (is_act) app.beginAgentBatch("Studio action");
-        defer if (is_act) app.endAgentBatch();
+        var batch_closed = !is_act;
+        defer if (!batch_closed) {
+            _ = app.rollbackAgentBatch();
+        };
 
-        try drv.handleCommandJson(line, writer);
+        if (is_act) {
+            var act_buf: std.Io.Writer.Allocating = .init(self.allocator);
+            defer act_buf.deinit();
+            try drv.handleCommandJson(line, &act_buf.writer);
+            if (agent_bridge.responseIsError(self.allocator, act_buf.written())) {
+                _ = app.rollbackAgentBatch();
+            } else {
+                app.endAgentBatch();
+            }
+            batch_closed = true;
+            try writer.writeAll(act_buf.written());
+        } else {
+            try drv.handleCommandJson(line, writer);
+        }
 
         if (app.session.dirty) {
             app.session.flushSave() catch {};
@@ -378,7 +404,8 @@ pub const McpServer = struct {
         defer self.allocator.free(req);
 
         const resp = agent_bridge.sendSocketLine(self.allocator, sock, req, self.socket_timeout_ms) catch |err| {
-            try writeToolErrJson(out, @errorName(err));
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try writeSocketErrJson(out, err);
             return;
         };
         defer self.allocator.free(resp);
@@ -504,7 +531,7 @@ pub const McpServer = struct {
             else => null,
         } else null;
 
-        _ = domain.executeAct(
+        const res = domain.executeAct(
             self.allocator,
             &self.session,
             self.playhead_sec,
@@ -516,7 +543,7 @@ pub const McpServer = struct {
             try writeToolErrJson(out, @errorName(err));
             return;
         };
-        try domain.writeTelemetryJson(&self.session, self.playhead_sec, self.mode, null, 0.0, out);
+        try domain.writeTelemetryJsonWithWarning(&self.session, self.playhead_sec, self.mode, null, 0.0, res.warning, out);
     }
 
     fn toolSeekCb(ctx: ?*anyopaque, _: std.mem.Allocator, args_json: []const u8, out: *std.Io.Writer) anyerror!void {
@@ -610,7 +637,8 @@ pub const McpServer = struct {
     fn prepareLiveRender(self: *McpServer, out: *std.Io.Writer, out_stage_path: *?[]u8) !bool {
         const sock = self.live_socket_path orelse return true;
         const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_prepare_render\",\"reserve\":true}", self.socket_timeout_ms) catch |err| {
-            try writeToolErrJson(out, @errorName(err));
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try writeSocketErrJson(out, err);
             return false;
         };
         defer self.allocator.free(resp);
@@ -893,4 +921,10 @@ fn writeToolErrJson(writer: *std.Io.Writer, err_name: []const u8) !void {
     try writer.writeAll("{\"ok\":false,\"error\":");
     try std.json.Stringify.encodeJsonString(err_name, .{}, writer);
     try writer.writeByte('}');
+}
+
+fn writeSocketErrJson(writer: *std.Io.Writer, err: anyerror) !void {
+    try writer.writeAll("{\"ok\":false,\"error\":\"studio_unresponsive\",\"reason\":");
+    try std.json.Stringify.encodeJsonString(@errorName(err), .{}, writer);
+    try writer.writeAll(",\"hint\":\"Live Studio is not responding on its Unix socket. On macOS, a locked screen, asleep display, or fully occluded window pauses the vsync loop; unlock/focus Studio or run dolly mcp with --headless.\"}");
 }

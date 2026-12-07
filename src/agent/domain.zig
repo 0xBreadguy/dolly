@@ -118,10 +118,17 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
 };
 
+pub const ActWarning = struct {
+    code: []const u8,
+    detail: []const u8,
+    keyframe_id: ?[]const u8 = null,
+};
+
 pub const ActResult = struct {
     mutated_stage: bool = false,
     focus_uv: ?[2]f32 = null,
     focus_distance_m: ?f32 = null,
+    warning: ?ActWarning = null,
 };
 
 pub fn writeGetStageJson(session: *const watcher_mod.StageSession, writer: *std.Io.Writer) !void {
@@ -149,12 +156,45 @@ pub fn findShadowingKeyframe(s: *const stage_mod.Stage) ?[]const u8 {
     return null;
 }
 
+pub fn findOverridingKeyframeForParam(s: *const stage_mod.Stage, param: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, param, "lens.aperture_fstop")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.aperture_fstop != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "lens.focus_distance_m")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.focus_distance_m != null or ov.focus_point_uv != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "lens.focal_length_mm")) {
+        for (s.keyframes) |kf| {
+            if (kf.camera.fov_deg != null) return kf.id;
+        }
+    }
+    return null;
+}
+
 pub fn writeTelemetryJson(
     session: *const watcher_mod.StageSession,
     playhead_sec: f64,
     mode: pipe_mod.RenderMode,
     png_path: ?[]const u8,
     render_ms: f64,
+    writer: *std.Io.Writer,
+) !void {
+    return writeTelemetryJsonWithWarning(session, playhead_sec, mode, png_path, render_ms, null, writer);
+}
+
+pub fn writeTelemetryJsonWithWarning(
+    session: *const watcher_mod.StageSession,
+    playhead_sec: f64,
+    mode: pipe_mod.RenderMode,
+    png_path: ?[]const u8,
+    render_ms: f64,
+    warning: ?ActWarning,
     writer: *std.Io.Writer,
 ) !void {
     const s = &session.current;
@@ -166,6 +206,9 @@ pub fn writeTelemetryJson(
 
     const SnapshotPayload = struct {
         ok: bool = true,
+        warning: ?[]const u8 = null,
+        warning_detail: ?[]const u8 = null,
+        overridden_by_keyframe: ?[]const u8 = null,
         project: []const u8,
         mode: []const u8,
         playhead_sec: f64,
@@ -204,6 +247,9 @@ pub fn writeTelemetryJson(
     };
 
     const body = SnapshotPayload{
+        .warning = if (warning) |w| w.code else null,
+        .warning_detail = if (warning) |w| w.detail else null,
+        .overridden_by_keyframe = if (warning) |w| w.keyframe_id else null,
         .project = s.meta.name,
         .mode = @tagName(mode),
         .playhead_sec = eval.time_sec,
@@ -335,13 +381,22 @@ pub fn executeAct(
             s.stage = prev_stage;
         }
         try applyStageParam(s, param, val);
-        if (getBool(args, "apply_to_keyframes") orelse false) {
+        const apply_to_kfs = getBool(args, "apply_to_keyframes") orelse false;
+        var warning: ?ActWarning = null;
+        if (apply_to_kfs) {
             try clearConflictingKeyframeOverrides(allocator, session, param);
         } else {
             session.markDirty();
             try session.flushSave();
+            if (findOverridingKeyframeForParam(&session.current, param)) |kf_id| {
+                warning = .{
+                    .code = "overridden_by_keyframes",
+                    .detail = "Base parameter updated, but keyframes override this value; pass apply_to_keyframes: true to clear conflicting keyframe overrides.",
+                    .keyframe_id = kf_id,
+                };
+            }
         }
-        return .{ .mutated_stage = true };
+        return .{ .mutated_stage = true, .warning = warning };
     }
 
     if (std.mem.eql(u8, action, "click_to_focus")) {
@@ -445,7 +500,8 @@ pub fn executeAct(
 fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *watcher_mod.StageSession, param: []const u8) !void {
     const is_ap = std.mem.eql(u8, param, "lens.aperture_fstop");
     const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
-    if (!is_ap and !is_foc) {
+    const is_fl = std.mem.eql(u8, param, "lens.focal_length_mm");
+    if (!is_ap and !is_foc and !is_fl) {
         session.markDirty();
         try session.flushSave();
         return;
@@ -454,6 +510,7 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
     const copy = try allocator.dupe(stage_mod.Keyframe, orig);
     defer allocator.free(copy);
     for (copy) |*kf| {
+        if (is_fl) kf.camera.fov_deg = null;
         if (kf.overrides) |*ov| {
             if (is_ap) ov.aperture_fstop = null;
             if (is_foc) {

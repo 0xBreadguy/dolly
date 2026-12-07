@@ -1,10 +1,10 @@
 # Driving Dolly from an agent (MCP)
 
-`dolly mcp <dir> [--attach | --headless]` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can inspect the shot, change it, render stills or a full film, and check the delivered file — either **live inside an open `dolly open <dir>` Studio window** (co-directing alongside you) or **headlessly** with no display or audio device required.
+`dolly mcp <dir> [--attach | --headless] [--gpu]` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can inspect the shot, change it, render stills or a full film, and check the delivered file — either **live inside an open `dolly open <dir>` Studio window** (co-directing alongside you) or **headlessly** with no display or audio device required.
 
 - **Auto-attach (default):** probes for a running `dolly open <dir>` Studio window via its per-user, project-hash-scoped Unix-domain socket (`dolly-<8hex>`) and re-probes dynamically per request if Studio opens or closes later. When found, Dolly domain edits (`act`, `seek`, `get_stage`, `snapshot`) and built-in `kiln_*` UI tools route straight into Studio's authoritative in-memory `StageSession` — never mutating competing copies of `stage.json`.
 - **`--attach`:** requires an already-running `dolly open <dir>` Studio window and exits with an error if none is found.
-- **`--headless`:** skips live socket attachment and runs headlessly with lazy GPU initialization. If a live Studio window is open for `<dir>`, mutating `--headless` calls are refused (`live_studio_running`) so Studio's Policy Pill, drag protection, and undo history cannot be bypassed.
+- **`--headless`:** skips live socket attachment and runs headlessly with lazy GPU initialization (pure-CPU semantics for `kiln_*` by default). Add **`--gpu`** (`dolly mcp <dir> --headless --gpu`) to run headless `kiln_*` tools on Kiln's offscreen EGL/CGL `HeadlessDriver` so `kiln_export_frame` and PNG `kiln_snapshot` render full Studio UI frames without an interactive window. If a live Studio window is open for `<dir>`, mutating `--headless` calls are refused (`live_studio_running`) so Studio's Policy Pill, drag protection, and undo history cannot be bypassed.
 
 Every stage change persists atomically to `stage.json` (`solo` is never persisted). The server speaks JSON-RPC 2.0, one message per line, MCP protocol version `2024-11-05`, backed by Kiln's `kiln-agent` MCP server isolated behind `src/agent/bridge.zig`. There are **zero LLMs inside Dolly** — Dolly is a shared deterministic multiplayer stage driven by you and whatever external agent connects over MCP.
 
@@ -64,11 +64,11 @@ Dolly exposes its 6 domain tools alongside Kiln's 5 built-in semantic UI tools (
 | `seek` | Move the playhead (pauses live playback cleanly when attached) | one of `t_sec`, `frame`, `state_id`, `keyframe_id`, `cue_id` |
 | `render` | Still, sound sheet, audio bounce or full video | `out_path` (required), `mode` (`film`/`stage`/`passes`/`sound`/`bounce`), `still_sec` or `frame`, `width`, `height`, `dof_taps`, `codec` (`h264`/`hevc10`/`prores4444`), `transparent`, `stems`, `verify_cues` |
 | `verify_cues` | Check a delivered MP4/MOV against the stage's cues and loudness targets | `media_path` (required), `report_path` |
-| `kiln_snapshot` | Inspect the Studio semantic tree (including `stage.camera_focus` and `stage.loupe` `meta` JSON) and optional jailed PNG (live Studio only; headless is semantics-only) | `include_hidden`, `png`, `probe` |
-| `kiln_act` | Click/adjust/type/key or atomic batch `steps` against Studio semantic controls (partially failed batches roll back cleanly) | `action`, `target`, `value`, `delta`, `key`, `steps`, `include_snapshot` |
+| `kiln_snapshot` | Inspect the Studio semantic tree (including `stage.camera_focus` and `stage.loupe` `meta` JSON in both live and headless modes) and optional jailed PNG (live Studio or `--headless --gpu`) | `include_hidden`, `png`, `probe` |
+| `kiln_act` | Click/adjust/type/key or atomic batch `steps` against Studio semantic controls (auto-scrolls valid inspector controls into view; partially failed batches roll back stage edits and scroll state cleanly) | `action`, `target`, `value`, `delta`, `key`, `steps`, `include_snapshot` |
 | `kiln_seek` | Step or settle Studio simulation/springs or seek by `time_ms` | `frames`, `time_ms`, `settle`, `max_frames` |
 | `kiln_resize` | Resize headless viewport dimensions (safely refused in live windowed Studio) | `width`, `height`, `dpr` |
-| `kiln_export_frame` | Capture an offscreen-FBO PNG of live Studio relative to `<dir>/out` (returns `capture_unsupported` in `--headless` mode) | `png` |
+| `kiln_export_frame` | Capture an offscreen-FBO PNG of live Studio or `--headless --gpu` Studio relative to `<dir>/out` (returns `capture_unsupported` in pure-CPU `--headless` mode) | `png` |
 
 ## Live Co-Director Controls in Studio
 
@@ -76,9 +76,10 @@ When `dolly open <dir>` is running alongside an attached MCP agent:
 
 - **Policy Pill (`agent.policy`):** Toggle between **`Agent: Co-Direct`** (agents can edit with provenance-tagged Undo; second concurrent exports and `solo` persistence remain blocked) and **`Agent: Inspect`** (strictly read-only: `get_stage`, `snapshot`, and `kiln_snapshot` succeed while all mutating `act` / `kiln_act` and `seek` / `kiln_seek` calls are refused with `action_refused`).
 - **Drag Protection:** While you are dragging a slider, timeline handle, or 3D viewport orbit, mutating agent actions and seeks (`act`, `seek`, `kiln_act`, `kiln_seek`) are automatically refused (`action_refused` / `user_dragging`).
+- **Occlusion & Lock-Screen Resilience:** When the Studio window is occluded, minimized, hidden, or behind a locked screen, `dolly open` automatically suppresses `swapBuffers()` and switches to a timer-driven socket poll/drain cadence so live MCP calls keep answering without vsync stalls, then cleanly restores presentation when visible again.
 - **Live Interactive Guardrails:** In live-attach mode, synchronous `snapshot` PNG captures are capped at `1920×1080` and `64` DoF taps so Studio stays responsive (use `render` for 4K / 256-tap stills and video, which run out-of-process in `dolly mcp`), `kiln_seek` / `kiln_act` step budgets are capped at 16 steps per RPC, and `kiln_export_frame` refuses `time_ms` (use `seek` to move Studio's authoritative playhead first).
 - **Coalesced Agent Undo & Ghost Reticle:** Multi-step agent batches collapse into a single `Agent: ...` undo checkpoint with a one-click `Undo` notice (`Ctrl+Z` rolls the whole batch back). Agent focus-rack / viewport actions animate a translucent **Ghost Reticle** gliding to the target UV and fading out.
-- **The Glass Witness (`L` or `view.loupe`):** Toggles a live circular 6× optical subpixel loupe sampling the live HDR scene/final frame at the pointer UV, and publishes a `stage.loupe` `viewport_object` semantic node (`meta`: `uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`) alongside rich `stage.camera_focus` optical `meta` so agents can inspect subpixel visibility and focus sharpness without OCR.
+- **The Glass Witness (`L`, `view.loupe`, or `act set_loupe`):** Toggles and aims a live circular 6× optical subpixel loupe sampling the live HDR scene/final frame at either viewport `uv` or camera-independent UI-plane `virtual_px`, and publishes both `loupe` telemetry in `snapshot`/`act` responses and a `stage.loupe` `viewport_object` semantic node (`meta`: `uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`) in live and headless modes.
 
 With a visual mode, `render` makes a still PNG when you pass `still_sec` or `frame`, and the full film (`.mp4` or `.mov`) when you pass neither.
 
@@ -87,7 +88,8 @@ With a visual mode, `render` makes a still PNG when you pass `still_sec` or `fra
 | `action` | Arguments | Notes |
 | :--- | :--- | :--- |
 | `set_param` | `param`, `value`, `apply_to_keyframes` | `param` is a dotted name from `get_stage`, such as `lens.aperture_fstop` or `film.bloom_intensity` |
-| `click_to_focus` | `uv` (`[u, v]` in 0..1), `apply_to_keyframes` | Raycasts onto the UI plane and sets the focus distance |
+| `click_to_focus` | `uv` (`[u, v]` in 0..1) **or** `virtual_px` (`[x, y]` in UI-plane virtual pixels), `apply_to_keyframes` | Focuses onto the UI plane by viewport UV or framing-independent UI pixel coordinates |
+| `set_loupe` | `enabled` (bool), `uv` (`[u, v]`) **or** `virtual_px` (`[x, y]`) | Enables/disables and aims the 6× Glass Witness loupe deterministically without modifying `stage.json`; returns `loupe` optical telemetry |
 | `apply_preset` | `preset` | `macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt` |
 | `upsert_keyframe` | `id`, `t_sec`, `position`, `target`, `roll_deg`, `fov_deg`, `aperture_fstop`, `focus_distance_m`, `easing` | `easing`: `linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring` |
 | `upsert_cue` | `id`, `t_sec`, `kind`, `label`, `tol_ms`, `state_id`, `stem_id` | `kind` defaults to `state_cut`; others include `camera_hit`, `audio_beat`, `marker` |
@@ -115,9 +117,9 @@ These are real requests and work as-is against a project made with `dolly init m
 ## Things that trip agents up
 
 - **Path rules differ between Dolly and `kiln_*` tools.** Dolly's `snapshot`, `render`, and `verify_cues` resolve `png_path`, `out_path`, and `report_path` against the MCP server's working directory (pass absolute paths). Kiln's `kiln_snapshot` (`png`) and `kiln_export_frame` (`png`) are jailed to relative paths under `<dir>/out`.
-- **Headless MCP is semantics-only for `kiln_*` UI capture.** In `--headless` mode, Studio runs on Kiln's CPU driver (`draws: 0`), so `kiln_export_frame` and PNG `kiln_snapshot` return `capture_unsupported`. Use Dolly's `snapshot` (`png_path`) or `render` to produce rendered frames headlessly.
-- **Live attach on macOS needs an unlocked, awake display.** When macOS locks the screen, sleeps the display, or fully occludes the `dolly open` window, vsync stalls Studio's frame loop and attached MCP calls return `studio_unresponsive` with a hint. Unlock/focus Studio or run `dolly mcp --headless`.
-- **Scrolled-out controls return `target_clipped` (batches roll back atomically).** `kiln_act` rejects controls scrolled outside the inspector's visible clip rect with `target_clipped`. If any step in a multi-step `kiln_act` batch fails, Dolly rolls back the entire batch's stage changes and undo checkpoint so you never hold a half-applied edit.
+- **Headless `--gpu` enables Studio UI PNG capture without a window.** Plain `--headless` runs Studio on Kiln's CPU driver (`draws: 0`), where `kiln_export_frame` and PNG `kiln_snapshot` return `capture_unsupported`. Pass `--headless --gpu` to run Kiln's offscreen EGL/CGL `HeadlessDriver` for full Studio PNG captures, or use Dolly's `snapshot` (`png_path`) / `render` for pure 3D frames.
+- **Auto-scroll and atomic batch rollback.** Valid controls scrolled outside the inspector's visible clip rect (such as `film.bloom_intensity` at `1440×810`) are automatically scrolled into view before `kiln_act` runs. If any step in a multi-step `kiln_act` batch genuinely fails, Dolly rolls back the entire batch's stage changes, undo checkpoint, and inspector scroll position cleanly.
+- **Target UI landmarks in `virtual_px` to stay framing-independent.** Both `click_to_focus` and `set_loupe` accept `virtual_px` (`[x, y]` in `surface.virtual_resolution` pixel coordinates) in addition to viewport `uv`, removing probe-render guesswork as the camera moves.
 - **Keyframes win over base values.** If the shot has lens keyframes, `set_param` on `lens.aperture_fstop`, `lens.focus_distance_m`, or `lens.focal_length_mm` updates the base value and returns `"warning": "overridden_by_keyframes"` while the keyframes keep overriding it. Pass `"apply_to_keyframes": true` to clear the conflicting overrides (`click_to_focus` does this by default).
 - **Calibrate camera rides from data.** The audio report (`render` with `mode: "bounce"` or `"sound"`) includes percentiles for `camera.speed`, `camera.distance_m` and the other telemetry signals. Use them to set a ride's input range instead of guessing.
 - **Look at what you render.** Telemetry tells you the focus distance and coverage, but only the PNG tells you whether the shot reads. Open the stills and sound sheets.

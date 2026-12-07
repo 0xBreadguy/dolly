@@ -1381,6 +1381,12 @@ pub const LiveStudioHost = struct {
             var rendered_png: ?[]const u8 = null;
             var render_ms: f64 = 0.0;
             if (domain.getStr(args, "png_path")) |png_path| {
+                // `--record` promises output only to `--out`/`--log`: refuse file writes even from
+                // a client that reaches the recorder's private socket directly.
+                if (self.app.recording) {
+                    try writeDollyErr(writer, "action_refused", "recording");
+                    return;
+                }
                 const is_sound = if (domain.getStr(args, "mode")) |ms| std.mem.eql(u8, ms, "sound") else false;
                 if (!is_sound) {
                     const w = domain.getClampedU32(args, "width", 1280, 160, 3840) catch |err| {

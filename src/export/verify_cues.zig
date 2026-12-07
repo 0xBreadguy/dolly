@@ -10,6 +10,10 @@ pub const StreamInfo = struct {
     nb_frames: u64 = 0,
     has_audio: bool = false,
     fps_mismatch: bool = false,
+    /// Video frames are not evenly spaced on the `1/fps` grid from 0 (variable frame rate,
+    /// dropped or duplicated timestamps, or an offset start). Visual timing is measured by frame
+    /// index, so it cannot be trusted and every visual cue fails.
+    nonuniform_timing: bool = false,
     color_space: []const u8 = "unknown",
     codec_name: []const u8 = "unknown",
     audio_codec: []const u8 = "none",
@@ -115,6 +119,11 @@ pub fn verifyMedia(
     if (stream.fps > 1.0 and @abs(stream.fps - expected_fps) > 0.5) {
         stream.fps_mismatch = true;
     }
+    if (stream.width > 0) {
+        const pts = try probeVideoPts(allocator, media_path);
+        defer allocator.free(pts);
+        stream.nonuniform_timing = !ptsOnFrameGrid(pts, fps);
+    }
 
     // Build list of cues to check: explicit stage.cues[], or auto-derived state transitions if empty
     var cue_specs: std.ArrayList(stage_mod.Cue) = .empty;
@@ -145,7 +154,11 @@ pub fn verifyMedia(
     var max_abs_delta: f64 = 0.0;
 
     for (cue_specs.items, 0..) |cue, i| {
-        const res = try evaluateSingleCue(allocator, s, media_path, stream, fps, cue);
+        var res = try evaluateSingleCue(allocator, s, media_path, stream, fps, cue);
+        if (stream.nonuniform_timing and isFrameTimedCue(cue.kind) and !std.mem.eql(u8, res.reason, "marker")) {
+            res.passed = false;
+            res.reason = "nonuniform_frame_timing";
+        }
         results[i] = res;
         if (res.passed) {
             passed_count += 1;
@@ -191,7 +204,7 @@ pub fn verifyMedia(
     const loudness_ok = if (loudness) |l| (!l.gated or l.passed) else true;
 
     return .{
-        .ok = (failed_count == 0 and !stream.fps_mismatch and loudness_ok),
+        .ok = (failed_count == 0 and !stream.fps_mismatch and !stream.nonuniform_timing and loudness_ok),
         .media_path = media_path,
         .stream = stream,
         .loudness = loudness,
@@ -201,6 +214,61 @@ pub fn verifyMedia(
         .max_abs_delta_ms = max_abs_delta,
         .cues = results,
     };
+}
+
+/// Cues timed from decoded video frames (everything except audio beats; markers never measure).
+fn isFrameTimedCue(kind: []const u8) bool {
+    return !std.mem.eql(u8, kind, "audio_beat");
+}
+
+/// Presentation times of the first video stream's packets, sorted. Reads packet headers only,
+/// so it is cheap even for long films.
+fn probeVideoPts(allocator: std.mem.Allocator, media_path: []const u8) ![]f64 {
+    const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
+        .argv = &.{
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            media_path,
+        },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return error.FfprobeFailed;
+
+    var list: std.ArrayList(f64) = .empty;
+    errdefer list.deinit(allocator);
+    var lines = std.mem.tokenizeAny(u8, res.stdout, "\r\n");
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t,");
+        const v = std.fmt.parseFloat(f64, line) catch continue; // "N/A"
+        if (std.math.isFinite(v)) try list.append(allocator, v);
+    }
+    const out = try list.toOwnedSlice(allocator);
+    std.mem.sort(f64, out, {}, std.sort.asc(f64));
+    return out;
+}
+
+/// True when sorted presentation times sit on the `k / fps` grid, at most a quarter frame off:
+/// what the frame-index timing in `verifyVisualCue` assumes. A file with no timestamps passes
+/// (there is nothing to contradict the assumption).
+pub fn ptsOnFrameGrid(pts_sorted: []const f64, fps: f64) bool {
+    if (!(fps > 0.0)) return false;
+    const period = 1.0 / fps;
+    const slack = 0.25 * period;
+    for (pts_sorted, 0..) |t, i| {
+        if (@abs(t * fps - @round(t * fps)) * period > slack) return false;
+        if (i > 0 and @abs((t - pts_sorted[i - 1]) - period) > slack) return false;
+    }
+    return true;
 }
 
 fn evaluateSingleCue(
@@ -238,20 +306,8 @@ fn evaluateSingleCue(
                 .reason = "no_audio_stream_in_media",
             };
         }
-        // If `expect.stem_id` is set and the printed stem WAV sits beside the delivered media,
-        // verify onset cleanly on the isolated stem (zero music/reverb bleed).
-        if (expect.stem_id) |sid| {
-            if (safe_fs.isSafePathSegment(sid)) {
-                const media_dir = std.Io.Dir.path.dirname(media_path) orelse ".";
-                const stem_fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{sid});
-                defer allocator.free(stem_fname);
-                const stem_path = try std.Io.Dir.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
-                defer allocator.free(stem_path);
-                if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), stem_path, .{})) |_| {
-                    return verifyAudioBeat(allocator, stem_path, cue, tol_ms);
-                } else |_| {}
-            }
-        }
+        // Always measure the delivered file. A stem WAV lying next to it (`expect.stem_id`) is
+        // not evidence: it can be stale or missing from the mix, so it never certifies a beat.
         return verifyAudioBeat(allocator, media_path, cue, tol_ms);
     }
 
@@ -297,66 +353,82 @@ const THUMB_H: usize = 90;
 const BLOCK_PX: usize = 10;
 const BLOCKS_X: usize = THUMB_W / BLOCK_PX;
 const BLOCKS_Y: usize = THUMB_H / BLOCK_PX;
-/// Frames of slack on each side of the expected crossfade span `[t, t + dur]`.
+/// Frames of slack on each side of a candidate crossfade span.
 pub const CROSSFADE_SPAN_MARGIN_FRAMES: usize = 1;
-/// Frame intervals on each side of the span used for the local baselines.
+/// Frame intervals on each side of a candidate span used for its local baselines.
 pub const CROSSFADE_FLANK_FRAMES: usize = 4;
+/// A placement further from the expected span must carry this much more excess (relative) to win,
+/// so camera residue doesn't nudge an on-time fade a frame over, while a fade two frames late
+/// (whose on-time placement loses its last interval) still gets measured whole.
+pub const CROSSFADE_SHIFT_HYSTERESIS: f64 = 0.05;
 
 pub const CrossfadeMeasure = struct {
-    /// Excess-weighted centroid of the transition, comparable to `t + 0.5 * dur`.
+    /// Excess-weighted centroid of the located transition.
     center_t_sec: f64,
+    /// The same centroid for the stage's smoothstep sampled on the frame grid: where
+    /// `center_t_sec` should land. Equals `t + 0.5 * dur` for frame-aligned fades.
+    expected_center_t_sec: f64,
+    /// Frames between the expected span and the located one (negative = early).
+    shift_frames: i64,
     peak_excess: f64,
+    total_excess: f64,
+    /// The largest single interval's share of `total_excess` (about 1.0 for a hard cut).
+    peak_share: f64,
+    /// The share a frame-sampled smoothstep of this length and phase would have.
+    expected_peak_share: f64,
+    /// Delta indices `[lo, hi]` (relative to `first_frame`) the transition was measured over.
+    lo: usize,
+    hi: usize,
     baseline_pre: f64,
     baseline_post: f64,
+
+    /// A single-interval jump where a fade spread over several intervals was expected: the
+    /// measured peak share sits closer to a hard cut (1.0) than to the expected profile.
+    pub fn looksLikeHardCut(self: CrossfadeMeasure) bool {
+        return self.peak_share > self.expected_peak_share + 0.5 * (1.0 - self.expected_peak_share);
+    }
 };
 
-/// Measures where a crossfade sits from a series of frame-difference energies.
-///
-/// `deltas[j]` is the difference between frames `first_frame + j` and `first_frame + j + 1`
-/// (midpoint time `(first_frame + j + 0.5) / fps`). Only intervals inside the expected span
-/// `[start_t, start_t + dur]` widened by `CROSSFADE_SPAN_MARGIN_FRAMES` are weighted, so camera
-/// motion before or after the transition never pulls the centroid. Each side gets its own local
-/// baseline (median of `CROSSFADE_FLANK_FRAMES` intervals just outside the span). If a keyframe
-/// lies inside the span the baseline steps from the pre to the post level there, because camera
-/// speed may jump at a keyframe (the starter presets start a `cubic_out` move exactly at the
-/// palette cue); otherwise it is interpolated linearly. Returns null when nothing in the span
-/// rises above the baseline.
-pub fn measureCrossfadeCentroid(
-    deltas: []const f64,
-    first_frame: u64,
-    fps: f64,
-    start_t_sec: f64,
-    dur_sec: f64,
-    keyframe_times: []const f64,
-) ?CrossfadeMeasure {
-    const n = deltas.len;
-    if (n == 0 or !(fps > 0.0) or !(dur_sec > 0.0) or !std.math.isFinite(start_t_sec)) return null;
-    const first: i64 = @intCast(first_frame);
-    const n_i: i64 = @intCast(n);
+const RegionExcess = struct {
+    sum: f64,
+    t_sum: f64,
+    peak: f64,
+    base_pre: f64,
+    base_post: f64,
+};
 
-    // The mix is 0 at `start_t` and reaches 1 at `start_t + dur`, so the first changed interval
-    // starts at the last frame <= start_t and the last one ends at the first frame >= start_t + dur.
-    const js: i64 = @as(i64, @intFromFloat(@floor(start_t_sec * fps + 1e-6))) - first;
-    const je: i64 = @as(i64, @intFromFloat(@ceil((start_t_sec + dur_sec) * fps - 1e-6))) - 1 - first;
-    const margin: i64 = @intCast(CROSSFADE_SPAN_MARGIN_FRAMES);
-    const lo: i64 = @max(0, js - margin);
-    const hi: i64 = @min(n_i - 1, @max(js, je) + margin);
-    if (hi < lo) return null;
-
+/// Positive excess of `deltas[lo..hi]` over local baselines: the median of up to
+/// `CROSSFADE_FLANK_FRAMES` intervals on each side. Camera speed may jump at a keyframe (the
+/// starter presets start a `cubic_out` move exactly at the palette cue), so a flank never reaches
+/// across a keyframe to the far side of the region's edge, and if a keyframe lies inside the
+/// region the baseline steps from the pre to the post level there; otherwise it is interpolated
+/// linearly.
+fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, keyframe_times: []const f64) RegionExcess {
+    const n_i: i64 = @intCast(deltas.len);
     const flank: i64 = @intCast(CROSSFADE_FLANK_FRAMES);
+    const t_lo = @as(f64, @floatFromInt(first + lo)) / fps;
+    const t_hi = @as(f64, @floatFromInt(first + hi + 1)) / fps;
+    // Frame-index bounds the flanks may not cross: the last keyframe at or before the region's
+    // start, and the first one at or after its end.
+    var pre_floor: i64 = lo - flank;
+    var post_ceil: i64 = hi + 1 + flank;
+    for (keyframe_times) |k| {
+        const kf: i64 = @intFromFloat(@ceil(k * fps - 1e-6));
+        if (k <= t_lo + 1e-9) pre_floor = @max(pre_floor, kf - first);
+        const kc: i64 = @intFromFloat(@floor(k * fps + 1e-6));
+        if (k >= t_hi - 1e-9) post_ceil = @min(post_ceil, kc - first);
+    }
     var pre_buf: [CROSSFADE_FLANK_FRAMES]f64 = undefined;
     var post_buf: [CROSSFADE_FLANK_FRAMES]f64 = undefined;
-    const pre_lo: usize = @intCast(@max(0, lo - flank));
+    const pre_lo: usize = @intCast(std.math.clamp(pre_floor, 0, lo));
     const pre = deltas[pre_lo..@intCast(lo)];
-    const post_hi: usize = @intCast(@min(n_i, hi + 1 + flank));
+    const post_hi: usize = @intCast(std.math.clamp(post_ceil, hi + 1, n_i));
     const post = deltas[@intCast(hi + 1)..post_hi];
     const pre_med = medianSmall(pre, &pre_buf);
     const post_med = medianSmall(post, &post_buf);
     const base_pre: f64 = pre_med orelse post_med orelse 0.0;
     const base_post: f64 = post_med orelse base_pre;
 
-    const t_lo = @as(f64, @floatFromInt(first + lo)) / fps;
-    const t_hi = @as(f64, @floatFromInt(first + hi + 1)) / fps;
     var kink: ?f64 = null;
     for (keyframe_times) |k| {
         if (k > t_lo and k < t_hi) {
@@ -365,9 +437,7 @@ pub fn measureCrossfadeCentroid(
         }
     }
 
-    var w_sum: f64 = 0.0;
-    var t_sum: f64 = 0.0;
-    var peak: f64 = 0.0;
+    var out = RegionExcess{ .sum = 0.0, .t_sum = 0.0, .peak = 0.0, .base_pre = base_pre, .base_post = base_post };
     const span_len: f64 = @floatFromInt(@max(@as(i64, 1), hi - lo));
     var j: i64 = lo;
     while (j <= hi) : (j += 1) {
@@ -377,16 +447,108 @@ pub fn measureCrossfadeCentroid(
         else
             base_pre + (base_post - base_pre) * (@as(f64, @floatFromInt(j - lo)) / span_len);
         const ex = @max(0.0, deltas[@intCast(j)] - base);
-        w_sum += ex;
-        t_sum += ex * t_mid;
-        peak = @max(peak, ex);
+        out.sum += ex;
+        out.t_sum += ex * t_mid;
+        out.peak = @max(out.peak, ex);
     }
-    if (w_sum <= 1e-12) return null;
+    return out;
+}
+
+fn smoothstepAt(frame: i64, fps: f64, start_t_sec: f64, dur_sec: f64) f64 {
+    const u = std.math.clamp((@as(f64, @floatFromInt(frame)) / fps - start_t_sec) / dur_sec, 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
+/// Locates a crossfade in a series of frame-difference energies and measures where it sits.
+///
+/// `deltas[j]` is the difference between frames `first_frame + j` and `first_frame + j + 1`
+/// (midpoint time `(first_frame + j + 0.5) / fps`). The expected span covers the intervals where
+/// the stage's smoothstep mix changes; it is slid across the whole series (widened by
+/// `CROSSFADE_SPAN_MARGIN_FRAMES`) and the placement with the most excess over its local baselines
+/// (see `regionExcess`) is the transition, near-ties going to the smallest shift
+/// (`CROSSFADE_SHIFT_HYSTERESIS`). Measuring the whole
+/// located transition, not just the part that overlaps the expected span, keeps a late or early
+/// fade from being clipped towards the expected time, and a stronger change elsewhere in the
+/// window wins over a small blip on the span. The centroid of that placement is compared with the
+/// same centroid of the frame-sampled smoothstep, so the two use one convention whatever the
+/// fade's length or phase. Returns null when nothing rises above the baselines.
+pub fn measureCrossfade(
+    deltas: []const f64,
+    first_frame: u64,
+    fps: f64,
+    start_t_sec: f64,
+    dur_sec: f64,
+    keyframe_times: []const f64,
+) ?CrossfadeMeasure {
+    const n = deltas.len;
+    if (n == 0 or !(fps > 0.0) or !(dur_sec > 0.0) or !std.math.isFinite(start_t_sec) or !std.math.isFinite(dur_sec)) return null;
+    const first: i64 = @intCast(first_frame);
+    const n_i: i64 = @intCast(n);
+
+    // The mix is 0 at `start_t` and reaches 1 at `start_t + dur`, so the first changed interval
+    // starts at the last frame <= start_t and the last one ends at the first frame >= start_t + dur.
+    const fs: i64 = @intFromFloat(@floor(start_t_sec * fps + 1e-6));
+    const fe: i64 = @max(fs + 1, @as(i64, @intFromFloat(@ceil((start_t_sec + dur_sec) * fps - 1e-6))));
+
+    // Expected profile on the frame grid.
+    var e_sum: f64 = 0.0;
+    var e_tsum: f64 = 0.0;
+    var e_peak: f64 = 0.0;
+    var f: i64 = fs;
+    while (f < fe) : (f += 1) {
+        const e = smoothstepAt(f + 1, fps, start_t_sec, dur_sec) - smoothstepAt(f, fps, start_t_sec, dur_sec);
+        e_sum += e;
+        e_tsum += e * (@as(f64, @floatFromInt(f)) + 0.5) / fps;
+        e_peak = @max(e_peak, e);
+    }
+    const expected_center = if (e_sum > 1e-12) e_tsum / e_sum else start_t_sec + 0.5 * dur_sec;
+    const expected_share = if (e_sum > 1e-12) e_peak / e_sum else 1.0;
+
+    const js = fs - first;
+    const je = fe - 1 - first;
+    const margin: i64 = @intCast(CROSSFADE_SPAN_MARGIN_FRAMES);
+    // Shifts that keep the whole expected span inside the series; shift 0 is always tried, even
+    // when the window clips it, so a short window still measures what it has.
+    const s_min: i64 = @min(0, -js);
+    const s_max: i64 = @max(0, (n_i - 1) - je);
+
+    var best: ?RegionExcess = null;
+    var best_shift: i64 = 0;
+    var best_lo: i64 = 0;
+    var best_hi: i64 = 0;
+    const reach: i64 = @max(-s_min, s_max);
+    var r: i64 = 0;
+    while (r <= reach) : (r += 1) {
+        for ([_]i64{ -r, r }, 0..) |s, side| {
+            if (r == 0 and side == 1) continue;
+            if (s < s_min or s > s_max) continue;
+            const lo = @max(0, js + s - margin);
+            const hi = @min(n_i - 1, je + s + margin);
+            if (hi < lo) continue;
+            const reg = regionExcess(deltas, first, fps, lo, hi, keyframe_times);
+            const beats = if (best) |b| reg.sum > b.sum * (1.0 + CROSSFADE_SHIFT_HYSTERESIS) + 1e-15 else true;
+            if (beats) {
+                best = reg;
+                best_shift = s;
+                best_lo = lo;
+                best_hi = hi;
+            }
+        }
+    }
+    const reg = best orelse return null;
+    if (reg.sum <= 1e-12) return null;
     return .{
-        .center_t_sec = t_sum / w_sum,
-        .peak_excess = peak,
-        .baseline_pre = base_pre,
-        .baseline_post = base_post,
+        .center_t_sec = reg.t_sum / reg.sum,
+        .expected_center_t_sec = expected_center,
+        .shift_frames = best_shift,
+        .peak_excess = reg.peak,
+        .total_excess = reg.sum,
+        .peak_share = reg.peak / reg.sum,
+        .expected_peak_share = expected_share,
+        .lo = @intCast(best_lo),
+        .hi = @intCast(best_hi),
+        .baseline_pre = reg.base_pre,
+        .baseline_post = reg.base_post,
     };
 }
 
@@ -554,33 +716,43 @@ fn verifyVisualCue(
 
     // Measure transition timestamp:
     // - For hard cuts: exact frame boundary of max delta (a full-frame cut dominates any camera move).
-    // - For crossfades: block-mean centroid restricted to the expected span (`measureCrossfadeCentroid`).
-    const is_crossfade = crossfade_dur > 0.05;
-    const measured_opt: ?f64 = blk: {
-        if (is_crossfade) {
-            const block_deltas = try blockMeanDeltas(allocator, pixels, n_frames);
-            defer allocator.free(block_deltas);
-            const m = measureCrossfadeCentroid(block_deltas, win_start_frame, fps, cue.t_sec, crossfade_dur, keyframe_times) orelse break :blk null;
-            break :blk m.center_t_sec;
-        }
-        break :blk @as(f64, @floatFromInt(win_start_frame + best_idx + 1)) / fps;
-    };
-    const measured_t = measured_opt orelse {
-        return .{
-            .id = cue.id,
-            .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = expected_peak,
-            .tol_ms = tol_ms,
-            .peak_signal = best_val,
-            .baseline_signal = baseline,
-            .passed = false,
-            .reason = "crossfade_not_found_near_cue",
+    // - For crossfades of any length: the located transition's block-mean centroid against the
+    //   frame-sampled smoothstep's centroid (`measureCrossfade`), so a one-frame fade and a long
+    //   one follow the same convention.
+    const is_crossfade = crossfade_dur > 1e-6;
+    var expected_t = expected_peak;
+    var measured_t: f64 = undefined;
+    var signal_peak = best_val;
+    var hard_cut_instead = false;
+    if (is_crossfade) {
+        const block_deltas = try blockMeanDeltas(allocator, pixels, n_frames);
+        defer allocator.free(block_deltas);
+        const m = measureCrossfade(block_deltas, win_start_frame, fps, cue.t_sec, crossfade_dur, keyframe_times) orelse {
+            return .{
+                .id = cue.id,
+                .kind = cue.kind,
+                .expected_t_sec = cue.t_sec,
+                .expected_peak_t_sec = expected_peak,
+                .tol_ms = tol_ms,
+                .peak_signal = best_val,
+                .baseline_signal = baseline,
+                .passed = false,
+                .reason = "crossfade_not_found_near_cue",
+            };
         };
-    };
+        measured_t = m.center_t_sec;
+        expected_t = m.expected_center_t_sec;
+        // The signal must come from the located transition itself, not from the strongest change
+        // anywhere in the window.
+        signal_peak = 0.0;
+        for (deltas[m.lo .. m.hi + 1]) |d| signal_peak = @max(signal_peak, d);
+        hard_cut_instead = m.looksLikeHardCut();
+    } else {
+        measured_t = @as(f64, @floatFromInt(win_start_frame + best_idx + 1)) / fps;
+    }
 
-    const delta_ms = (measured_t - expected_peak) * 1000.0;
-    const excess = best_val - baseline;
+    const delta_ms = (measured_t - expected_t) * 1000.0;
+    const excess = signal_peak - baseline;
 
     // Linear-light deltas on dark UIs are smaller in numeric amplitude than sRGB, and crossfades spread
     // luminance change over `dur * fps` frames — scale threshold accordingly while keeping excess check strict.
@@ -590,21 +762,28 @@ fn verifyVisualCue(
     else
         lin_min;
 
-    const signal_ok = (best_val >= eff_min_delta) and (excess >= eff_min_delta * 0.35 or best_val >= lin_min * 1.5);
+    const signal_ok = (signal_peak >= eff_min_delta) and (excess >= eff_min_delta * 0.35 or signal_peak >= lin_min * 1.5);
     const timing_ok = @abs(delta_ms) <= tol_ms;
 
     return .{
         .id = cue.id,
         .kind = cue.kind,
         .expected_t_sec = cue.t_sec,
-        .expected_peak_t_sec = expected_peak,
+        .expected_peak_t_sec = expected_t,
         .measured_t_sec = measured_t,
         .delta_ms = delta_ms,
         .tol_ms = tol_ms,
-        .peak_signal = best_val,
+        .peak_signal = signal_peak,
         .baseline_signal = baseline,
-        .passed = signal_ok and timing_ok,
-        .reason = if (!signal_ok) "visual_delta_below_threshold" else if (!timing_ok) "timing_out_of_tolerance" else "ok",
+        .passed = signal_ok and !hard_cut_instead and timing_ok,
+        .reason = if (!signal_ok)
+            "visual_delta_below_threshold"
+        else if (hard_cut_instead)
+            "hard_cut_where_crossfade_expected"
+        else if (!timing_ok)
+            "timing_out_of_tolerance"
+        else
+            "ok",
     };
 }
 
@@ -616,10 +795,10 @@ fn verifyAudioBeat(
 ) !CueResult {
     const sample_rate: f64 = 16000.0;
     const half_win: f64 = 0.35;
-    const win_start = @max(0.0, cue.t_sec - half_win);
-    const win_len = (cue.t_sec + half_win) - win_start;
+    const decode_start = @max(0.0, cue.t_sec - half_win);
+    const win_len = (cue.t_sec + half_win) - decode_start;
 
-    const ss_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{win_start});
+    const ss_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{decode_start});
     defer allocator.free(ss_str);
     const t_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{win_len});
     defer allocator.free(t_str);
@@ -662,14 +841,15 @@ fn verifyAudioBeat(
         };
     }
 
-    const n_samples = res.stdout.len / 4;
-    const samples = try allocator.alloc(f32, n_samples);
-    defer allocator.free(samples);
-    for (samples, 0..) |*v, j| {
+    const decoded = try allocator.alloc(f32, res.stdout.len / 4);
+    defer allocator.free(decoded);
+    for (decoded, 0..) |*v, j| {
         v.* = @bitCast(std.mem.readInt(u32, res.stdout[j * 4 ..][0..4], .little));
     }
+    const window = try leadInWindow(allocator, decoded, sample_rate, decode_start, cue.t_sec - half_win);
+    defer allocator.free(window.samples);
 
-    const onset = (try pickAudioOnset(allocator, samples, sample_rate, win_start, cue.t_sec)) orelse {
+    const onset = (try pickAudioOnset(allocator, window.samples, sample_rate, window.start_sec, cue.t_sec, tol_ms / 1000.0)) orelse {
         return .{
             .id = cue.id,
             .kind = cue.kind,
@@ -701,6 +881,30 @@ fn verifyAudioBeat(
     };
 }
 
+pub const LeadInWindow = struct {
+    samples: []f32,
+    start_sec: f64,
+};
+
+/// Copies `decoded` (which starts at `decode_start_sec`) into an analysis window that starts at
+/// `want_start_sec`. When the cue sits too close to the start of the film for that (the decode
+/// was clamped at 0.0 s), the missing lead-in is filled with a point reflection of the opening
+/// samples (`2 * x[0] - x[k]`): a tick at 0.0 s would otherwise start inside the first RMS window
+/// with nothing to rise from. Unlike padding with silence, the reflection keeps a sound already
+/// playing at 0.0 s continuous in value and slope (a sine simply runs on backwards), so neither the
+/// film's first sample nor a kink becomes a fake onset; a transient's envelope is mirrored, so it
+/// still rises into its true onset; and every reflected peak lies further from the cue than the
+/// real one it copies, so it can never be picked instead. Caller owns `samples`.
+pub fn leadInWindow(allocator: std.mem.Allocator, decoded: []const f32, sample_rate: f64, decode_start_sec: f64, want_start_sec: f64) !LeadInWindow {
+    const missing = decode_start_sec - want_start_sec;
+    const want_pad: usize = if (missing > 0.0) @intFromFloat(@round(missing * sample_rate)) else 0;
+    const pad: usize = if (decoded.len > 1) @min(want_pad, decoded.len - 1) else 0;
+    const samples = try allocator.alloc(f32, pad + decoded.len);
+    @memcpy(samples[pad..], decoded);
+    for (0..pad) |k| samples[pad - 1 - k] = 2.0 * decoded[0] - decoded[1 + k];
+    return .{ .samples = samples, .start_sec = decode_start_sec - @as(f64, @floatFromInt(pad)) / sample_rate };
+}
+
 /// High-pass corner for audio onset analysis. The scored starter's `pull` stem sits on A0/A1
 /// (27.5/55 Hz, periods of 36/18 ms), longer than the RMS window, so full-band flux carries a
 /// bass ripple (modulated by the camera-speed low-pass ride) whose bumps beat the tick.
@@ -716,13 +920,23 @@ pub const AudioOnset = struct {
     highpassed: bool = true,
 };
 
+/// A full-band fallback onset must start a sustained rise: the mean RMS over the
+/// `AUDIO_RISE_WINDOW_SEC` after it must be at least this many times the mean over the same span
+/// before it. A sustained bass note's RMS ripples up and down within a period (36 ms for A0), so its
+/// bumps average out, while a real hit lifts the level and keeps it there.
+pub const AUDIO_FALLBACK_RISE_RATIO: f64 = 2.0;
+pub const AUDIO_RISE_WINDOW_SEC: f64 = 0.040;
+
 /// Finds the transient onset nearest `cue_t_sec` in mono `samples` that start at `win_start_sec`.
 ///
 /// The signal is first high-passed (two cascaded 2nd-order Butterworth sections at
 /// `AUDIO_ONSET_HIGHPASS_HZ`), then a 16 ms sliding RMS with a 2.5 ms hop gives a positive flux
 /// curve. Among local flux peaks at least 50% of the window maximum and above a relative noise
-/// floor, the one nearest the cue wins, so neighbouring beats don't steal it. A beat with no
-/// energy above the corner (a pure sub kick) falls back to the full-band signal. Returns null when
+/// floor, the one nearest the cue wins, so neighbouring beats don't steal it. When that leaves no
+/// onset within `tol_sec` of the cue, the full-band signal is tried as well, because a beat with no
+/// energy above the corner (a sub kick) is invisible to the high-pass, and a later treble hit
+/// would otherwise stand in for it. A full-band onset is used only if it starts a sustained rise
+/// (see `AUDIO_FALLBACK_RISE_RATIO`) and is nearer the cue than the high-passed one. Returns null when
 /// there are too few samples for the analysis window.
 pub fn pickAudioOnset(
     allocator: std.mem.Allocator,
@@ -730,6 +944,7 @@ pub fn pickAudioOnset(
     sample_rate: f64,
     win_start_sec: f64,
     cue_t_sec: f64,
+    tol_sec: f64,
 ) !?AudioOnset {
     const win_samples: usize = @intFromFloat(@round(0.016 * sample_rate));
     const hop: usize = @max(1, @as(usize, @intFromFloat(@round(0.0025 * sample_rate))));
@@ -741,13 +956,16 @@ pub fn pickAudioOnset(
     highpassButterworth(sig, AUDIO_ONSET_HIGHPASS_HZ, sample_rate);
     highpassButterworth(sig, AUDIO_ONSET_HIGHPASS_HZ, sample_rate);
 
-    const hp = try onsetFromSignal(allocator, sig, sample_rate, win_samples, hop, win_start_sec, cue_t_sec);
-    if (hp.found and hp.flux >= hp.floor) return hp;
+    const hp = try onsetFromSignal(allocator, sig, sample_rate, win_samples, hop, win_start_sec, cue_t_sec, 0.0);
+    const hp_ok = hp.found and hp.flux >= hp.floor;
+    if (hp_ok and @abs(hp.t_sec - cue_t_sec) <= tol_sec) return hp;
 
     for (sig, samples) |*d, v| d.* = v;
-    var full = try onsetFromSignal(allocator, sig, sample_rate, win_samples, hop, win_start_sec, cue_t_sec);
+    var full = try onsetFromSignal(allocator, sig, sample_rate, win_samples, hop, win_start_sec, cue_t_sec, AUDIO_FALLBACK_RISE_RATIO);
     full.highpassed = false;
-    return if (full.found and full.flux >= full.floor) full else hp;
+    const full_ok = full.found and full.flux >= full.floor;
+    if (full_ok and (!hp_ok or @abs(full.t_sec - cue_t_sec) < @abs(hp.t_sec - cue_t_sec))) return full;
+    return hp;
 }
 
 /// In-place RBJ biquad high-pass (Q = 1/sqrt(2)), f64 state, fixed sample order. The state starts
@@ -786,6 +1004,9 @@ fn onsetFromSignal(
     hop: usize,
     win_start_sec: f64,
     cue_t_sec: f64,
+    /// When > 0, a peak must also start a sustained rise of this ratio (see
+    /// `AUDIO_FALLBACK_RISE_RATIO`).
+    min_rise_ratio: f64,
 ) !AudioOnset {
     const n_samples = sig.len;
     const n_hops = (n_samples - win_samples) / hop + 1;
@@ -823,6 +1044,7 @@ fn onsetFromSignal(
     // (>= 50% of window max), pick the one closest to the cue so nearby 8th-notes/hi-hats don't steal it.
     const floor = @max(0.004, median_rms * 0.25);
     const peak_thresh = @max(floor, max_flux * 0.50);
+    const rise_hops: usize = @max(1, @as(usize, @intFromFloat(@round(AUDIO_RISE_WINDOW_SEC * sample_rate / @as(f64, @floatFromInt(hop))))));
 
     var out = AudioOnset{ .found = false, .median_rms = median_rms, .floor = floor };
     var chosen_dist: f64 = std.math.inf(f64);
@@ -830,6 +1052,7 @@ fn onsetFromSignal(
         const prev = flux[h - 1];
         const next = if (h + 1 < n_hops) flux[h + 1] else 0.0;
         if (flux[h] >= peak_thresh and flux[h] >= prev and flux[h] >= next) {
+            if (min_rise_ratio > 0.0 and !sustainedRise(rms, h, rise_hops, min_rise_ratio, floor)) continue;
             // An impulse at sample S enters the right edge of the window `[start, start+win_samples)`
             // at `start ≈ S - win_samples + hop`, so recover `S ≈ h*hop + win_samples - hop`.
             const onset_sample = @as(f64, @floatFromInt(h * hop + win_samples - hop));
@@ -844,6 +1067,21 @@ fn onsetFromSignal(
         }
     }
     return out;
+}
+
+/// True when the mean of `rms` over the `span` hops from `h` is at least `ratio` times the mean
+/// over the `span` hops before it and higher by at least `floor`.
+fn sustainedRise(rms: []const f64, h: usize, span: usize, ratio: f64, floor: f64) bool {
+    const b0 = h -| span;
+    const a1 = @min(rms.len, h + span);
+    if (b0 >= h or a1 <= h) return false;
+    var before: f64 = 0.0;
+    for (rms[b0..h]) |v| before += v;
+    before /= @floatFromInt(h - b0);
+    var after: f64 = 0.0;
+    for (rms[h..a1]) |v| after += v;
+    after /= @floatFromInt(a1 - h);
+    return after >= ratio * before and after - before >= floor;
 }
 
 const FfprobeStreamJson = struct {

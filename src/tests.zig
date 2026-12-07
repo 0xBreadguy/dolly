@@ -6608,7 +6608,7 @@ test "WS-C: audio onset high-passes away sub-bass ripple and finds the tick on t
         }
         v.* = @floatCast(x);
     }
-    const onset = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t)).?;
+    const onset = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, 0.034)).?;
     try std.testing.expect(onset.found);
     try std.testing.expect(onset.highpassed);
     try std.testing.expectApproxEqAbs(cue_t, onset.t_sec, 0.005);
@@ -6624,13 +6624,13 @@ test "WS-C: audio onset high-passes away sub-bass ripple and finds the tick on t
         }
         v.* = @floatCast(x);
     }
-    const kick = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t)).?;
+    const kick = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, 0.034)).?;
     try std.testing.expect(kick.found);
     try std.testing.expect(!kick.highpassed);
     try std.testing.expectApproxEqAbs(cue_t, kick.t_sec, 0.025);
 
     // 3. Too short for one analysis window.
-    try std.testing.expect((try verify_cues.pickAudioOnset(allocator, samples[0..100], sr, win_start, cue_t)) == null);
+    try std.testing.expect((try verify_cues.pickAudioOnset(allocator, samples[0..100], sr, win_start, cue_t, 0.034)) == null);
 }
 
 /// Synthetic frame-difference series at 60 fps for frames `first..first+n`: camera motion from
@@ -6662,14 +6662,19 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
     }.f;
     wscDeltas(&deltas, first, fps, 2.0, 0.2, &step);
     const kfs = [_]f64{ 0.0, 2.0, 4.0 };
-    const m1 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    const m1 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs).?;
     try std.testing.expectApproxEqAbs(expected_center, m1.center_t_sec, 0.005);
     try std.testing.expect(m1.baseline_post > m1.baseline_pre);
 
-    // 2. A camera peak after the span (what the old whole-window centroid locked onto) is ignored.
-    deltas[45] += 0.5;
-    const m2 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    try std.testing.expectApproxEqAbs(expected_center, m1.expected_center_t_sec, 1e-9);
+    try std.testing.expect(!m1.looksLikeHardCut());
+
+    // 2. A camera blip after the span that is weaker than the fade (what the old whole-window
+    //    centroid locked onto) neither moves the centroid nor becomes the transition.
+    deltas[45] += 0.03;
+    const m2 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs).?;
     try std.testing.expectEqual(m1.center_t_sec, m2.center_t_sec);
+    try std.testing.expectEqual(@as(i64, 0), m2.shift_frames);
 
     // 3. focus_rack/hero_tilt shape: smooth motion through the cue, no keyframe in the span.
     const ramp = struct {
@@ -6679,7 +6684,7 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
     }.f;
     wscDeltas(&deltas, first, fps, 2.0, 0.2, &ramp);
     const no_kfs = [_]f64{ 0.0, 4.0 };
-    const m3 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &no_kfs).?;
+    const m3 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &no_kfs).?;
     try std.testing.expectApproxEqAbs(expected_center, m3.center_t_sec, 0.002);
 
     // 4. Off-grid start (a 24 fps frame grid around 2.05 s) still centres on t + dur/2.
@@ -6690,13 +6695,267 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
         }
     }.f;
     wscDeltas(&d24, 40, 24.0, 2.05, 0.2, &flat);
-    const m4 = verify_cues.measureCrossfadeCentroid(&d24, 40, 24.0, 2.05, 0.2, &no_kfs).?;
+    const m4 = verify_cues.measureCrossfade(&d24, 40, 24.0, 2.05, 0.2, &no_kfs).?;
     try std.testing.expectApproxEqAbs(@as(f64, 2.15), m4.center_t_sec, 0.005);
 
     // 5. No change in the span (missing crossfade) or no data: nothing to measure.
     for (&deltas) |*d| d.* = 0.003;
-    try std.testing.expect(verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs) == null);
-    try std.testing.expect(verify_cues.measureCrossfadeCentroid(deltas[0..0], first, fps, 2.0, 0.2, &kfs) == null);
+    try std.testing.expect(verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs) == null);
+    try std.testing.expect(verify_cues.measureCrossfade(deltas[0..0], first, fps, 2.0, 0.2, &kfs) == null);
+}
+
+fn wscSmooth(t: f64, t0: f64, dur: f64) f64 {
+    const u = std.math.clamp((t - t0) / dur, 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
+/// Frame-difference series for frames `first..first+buf.len`: a flat `level` plus a frame-sampled
+/// smoothstep crossfade (what `timeline.zig` renders) of total change `amp`.
+fn wscSmoothDeltas(buf: []f64, first: u64, fps: f64, xf_t: f64, xf_dur: f64, amp: f64, level: f64) void {
+    for (buf, 0..) |*d, j| {
+        const f: f64 = @floatFromInt(first + j);
+        d.* = level + amp * (wscSmooth((f + 1.0) / fps, xf_t, xf_dur) - wscSmooth(f / fps, xf_t, xf_dur));
+    }
+}
+
+test "WS-C review: the crossfade verifier measures the transition that actually happened" {
+    const fps: f64 = 60.0;
+    const first: u64 = 40; // window starts at 0.667 s
+    var d: [50]f64 = undefined;
+    const no_kfs = [_]f64{};
+    const t0: f64 = 1.0;
+    const dur: f64 = 0.1; // a 6-frame fade centred on 1.05 s
+
+    // 0. The fade the stage asks for: on time and spread over its frames.
+    wscSmoothDeltas(&d, first, fps, t0, dur, 0.1, 0.002);
+    const ok = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 1.05), ok.expected_center_t_sec, 1e-9);
+    try std.testing.expectApproxEqAbs(ok.expected_center_t_sec, ok.center_t_sec, 1e-6);
+    try std.testing.expect(!ok.looksLikeHardCut());
+
+    // 1. A hard cut at frame 63, inside the span and close to the expected time, is not a crossfade.
+    @memset(&d, 0.002);
+    d[62 - first] += 0.1; // frames 62 -> 63
+    const cut = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    try std.testing.expect(cut.looksLikeHardCut());
+
+    // 2. A one-code-value blip on the span plus a real cut 12 frames later: the cut is the
+    //    transition, so timing is measured on it instead of on the blip.
+    @memset(&d, 0.002);
+    d[62 - first] += 0.004;
+    d[63 - first] += 0.004;
+    d[74 - first] += 0.1;
+    const late = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 74.5 / 60.0), late.center_t_sec, 1e-6);
+    try std.testing.expect(late.center_t_sec - late.expected_center_t_sec > 0.15);
+
+    // 3. A 4-frame fade three frames late is measured whole (+50 ms), not clipped back to the span.
+    const dur4: f64 = 4.0 / 60.0;
+    wscSmoothDeltas(&d, first, fps, t0 + 3.0 / 60.0, dur4, 0.1, 0.002);
+    const shifted = verify_cues.measureCrossfade(&d, first, fps, t0, dur4, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.05), shifted.center_t_sec - shifted.expected_center_t_sec, 1e-6);
+    try std.testing.expect(!shifted.looksLikeHardCut());
+
+    // 4. A one-frame fade at 24 fps changes in exactly one interval. Expected and measured use the
+    //    same midpoint convention (no 20.8 ms half-frame gap), and it isn't mistaken for a cut.
+    var d24: [24]f64 = undefined;
+    wscSmoothDeltas(&d24, 12, 24.0, 1.0, 1.0 / 24.0, 0.1, 0.002);
+    const one = verify_cues.measureCrossfade(&d24, 12, 24.0, 1.0, 1.0 / 24.0, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(1.0 + 0.5 / 24.0, one.expected_center_t_sec, 1e-9);
+    try std.testing.expectApproxEqAbs(one.expected_center_t_sec, one.center_t_sec, 1e-6);
+    try std.testing.expect(!one.looksLikeHardCut());
+}
+
+/// The scored starter's bed: band-limited A0/A1 drones (36/18 ms periods, longer than the 16 ms
+/// RMS window) swelling with a camera ride.
+fn wscDrone(t: f64) f64 {
+    const ride = 0.6 + 0.4 * @sin(2.0 * std.math.pi * 1.3 * t);
+    var bass: f64 = 0.0;
+    for (1..7) |k| {
+        const kf: f64 = @floatFromInt(k);
+        bass += 0.45 * @sin(2.0 * std.math.pi * 27.5 * kf * t) / kf;
+        if (k <= 3) bass += 0.3 * @sin(2.0 * std.math.pi * 55.0 * kf * t) / kf;
+    }
+    return ride * bass;
+}
+
+fn wscTick(t: f64, at: f64) f64 {
+    if (t < at) return 0.0;
+    const dt = t - at;
+    return 0.12 * @exp(-dt / 0.008) * @sin(2.0 * std.math.pi * 2500.0 * dt);
+}
+
+test "WS-C review: audio onsets are measured near the cue, on prominent hits, with a lead-in" {
+    const allocator = std.testing.allocator;
+    const sr: f64 = 16000.0;
+    const tol: f64 = 0.034;
+    const win_start: f64 = 1.65;
+    const cue_t: f64 = 2.0;
+    const samples = try allocator.alloc(f32, @intFromFloat(0.7 * sr));
+    defer allocator.free(samples);
+
+    // 1. A 48 Hz kick on the cue and a treble hat 120 ms later. The high-pass only sees the hat,
+    //    so the prominent full-band kick is used instead of failing on the hat.
+    for (samples, 0..) |*v, idx| {
+        const t = win_start + @as(f64, @floatFromInt(idx)) / sr;
+        var x: f64 = 0.0;
+        if (t >= cue_t) {
+            const dt = t - cue_t;
+            x += 0.5 * @min(1.0, dt / 0.002) * @exp(-dt / 0.2) * @sin(2.0 * std.math.pi * 48.0 * dt);
+        }
+        if (t >= cue_t + 0.12) {
+            const dt = t - cue_t - 0.12;
+            x += 0.15 * @exp(-dt / 0.01) * @sin(2.0 * std.math.pi * 6000.0 * dt);
+        }
+        v.* = @floatCast(x);
+    }
+    const kick = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, tol)).?;
+    try std.testing.expect(kick.found and kick.flux >= kick.floor);
+    try std.testing.expect(!kick.highpassed);
+    try std.testing.expectApproxEqAbs(cue_t, kick.t_sec, 0.015);
+
+    // 2. The drone with the tick 80 ms late: full-band ripple bumps sit near the cue but none is
+    //    prominent, so the late tick is reported and the cue fails its tolerance.
+    for (samples, 0..) |*v, idx| {
+        const t = win_start + @as(f64, @floatFromInt(idx)) / sr;
+        v.* = @floatCast(wscDrone(t) + wscTick(t, cue_t + 0.08));
+    }
+    const late = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, tol)).?;
+    try std.testing.expect(late.found and late.flux >= late.floor);
+    try std.testing.expectApproxEqAbs(cue_t + 0.08, late.t_sec, 0.005);
+
+    // 3. The drone with no tick at all: the full-band fallback is consulted (nothing high-passed
+    //    lands within tolerance), but no ripple bump next to the cue may stand in for the tick.
+    for (samples, 0..) |*v, idx| {
+        const t = win_start + @as(f64, @floatFromInt(idx)) / sr;
+        v.* = @floatCast(wscDrone(t));
+    }
+    const none = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, tol)).?;
+    try std.testing.expect(!(none.found and none.flux >= none.floor and @abs(none.t_sec - cue_t) <= tol));
+
+    // 4. A tick at 0.0 s: the decode is clamped at the start, so the window gets a reflected lead-in
+    //    and the tick is found on the cue. Without it, the tick starts inside the first RMS window.
+    const decoded = try allocator.alloc(f32, @intFromFloat(0.35 * sr));
+    defer allocator.free(decoded);
+    for (decoded, 0..) |*v, idx| v.* = @floatCast(wscTick(@as(f64, @floatFromInt(idx)) / sr, 0.0));
+    const bare = (try verify_cues.pickAudioOnset(allocator, decoded, sr, 0.0, 0.0, tol)).?;
+    try std.testing.expect(!(bare.found and bare.flux >= bare.floor and @abs(bare.t_sec) <= tol));
+    const w0 = try verify_cues.leadInWindow(allocator, decoded, sr, 0.0, -0.35);
+    defer allocator.free(w0.samples);
+    try std.testing.expectApproxEqAbs(@as(f64, -0.35), w0.start_sec, 1.0 / sr);
+    try std.testing.expectEqual(decoded.len * 2 - 1, w0.samples.len);
+    const at0 = (try verify_cues.pickAudioOnset(allocator, w0.samples, sr, w0.start_sec, 0.0, tol)).?;
+    try std.testing.expect(at0.found and at0.flux >= at0.floor);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), at0.t_sec, 0.005);
+
+    // 5. The drone already playing at 0.0 s, every partial mid-swing. The reflection keeps it
+    //    continuous in value and slope, so with no hit there is nothing at a 0.0 s cue (padding with
+    //    silence would make the first sample an onset, and a plain mirror would put a kink there).
+    const decoded2 = try allocator.alloc(f32, @intFromFloat(0.45 * sr));
+    defer allocator.free(decoded2);
+    for (decoded2, 0..) |*v, idx| v.* = @floatCast(wscDrone(@as(f64, @floatFromInt(idx)) / sr));
+    const w1 = try verify_cues.leadInWindow(allocator, decoded2[0..@intFromFloat(0.35 * sr)], sr, 0.0, -0.35);
+    defer allocator.free(w1.samples);
+    const quiet = (try verify_cues.pickAudioOnset(allocator, w1.samples, sr, w1.start_sec, 0.0, tol)).?;
+    try std.testing.expect(!(quiet.found and quiet.flux >= quiet.floor and @abs(quiet.t_sec) <= tol));
+    //    And a clear tick 0.1 s in is found on its cue over the same bed.
+    for (decoded2, 0..) |*v, idx| {
+        const t = @as(f64, @floatFromInt(idx)) / sr;
+        v.* += @floatCast(3.0 * wscTick(t, 0.1));
+    }
+    const w1b = try verify_cues.leadInWindow(allocator, decoded2, sr, 0.0, 0.1 - 0.35);
+    defer allocator.free(w1b.samples);
+    const at01 = (try verify_cues.pickAudioOnset(allocator, w1b.samples, sr, w1b.start_sec, 0.1, tol)).?;
+    try std.testing.expect(at01.found and at01.flux >= at01.floor);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), at01.t_sec, 0.005);
+
+    // 6. A window that already has its lead-in is copied unchanged.
+    const w2 = try verify_cues.leadInWindow(allocator, decoded2, sr, 1.0, 1.0);
+    defer allocator.free(w2.samples);
+    try std.testing.expectEqual(@as(f64, 1.0), w2.start_sec);
+    try std.testing.expectEqualSlices(f32, decoded2, w2.samples);
+}
+
+test "WS-C review: frame timing must sit on the 1/fps grid" {
+    var pts: [48]f64 = undefined;
+    for (&pts, 0..) |*t, k| t.* = @as(f64, @floatFromInt(k)) / 24.0;
+    try std.testing.expect(verify_cues.ptsOnFrameGrid(&pts, 24.0));
+    try std.testing.expect(verify_cues.ptsOnFrameGrid(pts[0..0], 24.0));
+    // B-frame pre-roll on the grid before 0 and an offset start that is a whole number of frames.
+    var shifted = pts;
+    for (&shifted) |*t| t.* -= 2.0 / 24.0;
+    try std.testing.expect(verify_cues.ptsOnFrameGrid(&shifted, 24.0));
+    // Six-decimal rounding in ffprobe's output stays well inside the slack.
+    var rounded = pts;
+    for (&rounded) |*t| t.* = @round(t.* * 1e6) / 1e6;
+    try std.testing.expect(verify_cues.ptsOnFrameGrid(&rounded, 24.0));
+
+    // A dropped frame (gap), a duplicated timestamp, half-frame-offset timing, a different rate.
+    var gap: [47]f64 = undefined;
+    @memcpy(gap[0..10], pts[0..10]);
+    @memcpy(gap[10..], pts[11..]);
+    try std.testing.expect(!verify_cues.ptsOnFrameGrid(&gap, 24.0));
+    var dup = pts;
+    dup[11] = dup[10];
+    try std.testing.expect(!verify_cues.ptsOnFrameGrid(&dup, 24.0));
+    var half = pts;
+    for (&half) |*t| t.* += 0.5 / 24.0;
+    try std.testing.expect(!verify_cues.ptsOnFrameGrid(&half, 24.0));
+    try std.testing.expect(!verify_cues.ptsOnFrameGrid(&pts, 30.0));
+    try std.testing.expect(!verify_cues.ptsOnFrameGrid(&pts, 0.0));
+}
+
+test "WS-C review: verify-cues fails visual cues on a variable-frame-rate file" {
+    const allocator = std.testing.allocator;
+    var s = stage_mod.makeScoredPreset("wsc-vfr", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0;
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .label = "Palette", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 25.0 } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+
+    const cfr = try proj.path(&.{ "out", "cfr.mkv" });
+    defer allocator.free(cfr);
+    const vfr = try proj.path(&.{ "out", "vfr.mkv" });
+    defer allocator.free(vfr);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(cfr).?);
+
+    // 1. A hard cut on the cue at a constant 24 fps passes (Matroska keeps the timestamps given).
+    const mk = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=1", "-f", "lavfi", "-i", "color=c=0xE0E0E0:s=160x90:r=24:d=1", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]", "-c:v", "mpeg4", "-q:v", "2", cfr },
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(mk.stdout);
+    defer allocator.free(mk.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk.term.exited);
+    var rep_cfr = try verify_cues.verifyMedia(allocator, &s, cfr);
+    defer rep_cfr.deinit(allocator);
+    try std.testing.expect(!rep_cfr.stream.nonuniform_timing);
+    try std.testing.expect(rep_cfr.ok);
+
+    // 2. The cut three frames late (1.125 s), with three frames dropped just before it inside the
+    //    analysis window but every remaining timestamp kept. Counting decoded frames puts the late
+    //    cut right back on 1.0 s, so the verifier must refuse to time it.
+    const mk2 = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=1.125", "-f", "lavfi", "-i", "color=c=0xE0E0E0:s=160x90:r=24:d=0.875", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,select='not(between(n\\,20\\,22))',format=yuv420p[v]", "-map", "[v]", "-c:v", "mpeg4", "-q:v", "2", vfr },
+    });
+    defer allocator.free(mk2.stdout);
+    defer allocator.free(mk2.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk2.term.exited);
+    var rep_vfr = try verify_cues.verifyMedia(allocator, &s, vfr);
+    defer rep_vfr.deinit(allocator);
+    try std.testing.expect(rep_vfr.stream.nonuniform_timing);
+    try std.testing.expect(!rep_vfr.ok);
+    try std.testing.expect(!rep_vfr.cues[0].passed);
+    try std.testing.expectEqualStrings("nonuniform_frame_timing", rep_vfr.cues[0].reason);
 }
 
 test "WS-C: strict CLI numbers and the shared duration/fps validators" {

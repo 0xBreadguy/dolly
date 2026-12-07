@@ -637,7 +637,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         var loaded = try stage_mod.loadFromFile(allocator, stage_file orelse default_stage_path);
         defer loaded.deinit();
 
-        const should_verify = verify_override orelse (loaded.stage().cues.len > 0);
+        const should_verify = verify_override orelse (loaded.stage().cues.len > 0 or loaded.stage().audio != null);
         if (should_verify) {
             if (report_progress) printExportProgress(null, .verify, 0, 0);
             var report = try verify_cues.verifyMedia(allocator, loaded.stage(), out_path);

@@ -54,7 +54,8 @@ Quick end-to-end smoke after building:
 | `src/audio/` | Sources, DSP, camera-ride modulation, the offline mixer, BS.1770-4 loudness, SDL3 playback |
 | `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
 | `src/capture/` | Embedded Node CDP script for `dolly capture` |
-| `src/mcp/server.zig` | The stdio MCP server; tool schemas are the JSON strings at the top of the file |
+| `src/agent/` | Isolated `kiln-agent` adapter (`bridge.zig`, live Unix-socket Studio bridge) and shared domain commands (`domain.zig`) |
+| `src/mcp/server.zig` | Unified stdio MCP server on `kiln-agent.McpServer` (6 Dolly `CustomTool`s + 5 built-in `kiln_*` tools, live auto-attach + headless fallback) |
 | `src/tests.zig` | Every test, plus the `TestProject` temp-dir helper. There are no separate test files or golden-image directories |
 | `schemas/` | JSON Schemas for `stage.json` v0.1 and v0.2 |
 
@@ -75,7 +76,7 @@ These are the project's invariants. Breaking one usually passes the compiler and
 
 Dolly is built so agents can verify output without eyes or ears. Use the artifacts, not just the exit code:
 
-- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots nine studio states (film, a selected keyframe, the presets menu, stage, passes, sound rows, the export panel idle and mid-export, and a film with no soundtrack) and fails if undo, a preset or save-back misbehaves. Open the PNGs.
+- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots ten studio states (film, the Glass Witness subpixel loupe, a selected keyframe, the presets menu, stage, passes, sound rows, the export panel idle and mid-export, and a film with no soundtrack) and fails if undo, a preset or save-back misbehaves. Open the PNGs.
 - **Read the audio report.** `dolly bounce` writes `out/audio/report.json` with LUFS, true peak, per-stem energy, ride utilisation, hit salience and lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`...). `--sound-sheet` / `--mode sound` draws the waveforms and ride curves.
 - **Verify the delivered file.** `dolly verify-cues <dir> <media>` checks the actual MP4/MOV with ffmpeg and writes `verify-cues.json`.
 - **Prove determinism when you touch audio or rendering.** Two bounces of the same stage must produce the same `master_sha256`; the existing tests cover this, so keep them green rather than loosening them.

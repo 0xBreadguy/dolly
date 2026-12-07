@@ -924,11 +924,12 @@ fn renderPngSequence(
         try writeSequenceFramePng(allocator, stage_path, last_idx, png_bytes);
     }
 
-    // Publish all staged frames into `out_dir` via handle-relative rename (rejecting symlink targets).
-    var pub_idx: u64 = 0;
-    while (pub_idx < total_frames) : (pub_idx += 1) {
+    // Pre-validate ALL destination paths BEFORE modifying `out_dir` so a symlink or directory
+    // collision at a later frame can never leave a half-replaced previous delivery.
+    var check_idx: u64 = 0;
+    while (check_idx < total_frames) : (check_idx += 1) {
         var name_buf: [32]u8 = undefined;
-        const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{pub_idx});
+        const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{check_idx});
         if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |st| {
             if (st.kind == .sym_link) return error.SymlinkNotAllowed;
             if (st.kind == .directory) return error.IsDir;
@@ -936,7 +937,51 @@ fn renderPngSequence(
             error.FileNotFound => {},
             else => return err,
         }
+    }
+
+    // Back up any existing `frame_DDDDDD.png` files into a temporary sibling backup dir so if any
+    // rename fails mid-publish, we roll back the previous delivery cleanly instead of mixing runs.
+    var backup_name_buf: [64]u8 = undefined;
+    const backup_dir_name = try std.fmt.bufPrint(&backup_name_buf, ".dolly-png-backup-{d}", .{safe_fs.nowNs()});
+    try out_dir.createDir(io, backup_dir_name, .default_dir);
+    var backup_dir = try out_dir.openDir(io, backup_dir_name, .{ .iterate = true });
+    var backup_open = true;
+    var backed_up: std.ArrayList([]u8) = .empty;
+    defer {
+        for (backed_up.items) |n| allocator.free(n);
+        backed_up.deinit(allocator);
+        if (backup_open) backup_dir.close(io);
+        out_dir.deleteTree(io, backup_dir_name) catch {};
+    }
+
+    var pub_idx: u64 = 0;
+    var published_count: u64 = 0;
+    errdefer {
+        // Best-effort rollback: remove any newly published frames and restore all backed-up frames.
+        var ri: u64 = 0;
+        while (ri < published_count) : (ri += 1) {
+            var rb_buf: [32]u8 = undefined;
+            if (std.fmt.bufPrint(&rb_buf, "frame_{d:0>6}.png", .{ri})) |rfname| {
+                out_dir.deleteFile(io, rfname) catch {};
+            } else |_| {}
+        }
+        for (backed_up.items) |bname| {
+            backup_dir.rename(bname, out_dir, bname, io) catch {};
+        }
+    }
+
+    while (pub_idx < total_frames) : (pub_idx += 1) {
+        var name_buf: [32]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{pub_idx});
+        if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |_| {
+            try out_dir.rename(fname, backup_dir, fname, io);
+            try backed_up.append(allocator, try allocator.dupe(u8, fname));
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
         try stage_dir.rename(fname, out_dir, fname, io);
+        published_count = pub_idx + 1;
     }
 
     // Prune stale `frame_DDDDDD.png` files with index >= total_frames (preserve all unrelated files).
@@ -958,6 +1003,9 @@ fn renderPngSequence(
         out_dir.deleteFile(io, stale) catch {};
     }
 
+    backup_dir.close(io);
+    backup_open = false;
+    out_dir.deleteTree(io, backup_dir_name) catch {};
     stage_dir.close(io);
     stage_open = false;
     out_dir.deleteTree(io, stage_dir_name) catch {};

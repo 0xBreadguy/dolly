@@ -12,6 +12,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const safe_fs = @import("../project/safe_fs.zig");
+const stage_mod = @import("../project/stage.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
@@ -300,15 +301,22 @@ pub const McpServer = struct {
             try self.session.flushSave();
             const app = try studio_app.StudioApp.init(self.allocator, self.session.project_dir);
             errdefer app.deinit();
-            var drv = try kiln.headless.cpu_driver.CpuDriver.init(self.allocator, .{
+            app.deterministic_headless = true;
+            app.live_mix.async_enabled = false;
+            // Construct `cpu_driver` in its final field storage BEFORE `stepOne()` so
+            // `app.sem_ptr` (captured in `layoutCb`) never dangles into a returned stack frame!
+            self.cpu_driver = try kiln.headless.cpu_driver.CpuDriver.init(self.allocator, .{
                 .width = 1600,
                 .height = 960,
                 .dpr = 1.0,
             }, STUDIO_ATLAS, app.callbacks());
-            drv.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
-            drv.stepOne();
+            errdefer {
+                self.cpu_driver.?.deinit();
+                self.cpu_driver = null;
+            }
             self.cpu_app = app;
-            self.cpu_driver = drv;
+            self.cpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
+            self.cpu_driver.?.stepOne();
         }
         return &self.cpu_driver.?;
     }
@@ -426,7 +434,8 @@ pub const McpServer = struct {
                 }
                 return self.forwardDollySocketOp("dolly_snapshot", args_json, out);
             }
-            if (!try self.prepareLiveRender(out)) return;
+            // Sound-sheet snapshot only needs flushed stage.json, not an exclusive video export lock.
+            _ = self.prepareLiveRenderQuiet();
             _ = self.session.pollExternalReload();
         } else {
             if (self.attach_mode == .attach) {
@@ -548,16 +557,27 @@ pub const McpServer = struct {
             else => null,
         } else null;
 
+        var reserved_live = false;
+        var prepared_stage_path: ?[]u8 = null;
+        defer {
+            if (reserved_live) self.finishLiveRenderQuiet();
+            if (prepared_stage_path) |sp| {
+                std.Io.Dir.cwd().deleteFile(safe_fs.defaultIo(), sp) catch {};
+                self.allocator.free(sp);
+            }
+        }
         if (self.live_socket_path != null) {
-            // Ask live Studio to check active ExportJob + flush authoritative stage.json to disk
-            // so heavy 4K rendering executes in `dolly mcp` without blocking Studio's 60fps UI.
-            if (!try self.prepareLiveRender(out)) return;
+            // Ask live Studio to check active exports, reserve the export lock, and write a frozen
+            // stage snapshot so rendering & cue verification target one immutable revision while
+            // preventing Studio or a second MCP client from racing on `audio/master.wav`.
+            if (!try self.prepareLiveRender(out, &prepared_stage_path)) return;
+            reserved_live = true;
             _ = self.session.pollExternalReload();
         } else {
             _ = self.session.pollExternalReload();
         }
 
-        self.toolRenderHeadless(args, out) catch |err| {
+        self.toolRenderHeadless(args, prepared_stage_path, out) catch |err| {
             try writeToolErrJson(out, @errorName(err));
         };
     }
@@ -575,7 +595,7 @@ pub const McpServer = struct {
         } else null;
 
         if (self.live_socket_path != null) {
-            // Best-effort sync of stage.json from live Studio before probing the media file.
+            // Best-effort read-only flush of stage.json from live Studio (without claiming export lock).
             _ = self.prepareLiveRenderQuiet();
         }
         _ = self.session.pollExternalReload();
@@ -585,9 +605,9 @@ pub const McpServer = struct {
         };
     }
 
-    fn prepareLiveRender(self: *McpServer, out: *std.Io.Writer) !bool {
+    fn prepareLiveRender(self: *McpServer, out: *std.Io.Writer, out_stage_path: *?[]u8) !bool {
         const sock = self.live_socket_path orelse return true;
-        const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_prepare_render\"}", self.socket_timeout_ms) catch |err| {
+        const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_prepare_render\",\"reserve\":true}", self.socket_timeout_ms) catch |err| {
             try writeToolErrJson(out, @errorName(err));
             return false;
         };
@@ -597,12 +617,26 @@ pub const McpServer = struct {
             return false;
         }
         self.applyPreparedMeta(resp);
+        if (std.json.parseFromSlice(std.json.Value, self.allocator, resp, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (domain.getStr(parsed.value.object, "stage_path")) |sp| {
+                    out_stage_path.* = self.allocator.dupe(u8, sp) catch null;
+                }
+            }
+        } else |_| {}
         return true;
+    }
+
+    fn finishLiveRenderQuiet(self: *McpServer) void {
+        const sock = self.live_socket_path orelse return;
+        const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_finish_render\"}", self.socket_timeout_ms) catch return;
+        self.allocator.free(resp);
     }
 
     fn prepareLiveRenderQuiet(self: *McpServer) bool {
         const sock = self.live_socket_path orelse return true;
-        const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_prepare_render\"}", self.socket_timeout_ms) catch return false;
+        const resp = agent_bridge.sendSocketLine(self.allocator, sock, "{\"op\":\"dolly_prepare_render\",\"reserve\":false}", self.socket_timeout_ms) catch return false;
         defer self.allocator.free(resp);
         if (std.mem.find(u8, resp, "\"ok\":true") == null) return false;
         self.applyPreparedMeta(resp);
@@ -673,7 +707,7 @@ pub const McpServer = struct {
         try domain.writeTelemetryJson(&self.session, self.playhead_sec, req_mode, rendered_png, render_ms, writer);
     }
 
-    fn toolRenderHeadless(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
+    fn toolRenderHeadless(self: *McpServer, args: ?std.json.ObjectMap, frozen_stage_path: ?[]const u8, writer: *std.Io.Writer) !void {
         const out_path = domain.getStr(args, "out_path") orelse return error.MissingOutPath;
         const write_stems: bool = domain.getBool(args, "stems") orelse false;
 
@@ -730,9 +764,28 @@ pub const McpServer = struct {
                 return error.InvalidCodec)
         else
             .h264;
-        const want_verify = domain.getBool(args, "verify_cues") orelse true;
+        const explicit_verify = domain.getBool(args, "verify_cues");
 
         if (self.live_socket_path == null) try self.session.flushSave();
+        // Freeze a snapshot of the exact stage revision so rendering and post-export verification
+        // always describe the exact same stage even if `stage.json` is edited mid-export.
+        var local_snap_path: ?[]u8 = null;
+        defer if (local_snap_path) |sp| {
+            std.Io.Dir.cwd().deleteFile(safe_fs.defaultIo(), sp) catch {};
+            self.allocator.free(sp);
+        };
+        const stage_file_for_render: ?[]const u8 = if (frozen_stage_path) |sp| sp else blk: {
+            const out_dir = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, "out" });
+            defer self.allocator.free(out_dir);
+            try safe_fs.ensureDirPath(out_dir);
+            const snap = try std.Io.Dir.path.join(self.allocator, &.{ out_dir, ".mcp-export-stage.json" });
+            errdefer self.allocator.free(snap);
+            const snap_bytes = try stage_mod.serializeAlloc(self.allocator, &self.session.current);
+            defer self.allocator.free(snap_bytes);
+            try stage_mod.writeBytesAtomic(snap, snap_bytes);
+            local_snap_path = snap;
+            break :blk snap;
+        };
         // Release our lazy EGL context before `render_4k.run` owns/terminates the default EGLDisplay.
         self.releaseGpu();
 
@@ -748,6 +801,7 @@ pub const McpServer = struct {
             .codec = codec,
             .transparent = transparent,
             .write_stems = write_stems,
+            .stage_path = stage_file_for_render,
         });
 
         const is_still = still_sec != null or still_frame != null;
@@ -763,14 +817,26 @@ pub const McpServer = struct {
             },
         );
 
-        if (!is_still and want_verify and (self.session.current.cues.len > 0 or self.session.current.states.len > 1)) {
-            if (verify_cues.verifyMedia(self.allocator, &self.session.current, out_path)) |rep_val| {
-                var rep = rep_val;
-                defer rep.deinit(self.allocator);
-                try writer.writeAll(",\"cue_verification\":");
-                try std.json.Stringify.value(rep, .{}, writer);
-            } else |err| {
-                try writer.print(",\"cue_verification\":{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
+        if (!is_still) {
+            var verify_loaded: ?stage_mod.LoadedStage = if (stage_file_for_render) |sf|
+                stage_mod.loadFromFile(self.allocator, sf) catch null
+            else
+                null;
+            defer if (verify_loaded) |*vl| vl.deinit();
+            const verify_stage: *const stage_mod.Stage = if (verify_loaded) |*vl| vl.stage() else &self.session.current;
+            const should_verify = if (explicit_verify) |ev|
+                ev
+            else
+                (verify_stage.cues.len > 0 or verify_stage.states.len > 1 or verify_stage.audio != null);
+            if (should_verify) {
+                if (verify_cues.verifyMedia(self.allocator, verify_stage, out_path)) |rep_val| {
+                    var rep = rep_val;
+                    defer rep.deinit(self.allocator);
+                    try writer.writeAll(",\"cue_verification\":");
+                    try std.json.Stringify.value(rep, .{}, writer);
+                } else |err| {
+                    try writer.print(",\"cue_verification\":{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
+                }
             }
         }
         try writer.writeByte('}');

@@ -3653,3 +3653,126 @@ test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalida
     try std.testing.expect(!auto_srv.isAttachedLive());
     try std.testing.expectEqual(false, pfb.value.object.get("result").?.object.get("isError").?.bool);
 }
+
+test "Audit fixes: headless kiln_act first click, live export lock, live seek spring stepping, and atomic png-seq preflight" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var preset = stage_mod.makeScoredPreset("audit-regressions", .macro_reveal);
+    preset.meta.duration_sec = 0.25;
+    preset.meta.fps = 24;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // 1. First-call headless `kiln_act` click must hit a live `CpuDriver` semantic tree (no dangling stack `sem_ptr`).
+    {
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"click\",\"target\":\"mode.stage\"}}}",
+            &out.writer,
+        );
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"ok\":true") != null);
+        try std.testing.expectEqual(pipe_mod.RenderMode.stage, srv.cpu_app.?.vp.mode);
+    }
+
+    // 2. Live export lock (`dolly_prepare_render` / `dolly_finish_render`) & live `kiln_seek` spring stepping.
+    {
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const MeasureStub = struct {
+            fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+                return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+            }
+        };
+        const layout = try kiln.layout.clay.LayoutContext.init(allocator, .{
+            .width = 1600,
+            .height = 960,
+            .max_elements = 4096,
+        }, MeasureStub.measure, null);
+        defer layout.deinit();
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout, .{
+            .resilient = true,
+            .dir_override = null,
+            .renderer = null,
+        });
+        defer host.deinit();
+
+        // Reserve live export lock -> second prepare and policyAllowCb must refuse until `dolly_finish_render`.
+        var r1: std.Io.Writer.Allocating = .init(allocator);
+        defer r1.deinit();
+        try host.handleCommandJson("{\"op\":\"dolly_prepare_render\",\"reserve\":true}", &r1.writer);
+        try std.testing.expect(std.mem.find(u8, r1.written(), "\"ok\":true") != null);
+        try std.testing.expect(std.mem.find(u8, r1.written(), "\"stage_path\":") != null);
+        try std.testing.expect(app.isAnyExportRunning());
+        try std.testing.expect(!studio_app.StudioApp.policyAllowCb(app, .{
+            .target_id = "export.render",
+            .role = .button,
+            .label = "Export",
+            .action = "click",
+        }));
+
+        var r2: std.Io.Writer.Allocating = .init(allocator);
+        defer r2.deinit();
+        try host.handleCommandJson("{\"op\":\"dolly_prepare_render\",\"reserve\":true}", &r2.writer);
+        try std.testing.expect(std.mem.find(u8, r2.written(), "\"export_in_progress\"") != null);
+
+        var r3: std.Io.Writer.Allocating = .init(allocator);
+        defer r3.deinit();
+        try host.handleCommandJson("{\"op\":\"dolly_finish_render\"}", &r3.writer);
+        try std.testing.expect(std.mem.find(u8, r3.written(), "\"ok\":true") != null);
+        try std.testing.expect(!app.isAnyExportRunning());
+
+        // Live `kiln_seek` steps Ghost Reticle spring without moving `playhead_sec`.
+        app.vp.seekTo(0.10);
+        app.vp.triggerGhostReticle(.{ 0.3, 0.4 });
+        const alpha_before = app.vp.ghost_reticle_alpha;
+        var rs: std.Io.Writer.Allocating = .init(allocator);
+        defer rs.deinit();
+        try host.handleCommandJson("{\"op\":\"seek\",\"frames\":10}", &rs.writer);
+        try std.testing.expect(std.mem.find(u8, rs.written(), "\"ok\":true") != null);
+        try std.testing.expect(app.vp.ghost_reticle_alpha < alpha_before);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.10), app.vp.playhead_sec, 1e-6);
+    }
+
+    // 3. PNG-sequence pre-flight collision must NOT damage an existing `frame_000000.png` delivery.
+    {
+        const frames_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames" });
+        defer allocator.free(frames_dir);
+        try safe_fs.ensureDirPath(frames_dir);
+        for (preset.states) |st| {
+            const fp = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, st.source });
+            defer allocator.free(fp);
+            try writeSolidTestPng(allocator, fp, 160, 90, .{ 40, 80, 120, 255 });
+        }
+        const seq_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "atomic-seq" });
+        defer allocator.free(seq_dir);
+        try safe_fs.ensureDirPath(seq_dir);
+        const f0 = try std.Io.Dir.path.join(allocator, &.{ seq_dir, "frame_000000.png" });
+        defer allocator.free(f0);
+        const sentinel = "KEEP-EXISTING-DELIVERY";
+        try stage_mod.writeBytesAtomic(f0, sentinel);
+        const f1_dir = try std.Io.Dir.path.join(allocator, &.{ seq_dir, "frame_000001.png" });
+        defer allocator.free(f1_dir);
+        try safe_fs.ensureDirPath(f1_dir);
+
+        const res = render_4k.run(allocator, .{
+            .project_dir = proj.dir_path,
+            .out_path = seq_dir,
+            .width = 160,
+            .height = 90,
+            .dof_taps = 4,
+            .codec = .png_seq,
+        });
+        try std.testing.expectError(error.IsDir, res);
+        const after = try std.Io.Dir.cwd().readFileAlloc(io, f0, allocator, .limited(1024));
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(sentinel, after);
+    }
+}

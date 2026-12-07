@@ -265,6 +265,13 @@ pub const DollyViewport = struct {
             self.frame_counter += 1;
             moving = true;
         }
+        return self.stepSpringsOnly(dt) or moving;
+    }
+
+    /// Steps focus-pull, ping, and Ghost Reticle springs without advancing film playback.
+    /// Used by live `kiln_seek` (`frames` / `settle`) so springs settle without drifting `playhead_sec`.
+    pub fn stepSpringsOnly(self: *DollyViewport, dt: f32) bool {
+        var moving = false;
         if (self.focus_override_active) {
             self.focus_spring.step(dt, false);
             if (self.focus_spring.isSettled()) {

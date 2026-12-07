@@ -208,6 +208,11 @@ pub const StudioApp = struct {
 
     muted: bool = false,
     audio_seek_requested: bool = false,
+    /// True while an attached MCP client owns an active export for this project.
+    external_export_active: bool = false,
+    /// When true (headless `--verify-studio` / pure-CPU MCP), disables wall-clock watcher
+    /// debounce and async background bounces so every virtual frame is 100% deterministic.
+    deterministic_headless: bool = false,
 
     // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
@@ -295,17 +300,22 @@ pub const StudioApp = struct {
         }
     }
 
+    pub fn isAnyExportRunning(self: *const StudioApp) bool {
+        return self.export_job.isRunning() or self.external_export_active;
+    }
+
     /// Kiln `AgentSession.AllowFn` policy gate for live co-directing:
     /// - Refuses mutating agent actions while the human is dragging a control or the 3D viewport.
     /// - In `Inspect` mode, refuses all mutating `act` calls (including toggling `agent.policy`).
-    /// - Even in `Co-Direct` mode, refuses starting a second export while `ExportJob` is active.
+    /// - Even in `Co-Direct` mode, refuses starting a second export while `ExportJob` or an
+    ///   attached MCP export is active.
     pub fn policyAllowCb(raw: ?*anyopaque, act_in: kiln.headless.session.PolicyAction) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw orelse return false));
         if (self.isUserDragging()) return false;
         if (self.agent_policy == .inspect) return false;
         if ((std.mem.eql(u8, act_in.action, "export_start") or
             std.mem.eql(u8, act_in.target_id, "export.render") or
-            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.export_job.isRunning())
+            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.isAnyExportRunning())
         {
             return false;
         }
@@ -663,7 +673,7 @@ pub const StudioApp = struct {
     }
 
     fn startExport(self: *StudioApp) void {
-        if (self.export_job.isRunning()) {
+        if (self.isAnyExportRunning()) {
             self.setNotice(false, "An export is already running.", .{});
             return;
         }
@@ -2107,7 +2117,7 @@ pub const StudioApp = struct {
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
-            if (self.export_job.isRunning()) return .{ .err = "action_refused" };
+            if (self.isAnyExportRunning()) return .{ .err = "action_refused" };
             self.perform(.export_start);
             return .ok;
         }
@@ -2180,7 +2190,7 @@ pub const StudioApp = struct {
     fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.clock_sec = time_secs;
-        const reloaded = self.session.tick(false);
+        const reloaded = if (self.deterministic_headless) false else self.session.tick(false);
         if (reloaded) self.afterHistory();
         const bounced = self.live_mix.tickAt(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, time_secs, false);
         if (bounced) self.audio_seek_requested = true;
@@ -2551,8 +2561,9 @@ fn setClipboardTextShim(allocator: std.mem.Allocator, text: []const u8) void {
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
-    // Interactive desktop Studio runs debounced audio re-bounces off-thread so slider drags never stall 60 fps.
-    app.live_mix.async_enabled = true;
+    // Headless Studio verification stays 100% deterministic (sync bounce, no wall-clock debounce).
+    app.deterministic_headless = true;
+    app.live_mix.async_enabled = false;
 
     const title = try std.fmt.allocPrintSentinel(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name}, 0);
     defer allocator.free(title);
@@ -2923,8 +2934,9 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
 
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
-    // Interactive desktop Studio runs debounced audio re-bounces off-thread so slider drags never stall 60 fps.
-    app.live_mix.async_enabled = true;
+    // Headless Studio verification stays 100% deterministic (sync bounce, no wall-clock debounce).
+    app.deterministic_headless = true;
+    app.live_mix.async_enabled = false;
 
     gl_mod.preferSyncSoftwareJit();
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{

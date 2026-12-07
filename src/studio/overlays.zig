@@ -156,6 +156,8 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
         const tex_w: f32 = if (app.vp.pipeline_ready and app.vp.pipeline.width > 0) @floatFromInt(app.vp.pipeline.width) else @max(16.0, m.pic_w);
         const tex_h: f32 = if (app.vp.pipeline_ready and app.vp.pipeline.height > 0) @floatFromInt(app.vp.pipeline.height) else @max(16.0, m.pic_h);
         const payload = ui.layout.allocCustom(passes_mod.LoupePayload{
+            .pipeline = &app.vp.pipeline,
+            .pipeline_ready = &app.vp.pipeline_ready,
             .scene_tex = if (app.vp.pipeline_ready) app.vp.pipeline.scene_tex else 0,
             .final_tex = if (app.vp.pipeline_ready) app.vp.pipeline.final_tex else 0,
             .sample_uv = uv,

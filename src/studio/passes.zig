@@ -55,9 +55,15 @@ pub const ReticlePayload = struct {
     pulse: f32 = 0.0,
 };
 
+const pipe_mod = @import("../renderer/pipeline.zig");
+
 pub const LoupePayload = struct {
-    scene_tex: gl.GLuint,
-    final_tex: gl.GLuint,
+    /// Live viewport pipeline pointer (queried at `drawLoupe` time after `GpuViewport.prepare()`
+    /// so resizes never sample deleted texture names or stale dimensions).
+    pipeline: ?*const pipe_mod.Pipeline = null,
+    pipeline_ready: ?*const bool = null,
+    scene_tex: gl.GLuint = 0,
+    final_tex: gl.GLuint = 0,
     sample_uv: [2]f32,
     tex_size: [2]f32,
     zoom: f32 = 6.0,
@@ -426,6 +432,7 @@ const LOUPE_FRAG_SRC =
     \\
     \\uniform sampler2D uSceneTex;
     \\uniform sampler2D uFinalTex;
+    \\uniform vec2 uTexSize;
     \\uniform float uHasScene;
     \\uniform float uHasFinal;
     \\
@@ -453,7 +460,7 @@ const LOUPE_FRAG_SRC =
     \\    float insideLens = 1.0 - smoothstep(lensR - aa, lensR + aa, r);
     \\    vec3 lensRgb = vec3(0.055, 0.055, 0.062);
     \\    if (insideLens > 0.001) {
-    \\        vec2 texSize = max(vSample.zw, vec2(16.0));
+    \\        vec2 texSize = max(uTexSize.x > 0.5 ? uTexSize : vSample.zw, vec2(16.0));
     \\        vec2 centerGlUv = vec2(vSample.x, 1.0 - vSample.y);
     \\        vec2 deltaPx = vec2(vLocalPx.x, -vLocalPx.y) * (dpr / zoom);
     \\        vec2 uv = clamp(centerGlUv + deltaPx / texSize, vec2(0.0), vec2(1.0));
@@ -534,11 +541,15 @@ pub const StudioPasses = struct {
     loupe_loc_res: gl.GLint = -1,
     loupe_loc_scene: gl.GLint = -1,
     loupe_loc_final: gl.GLint = -1,
+    loupe_loc_tex_size: gl.GLint = -1,
     loupe_loc_has_scene: gl.GLint = -1,
     loupe_loc_has_final: gl.GLint = -1,
     loupe_gl_gen: u32 = 0,
+    loupe_pipeline: ?*const pipe_mod.Pipeline = null,
+    loupe_pipeline_ready: ?*const bool = null,
     loupe_scene_tex: gl.GLuint = 0,
     loupe_final_tex: gl.GLuint = 0,
+    loupe_tex_size: [2]f32 = .{ 0.0, 0.0 },
 
     // Screens lane filmstrip thumbnail sync state (up to MAX_THUMBS = 8 slots)
     thumb_pass: pass_mod.CustomPass = undefined,
@@ -1064,8 +1075,11 @@ pub const StudioPasses = struct {
     ) void {
         const self: *StudioPasses = @ptrCast(@alignCast(raw));
         const p: *const LoupePayload = @ptrCast(@alignCast(data orelse return));
+        self.loupe_pipeline = p.pipeline;
+        self.loupe_pipeline_ready = p.pipeline_ready;
         self.loupe_scene_tex = p.scene_tex;
         self.loupe_final_tex = p.final_tex;
+        self.loupe_tex_size = p.tex_size;
         const inst = LoupeInstance{
             .rect = .{ box.x, box.y, box.w, box.h },
             .sample = .{ p.sample_uv[0], p.sample_uv[1], p.tex_size[0], p.tex_size[1] },
@@ -1092,22 +1106,44 @@ pub const StudioPasses = struct {
             self.loupe_loc_res = gl.glGetUniformLocation(self.loupe_prog, "uVirtualRes");
             self.loupe_loc_scene = gl.glGetUniformLocation(self.loupe_prog, "uSceneTex");
             self.loupe_loc_final = gl.glGetUniformLocation(self.loupe_prog, "uFinalTex");
+            self.loupe_loc_tex_size = gl.glGetUniformLocation(self.loupe_prog, "uTexSize");
             self.loupe_loc_has_scene = gl.glGetUniformLocation(self.loupe_prog, "uHasScene");
             self.loupe_loc_has_final = gl.glGetUniformLocation(self.loupe_prog, "uHasFinal");
             gl.glGenVertexArrays(1, &self.loupe_vao);
         }
 
+        // Resolve live post-`prepare()` texture IDs and dimensions so resizes never sample stale FBOs.
+        var scene_tex = self.loupe_scene_tex;
+        var final_tex = self.loupe_final_tex;
+        var tex_w = self.loupe_tex_size[0];
+        var tex_h = self.loupe_tex_size[1];
+        if (self.loupe_pipeline) |pipe| {
+            const ready = if (self.loupe_pipeline_ready) |r| r.* else true;
+            if (ready) {
+                scene_tex = pipe.scene_tex;
+                final_tex = pipe.final_tex;
+                if (pipe.width > 0 and pipe.height > 0) {
+                    tex_w = @floatFromInt(pipe.width);
+                    tex_h = @floatFromInt(pipe.height);
+                }
+            } else {
+                scene_tex = 0;
+                final_tex = 0;
+            }
+        }
+
         gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.loupe_scene_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, scene_tex);
         gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.loupe_final_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, final_tex);
 
         gl.glUseProgram(self.loupe_prog);
         gl.glUniform2f(self.loupe_loc_res, frame.logical_w, frame.logical_h);
         gl.glUniform1i(self.loupe_loc_scene, 0);
         gl.glUniform1i(self.loupe_loc_final, 1);
-        gl.glUniform1f(self.loupe_loc_has_scene, if (self.loupe_scene_tex != 0) 1.0 else 0.0);
-        gl.glUniform1f(self.loupe_loc_has_final, if (self.loupe_final_tex != 0) 1.0 else 0.0);
+        gl.glUniform2f(self.loupe_loc_tex_size, tex_w, tex_h);
+        gl.glUniform1f(self.loupe_loc_has_scene, if (scene_tex != 0) 1.0 else 0.0);
+        gl.glUniform1f(self.loupe_loc_has_final, if (final_tex != 0) 1.0 else 0.0);
 
         gl.glBindVertexArray(self.loupe_vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, run.vbo);

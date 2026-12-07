@@ -21,6 +21,7 @@ const png_mod = kiln.headless.png;
 const viewport_mod = kiln.gfx.viewport;
 
 const safe_fs = @import("../project/safe_fs.zig");
+const stage_mod = @import("../project/stage.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const studio_app = @import("../studio/app.zig");
 const domain = @import("domain.zig");
@@ -348,6 +349,9 @@ pub const LiveStudioHost = struct {
     clear_color: [4]f32,
     elapsed_sec: f64 = 0.0,
     frame_index: u64 = 0,
+    /// True while processing a live `kiln_seek` RPC so focus/reticle/scroll springs can settle
+    /// without advancing film playback or rewinding `app.clock_sec`.
+    in_live_seek: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -496,11 +500,18 @@ pub const LiveStudioHost = struct {
         };
     }
 
-    fn liveUpdateCb(raw: *anyopaque, _: f32, _: f64, _: u64) bool {
+    fn liveUpdateCb(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
         const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
         // Adapter shim (https://github.com/0xBreadguy/kiln/issues/56): keep StudioApp's monotonic
-        // live clock and playhead intact (dt = 0) instead of letting AgentSession's VirtualClock
-        // rewind `app.clock_sec` or drift playback on synthetic clicks.
+        // live clock and playhead intact instead of letting AgentSession's VirtualClock rewind
+        // `app.clock_sec` or drift playback. During explicit `kiln_seek`, step UI/focus/reticle
+        // springs only so `settle:true` settles smoothly without advancing film playback.
+        if (self.in_live_seek and dt > 0.0) {
+            const vp_moving = self.app.vp.stepSpringsOnly(dt);
+            const scroll_moving = self.app.inspector_scroll.step(dt);
+            if (vp_moving or scroll_moving) self.app.ui_dirty = true;
+            return vp_moving or scroll_moving;
+        }
         const cbs = self.app.callbacks();
         return cbs.update(cbs.ctx, 0.0, self.elapsed_sec, self.frame_index);
     }
@@ -784,6 +795,9 @@ pub const LiveStudioHost = struct {
             self.agent_session.renderCurrent(self.backendHooks());
         }
 
+        const prev_seek = self.in_live_seek;
+        if (is_seek) self.in_live_seek = true;
+        defer self.in_live_seek = prev_seek;
         try self.agent_session.handleCommandJson(self.backendHooks(), line, writer);
 
         // Playhead authority sync: agent `kiln_seek` with `time_ms` pauses audio and seeks `vp.playhead_sec`.
@@ -939,7 +953,8 @@ pub const LiveStudioHost = struct {
         }
 
         if (std.mem.eql(u8, op, "dolly_prepare_render")) {
-            if (self.app.export_job.isRunning()) {
+            const reserve = domain.getBool(args, "reserve") orelse true;
+            if (reserve and self.app.isAnyExportRunning()) {
                 try writeDollyErr(writer, "action_refused", "export_in_progress");
                 return;
             }
@@ -947,10 +962,47 @@ pub const LiveStudioHost = struct {
                 try writeDollyErr(writer, @errorName(err), null);
                 return;
             };
+            var stage_snap_path: ?[]u8 = null;
+            defer if (stage_snap_path) |p| self.allocator.free(p);
+            if (reserve) {
+                const out_dir = std.Io.Dir.path.join(self.allocator, &.{ self.app.session.project_dir, "out" }) catch |err| {
+                    try writeDollyErr(writer, @errorName(err), null);
+                    return;
+                };
+                defer self.allocator.free(out_dir);
+                safe_fs.ensureDirPath(out_dir) catch |err| {
+                    try writeDollyErr(writer, @errorName(err), null);
+                    return;
+                };
+                stage_snap_path = std.Io.Dir.path.join(self.allocator, &.{ out_dir, ".mcp-export-stage.json" }) catch |err| {
+                    try writeDollyErr(writer, @errorName(err), null);
+                    return;
+                };
+                const snap_bytes = stage_mod.serializeAlloc(self.allocator, &self.app.session.current) catch |err| {
+                    try writeDollyErr(writer, @errorName(err), null);
+                    return;
+                };
+                defer self.allocator.free(snap_bytes);
+                stage_mod.writeBytesAtomic(stage_snap_path.?, snap_bytes) catch |err| {
+                    try writeDollyErr(writer, @errorName(err), null);
+                    return;
+                };
+                self.app.external_export_active = true;
+            }
             try writer.print(
-                "{{\"ok\":true,\"mode\":\"{s}\",\"playhead_sec\":{d:.6},\"plane_aspect\":{d:.6}}}",
+                "{{\"ok\":true,\"mode\":\"{s}\",\"playhead_sec\":{d:.6},\"plane_aspect\":{d:.6}",
                 .{ @tagName(self.app.vp.mode), self.app.vp.playhead_sec, self.app.session.plane_aspect },
             );
+            if (stage_snap_path) |sp| {
+                try writer.print(",\"stage_path\":{f}", .{std.json.fmt(sp, .{})});
+            }
+            try writer.writeByte('}');
+            return;
+        }
+
+        if (std.mem.eql(u8, op, "dolly_finish_render")) {
+            self.app.external_export_active = false;
+            try writer.writeAll("{\"ok\":true}");
             return;
         }
 

@@ -856,11 +856,11 @@ pub fn draw(app: *StudioApp, ui: *Ui, m: Metrics) void {
     ui_mod.open(.{
         .id = dock_id,
         .layout = .{
-            .sizing = .{ .width = grow(), .height = fixed(m.dock_h) },
+            .sizing = .{ .width = fixed(m.w), .height = fixed(m.dock_h) },
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         },
         .backgroundColor = col.surface,
-        .clip = .{ .vertical = true },
+        .clip = .{ .horizontal = true, .vertical = true },
     });
     ui.sem.annotate(dock_id, .{ .id = "timeline", .role = .panel, .label = "Timeline" });
 

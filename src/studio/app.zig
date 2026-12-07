@@ -2262,13 +2262,15 @@ pub const StudioApp = struct {
         return .{ .text = st, .color = col.faint };
     }
 
-    fn drawTopBar(self: *StudioApp, ui: *Ui) void {
+    fn drawTopBar(self: *StudioApp, ui: *Ui, m: Metrics) void {
         const s = &self.session.current;
+        const compact = m.w < 960.0;
+        const very_narrow = m.w < 760.0;
         ui_mod.open(.{
             .id = clay_mod.id("topbar"),
             .layout = .{
-                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fixed(TOPBAR_H) },
-                .padding = .{ .left = 16, .right = 12, .top = 0, .bottom = 0 },
+                .sizing = .{ .width = ui_mod.fixed(m.w), .height = ui_mod.fixed(TOPBAR_H) },
+                .padding = .{ .left = if (compact) 10 else 16, .right = if (compact) 8 else 12, .top = 0, .bottom = 0 },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
@@ -2277,14 +2279,16 @@ pub const StudioApp = struct {
 
         ui_mod.open(.{ .layout = .{
             .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
-            .childGap = 9,
+            .childGap = if (compact) 6 else 9,
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
         } });
         clay_mod.text("DOLLY", .{ .textColor = col.text, .fontId = ui_mod.FONT_BOLD, .fontSize = 13, .letterSpacing = 1, .wrapMode = clay.CLAY_TEXT_WRAP_NONE });
-        ui_mod.label("/", col.faint);
-        ui_mod.label(s.meta.name, col.ink2);
-        ui_mod.gapW(6);
+        if (!compact) {
+            ui_mod.label("/", col.faint);
+            ui_mod.label(s.meta.name, col.ink2);
+            ui_mod.gapW(6);
+        }
         const status = self.statusLine();
         const status_id = clay_mod.id("project.status");
         ui_mod.open(.{
@@ -2302,7 +2306,9 @@ pub const StudioApp = struct {
             .cornerRadius = clay_mod.cornerRadius(3),
         });
         ui_mod.close();
-        ui_mod.label(status.text, col.muted);
+        if (!very_narrow) {
+            ui_mod.label(status.text, col.muted);
+        }
         ui_mod.close();
         ui.sem.annotate(status_id, .{ .id = "project.status", .role = .text, .label = "Project file", .value = status.text });
         ui_mod.close();
@@ -2398,7 +2404,7 @@ pub const StudioApp = struct {
         ui_mod.open(.{
             .id = clay_mod.id("viewer"),
             .layout = .{
-                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .sizing = .{ .width = ui_mod.fixed(m.viewer_w), .height = ui_mod.fixed(m.viewer_h) },
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
             .backgroundColor = col.ground,
@@ -2455,18 +2461,18 @@ pub const StudioApp = struct {
         ui_mod.open(.{
             .id = clay_mod.id("studio.root"),
             .layout = .{
-                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .sizing = .{ .width = ui_mod.fixed(m.w), .height = ui_mod.fixed(m.h) },
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
             .backgroundColor = col.ground,
         });
 
-        self.drawTopBar(&ui);
+        self.drawTopBar(&ui, m);
 
         ui_mod.open(.{
             .id = clay_mod.id("studio.main"),
             .layout = .{
-                .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.grow() },
+                .sizing = .{ .width = ui_mod.fixed(m.w), .height = ui_mod.fixed(m.viewer_h) },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
         });

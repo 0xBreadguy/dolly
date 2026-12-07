@@ -3865,3 +3865,30 @@ test "Kiln post-rc.1 upstream APIs: sRGB PNG chunk, live clock sync, batch undo 
         try std.testing.expectEqual(undo_before + 1, app.session.undo_stack.items.len);
     }
 }
+
+test "Studio narrow tile layout (621x999) keeps viewport aligned with overlays and inspector inside window" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("narrow-tile", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+    app.deterministic_headless = true;
+
+    var drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 621,
+        .height = 999,
+        .dpr = 1.0,
+        .max_elements = 4096,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer drv.deinit();
+    drv.stepOne();
+
+    const vp = drv.session.semantics.find("stage.viewport") orelse return error.MissingViewport;
+    try std.testing.expectApproxEqAbs(app.metrics.pic_x, vp.bounds.x, 1.0);
+    try std.testing.expectApproxEqAbs(app.metrics.pic_w, vp.bounds.w, 1.0);
+
+    const ap = drv.session.semantics.find("lens.aperture") orelse return error.MissingInspector;
+    try std.testing.expect(ap.bounds.x + ap.bounds.w <= 621.0 + 0.5);
+}

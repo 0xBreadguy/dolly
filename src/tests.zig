@@ -6662,7 +6662,7 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
     }.f;
     wscDeltas(&deltas, first, fps, 2.0, 0.2, &step);
     const kfs = [_]f64{ 0.0, 2.0, 4.0 };
-    const m1 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    const m1 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(expected_center, m1.center_t_sec, 0.005);
     try std.testing.expect(m1.baseline_post > m1.baseline_pre);
 
@@ -6672,7 +6672,7 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
     // 2. A camera blip after the span that is weaker than the fade (what the old whole-window
     //    centroid locked onto) neither moves the centroid nor becomes the transition.
     deltas[45] += 0.03;
-    const m2 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    const m2 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs, &.{}).?;
     try std.testing.expectEqual(m1.center_t_sec, m2.center_t_sec);
     try std.testing.expectEqual(@as(i64, 0), m2.shift_frames);
 
@@ -6684,7 +6684,7 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
     }.f;
     wscDeltas(&deltas, first, fps, 2.0, 0.2, &ramp);
     const no_kfs = [_]f64{ 0.0, 4.0 };
-    const m3 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &no_kfs).?;
+    const m3 = verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(expected_center, m3.center_t_sec, 0.002);
 
     // 4. Off-grid start (a 24 fps frame grid around 2.05 s) still centres on t + dur/2.
@@ -6695,13 +6695,13 @@ test "WS-C: crossfade centroid stays on the span through camera steps, peaks and
         }
     }.f;
     wscDeltas(&d24, 40, 24.0, 2.05, 0.2, &flat);
-    const m4 = verify_cues.measureCrossfade(&d24, 40, 24.0, 2.05, 0.2, &no_kfs).?;
+    const m4 = verify_cues.measureCrossfade(&d24, 40, 24.0, 2.05, 0.2, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(@as(f64, 2.15), m4.center_t_sec, 0.005);
 
     // 5. No change in the span (missing crossfade) or no data: nothing to measure.
     for (&deltas) |*d| d.* = 0.003;
-    try std.testing.expect(verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs) == null);
-    try std.testing.expect(verify_cues.measureCrossfade(deltas[0..0], first, fps, 2.0, 0.2, &kfs) == null);
+    try std.testing.expect(verify_cues.measureCrossfade(&deltas, first, fps, 2.0, 0.2, &kfs, &.{}) == null);
+    try std.testing.expect(verify_cues.measureCrossfade(deltas[0..0], first, fps, 2.0, 0.2, &kfs, &.{}) == null);
 }
 
 fn wscSmooth(t: f64, t0: f64, dur: f64) f64 {
@@ -6728,7 +6728,7 @@ test "WS-C review: the crossfade verifier measures the transition that actually 
 
     // 0. The fade the stage asks for: on time and spread over its frames.
     wscSmoothDeltas(&d, first, fps, t0, dur, 0.1, 0.002);
-    const ok = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    const ok = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(@as(f64, 1.05), ok.expected_center_t_sec, 1e-9);
     try std.testing.expectApproxEqAbs(ok.expected_center_t_sec, ok.center_t_sec, 1e-6);
     try std.testing.expect(!ok.looksLikeHardCut());
@@ -6736,7 +6736,7 @@ test "WS-C review: the crossfade verifier measures the transition that actually 
     // 1. A hard cut at frame 63, inside the span and close to the expected time, is not a crossfade.
     @memset(&d, 0.002);
     d[62 - first] += 0.1; // frames 62 -> 63
-    const cut = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    const cut = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs, &.{}).?;
     try std.testing.expect(cut.looksLikeHardCut());
 
     // 2. A one-code-value blip on the span plus a real cut 12 frames later: the cut is the
@@ -6745,14 +6745,14 @@ test "WS-C review: the crossfade verifier measures the transition that actually 
     d[62 - first] += 0.004;
     d[63 - first] += 0.004;
     d[74 - first] += 0.1;
-    const late = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs).?;
+    const late = verify_cues.measureCrossfade(&d, first, fps, t0, dur, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(@as(f64, 74.5 / 60.0), late.center_t_sec, 1e-6);
     try std.testing.expect(late.center_t_sec - late.expected_center_t_sec > 0.15);
 
     // 3. A 4-frame fade three frames late is measured whole (+50 ms), not clipped back to the span.
     const dur4: f64 = 4.0 / 60.0;
     wscSmoothDeltas(&d, first, fps, t0 + 3.0 / 60.0, dur4, 0.1, 0.002);
-    const shifted = verify_cues.measureCrossfade(&d, first, fps, t0, dur4, &no_kfs).?;
+    const shifted = verify_cues.measureCrossfade(&d, first, fps, t0, dur4, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.05), shifted.center_t_sec - shifted.expected_center_t_sec, 1e-6);
     try std.testing.expect(!shifted.looksLikeHardCut());
 
@@ -6760,14 +6760,14 @@ test "WS-C review: the crossfade verifier measures the transition that actually 
     //     the lead inside the hysteresis and clips it, but that costs only ~2 ms of the 33 ms shift.
     var d12: [60]f64 = undefined;
     wscSmoothDeltas(&d12, first, fps, t0 + 2.0 / 60.0, 0.2, 0.1, 0.002);
-    const tail = verify_cues.measureCrossfade(&d12, first, fps, t0, 0.2, &no_kfs).?;
+    const tail = verify_cues.measureCrossfade(&d12, first, fps, t0, 0.2, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(2.0 / 60.0, tail.center_t_sec - tail.expected_center_t_sec, 0.0025);
 
     // 4. A one-frame fade at 24 fps changes in exactly one interval. Expected and measured use the
     //    same midpoint convention (no 20.8 ms half-frame gap), and it isn't mistaken for a cut.
     var d24: [24]f64 = undefined;
     wscSmoothDeltas(&d24, 12, 24.0, 1.0, 1.0 / 24.0, 0.1, 0.002);
-    const one = verify_cues.measureCrossfade(&d24, 12, 24.0, 1.0, 1.0 / 24.0, &no_kfs).?;
+    const one = verify_cues.measureCrossfade(&d24, 12, 24.0, 1.0, 1.0 / 24.0, &no_kfs, &.{}).?;
     try std.testing.expectApproxEqAbs(1.0 + 0.5 / 24.0, one.expected_center_t_sec, 1e-9);
     try std.testing.expectApproxEqAbs(one.expected_center_t_sec, one.center_t_sec, 1e-6);
     try std.testing.expect(!one.looksLikeHardCut());
@@ -6840,7 +6840,7 @@ test "WS-C review: audio onsets are measured near the cue, on prominent hits, wi
     const none = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t, tol)).?;
     try std.testing.expect(!(none.found and none.flux >= none.floor and @abs(none.t_sec - cue_t) <= tol));
 
-    // 4. A tick at 0.0 s: the decode is clamped at the start, so the window gets a reflected lead-in
+    // 4. A tick at 0.0 s: the decode is clamped at the start, so the window gets a silent lead-in
     //    and the tick is found on the cue. Without it, the tick starts inside the first RMS window.
     const decoded = try allocator.alloc(f32, @intFromFloat(0.35 * sr));
     defer allocator.free(decoded);
@@ -6850,21 +6850,35 @@ test "WS-C review: audio onsets are measured near the cue, on prominent hits, wi
     const w0 = try verify_cues.leadInWindow(allocator, decoded, sr, 0.0, -0.35);
     defer allocator.free(w0.samples);
     try std.testing.expectApproxEqAbs(@as(f64, -0.35), w0.start_sec, 1.0 / sr);
-    try std.testing.expectEqual(decoded.len * 2 - 1, w0.samples.len);
+    try std.testing.expectEqual(decoded.len * 2, w0.samples.len);
+    for (w0.samples[0..decoded.len]) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
     const at0 = (try verify_cues.pickAudioOnset(allocator, w0.samples, sr, w0.start_sec, 0.0, tol)).?;
     try std.testing.expect(at0.found and at0.flux >= at0.floor);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), at0.t_sec, 0.005);
 
-    // 5. The drone already playing at 0.0 s, every partial mid-swing. The reflection keeps it
-    //    continuous in value and slope, so with no hit there is nothing at a 0.0 s cue (padding with
-    //    silence would make the first sample an onset, and a plain mirror would put a kink there).
+    // 5. The drone already playing at 0.0 s. Silence plays before the film, so the bed really does
+    //    start at 0.0 s, and that is where a 0.0 s cue finds it; never before the film.
     const decoded2 = try allocator.alloc(f32, @intFromFloat(0.45 * sr));
     defer allocator.free(decoded2);
     for (decoded2, 0..) |*v, idx| v.* = @floatCast(wscDrone(@as(f64, @floatFromInt(idx)) / sr));
     const w1 = try verify_cues.leadInWindow(allocator, decoded2[0..@intFromFloat(0.35 * sr)], sr, 0.0, -0.35);
     defer allocator.free(w1.samples);
-    const quiet = (try verify_cues.pickAudioOnset(allocator, w1.samples, sr, w1.start_sec, 0.0, tol)).?;
-    try std.testing.expect(!(quiet.found and quiet.flux >= quiet.floor and @abs(quiet.t_sec) <= tol));
+    const bed = (try verify_cues.pickAudioOnset(allocator, w1.samples, sr, w1.start_sec, 0.0, tol)).?;
+    try std.testing.expect(bed.found and bed.flux >= bed.floor);
+    try std.testing.expect(bed.t_sec >= -0.0025 and bed.t_sec <= tol);
+    //    A short tone over the first 20 ms is timed at the film's start, not before it (a mirrored
+    //    lead-in put a copy of it at -20 ms and measured -21 ms).
+    const burst = try allocator.alloc(f32, @intFromFloat(0.35 * sr));
+    defer allocator.free(burst);
+    for (burst, 0..) |*v, idx| {
+        const t = @as(f64, @floatFromInt(idx)) / sr;
+        v.* = if (t < 0.02) @floatCast(0.3 * @sin(2.0 * std.math.pi * 1000.0 * t)) else 0.0;
+    }
+    const wb = try verify_cues.leadInWindow(allocator, burst, sr, 0.0, -0.35);
+    defer allocator.free(wb.samples);
+    const tone = (try verify_cues.pickAudioOnset(allocator, wb.samples, sr, wb.start_sec, 0.0, tol)).?;
+    try std.testing.expect(tone.found and tone.flux >= tone.floor);
+    try std.testing.expect(tone.t_sec >= -0.0025 and tone.t_sec <= 0.005);
     //    And a clear tick 0.1 s in is found on its cue over the same bed.
     for (decoded2, 0..) |*v, idx| {
         const t = @as(f64, @floatFromInt(idx)) / sr;
@@ -7049,6 +7063,224 @@ test "WS-C review: a stale stem WAV beside the media never certifies an audio be
     try std.testing.expect(!rep.cues[0].passed);
     try std.testing.expectEqualStrings("audio_sync_drift_exceeds_tol", rep.cues[0].reason);
     try std.testing.expectApproxEqAbs(@as(f64, 1.1), rep.cues[0].measured_t_sec.?, 0.005);
+}
+
+/// Runs one ffmpeg command for a test fixture; a non-zero exit fails the test with its stderr.
+fn wscMake(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    const r = try std.process.run(allocator, std.testing.io, .{ .argv = argv });
+    defer allocator.free(r.stdout);
+    defer allocator.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0) {
+        std.debug.print("fixture command failed: {s}\n", .{r.stderr});
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// A 2 s, 640x360 scored stage at `fps` with the given states and cues and no loudness gate.
+fn wscStage(name: []const u8, fps: u32, duration_sec: f64, states: []const stage_mod.UiState, cues: []const stage_mod.Cue) stage_mod.Stage {
+    var s = stage_mod.makeScoredPreset(name, .macro_reveal);
+    s.meta.fps = fps;
+    s.meta.duration_sec = duration_sec;
+    s.meta.resolution = .{ 640, 360 };
+    s.states = states;
+    s.cues = cues;
+    if (s.audio) |*aud| aud.master = null;
+    return s;
+}
+
+test "WS-C review: a flash is not a transition" {
+    const allocator = std.testing.allocator;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "fade", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "fade", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "fade", .luma_delta_min = 0.02, .tol_ms = 25.0 } },
+    };
+    var s = wscStage("wsc-flash", 24, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "flash.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+
+    // 1. One white frame on the fade's centre (1.2 s, frame 29) and nothing else: it sums up like a
+    //    fade and sits on the right time, but the picture is unchanged afterwards.
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=2,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='eq(n\\,29)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expect(!rep.ok);
+    try std.testing.expectEqualStrings("flash_where_transition_expected", rep.cues[0].reason);
+
+    // 2. The same flash where a hard cut is expected (frame 24, on the cue).
+    const cut_states = [_]stage_mod.UiState{ states[0], .{ .id = "fade", .t_sec = 1.0, .source = "frames/02.png" } };
+    s.states = &cut_states;
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=2,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='eq(n\\,24)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media });
+    var rep2 = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep2.deinit(allocator);
+    try std.testing.expect(!rep2.ok);
+    try std.testing.expectEqualStrings("flash_where_transition_expected", rep2.cues[0].reason);
+
+    // 3. A real cut on the same frame passes.
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=2,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='gte(n\\,24)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media });
+    var rep3 = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep3.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", rep3.cues[0].reason);
+}
+
+test "WS-C review: stream start offsets are part of the timing" {
+    const allocator = std.testing.allocator;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .t_sec = 0.2, .source = "frames/02.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "cut", .t_sec = 0.2, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 25.0 } },
+        .{ .id = "tick", .t_sec = 0.2, .kind = "audio_beat", .expect = .{ .tol_ms = 34.0 } },
+    };
+    var s = wscStage("wsc-offset", 30, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const video = try proj.path(&.{ "out", "v.mkv" });
+    defer allocator.free(video);
+    const on_time = try proj.path(&.{ "out", "on.mkv" });
+    defer allocator.free(on_time);
+    const v_late = try proj.path(&.{ "out", "vlate.mkv" });
+    defer allocator.free(v_late);
+    const a_late = try proj.path(&.{ "out", "alate.mkv" });
+    defer allocator.free(a_late);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(video).?);
+
+    // The cut on frame 6 (0.2 s at 30 fps) and a tick at 0.2 s, both on time in their streams.
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=30:d=2,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='gte(n\\,6)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", video }) catch |err| return skipIfToolMissing(err);
+    const tick = "aevalsrc=0.5*sin(2*PI*2500*t)*exp(-(t-0.2)/0.008)*gte(t\\,0.2):s=48000:d=2";
+
+    // 1. Both streams from 0.0 s: everything passes.
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", video, "-f", "lavfi", "-i", tick, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", on_time });
+    var rep = try verify_cues.verifyMedia(allocator, &s, on_time);
+    defer rep.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    try std.testing.expectEqualStrings("ok", rep.cues[1].reason);
+    try std.testing.expect(rep.ok);
+
+    // 2. The video stream starts 0.2 s (6 frames) after the audio: the picture plays 200 ms late.
+    //    The analysis window starts at 0.0 s, before the video does, so counting decoded frames
+    //    from the window start would put the cut right back on 0.2 s.
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-itsoffset", "0.2", "-i", video, "-f", "lavfi", "-i", tick, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", v_late });
+    var rep_v = try verify_cues.verifyMedia(allocator, &s, v_late);
+    defer rep_v.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), rep_v.stream.video_start_sec, 1e-6);
+    try std.testing.expect(!rep_v.stream.nonuniform_timing);
+    try std.testing.expectEqualStrings("timing_out_of_tolerance", rep_v.cues[0].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), rep_v.cues[0].measured_t_sec.?, 1e-6);
+    //    The tick is still on time. (Seeking this Matroska file to 0.0 s lands on the delayed first
+    //    keyframe and drops the audio before it, so a window at the start decodes without a seek.)
+    try std.testing.expectEqualStrings("ok", rep_v.cues[1].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), rep_v.cues[1].measured_t_sec.?, 0.005);
+
+    // 3. The audio stream starts 0.1 s after the video: the tick plays at 0.3 s.
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", video, "-itsoffset", "0.1", "-f", "lavfi", "-i", tick, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", a_late });
+    var rep_a = try verify_cues.verifyMedia(allocator, &s, a_late);
+    defer rep_a.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), rep_a.stream.audio_start_sec, 1e-6);
+    try std.testing.expectEqualStrings("ok", rep_a.cues[0].reason);
+    try std.testing.expectEqualStrings("audio_sync_drift_exceeds_tol", rep_a.cues[1].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), rep_a.cues[1].measured_t_sec.?, 0.005);
+}
+
+test "WS-C review: a neighbouring transition never stands in for a cue's own" {
+    const allocator = std.testing.allocator;
+    // A weak fade at 0.85 s runs straight into a strong one at 1.12 s (adjacent frame spans at
+    // 24 fps); then a weak cut at 1.625 s and a strong one at 1.875 s (frames 39 and 45), inside
+    // each other's windows.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "a", .t_sec = 0.85, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 0.2 } },
+        .{ .id = "b", .t_sec = 1.12, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.2 } },
+        .{ .id = "c", .t_sec = 1.625, .source = "frames/02.png" },
+        .{ .id = "d", .t_sec = 1.875, .source = "frames/01.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "a", .t_sec = 0.85, .kind = "state_cut", .expect = .{ .state_id = "a", .luma_delta_min = 0.02, .tol_ms = 20.0 } },
+        .{ .id = "b", .t_sec = 1.12, .kind = "state_cut", .expect = .{ .state_id = "b", .luma_delta_min = 0.02, .tol_ms = 20.0 } },
+        .{ .id = "c", .t_sec = 1.625, .kind = "state_cut", .expect = .{ .state_id = "c", .luma_delta_min = 0.02, .tol_ms = 20.0 } },
+        .{ .id = "d", .t_sec = 1.875, .kind = "state_cut", .expect = .{ .state_id = "d", .luma_delta_min = 0.02, .tol_ms = 20.0 } },
+    };
+    var s = wscStage("wsc-neighbours", 24, 2.5, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "n.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+
+    // Linear-light levels with the renderer's smoothstep, encoded to 8-bit gray.
+    const ss_a = "(clip((T-0.85)/0.2\\,0\\,1)*clip((T-0.85)/0.2\\,0\\,1)*(3-2*clip((T-0.85)/0.2\\,0\\,1)))";
+    const ss_b = "(clip((T-1.12)/0.2\\,0\\,1)*clip((T-1.12)/0.2\\,0\\,1)*(3-2*clip((T-1.12)/0.2\\,0\\,1)))";
+    const vf = try std.fmt.allocPrint(allocator, "color=c=black:s=160x90:r=24:d=2.5,format=gray,geq=lum='255*pow(0.02+0.04*{s}+0.4*{s}+0.03*gte(T\\,1.625)+0.2*gte(T\\,1.875)\\,1/2.4)',format=yuv420p", .{ ss_a, ss_b });
+    defer allocator.free(vf);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    for (rep.cues) |c| {
+        if (!c.passed) std.debug.print("cue {s}: {s} delta_ms={?d}\n", .{ c.id, c.reason, c.delta_ms });
+        try std.testing.expectEqualStrings("ok", c.reason);
+    }
+    try std.testing.expect(rep.ok);
+}
+
+test "WS-C review: a held last frame keeps the nominal frame grid" {
+    const allocator = std.testing.allocator;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .t_sec = 1.0, .source = "frames/02.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 25.0 } },
+    };
+    var s = wscStage("wsc-tail", 24, 5.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const plain = try proj.path(&.{ "out", "plain.mov" });
+    defer allocator.free(plain);
+    const held = try proj.path(&.{ "out", "held.mov" });
+    defer allocator.free(held);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(plain).?);
+
+    // The last packet's duration tripled (as a tail hold would): every frame start is unchanged,
+    // but the averaged rate drops to 1440/61 (about 23.6). The grid is the stage's 24 fps.
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=5,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='gte(n\\,24)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", plain }) catch |err| return skipIfToolMissing(err);
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", plain, "-c", "copy", "-bsf:v", "setts=duration=if(eq(N\\,119)\\,DURATION*3\\,DURATION)", held });
+    var rep = try verify_cues.verifyMedia(allocator, &s, held);
+    defer rep.deinit(allocator);
+    try std.testing.expect(@abs(rep.stream.fps - 24.0) > 0.2);
+    try std.testing.expect(!rep.stream.fps_mismatch);
+    try std.testing.expect(!rep.stream.nonuniform_timing);
+    try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    try std.testing.expect(rep.ok);
+}
+
+test "WS-C review: a transition too long to decode is refused, not attempted" {
+    const allocator = std.testing.allocator;
+    // 200 s of fade at 24 fps needs ~4,800 analysis frames, more than the 64 MiB decode limit.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "slow", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 200.0 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "slow", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "slow" } },
+    };
+    var s = wscStage("wsc-long", 24, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "long.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=2,format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expect(!rep.ok);
+    try std.testing.expectEqualStrings("transition_too_long_to_verify", rep.cues[0].reason);
 }
 
 test "WS-C: strict CLI numbers and the shared duration/fps validators" {
@@ -7536,11 +7768,11 @@ test "WS-C follow-up: capture numeric flags parse strictly" {
         .{ "--wait-ms", "0x10", error.InvalidWaitMs },
         .{ "--wait-ms", "1e3", error.InvalidWaitMs },
         .{ "--wait-ms", "-1", error.InvalidWaitMs },
-        .{ "--scale", "0", error.InvalidScale },
-        .{ "--scale", "9", error.InvalidScale },
         .{ "--scale", "3_", error.InvalidScale },
         .{ "--scale", "+4", error.InvalidScale },
         .{ "--scale", "2.5", error.InvalidScale },
+        .{ "--scale", "-1", error.InvalidScale },
+        .{ "--scale", "4294967296", error.InvalidScale },
     };
     for (rejects) |c| {
         const args = [_][]const u8{ "https://example.com", c[0], c[1] };
@@ -7554,8 +7786,9 @@ test "WS-C follow-up: capture numeric flags parse strictly" {
     try std.testing.expectEqual(@as(u32, 4), opts.scale);
     try std.testing.expectEqual(@as(u32, 0), opts.wait_ms);
 
-    // v0.2.0 passed any whole scale straight to Chromium; the values that worked still do.
-    for ([_][]const u8{ "1", "2", "5", "8" }) |sc| {
+    // v0.2.0 passed any whole scale straight to Chromium (0 keeps the browser's own); every
+    // value that worked still does.
+    for ([_][]const u8{ "0", "1", "2", "5", "8", "9", "16", "4294967295" }) |sc| {
         const sc_args = [_][]const u8{ "https://example.com", "--scale", sc };
         const o = try capture_mod.parseCliArgs(&sc_args);
         try std.testing.expectEqual(try std.fmt.parseInt(u32, sc, 10), o.scale);
@@ -7615,6 +7848,24 @@ test "WS-C follow-up: past-end warnings follow the rendered frame grid" {
         try std.testing.expectEqual(@as(usize, 1), past.stem_ends);
         // One frame longer (48 frames) reaches frame 47: nothing is stranded.
         try std.testing.expect(!stage_mod.pastEnd(&s, 2.0, 24).any());
+    }
+
+    // 1b. Audio beats play on the sample clock, which runs to the film's end (47/24 s): a beat
+    //     after the last frame but before that end is still heard; one at the end is not.
+    {
+        var a = s;
+        const beats = [_]stage_mod.Cue{
+            .{ .id = "heard", .t_sec = 1.95, .kind = "audio_beat" },
+            .{ .id = "gone", .t_sec = t47, .kind = "audio_beat" },
+        };
+        a.cues = &beats;
+        try std.testing.expectEqual(@as(usize, 1), stage_mod.pastEnd(&a, 1.96, 24).cues);
+        a.cues = beats[0..1];
+        try std.testing.expectEqual(@as(usize, 0), stage_mod.pastEnd(&a, 1.96, 24).cues);
+        // The same time as a visual cue has no frame left to land on.
+        const cut = [_]stage_mod.Cue{.{ .id = "cut", .t_sec = 1.95, .kind = "state_cut" }};
+        a.cues = &cut;
+        try std.testing.expectEqual(@as(usize, 1), stage_mod.pastEnd(&a, 1.96, 24).cues);
     }
 
     // 2. MCP `set_meta` uses it: `duration_sec: 1.96` at 24 fps warns about the state and cue.

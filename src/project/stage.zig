@@ -684,7 +684,8 @@ pub const PastEnd = struct {
     keyframes: usize = 0,
     /// States (after the first) starting at or after the end: their frames are never drawn.
     states: usize = 0,
-    /// Cues at or after the end: nothing can play or be verified there.
+    /// Cues at or after the end: nothing can play or be verified there. Visual cues need a rendered
+    /// frame; audio beats only need to fall before the audio ends (`film_end`).
     cues: usize = 0,
     /// Tone/noise stems ending after the end, or WAV/tone/noise stems starting at or after it.
     stem_ends: usize = 0,
@@ -735,7 +736,13 @@ pub fn pastEnd(s: *const Stage, duration_sec: f64, fps: u32) PastEnd {
         if (i > 0 and firstFrameAtOrAfter(st.t_sec, fps) >= total) r.states += 1;
     }
     for (s.cues) |c| {
-        if (c.t_sec > 0.0 and firstFrameAtOrAfter(c.t_sec, fps) >= total) r.cues += 1;
+        // An audio beat plays on the sample clock, which runs right up to `film_end`; every other
+        // cue needs a rendered frame.
+        const past = if (std.mem.eql(u8, c.kind, "audio_beat"))
+            c.t_sec >= film_end - eps
+        else
+            firstFrameAtOrAfter(c.t_sec, fps) >= total;
+        if (c.t_sec > 0.0 and past) r.cues += 1;
     }
     if (s.audio) |aud| {
         if (aud.stems) |stems| {

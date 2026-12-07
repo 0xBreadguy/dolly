@@ -155,7 +155,7 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
             failExit(stderr, "Missing value for {s} in `dolly capture`.\n", .{args[args.len - 1]});
         }
         switch (err) {
-            error.InvalidScale => failExit(stderr, "Invalid --scale: expected a whole number from 1 to {d} (3 or 4 recommended).\n", .{capture_mod.MAX_CAPTURE_SCALE}),
+            error.InvalidScale => failExit(stderr, "Invalid --scale: expected a whole number (3 or 4 recommended).\n", .{}),
             error.InvalidWaitMs => failExit(stderr, "Invalid --wait-ms: expected a whole number of milliseconds (digits only).\n", .{}),
             error.InvalidSize => failExit(stderr, "Invalid --size: expected WxH with non-zero whole numbers (e.g. 1280x720).\n", .{}),
             else => {},

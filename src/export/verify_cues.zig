@@ -10,10 +10,18 @@ pub const StreamInfo = struct {
     nb_frames: u64 = 0,
     has_audio: bool = false,
     fps_mismatch: bool = false,
-    /// Video frames are not evenly spaced on the `1/fps` grid from 0 (variable frame rate,
-    /// dropped or duplicated timestamps, or an offset start). Visual timing is measured by frame
-    /// index, so it cannot be trusted and every visual cue fails.
+    /// Video frames are not evenly spaced on the `1/fps` grid from the file's start (variable
+    /// frame rate, dropped or duplicated timestamps, or a fractional-frame offset). Visual timing
+    /// is measured by frame index, so it cannot be trusted and every visual cue fails.
     nonuniform_timing: bool = false,
+    /// Where the first video frame and the first audio sample sit relative to the file's start.
+    /// A stream that starts late (muxed with an offset) plays late: visual cues count frames from
+    /// `video_start_sec`, and audio is decoded on its own timestamps (padded with silence before
+    /// it starts), so neither is quietly realigned to 0.
+    video_start_sec: f64 = 0.0,
+    audio_start_sec: f64 = 0.0,
+    /// The file's own start time (what `-ss` offsets from), in container time.
+    file_start_sec: f64 = 0.0,
     color_space: []const u8 = "unknown",
     codec_name: []const u8 = "unknown",
     audio_codec: []const u8 = "none",
@@ -115,13 +123,19 @@ pub fn verifyMedia(
     errdefer stream.deinit(allocator);
 
     const expected_fps = @as(f64, @floatFromInt(s.meta.fps));
-    const fps = if (stream.fps > 1.0) stream.fps else expected_fps;
     if (stream.fps > 1.0 and @abs(stream.fps - expected_fps) > 0.5) {
         stream.fps_mismatch = true;
     }
+    // Time frames on the stage's exact rate unless the file is clearly another rate (then the
+    // report already fails on `fps_mismatch`). The average rate is only a hint: a held last frame
+    // or rounding pulls it slightly off while every frame still starts on the grid.
+    const fps = if (stream.fps_mismatch) stream.fps else expected_fps;
     if (stream.width > 0) {
         const pts = try probeVideoPts(allocator, media_path);
         defer allocator.free(pts);
+        // Relative to the file start, so a video stream muxed with a fractional-frame offset
+        // fails the grid on its first frame.
+        for (pts) |*t| t.* -= stream.file_start_sec;
         stream.nonuniform_timing = !ptsOnFrameGrid(pts, fps);
     }
 
@@ -323,25 +337,88 @@ fn evaluateSingleCue(
         };
     }
 
-    // Look up matching state transition duration (linear-light smoothstep crossfade peaks at t + 0.5 * dur)
-    var crossfade_dur: f64 = 0.0;
-    if (std.mem.eql(u8, cue.kind, "state_cut")) {
-        for (s.states) |st| {
-            const match_id = if (expect.state_id) |sid| std.mem.eql(u8, st.id, sid) else (@abs(st.t_sec - cue.t_sec) < 0.05);
-            if (match_id and std.mem.eql(u8, st.transition.type, "crossfade")) {
-                crossfade_dur = st.transition.duration_sec;
+    // The state this cue verifies: the one it names, else the nearest one in time. Its crossfade
+    // length sets the expectation (only when the cue names it or sits within 50 ms of it).
+    var named: ?usize = null;
+    if (expect.state_id) |sid| {
+        for (s.states, 0..) |st, i| {
+            if (std.mem.eql(u8, st.id, sid)) {
+                named = i;
                 break;
             }
         }
     }
-    const expected_peak = cue.t_sec + crossfade_dur * 0.5;
-    const min_delta: f64 = expect.luma_delta_min orelse 0.010;
+    var nearest: ?usize = null;
+    for (s.states, 0..) |st, i| {
+        if (nearest == null or @abs(st.t_sec - cue.t_sec) < @abs(s.states[nearest.?].t_sec - cue.t_sec)) nearest = i;
+    }
+    var crossfade_dur: f64 = 0.0;
+    if (std.mem.eql(u8, cue.kind, "state_cut")) {
+        const match: ?usize = if (expect.state_id != null)
+            named
+        else if (nearest) |i| (if (@abs(s.states[i].t_sec - cue.t_sec) < 0.05) i else null) else null;
+        if (match) |i| {
+            if (std.mem.eql(u8, s.states[i].transition.type, "crossfade")) crossfade_dur = s.states[i].transition.duration_sec;
+        }
+    }
+    // Every other state's transition is masked out of the measurement, so a stronger change on a
+    // neighbouring state can't stand in for this one (`measureCrossfade`, hard-cut search).
+    const own_state = named orelse nearest;
+    const spans = try allocator.alloc(FrameSpan, s.states.len);
+    defer allocator.free(spans);
+    var n_spans: usize = 0;
+    for (s.states, 0..) |st, i| {
+        if (i == 0 or (own_state != null and i == own_state.?)) continue;
+        spans[n_spans] = transitionSpan(st.t_sec, renderedCrossfadeSec(st), fps);
+        n_spans += 1;
+    }
     // Camera speed can only jump at keyframes, so they are the only places the crossfade
-    // baseline may step (see `measureCrossfadeCentroid`).
+    // baseline may step (see `regionExcess`).
     const kf_times = try allocator.alloc(f64, s.keyframes.len);
     defer allocator.free(kf_times);
     for (s.keyframes, kf_times) |kf, *t| t.* = kf.t_sec;
-    return verifyVisualCue(allocator, media_path, fps, cue, expected_peak, crossfade_dur, min_delta, tol_ms, kf_times);
+    return verifyVisualCue(allocator, media_path, fps, cue, .{
+        .expected_peak = cue.t_sec + crossfade_dur * 0.5,
+        .crossfade_dur = crossfade_dur,
+        .min_delta = expect.luma_delta_min orelse 0.010,
+        .tol_ms = tol_ms,
+        .keyframe_times = kf_times,
+        .other_spans = spans[0..n_spans],
+        .video_start_sec = stream.video_start_sec,
+    });
+}
+
+/// Delta intervals (interval `k` is the change from frame `k` to frame `k + 1`, absolute indices)
+/// over which a state switching in at `t_sec` changes the picture. The renderer shows a state from
+/// the first frame at or after `t_sec`; a crossfade's smoothstep is 0 there and reaches 1 at the
+/// first frame at or after `t_sec + crossfade_sec`.
+pub const FrameSpan = struct {
+    first: i64,
+    last: i64,
+};
+
+pub fn transitionSpan(t_sec: f64, crossfade_sec: f64, fps: f64) FrameSpan {
+    if (crossfade_sec > 1e-6) {
+        const fs: i64 = @intFromFloat(@floor(t_sec * fps + 1e-6));
+        const fe: i64 = @max(fs + 1, @as(i64, @intFromFloat(@ceil((t_sec + crossfade_sec) * fps - 1e-6))));
+        return .{ .first = fs, .last = fe - 1 };
+    }
+    const c: i64 = @intFromFloat(@ceil(t_sec * fps - 1e-6));
+    return .{ .first = c - 1, .last = c - 1 };
+}
+
+/// The crossfade length the renderer actually draws for a state (`timeline.zig`): 0 for a cut,
+/// an unknown transition type, or a zero-length fade.
+fn renderedCrossfadeSec(st: stage_mod.UiState) f64 {
+    const kind = stage_mod.TransitionKind.fromString(st.transition.type) catch .cut;
+    return if (kind == .crossfade and st.transition.duration_sec > 1e-6) st.transition.duration_sec else 0.0;
+}
+
+fn inSpans(interval: i64, spans: []const FrameSpan) bool {
+    for (spans) |sp| {
+        if (interval >= sp.first and interval <= sp.last) return true;
+    }
+    return false;
 }
 
 /// Analysis thumbnail size: every visual cue is measured on a 160x90 linear-light luma copy.
@@ -372,6 +449,9 @@ pub const CrossfadeMeasure = struct {
     /// Frames between the expected span and the located one (negative = early).
     shift_frames: i64,
     peak_excess: f64,
+    /// The two largest intervals' excess together: all of a flash (a jump and its return), but
+    /// only a slice of a spread fade, however long, so it can't grow with camera residue.
+    top2_excess: f64,
     total_excess: f64,
     /// The largest single interval's share of `total_excess` (about 1.0 for a hard cut).
     peak_share: f64,
@@ -394,6 +474,7 @@ const RegionExcess = struct {
     sum: f64,
     t_sum: f64,
     peak: f64,
+    peak2: f64,
     base_pre: f64,
     base_post: f64,
 };
@@ -403,8 +484,8 @@ const RegionExcess = struct {
 /// starter presets start a `cubic_out` move exactly at the palette cue), so a flank never reaches
 /// across a keyframe to the far side of the region's edge, and if a keyframe lies inside the
 /// region the baseline steps from the pre to the post level there; otherwise it is interpolated
-/// linearly.
-fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, keyframe_times: []const f64) RegionExcess {
+/// linearly. Flanks also stop at other states' transitions (`masked`), which are not camera motion.
+fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, keyframe_times: []const f64, masked: []const FrameSpan) RegionExcess {
     const n_i: i64 = @intCast(deltas.len);
     const flank: i64 = @intCast(CROSSFADE_FLANK_FRAMES);
     const t_lo = @as(f64, @floatFromInt(first + lo)) / fps;
@@ -418,6 +499,10 @@ fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, key
         if (k <= t_lo + 1e-9) pre_floor = @max(pre_floor, kf - first);
         const kc: i64 = @intFromFloat(@floor(k * fps + 1e-6));
         if (k >= t_hi - 1e-9) post_ceil = @min(post_ceil, kc - first);
+    }
+    for (masked) |sp| {
+        if (sp.last - first < lo) pre_floor = @max(pre_floor, sp.last - first + 1);
+        if (sp.first - first > hi) post_ceil = @min(post_ceil, sp.first - first);
     }
     var pre_buf: [CROSSFADE_FLANK_FRAMES]f64 = undefined;
     var post_buf: [CROSSFADE_FLANK_FRAMES]f64 = undefined;
@@ -438,7 +523,7 @@ fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, key
         }
     }
 
-    var out = RegionExcess{ .sum = 0.0, .t_sum = 0.0, .peak = 0.0, .base_pre = base_pre, .base_post = base_post };
+    var out = RegionExcess{ .sum = 0.0, .t_sum = 0.0, .peak = 0.0, .peak2 = 0.0, .base_pre = base_pre, .base_post = base_post };
     const span_len: f64 = @floatFromInt(@max(@as(i64, 1), hi - lo));
     var j: i64 = lo;
     while (j <= hi) : (j += 1) {
@@ -450,7 +535,10 @@ fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, key
         const ex = @max(0.0, deltas[@intCast(j)] - base);
         out.sum += ex;
         out.t_sum += ex * t_mid;
-        out.peak = @max(out.peak, ex);
+        if (ex > out.peak) {
+            out.peak2 = out.peak;
+            out.peak = ex;
+        } else if (ex > out.peak2) out.peak2 = ex;
     }
     return out;
 }
@@ -472,7 +560,10 @@ fn smoothstepAt(frame: i64, fps: f64, start_t_sec: f64, dur_sec: f64) f64 {
 /// fade from being clipped towards the expected time, and a stronger change elsewhere in the
 /// window wins over a small blip on the span. The centroid of that placement is compared with the
 /// same centroid of the frame-sampled smoothstep, so the two use one convention whatever the
-/// fade's length or phase. Returns null when nothing rises above the baselines.
+/// fade's length or phase. Other states' transitions (`masked`, see `transitionSpan`) are never
+/// part of the measurement: a placement may not sit on one (except the expected placement), the
+/// measured region is clipped short of them, and the baselines stop at them. Returns null when
+/// nothing rises above the baselines.
 pub fn measureCrossfade(
     deltas: []const f64,
     first_frame: u64,
@@ -480,6 +571,7 @@ pub fn measureCrossfade(
     start_t_sec: f64,
     dur_sec: f64,
     keyframe_times: []const f64,
+    masked: []const FrameSpan,
 ) ?CrossfadeMeasure {
     const n = deltas.len;
     if (n == 0 or !(fps > 0.0) or !(dur_sec > 0.0) or !std.math.isFinite(start_t_sec) or !std.math.isFinite(dur_sec)) return null;
@@ -488,8 +580,9 @@ pub fn measureCrossfade(
 
     // The mix is 0 at `start_t` and reaches 1 at `start_t + dur`, so the first changed interval
     // starts at the last frame <= start_t and the last one ends at the first frame >= start_t + dur.
-    const fs: i64 = @intFromFloat(@floor(start_t_sec * fps + 1e-6));
-    const fe: i64 = @max(fs + 1, @as(i64, @intFromFloat(@ceil((start_t_sec + dur_sec) * fps - 1e-6))));
+    const span = transitionSpan(start_t_sec, dur_sec, fps);
+    const fs: i64 = span.first;
+    const fe: i64 = span.last + 1;
 
     // Expected profile on the frame grid.
     var e_sum: f64 = 0.0;
@@ -523,10 +616,21 @@ pub fn measureCrossfade(
         for ([_]i64{ -r, r }, 0..) |s, side| {
             if (r == 0 and side == 1) continue;
             if (s < s_min or s > s_max) continue;
-            const lo = @max(0, js + s - margin);
-            const hi = @min(n_i - 1, je + s + margin);
+            var lo = @max(0, js + s - margin);
+            var hi = @min(n_i - 1, je + s + margin);
+            var on_masked = false;
+            for (masked) |sp| {
+                const a = sp.first - first;
+                const b = sp.last - first;
+                if (b < js + s) {
+                    lo = @max(lo, b + 1);
+                } else if (a > je + s) {
+                    hi = @min(hi, a - 1);
+                } else on_masked = true;
+            }
+            if (on_masked and s != 0) continue;
             if (hi < lo) continue;
-            const reg = regionExcess(deltas, first, fps, lo, hi, keyframe_times);
+            const reg = regionExcess(deltas, first, fps, lo, hi, keyframe_times, masked);
             const beats = if (best) |b| reg.sum > b.sum * (1.0 + CROSSFADE_SHIFT_HYSTERESIS) + 1e-15 else true;
             if (beats) {
                 best = reg;
@@ -543,6 +647,7 @@ pub fn measureCrossfade(
         .expected_center_t_sec = expected_center,
         .shift_frames = best_shift,
         .peak_excess = reg.peak,
+        .top2_excess = reg.peak + reg.peak2,
         .total_excess = reg.sum,
         .peak_share = reg.peak / reg.sum,
         .expected_peak_share = expected_share,
@@ -561,13 +666,43 @@ fn medianSmall(values: []const f64, buf: []f64) ?f64 {
     return if (k % 2 == 1) buf[k / 2] else 0.5 * (buf[k / 2 - 1] + buf[k / 2]);
 }
 
-/// Mean absolute change of the 16x9 linear-light block means between consecutive 160x90 frames.
-pub fn blockMeanDeltas(allocator: std.mem.Allocator, pixels: []const u8, n_frames: usize) ![]f64 {
+const N_BLOCKS: usize = BLOCKS_X * BLOCKS_Y;
+
+/// Mean absolute difference of the 16x9 linear-light block means between frames `a` and `b`.
+fn blockMeanChange(means: []const f64, a: usize, b: usize) f64 {
+    var sum: f64 = 0.0;
+    for (0..N_BLOCKS) |k| sum += @abs(means[b * N_BLOCKS + k] - means[a * N_BLOCKS + k]);
+    return sum / @as(f64, @floatFromInt(N_BLOCKS));
+}
+
+/// Mean absolute per-pixel linear-light difference between two 160x90 gray frames.
+fn pixelChange(pixels: []const u8, a: usize, b: usize) f64 {
     const frame_bytes = THUMB_W * THUMB_H;
-    const n_blocks = BLOCKS_X * BLOCKS_Y;
+    const fa = pixels[a * frame_bytes ..][0..frame_bytes];
+    const fb = pixels[b * frame_bytes ..][0..frame_bytes];
+    var sum: f64 = 0.0;
+    for (fa, fb) |va, vb| sum += @abs(LINEAR_LUMA_LUT[vb] - LINEAR_LUMA_LUT[va]);
+    return sum / @as(f64, @floatFromInt(frame_bytes));
+}
+
+/// A transition must leave the picture changed: the difference between the frames either side of
+/// it has to be at least this share of its largest change. For a hard cut that is the jump; for a
+/// crossfade, the two largest intervals' excess (`CrossfadeMeasure.top2_excess`), which a spread
+/// fade's net change dwarfs and a flash (a frame or two of something else, then back) is made of.
+/// The whole summed excess would not do: camera residue inflates it with every frame of a long
+/// fade, while the net change stays the size of the state change.
+pub const NET_CHANGE_MIN_RATIO: f64 = 0.5;
+/// Frames after a hard cut's jump at which its net change is read (a flash of up to two frames
+/// has reverted by then).
+const CUT_NET_LOOKAHEAD_FRAMES: usize = 3;
+
+/// The 16x9 linear-light block means of each 160x90 frame, `N_BLOCKS` per frame. Caller owns it.
+pub fn blockMeans(allocator: std.mem.Allocator, pixels: []const u8, n_frames: usize) ![]f64 {
+    const frame_bytes = THUMB_W * THUMB_H;
+    const n_blocks = N_BLOCKS;
     std.debug.assert(n_frames >= 1 and pixels.len >= n_frames * frame_bytes);
     const means = try allocator.alloc(f64, n_frames * n_blocks);
-    defer allocator.free(means);
+    errdefer allocator.free(means);
     const inv_area = 1.0 / @as(f64, @floatFromInt(BLOCK_PX * BLOCK_PX));
     for (0..n_frames) |k| {
         const frame = pixels[k * frame_bytes ..][0..frame_bytes];
@@ -582,19 +717,26 @@ pub fn blockMeanDeltas(allocator: std.mem.Allocator, pixels: []const u8, n_frame
             }
         }
     }
+    return means;
+}
+
+/// Mean absolute change of the 16x9 linear-light block means between consecutive frames, from
+/// `blockMeans`. Caller owns it.
+pub fn blockMeanDeltas(allocator: std.mem.Allocator, means: []const f64, n_frames: usize) ![]f64 {
     const out = try allocator.alloc(f64, n_frames - 1);
-    for (1..n_frames) |k| {
-        var sum: f64 = 0.0;
-        for (0..n_blocks) |b| sum += @abs(means[k * n_blocks + b] - means[(k - 1) * n_blocks + b]);
-        out[k - 1] = sum / @as(f64, @floatFromInt(n_blocks));
-    }
+    for (1..n_frames) |k| out[k - 1] = blockMeanChange(means, k - 1, k);
     return out;
 }
+
+/// The most bytes a window decode may return (`GRAY_DECODE_LIMIT / (160 * 90)` frames). A window
+/// that needs more is refused before decoding (`transition_too_long_to_verify`).
+const GRAY_DECODE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Decodes `[seek_t, seek_t + win_len)` as 160x90 gray rawvideo. `-fps_mode passthrough` keeps
 /// exactly the decoded frames: with the default constant-frame-rate muxing, ffmpeg duplicates the
 /// first frame of a half-frame-offset seek, which used to label every delta one frame late.
 /// ffmpeg < 5.1 has no `-fps_mode`, so fall back to the older `-vsync passthrough` spelling.
+/// Returns `error.StreamTooLong` when the output passes `GRAY_DECODE_LIMIT`.
 fn decodeGrayWindow(allocator: std.mem.Allocator, media_path: []const u8, ss_str: []const u8, t_str: []const u8) !?[]u8 {
     const vsync_flags = [_][2][]const u8{ .{ "-fps_mode", "passthrough" }, .{ "-vsync", "passthrough" } };
     for (vsync_flags) |flag| {
@@ -618,7 +760,7 @@ fn decodeGrayWindow(allocator: std.mem.Allocator, media_path: []const u8, ss_str
                 "rawvideo",
                 "pipe:1",
             },
-            .stdout_limit = .limited(64 * 1024 * 1024),
+            .stdout_limit = .limited(GRAY_DECODE_LIMIT),
             .stderr_limit = .limited(4 * 1024 * 1024),
         });
         allocator.free(res.stderr);
@@ -628,21 +770,43 @@ fn decodeGrayWindow(allocator: std.mem.Allocator, media_path: []const u8, ss_str
     return null;
 }
 
-fn verifyVisualCue(
-    allocator: std.mem.Allocator,
-    media_path: []const u8,
-    fps: f64,
-    cue: stage_mod.Cue,
+const VisualCueSpec = struct {
+    /// Where the transition should peak: `t + 0.5 * crossfade_dur`.
     expected_peak: f64,
     crossfade_dur: f64,
     min_delta: f64,
     tol_ms: f64,
     keyframe_times: []const f64,
+    /// Every other state's transition (see `transitionSpan`), masked out of the measurement.
+    other_spans: []const FrameSpan,
+    /// Where the video stream starts, relative to the file start (`StreamInfo.video_start_sec`).
+    video_start_sec: f64,
+};
+
+fn visualFail(cue: stage_mod.Cue, spec: VisualCueSpec, reason: []const u8) CueResult {
+    return .{
+        .id = cue.id,
+        .kind = cue.kind,
+        .expected_t_sec = cue.t_sec,
+        .expected_peak_t_sec = spec.expected_peak,
+        .tol_ms = spec.tol_ms,
+        .passed = false,
+        .reason = reason,
+    };
+}
+
+fn verifyVisualCue(
+    allocator: std.mem.Allocator,
+    media_path: []const u8,
+    fps: f64,
+    cue: stage_mod.Cue,
+    spec: VisualCueSpec,
 ) !CueResult {
-    // Search window around expected peak (wide enough to catch 200ms+ regressions)
-    const half_win: f64 = @max(0.35, crossfade_dur * 0.75 + 0.28);
-    const win_start_frame: u64 = if (expected_peak > half_win)
-        @intFromFloat(@floor((expected_peak - half_win) * fps))
+    // The transition plus 0.35 s on each side: room for a 300 ms+ timing regression and for the
+    // crossfade baselines.
+    const half_win: f64 = 0.35 + 0.5 * spec.crossfade_dur;
+    const win_start_frame: u64 = if (spec.expected_peak > half_win)
+        @intFromFloat(@floor((spec.expected_peak - half_win) * fps))
     else
         0;
     // Subtract half a frame period so decimal rounding in `-ss` never skips `win_start_frame`.
@@ -653,6 +817,12 @@ fn verifyVisualCue(
     const win_len: f64 = half_win * 2.0 + (1.5 / fps);
 
     const frame_bytes: usize = THUMB_W * THUMB_H;
+    // Refuse a window that can't fit the decode limit (the stage loader takes fades of any
+    // length) instead of failing the whole run partway through.
+    const max_frames = @ceil(win_len * fps) + 2.0;
+    if (max_frames * @as(f64, @floatFromInt(frame_bytes)) > @as(f64, @floatFromInt(GRAY_DECODE_LIMIT))) {
+        return visualFail(cue, spec, "transition_too_long_to_verify");
+    }
 
     const ss_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{seek_t});
     defer allocator.free(ss_str);
@@ -660,45 +830,27 @@ fn verifyVisualCue(
     defer allocator.free(t_str);
 
     // Fast accurate input seek (-ss BEFORE -i decodes from preceding keyframe and trims accurately
-    // to seek_t), so the first decoded frame is `win_start_frame`.
-    const pixels = (try decodeGrayWindow(allocator, media_path, ss_str, t_str)) orelse {
-        return .{
-            .id = cue.id,
-            .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = expected_peak,
-            .tol_ms = tol_ms,
-            .passed = false,
-            .reason = "ffmpeg_decode_failed",
-        };
+    // to seek_t), so the first decoded frame is `win_start_frame`...
+    const maybe_pixels = decodeGrayWindow(allocator, media_path, ss_str, t_str) catch |err| switch (err) {
+        error.StreamTooLong => return visualFail(cue, spec, "transition_too_long_to_verify"),
+        else => return err,
     };
+    const pixels = maybe_pixels orelse return visualFail(cue, spec, "ffmpeg_decode_failed");
     defer allocator.free(pixels);
+    // ...unless the video stream itself starts later (a muxer offset such as `-itsoffset`): then
+    // the first decoded frame is the one at the stream start. Labelling from there keeps a delayed
+    // picture late instead of quietly realigning it to the window.
+    const first_frame: u64 = if (spec.video_start_sec > seek_t + 1e-6)
+        @intFromFloat(@round(spec.video_start_sec * fps))
+    else
+        win_start_frame;
 
     const n_frames = pixels.len / frame_bytes;
-    if (n_frames < 3) {
-        return .{
-            .id = cue.id,
-            .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = expected_peak,
-            .tol_ms = tol_ms,
-            .passed = false,
-            .reason = "insufficient_frames_in_window",
-        };
-    }
+    if (n_frames < 3) return visualFail(cue, spec, "insufficient_frames_in_window");
 
     var deltas = try allocator.alloc(f64, n_frames - 1);
     defer allocator.free(deltas);
-
-    for (1..n_frames) |k| {
-        const prev = pixels[(k - 1) * frame_bytes ..][0..frame_bytes];
-        const cur = pixels[k * frame_bytes ..][0..frame_bytes];
-        var sum: f64 = 0.0;
-        for (0..frame_bytes) |p| {
-            sum += @abs(LINEAR_LUMA_LUT[cur[p]] - LINEAR_LUMA_LUT[prev[p]]);
-        }
-        deltas[k - 1] = sum / @as(f64, @floatFromInt(frame_bytes));
-    }
+    for (deltas, 0..) |*d, k| d.* = pixelChange(pixels, k, k + 1);
 
     // Robust baseline (median of per-pixel deltas across the window) for the signal check.
     const sorted = try allocator.dupe(f64, deltas);
@@ -706,10 +858,12 @@ fn verifyVisualCue(
     std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
     const baseline = sorted[sorted.len / 2];
 
-    var best_idx: usize = 0;
-    var best_val: f64 = -1.0;
+    // The strongest change that isn't another state's transition.
+    var best_idx: ?usize = null;
+    var best_val: f64 = 0.0;
     for (deltas, 0..) |d, idx| {
-        if (d > best_val) {
+        if (inSpans(@as(i64, @intCast(first_frame + idx)), spec.other_spans)) continue;
+        if (best_idx == null or d > best_val) {
             best_val = d;
             best_idx = idx;
         }
@@ -720,26 +874,23 @@ fn verifyVisualCue(
     // - For crossfades of any length: the located transition's block-mean centroid against the
     //   frame-sampled smoothstep's centroid (`measureCrossfade`), so a one-frame fade and a long
     //   one follow the same convention.
-    const is_crossfade = crossfade_dur > 1e-6;
-    var expected_t = expected_peak;
+    // Either way the picture must stay changed afterwards (`NET_CHANGE_MIN_RATIO`).
+    const is_crossfade = spec.crossfade_dur > 1e-6;
+    var expected_t = spec.expected_peak;
     var measured_t: f64 = undefined;
     var signal_peak = best_val;
     var hard_cut_instead = false;
+    var flash = false;
     if (is_crossfade) {
-        const block_deltas = try blockMeanDeltas(allocator, pixels, n_frames);
+        const means = try blockMeans(allocator, pixels, n_frames);
+        defer allocator.free(means);
+        const block_deltas = try blockMeanDeltas(allocator, means, n_frames);
         defer allocator.free(block_deltas);
-        const m = measureCrossfade(block_deltas, win_start_frame, fps, cue.t_sec, crossfade_dur, keyframe_times) orelse {
-            return .{
-                .id = cue.id,
-                .kind = cue.kind,
-                .expected_t_sec = cue.t_sec,
-                .expected_peak_t_sec = expected_peak,
-                .tol_ms = tol_ms,
-                .peak_signal = best_val,
-                .baseline_signal = baseline,
-                .passed = false,
-                .reason = "crossfade_not_found_near_cue",
-            };
+        const m = measureCrossfade(block_deltas, first_frame, fps, cue.t_sec, spec.crossfade_dur, spec.keyframe_times, spec.other_spans) orelse {
+            var r = visualFail(cue, spec, "crossfade_not_found_near_cue");
+            r.peak_signal = best_val;
+            r.baseline_signal = baseline;
+            return r;
         };
         measured_t = m.center_t_sec;
         expected_t = m.expected_center_t_sec;
@@ -748,8 +899,20 @@ fn verifyVisualCue(
         signal_peak = 0.0;
         for (deltas[m.lo .. m.hi + 1]) |d| signal_peak = @max(signal_peak, d);
         hard_cut_instead = m.looksLikeHardCut();
+        flash = blockMeanChange(means, m.lo, m.hi + 1) < NET_CHANGE_MIN_RATIO * m.top2_excess;
+    } else if (best_idx) |idx| {
+        measured_t = @as(f64, @floatFromInt(first_frame + idx + 1)) / fps;
+        // Read the net change a few frames on, but never past the next masked transition.
+        var end = @min(idx + CUT_NET_LOOKAHEAD_FRAMES, n_frames - 1);
+        for (spec.other_spans) |sp| {
+            const a = sp.first - @as(i64, @intCast(first_frame));
+            if (a > @as(i64, @intCast(idx))) end = @min(end, @as(usize, @intCast(a)));
+        }
+        flash = pixelChange(pixels, idx, end) < NET_CHANGE_MIN_RATIO * best_val;
     } else {
-        measured_t = @as(f64, @floatFromInt(win_start_frame + best_idx + 1)) / fps;
+        var r = visualFail(cue, spec, "visual_delta_below_threshold");
+        r.baseline_signal = baseline;
+        return r;
     }
 
     const delta_ms = (measured_t - expected_t) * 1000.0;
@@ -757,14 +920,14 @@ fn verifyVisualCue(
 
     // Linear-light deltas on dark UIs are smaller in numeric amplitude than sRGB, and crossfades spread
     // luminance change over `dur * fps` frames — scale threshold accordingly while keeping excess check strict.
-    const lin_min = min_delta * 0.35;
-    const eff_min_delta = if (crossfade_dur > 0.05)
-        @max(0.0008, lin_min / @max(1.0, crossfade_dur * fps * 0.35))
+    const lin_min = spec.min_delta * 0.35;
+    const eff_min_delta = if (spec.crossfade_dur > 0.05)
+        @max(0.0008, lin_min / @max(1.0, spec.crossfade_dur * fps * 0.35))
     else
         lin_min;
 
     const signal_ok = (signal_peak >= eff_min_delta) and (excess >= eff_min_delta * 0.35 or signal_peak >= lin_min * 1.5);
-    const timing_ok = @abs(delta_ms) <= tol_ms;
+    const timing_ok = @abs(delta_ms) <= spec.tol_ms;
 
     return .{
         .id = cue.id,
@@ -773,12 +936,14 @@ fn verifyVisualCue(
         .expected_peak_t_sec = expected_t,
         .measured_t_sec = measured_t,
         .delta_ms = delta_ms,
-        .tol_ms = tol_ms,
+        .tol_ms = spec.tol_ms,
         .peak_signal = signal_peak,
         .baseline_signal = baseline,
-        .passed = signal_ok and !hard_cut_instead and timing_ok,
+        .passed = signal_ok and !flash and !hard_cut_instead and timing_ok,
         .reason = if (!signal_ok)
             "visual_delta_below_threshold"
+        else if (flash)
+            "flash_where_transition_expected"
         else if (hard_cut_instead)
             "hard_cut_where_crossfade_expected"
         else if (!timing_ok)
@@ -804,26 +969,20 @@ fn verifyAudioBeat(
     const t_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{win_len});
     defer allocator.free(t_str);
 
+    // Samples are placed by their timestamps: `aresample=async=1:first_pts=0` pads with silence
+    // wherever the audio starts after the window does (a stream muxed with an offset plays late),
+    // so the first output sample is always `decode_start`. A window at the very start skips `-ss`
+    // altogether: Matroska seeks to the first video keyframe, which drops any audio before a
+    // delayed picture. For files with neither, the output is byte-identical to a plain decode.
+    const tail = [_][]const u8{ "-i", media_path, "-t", t_str, "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1" };
+    const head_seek = [_][]const u8{ "ffmpeg", "-v", "error", "-ss", ss_str };
+    const head_start = [_][]const u8{ "ffmpeg", "-v", "error" };
+    var argv_buf: [head_seek.len + tail.len][]const u8 = undefined;
+    const head: []const []const u8 = if (decode_start > 0.0) &head_seek else &head_start;
+    @memcpy(argv_buf[0..head.len], head);
+    @memcpy(argv_buf[head.len..][0..tail.len], &tail);
     const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
-        .argv = &.{
-            "ffmpeg",
-            "-v",
-            "error",
-            "-ss",
-            ss_str,
-            "-i",
-            media_path,
-            "-t",
-            t_str,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "f32le",
-            "pipe:1",
-        },
+        .argv = argv_buf[0 .. head.len + tail.len],
         .stdout_limit = .limited(16 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
     });
@@ -889,20 +1048,17 @@ pub const LeadInWindow = struct {
 
 /// Copies `decoded` (which starts at `decode_start_sec`) into an analysis window that starts at
 /// `want_start_sec`. When the cue sits too close to the start of the film for that (the decode
-/// was clamped at 0.0 s), the missing lead-in is filled with a point reflection of the opening
-/// samples (`2 * x[0] - x[k]`): a tick at 0.0 s would otherwise start inside the first RMS window
-/// with nothing to rise from. Unlike padding with silence, the reflection keeps a sound already
-/// playing at 0.0 s continuous in value and slope (a sine simply runs on backwards), so neither the
-/// film's first sample nor a kink becomes a fake onset; a transient's envelope is mirrored, so it
-/// still rises into its true onset; and every reflected peak lies further from the cue than the
-/// real one it copies, so it can never be picked instead. Caller owns `samples`.
+/// was clamped at 0.0 s) or the audio stream starts late, the missing lead-in is silence, which is
+/// what plays before the audio does: a tick at 0.0 s would otherwise start inside the first RMS
+/// window with nothing to rise from. A sound already playing at 0.0 s therefore starts there, which
+/// is true of the film. Synthesizing anything else before the film (a reflection, say) would invent
+/// an onset that never plays. Caller owns `samples`.
 pub fn leadInWindow(allocator: std.mem.Allocator, decoded: []const f32, sample_rate: f64, decode_start_sec: f64, want_start_sec: f64) !LeadInWindow {
     const missing = decode_start_sec - want_start_sec;
-    const want_pad: usize = if (missing > 0.0) @intFromFloat(@round(missing * sample_rate)) else 0;
-    const pad: usize = if (decoded.len > 1) @min(want_pad, decoded.len - 1) else 0;
+    const pad: usize = if (missing > 0.0) @intFromFloat(@round(missing * sample_rate)) else 0;
     const samples = try allocator.alloc(f32, pad + decoded.len);
+    @memset(samples[0..pad], 0.0);
     @memcpy(samples[pad..], decoded);
-    for (0..pad) |k| samples[pad - 1 - k] = 2.0 * decoded[0] - decoded[1 + k];
     return .{ .samples = samples, .start_sec = decode_start_sec - @as(f64, @floatFromInt(pad)) / sample_rate };
 }
 
@@ -1094,10 +1250,12 @@ const FfprobeStreamJson = struct {
     r_frame_rate: ?[]const u8 = null,
     nb_frames: ?[]const u8 = null,
     color_space: ?[]const u8 = null,
+    start_time: ?[]const u8 = null,
 };
 
 const FfprobeFormatJson = struct {
     duration: ?[]const u8 = null,
+    start_time: ?[]const u8 = null,
 };
 
 const FfprobeOutputJson = struct {
@@ -1112,7 +1270,7 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,color_space:format=duration",
+            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,color_space,start_time:format=duration,start_time",
             "-of",
             "json",
             media_path,
@@ -1133,19 +1291,25 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
     var info = StreamInfo{};
     errdefer info.deinit(allocator);
 
+    // `-ss` seeks relative to the file's start time, so stream starts are kept relative to it.
+    var file_start: f64 = 0.0;
     if (parsed.value.format) |fmt| {
         if (fmt.duration) |d| {
             info.duration_sec = std.fmt.parseFloat(f64, d) catch 0.0;
         }
+        if (fmt.start_time) |st| file_start = parseFinite(st) orelse 0.0;
     }
+    info.file_start_sec = file_start;
 
     var got_video = false;
+    var got_audio = false;
     for (parsed.value.streams) |st| {
         const ct = st.codec_type orelse continue;
         if (std.mem.eql(u8, ct, "video") and !got_video) {
             got_video = true;
             info.width = st.width orelse 0;
             info.height = st.height orelse 0;
+            if (st.start_time) |t| info.video_start_sec = (parseFinite(t) orelse file_start) - file_start;
             if (st.nb_frames) |nf| info.nb_frames = std.fmt.parseInt(u64, nf, 10) catch 0;
             // Prefer avg_frame_rate; fall back to r_frame_rate
             const avg_fps = if (st.avg_frame_rate) |af| parseFraction(af) else 0.0;
@@ -1163,6 +1327,10 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
             }
         } else if (std.mem.eql(u8, ct, "audio")) {
             info.has_audio = true;
+            if (!got_audio) {
+                got_audio = true;
+                if (st.start_time) |t| info.audio_start_sec = (parseFinite(t) orelse file_start) - file_start;
+            }
             if (std.mem.eql(u8, info.audio_codec, "none")) {
                 if (st.codec_name) |cn| {
                     if (cn.len > 0 and !std.mem.eql(u8, cn, "none")) {
@@ -1173,6 +1341,11 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
         }
     }
     return info;
+}
+
+fn parseFinite(s: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v)) v else null;
 }
 
 pub fn parseFraction(s: []const u8) f64 {

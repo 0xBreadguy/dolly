@@ -12,6 +12,7 @@ const studio_app = @import("studio/app.zig");
 const studio_recorder = @import("studio/recorder.zig");
 const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
+const agent_bridge = @import("agent/bridge.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const audio_wav = @import("audio/wav.zig");
 
@@ -20,7 +21,7 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
-    \\                   [--duration <sec>] [--fps 24|30|60]
+    \\                   [--duration <sec, 2..600; scored 2..300>] [--fps 24|30|60]
     \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
@@ -149,9 +150,18 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
     if (args.len < 1) {
         failExit(stderr, "Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]\n", .{});
     }
-    const opts = capture_mod.parseCliArgs(args) catch |err| {
+    var opts = capture_mod.parseCliArgs(args) catch |err| {
+        if (err == error.MissingFlagValue) {
+            failExit(stderr, "Missing value for {s} in `dolly capture`.\n", .{args[args.len - 1]});
+        }
         failExit(stderr, "Invalid `dolly capture` arguments: {s}\n", .{@errorName(err)});
     };
+    // A live Studio's undo history can restore a stage that still references the starter frames,
+    // so leave them on disk while one is running for this project.
+    if (agent_bridge.discoverLiveSocket(allocator, opts.project_dir, null) catch null) |sock| {
+        allocator.free(sock);
+        opts.keep_starter_frames = true;
+    }
 
     const count = try capture_mod.run(allocator, opts);
     try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px{s}) into {s}/frames\n", .{
@@ -324,6 +334,19 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     }
 }
 
+/// Returns the value after a value-taking flag, or exits with "Missing value for --flag" instead of
+/// letting the flag fall through to "Unknown flag".
+fn flagValue(args: []const []const u8, i: *usize, cmd: []const u8, stderr: *std.Io.Writer) []const u8 {
+    if (i.* + 1 >= args.len) failExit(stderr, "Missing value for {s} in `dolly {s}`.\n", .{ args[i.*], cmd });
+    i.* += 1;
+    return args[i.*];
+}
+
+fn parseFpsArg(value: []const u8, stderr: *std.Io.Writer) u32 {
+    const f = stage_mod.parseStrictUnsigned(u32, value) orelse failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+    return stage_mod.validateFps(f) catch failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+}
+
 fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
         failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored] [--duration <sec>] [--fps 24|30|60]\n", .{});
@@ -336,28 +359,36 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--preset") and i + 1 < args.len) {
-            i += 1;
-            preset = try stage_mod.PresetKind.fromString(args[i]);
-        } else if (std.mem.eql(u8, args[i], "--scored")) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--preset")) {
+            const v = flagValue(args, &i, "init", stderr);
+            preset = stage_mod.PresetKind.fromString(v) catch
+                failExit(stderr, "Invalid --preset '{s}' (expected macro_reveal, cinematic_orbit, focus_rack, or hero_tilt).\n", .{v});
+        } else if (std.mem.eql(u8, arg, "--scored")) {
             scored = true;
-        } else if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
-            i += 1;
-            const d = std.fmt.parseFloat(f64, args[i]) catch failExit(stderr, "Invalid --duration '{s}'.\n", .{args[i]});
-            if (!std.math.isFinite(d) or d <= 0.0 or d > 600.0) {
-                failExit(stderr, "Invalid --duration '{s}': must be in (0, 600] seconds.\n", .{args[i]});
-            }
+        } else if (std.mem.eql(u8, arg, "--duration")) {
+            const v = flagValue(args, &i, "init", stderr);
+            const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
             duration_sec = d;
-        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
-            i += 1;
-            const f = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
-            if (f != 24 and f != 30 and f != 60) {
-                failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{args[i]});
-            }
-            fps = f;
+        } else if (std.mem.eql(u8, arg, "--fps")) {
+            fps = parseFpsArg(flagValue(args, &i, "init", stderr), stderr);
         } else {
-            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{args[i]});
+            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{arg});
         }
+    }
+    // Checked after parsing because `--scored` may come after `--duration`.
+    if (duration_sec) |d| {
+        stage_mod.validateInitDuration(d, scored) catch |err| switch (err) {
+            error.ScoredDurationTooLong => failExit(stderr, "Invalid --duration '{d}': scored starters support up to {d} seconds (the soundtrack is bounced in memory). Use a shorter --duration or drop --scored.\n", .{
+                d,
+                stage_mod.MAX_SCORED_INIT_DURATION_SEC,
+            }),
+            else => failExit(stderr, "Invalid --duration '{d}': must be between {d} and {d} seconds.\n", .{
+                d,
+                stage_mod.MIN_INIT_DURATION_SEC,
+                stage_mod.MAX_DURATION_SEC,
+            }),
+        };
     }
 
     const frames_dir = try std.Io.Dir.path.join(allocator, &.{ dir, "frames" });
@@ -400,49 +431,68 @@ fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
-            i += 1;
-            const d = std.fmt.parseFloat(f64, args[i]) catch failExit(stderr, "Invalid --duration '{s}'.\n", .{args[i]});
-            if (!std.math.isFinite(d) or d <= 0.0 or d > 600.0) {
-                failExit(stderr, "Invalid --duration '{s}': must be in (0, 600] seconds.\n", .{args[i]});
-            }
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--duration")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
+            stage_mod.validateDuration(d) catch failExit(stderr, "Invalid --duration '{s}': must be in (0, {d}] seconds.\n", .{ v, stage_mod.MAX_DURATION_SEC });
             duration_sec = d;
-        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
-            i += 1;
-            const f = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
-            if (f != 24 and f != 30 and f != 60) {
-                failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{args[i]});
-            }
-            fps = f;
-        } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
-            i += 1;
-            seed = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --seed '{s}'.\n", .{args[i]});
-        } else if (std.mem.eql(u8, args[i], "--name") and i + 1 < args.len) {
-            i += 1;
-            if (args[i].len == 0) failExit(stderr, "Invalid --name: must be non-empty.\n", .{});
-            name = args[i];
+        } else if (std.mem.eql(u8, arg, "--fps")) {
+            fps = parseFpsArg(flagValue(args, &i, "meta", stderr), stderr);
+        } else if (std.mem.eql(u8, arg, "--seed")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            seed = stage_mod.parseStrictUnsigned(u32, v) orelse failExit(stderr, "Invalid --seed '{s}': expected a whole number from 0 to 4294967295.\n", .{v});
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            if (v.len == 0) failExit(stderr, "Invalid --name: must be non-empty.\n", .{});
+            name = v;
         } else {
-            failExit(stderr, "Unknown flag '{s}' for `dolly meta`.\n", .{args[i]});
+            failExit(stderr, "Unknown flag '{s}' for `dolly meta`.\n", .{arg});
         }
     }
 
     const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
     defer allocator.free(stage_path);
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    var loaded = stage_mod.loadFromFile(allocator, stage_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => failExit(stderr, "No Dolly project at '{s}' ({s} not found). Run `dolly init {s}` first.\n", .{ dir, stage_path, dir }),
+        else => return err,
+    };
     defer loaded.deinit();
 
+    // Only write when a value actually changes, so a no-op leaves stage.json byte-identical (and an
+    // older schema version untouched).
     var s = loaded.stage().*;
-    const changed = duration_sec != null or fps != null or seed != null or name != null;
-    if (duration_sec) |d| s.meta.duration_sec = d;
-    if (fps) |f| s.meta.fps = f;
-    if (seed) |sd| s.meta.seed = sd;
-    if (name) |n| s.meta.name = n;
-    try s.validate();
+    const changed = stage_mod.applyMetaEdit(&s, .{ .duration_sec = duration_sec, .fps = fps, .seed = seed, .name = name });
     if (changed) {
         try stage_mod.saveAtomic(allocator, stage_path, &s);
     }
 
-    try stdout.print("Meta ({s}): name={s} duration={d:.2}s fps={d} resolution={d}x{d} seed={d}\n", .{
+    if (duration_sec != null) {
+        const past = stage_mod.pastEnd(&s, s.meta.duration_sec);
+        if (past.any()) {
+            try stderr.print("warning: duration {d:.2}s leaves", .{s.meta.duration_sec});
+            var sep: []const u8 = " ";
+            if (past.keyframes > 0) {
+                try stderr.print("{s}{d} keyframe(s)", .{ sep, past.keyframes });
+                sep = ", ";
+            }
+            if (past.states > 0) {
+                try stderr.print("{s}{d} state(s)", .{ sep, past.states });
+                sep = ", ";
+            }
+            if (past.cues > 0) {
+                try stderr.print("{s}{d} cue(s)", .{ sep, past.cues });
+                sep = ", ";
+            }
+            if (past.stem_ends > 0) {
+                try stderr.print("{s}{d} stem envelope(s)", .{ sep, past.stem_ends });
+            }
+            try stderr.writeAll(" past the end. They are kept but will not play; retime them or extend --duration.\n");
+            try stderr.flush();
+        }
+    }
+
+    try stdout.print("Meta ({s}): name={s} duration={d:.2}s fps={d} resolution={d}x{d} seed={d}{s}\n", .{
         stage_path,
         s.meta.name,
         s.meta.duration_sec,
@@ -450,6 +500,7 @@ fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
         s.meta.resolution[0],
         s.meta.resolution[1],
         s.meta.seed,
+        if (changed) "" else " (unchanged)",
     });
 }
 

@@ -4296,7 +4296,7 @@ test "v0.3.0: init --duration scaling and capture starter-sample cleanup safety"
         const captured = [_]capture_mod.CapturedState{
             .{ .id = "home", .label = "Home", .rel_path = "frames/01-capture.png", .t_sec = 0.0 },
         };
-        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured);
+        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured, false);
 
         // Unmodified starter frames must be cleaned out; captured frame remains.
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p_studio, .{}));
@@ -4308,7 +4308,7 @@ test "v0.3.0: init --duration scaling and capture starter-sample cleanup safety"
         try sample_assets.generateSampleFrames(allocator, frames_dir);
         try png_io.savePng(allocator, p_studio, 4, 4, &px, false);
 
-        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured);
+        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured, false);
 
         // User-modified `01-studio.png` MUST be preserved; unmodified `02-command-palette.png` removed.
         _ = try std.Io.Dir.cwd().statFile(io, p_studio, .{});

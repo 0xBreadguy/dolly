@@ -12,6 +12,7 @@ const studio_app = @import("studio/app.zig");
 const studio_recorder = @import("studio/recorder.zig");
 const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
+const agent_bridge = @import("agent/bridge.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const audio_wav = @import("audio/wav.zig");
 
@@ -149,9 +150,18 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
     if (args.len < 1) {
         failExit(stderr, "Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]\n", .{});
     }
-    const opts = capture_mod.parseCliArgs(args) catch |err| {
+    var opts = capture_mod.parseCliArgs(args) catch |err| {
+        if (err == error.MissingFlagValue) {
+            failExit(stderr, "Missing value for {s} in `dolly capture`.\n", .{args[args.len - 1]});
+        }
         failExit(stderr, "Invalid `dolly capture` arguments: {s}\n", .{@errorName(err)});
     };
+    // A live Studio's undo history can restore a stage that still references the starter frames,
+    // so leave them on disk while one is running for this project.
+    if (agent_bridge.discoverLiveSocket(allocator, opts.project_dir, null) catch null) |sock| {
+        allocator.free(sock);
+        opts.keep_starter_frames = true;
+    }
 
     const count = try capture_mod.run(allocator, opts);
     try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px{s}) into {s}/frames\n", .{

@@ -14,6 +14,10 @@ pub const CaptureOptions = struct {
     state_interval_sec: f64 = 2.0,
     update_stage: bool = true,
     use_gpu: bool = false,
+    /// Keep unmodified starter sample frames even when captured states replace them. The CLI sets
+    /// this while a live `dolly open` Studio runs for the project: its undo history can restore a
+    /// stage that still references the starter frames.
+    keep_starter_frames: bool = false,
 };
 
 pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
@@ -22,9 +26,15 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
         .url = args[0],
     };
 
+    const value_flags = [_][]const u8{ "--dir", "--out", "--scale", "--wait-ms", "--script", "--size" };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (i + 1 >= args.len) {
+            for (value_flags) |vf| {
+                if (std.mem.eql(u8, arg, vf)) return error.MissingFlagValue;
+            }
+        }
         if ((std.mem.eql(u8, arg, "--dir") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
             i += 1;
             opts.project_dir = args[i];
@@ -468,7 +478,7 @@ pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
     }
 
     if (opts.update_stage) {
-        try syncCapturedStatesIntoStage(allocator, opts.project_dir, opts.width, opts.height, captured);
+        try syncCapturedStatesIntoStage(allocator, opts.project_dir, opts.width, opts.height, captured, opts.keep_starter_frames);
     }
     return captured.len;
 }
@@ -479,6 +489,7 @@ pub fn syncCapturedStatesIntoStage(
     logical_w: u32,
     logical_h: u32,
     captured: []const CapturedState,
+    keep_starter_frames: bool,
 ) !void {
     const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
     defer allocator.free(stage_path);
@@ -568,9 +579,10 @@ pub fn syncCapturedStatesIntoStage(
     s.surface.virtual_resolution = .{ logical_w, logical_h };
     try stage_mod.saveAtomic(allocator, stage_path, &s);
 
-    // Clean out unused starter sample frames ONLY when replacing starter sample states and ONLY
-    // when the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames.
-    if (all_prior_were_starters) {
+    // Clean out unused starter sample frames ONLY when replacing starter sample states, ONLY when
+    // the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames, and
+    // never while a live Studio could undo back to a stage that references them.
+    if (all_prior_were_starters and !keep_starter_frames) {
         if (had_starter_studio and !new_uses_studio) {
             _ = sample_assets.removeIfUnmodifiedSampleFrame(allocator, project_dir, sample_assets.SAMPLE_STUDIO_FILE) catch {};
         }

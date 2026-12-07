@@ -545,9 +545,15 @@ pub const DollyViewport = struct {
         }
     }
 
-    fn describeCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
-        const self: *DollyViewport = @ptrCast(@alignCast(raw));
-        self.last_logical = vp.logical;
+    pub fn emitViewportSemantics(
+        self: *DollyViewport,
+        logical: kiln.gfx.viewport.LogicalRect,
+        out: *kiln.layout.semantics.SemanticWriter,
+    ) void {
+        self.last_logical = logical;
+        if (logical.w > 0.0 and logical.h > 0.0) {
+            self.last_vp_aspect = logical.w / logical.h;
+        }
         const eval = if (self.has_eval) self.last_eval else self.currentEval();
         const framing = computeFraming(&self.session.current, &eval, self.plane_aspect);
         var val_buf: [128]u8 = undefined;
@@ -573,8 +579,8 @@ pub const DollyViewport = struct {
         ) catch null;
 
         const focus_uv = self.last_click_uv orelse .{ 0.5, 0.5 };
-        const fx = vp.logical.x + vp.logical.w * focus_uv[0];
-        const fy = vp.logical.y + vp.logical.h * focus_uv[1];
+        const fx = logical.x + logical.w * focus_uv[0];
+        const fy = logical.y + logical.h * focus_uv[1];
         out.emit(.{
             .id = "stage.camera_focus",
             .role = .viewport_object,
@@ -598,8 +604,8 @@ pub const DollyViewport = struct {
                 "{{\"uv\":[{d:.4},{d:.4}],\"virtual_px\":[{d:.1},{d:.1}],\"subpixel_vis\":{d:.4},\"coc_px\":{d:.3},\"depth_m\":{d:.4}}}",
                 .{ pr.uv[0], pr.uv[1], pr.virtual_px[0], pr.virtual_px[1], pr.subpixel_vis, pr.coc_px, pr.depth_m },
             ) catch null;
-            const lx = vp.logical.x + vp.logical.w * pr.uv[0];
-            const ly = vp.logical.y + vp.logical.h * pr.uv[1];
+            const lx = logical.x + logical.w * pr.uv[0];
+            const ly = logical.y + logical.h * pr.uv[1];
             out.emit(.{
                 .id = "stage.loupe",
                 .role = .viewport_object,
@@ -608,6 +614,26 @@ pub const DollyViewport = struct {
                 .meta_json = lmeta,
             }, .{ .x = lx - 24, .y = ly - 24, .w = 48, .h = 48 });
         }
+    }
+
+    /// Emits `stage.camera_focus` and `stage.loupe` semantic nodes directly in pure-CPU hosts
+    /// where `kiln.gfx.renderer.Renderer` does not invoke `GpuViewport.describe`.
+    pub fn emitDirectSemantics(
+        self: *DollyViewport,
+        logical: kiln.gfx.viewport.LogicalRect,
+        sem: *kiln.layout.semantics.SemanticTree,
+    ) void {
+        if (sem.find("stage.camera_focus") != null) return;
+        var w = kiln.layout.semantics.SemanticWriter{
+            .tree = sem,
+            .clip_bounds = .{ .x = logical.x, .y = logical.y, .w = logical.w, .h = logical.h },
+        };
+        self.emitViewportSemantics(logical, &w);
+    }
+
+    fn describeCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
+        const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        self.emitViewportSemantics(vp.logical, out);
     }
 
     fn teardownCb(raw: *anyopaque, gl_valid: bool) void {

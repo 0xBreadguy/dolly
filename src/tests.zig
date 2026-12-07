@@ -4035,3 +4035,204 @@ test "v0.2.0 MCP hardening: atomic kiln_act batch rollback, overridden_by_keyfra
         try std.testing.expect(std.mem.find(u8, out.written(), "--headless") != null);
     }
 }
+
+test "v0.3.0: virtual_px click_to_focus, agent-aimable set_loupe, and inspector auto-scroll-into-view" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("v03-optics-scroll", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // 1. Exact round-trip parity between `projectPlaneUvToViewport` and `raycastUiPlane`
+    //    under oblique camera pose and non-zero roll.
+    {
+        const eye = [3]f32{ -0.34, -0.10, 0.34 };
+        const target = [3]f32{ -0.08, 0.03, 0.0 };
+        const roll: f32 = -2.2;
+        const fl: f32 = 85.0;
+        const aspect: f32 = 16.0 / 9.0;
+        const plane_w: f32 = 1.6;
+        const plane_h: f32 = 0.9;
+        const plane_uv = [2]f32{ 0.45, 0.48 };
+
+        const proj_res = cam_mod.projectPlaneUvToViewport(eye, target, roll, fl, aspect, plane_uv, plane_w, plane_h) orelse return error.ExpectedProjection;
+        try std.testing.expect(proj_res.in_viewport);
+        const ray = cam_mod.raycastUiPlane(eye, target, roll, fl, aspect, proj_res.viewport_uv, plane_w, plane_h) orelse return error.ExpectedRaycast;
+        try std.testing.expectApproxEqAbs(proj_res.distance_m, ray.distance_m, 1e-4);
+        try std.testing.expectApproxEqAbs(plane_uv[0], ray.plane_uv[0], 1e-4);
+        try std.testing.expectApproxEqAbs(plane_uv[1], ray.plane_uv[1], 1e-4);
+    }
+
+    // 2. Headless MCP: `click_to_focus` via `virtual_px` (camera-framing independent) + `set_loupe`
+    //    with `uv` / `virtual_px` / `enabled: false`, verified in both `snapshot` and `kiln_snapshot`.
+    {
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+
+        // Seek to hero pullback (t=4.0) where the whole UI plane is centered in frame.
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"t_sec\":4.0}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+
+        // Focus on center UI pixel [640, 360] (virtual_resolution is 1280x720) using `virtual_px`.
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"click_to_focus\",\"virtual_px\":[640,360]}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+        const dist_vpx = srv.session.current.lens.focus_distance_m;
+        const fp_uv = srv.session.current.lens.focus_point_uv orelse return error.ExpectedFocusPointUv;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), fp_uv[0], 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), fp_uv[1], 1e-3);
+        try std.testing.expect(dist_vpx > 3.5 and dist_vpx < 4.2);
+
+        // Ambiguous target (`uv` + `virtual_px`) and out-of-bounds `virtual_px` fail cleanly.
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"click_to_focus\",\"uv\":[0.5,0.5],\"virtual_px\":[640,360]}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "AmbiguousFocusTarget") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"click_to_focus\",\"virtual_px\":[5000,360]}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "VirtualPxOutOfBounds") != null);
+
+        // Aim Glass Witness loupe via `virtual_px` and verify telemetry in `act`, `snapshot`, and `kiln_snapshot`.
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_loupe\",\"virtual_px\":[480,270]}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"loupe\\\":{") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"subpixel_vis\\\":") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"coc_px\\\":") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "480") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "270") != null);
+        try std.testing.expect(srv.loupe.enabled);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "stage.loupe") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "virtual_px") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "subpixel_vis") != null);
+
+        // Disable loupe via `enabled: false`.
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_loupe\",\"enabled\":false}}}",
+            &out.writer,
+        );
+        try std.testing.expect(!srv.loupe.enabled);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"loupe\\\":") == null);
+    }
+
+    // 3. Auto-scroll-into-view for `kiln_act` inspector controls at 1440x810 (live Studio host):
+    //    `film.bloom` starts clipped outside the inspector viewport, auto-scrolls into view for
+    //    both single-step and multi-step batches, rolls back scroll + stage on failed batch,
+    //    and refuses without scrolling in Inspect mode.
+    {
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const MeasureStub = struct {
+            fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+                return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+            }
+        };
+        const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+            allocator,
+            .{ .width = 1440, .height = 810, .max_elements = 4096 },
+            MeasureStub.measure,
+            null,
+        );
+        defer layout_ctx.deinit();
+
+        const sock_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "sock-v03-scroll" });
+        defer allocator.free(sock_dir);
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .renderer = null,
+            .fb_w = 1440,
+            .fb_h = 810,
+            .logical_w = 1440,
+            .logical_h = 810,
+        });
+        defer host.deinit();
+
+        // Render initial frame so SemanticTree is populated and verify `film.bloom_intensity` is clipped.
+        host.agent_session.renderCurrent(host.backendHooks());
+        const bloom_node = host.agent_session.semantics.find("film.bloom_intensity") orelse return error.MissingBloomNode;
+        try std.testing.expect(!bloom_node.visible);
+
+        // In Inspect mode, targeting clipped `film.bloom_intensity` must refuse and NOT scroll.
+        app.agent_policy = .inspect;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try host.handleCommandJson(
+            "{\"op\":\"act\",\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.25}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "action_refused") != null);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.inspector_scroll.offset[1], 1e-3);
+        app.agent_policy = .co_direct;
+
+        // Multi-step batch touching top control (`lens.focal_length`) AND clipped bottom control (`film.bloom_intensity`)
+        // must auto-scroll and succeed as one coalesced `Agent:` undo step.
+        const focal_before = app.session.current.lens.focal_length_mm;
+        const bloom_before = app.session.current.film.bloom_intensity;
+        const undo_before = app.session.undo_stack.items.len;
+
+        out.clearRetainingCapacity();
+        try host.handleCommandJson(
+            "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":12},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.25}]}",
+            &out.writer,
+        );
+        try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+        try std.testing.expectApproxEqAbs(focal_before + 12.0, app.session.current.lens.focal_length_mm, 0.05);
+        try std.testing.expectApproxEqAbs(bloom_before + 0.25, app.session.current.film.bloom_intensity, 0.01);
+        try std.testing.expect(app.inspector_scroll.offset[1] > 0.0);
+        try std.testing.expectEqual(undo_before + 1, app.session.undo_stack.items.len);
+
+        // Reset scroll to top, then run a batch whose step 1 (`film.bloom_intensity`) auto-scrolls and step 2
+        // fails (`does.not.exist`) -> BOTH stage edits AND scroll offset must roll back atomically!
+        _ = app.inspector_scroll.scrollTo(0.0, 0.0);
+        host.agent_session.renderCurrent(host.backendHooks());
+        const bloom_mid = app.session.current.film.bloom_intensity;
+        const undo_mid = app.session.undo_stack.items.len;
+
+        out.clearRetainingCapacity();
+        try host.handleCommandJson(
+            "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.30},{\"action\":\"adjust\",\"target\":\"does.not.exist\",\"value\":\"1.0\"}]}",
+            &out.writer,
+        );
+        try std.testing.expect(agent_bridge.responseIsError(allocator, out.written()));
+        try std.testing.expectApproxEqAbs(bloom_mid, app.session.current.film.bloom_intensity, 0.001);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.inspector_scroll.offset[1], 1e-3);
+        try std.testing.expectEqual(undo_mid, app.session.undo_stack.items.len);
+
+        // Live `dolly_act` `set_loupe` aims `app.vp.loupe_uv` and exposes `stage.loupe` in `kiln_snapshot`
+        // without adding an undo checkpoint.
+        out.clearRetainingCapacity();
+        try host.handleCommandJson(
+            "{\"op\":\"dolly_act\",\"args\":{\"action\":\"set_loupe\",\"uv\":[0.42,0.58]}}",
+            &out.writer,
+        );
+        try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+        try std.testing.expect(app.vp.loupe_enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.vp.loupe_uv[0], 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.58), app.vp.loupe_uv[1], 1e-3);
+        try std.testing.expectEqual(undo_mid, app.session.undo_stack.items.len);
+    }
+}

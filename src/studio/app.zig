@@ -28,6 +28,7 @@ const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
 const vp_bridge = @import("viewport_bridge.zig");
+const cam_mod = @import("../renderer/camera.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const wav_mod = @import("../audio/wav.zig");
@@ -370,15 +371,48 @@ pub const StudioApp = struct {
     fn ensureFocusedVisible(self: *StudioApp) void {
         const fid = self.focusedId() orelse return;
         const sem = self.sem_ptr orelse return;
-        const layout = self.layout_ptr orelse return;
-        const node = sem.find(fid) orelse return;
-        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return;
-        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return;
-        // Only auto-scroll if the focused node lies inside the inspector's horizontal column.
-        if (node.bounds.x + node.bounds.w < panel.x or node.bounds.x > panel.x + panel.w) return;
+        _ = self.scrollInspectorTargetIntoView(sem, fid);
+    }
+
+    /// If `target_id` resolves to a non-occluded, non-disabled node inside the scrollable
+    /// inspector that is clipped outside the visible viewport rect, scrolls it cleanly into view
+    /// and returns `true` so callers can re-layout before dispatching `kiln_act`.
+    pub fn viewportLogicalRect(self: *const StudioApp) kiln.gfx.viewport.LogicalRect {
+        if (self.layout_ptr) |layout| {
+            if (ui_mod.rectOf(layout, clay_mod.id("stage.viewport"))) |r| {
+                return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+            }
+        }
+        return .{
+            .x = self.metrics.pic_x,
+            .y = TOPBAR_H + 1.0 + self.metrics.pic_y,
+            .w = self.metrics.pic_w,
+            .h = self.metrics.pic_h,
+        };
+    }
+
+    pub fn scrollInspectorTargetIntoView(
+        self: *StudioApp,
+        sem: *const semantics_mod.SemanticTree,
+        target_id: []const u8,
+    ) bool {
+        const layout = self.layout_ptr orelse return false;
+        const node = switch (sem.resolveTarget(target_id)) {
+            .found => |n| n,
+            .not_found, .ambiguous => return false,
+        };
+        if (node.visible or node.occluded or node.disabled) return false;
+        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return false;
+        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return false;
+        // Only auto-scroll if the target node lies inside the inspector's horizontal column.
+        if (node.bounds.x + node.bounds.w < panel.x or node.bounds.x > panel.x + panel.w) return false;
         self.inspector_scroll.setExtents(panel.w, panel.h, content.w, content.h);
+        if (!self.inspector_scroll.canScrollY()) return false;
         const rel_y = node.bounds.y - content.y;
-        _ = self.inspector_scroll.ensureVisibleY(rel_y, node.bounds.h, 16.0);
+        const changed = self.inspector_scroll.ensureVisibleY(rel_y, node.bounds.h, 16.0);
+        self.inspector_scroll.velocity = .{ 0.0, 0.0 };
+        if (changed) self.ui_dirty = true;
+        return changed;
     }
 
     pub fn cachedCurves(self: *StudioApp, lane_w: f32) *const CurveCache {
@@ -2102,6 +2136,45 @@ pub const StudioApp = struct {
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "set_loupe")) {
+            if (act_in.value) |txt| {
+                const trimmed = std.mem.trim(u8, txt, " \t");
+                if (std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) {
+                    self.vp.loupe_enabled = false;
+                    return .ok;
+                }
+                if (std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) {
+                    self.vp.loupe_enabled = true;
+                    self.vp.mode = .film;
+                    return .ok;
+                }
+            }
+            if (act_in.args.len >= 3 and std.mem.eql(u8, act_in.args[0], "virtual_px")) {
+                const vx = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_virtual_px" };
+                const vy = std.fmt.parseFloat(f32, act_in.args[2]) catch return .{ .err = "invalid_virtual_px" };
+                if (!std.math.isFinite(vx) or !std.math.isFinite(vy)) return .{ .err = "invalid_virtual_px" };
+                const s = &self.session.current;
+                const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
+                const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
+                if (vx < 0.0 or vx > vw or vy < 0.0 or vy > vh) return .{ .err = "virtual_px_out_of_bounds" };
+                const eval = self.vp.currentEval();
+                const plane_w = s.stage.plane_width_m;
+                const plane_h = plane_w / @max(0.1, self.vp.plane_aspect);
+                const proj = cam_mod.projectPlaneUvToViewport(
+                    eval.camera_pos,
+                    eval.camera_target,
+                    eval.roll_deg,
+                    eval.focal_length_mm,
+                    self.vp.last_vp_aspect,
+                    .{ vx / vw, vy / vh },
+                    plane_w,
+                    plane_h,
+                ) orelse return .{ .err = "target_behind_camera" };
+                if (!proj.in_viewport) return .{ .err = "target_out_of_frame" };
+                self.vp.loupe_enabled = true;
+                self.vp.mode = .film;
+                self.vp.loupe_uv = proj.viewport_uv;
+                return .ok;
+            }
             self.vp.loupe_enabled = true;
             self.vp.mode = .film;
             if (act_in.args.len >= 2) {

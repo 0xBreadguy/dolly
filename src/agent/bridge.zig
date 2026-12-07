@@ -149,6 +149,202 @@ pub fn responseIsError(allocator: std.mem.Allocator, json_line: []const u8) bool
     return false;
 }
 
+fn extractTargetId(obj: std.json.ObjectMap) ?[]const u8 {
+    return domain.getStr(obj, "target") orelse domain.getStr(obj, "ref");
+}
+
+fn extractErrorCode(allocator: std.mem.Allocator, json_line: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, json_line, " \t\r\n");
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return "action_failed";
+    defer parsed.deinit();
+    if (parsed.value != .object) return "action_failed";
+    const err_str = domain.getStr(parsed.value.object, "error") orelse return "action_failed";
+    // Return static known Kiln/Dolly error codes so the slice stays valid after `parsed.deinit()`.
+    const known = [_][]const u8{
+        "target_not_found",
+        "target_ambiguous",
+        "target_clipped",
+        "target_occluded",
+        "target_disabled",
+        "action_refused",
+        "action_not_supported",
+        "action_not_handled",
+        "missing_target",
+        "missing_key",
+        "missing_text",
+        "missing_delta",
+        "missing_time",
+        "missing_index",
+        "missing_preset",
+        "missing_mode",
+        "unknown_action",
+        "unknown_target",
+        "unknown_preset",
+        "unknown_mode",
+        "invalid_number",
+        "invalid_delta",
+        "invalid_time",
+        "invalid_index",
+        "invalid_uv",
+        "invalid_virtual_px",
+        "virtual_px_out_of_bounds",
+        "target_behind_camera",
+        "target_out_of_frame",
+        "no_audio",
+        "no_stem_selected",
+        "no_keyframe_selected",
+        "semantic_tree_truncated",
+    };
+    for (known) |code| {
+        if (std.mem.eql(u8, err_str, code)) return code;
+    }
+    return "action_failed";
+}
+
+fn serializeSingleActStep(allocator: std.mem.Allocator, step_obj: std.json.ObjectMap) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"op\":\"act\"");
+    var it = step_obj.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "op")) continue;
+        try out.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(entry.key_ptr.*, .{}, &out.writer);
+        try out.writer.writeByte(':');
+        try std.json.Stringify.value(entry.value_ptr.*, .{}, &out.writer);
+    }
+    try out.writer.writeByte('}');
+    return try out.toOwnedSlice();
+}
+
+/// Executes a `kiln_act` NDJSON request while automatically scrolling valid, non-occluded
+/// inspector controls into view before dispatch (both single-step and multi-step `steps` batches).
+/// `driver` must provide `.session` (`*AgentSession` or `AgentSession`), `.renderCurrent()`, and
+/// `.handleCommandJson(line, writer)`. Restores `inspector_scroll` on failure and returns `true`
+/// iff the action/batch succeeded. Caller owns the surrounding `beginAgentBatch` / `endAgentBatch` / `rollbackAgentBatch`.
+pub fn executeKilnActWithAutoScroll(
+    allocator: std.mem.Allocator,
+    app: *studio_app.StudioApp,
+    driver: anytype,
+    line: []const u8,
+    writer: *std.Io.Writer,
+) !bool {
+    const saved_scroll = app.inspector_scroll;
+    const can_scroll = app.agent_policy != .inspect and !app.isUserDragging();
+
+    var parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        std.mem.trim(u8, line, " \t\r\n"),
+        .{},
+    ) catch null;
+    defer if (parsed_opt) |*p| p.deinit();
+
+    if (can_scroll) {
+        if (parsed_opt) |p| {
+            if (p.value == .object) {
+                const root = p.value.object;
+                if (root.get("steps")) |st_val| {
+                    if (st_val == .array and st_val.array.items.len > 0) {
+                        var all_objects = true;
+                        var any_inspector_scroll_candidate = false;
+                        for (st_val.array.items) |item| {
+                            if (item != .object) {
+                                all_objects = false;
+                                break;
+                            }
+                            if (extractTargetId(item.object)) |tid| {
+                                if (driver.session.semantics.resolveTarget(tid) == .found) {
+                                    const n = driver.session.semantics.resolveTarget(tid).found;
+                                    if (!n.visible and !n.occluded and !n.disabled) {
+                                        any_inspector_scroll_candidate = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (all_objects and (any_inspector_scroll_candidate or (st_val.array.items.len > 1 and app.inspector_scroll.canScrollY()))) {
+                            const include_snapshot = domain.getBool(root, "include_snapshot") orelse false;
+                            var steps_executed: usize = 0;
+                            var step_buf: std.Io.Writer.Allocating = .init(allocator);
+                            defer step_buf.deinit();
+
+                            for (st_val.array.items, 0..) |item, idx| {
+                                if (extractTargetId(item.object)) |tid| {
+                                    if (app.scrollInspectorTargetIntoView(&driver.session.semantics, tid)) {
+                                        driver.renderCurrent();
+                                    }
+                                }
+                                const single_line = try serializeSingleActStep(allocator, item.object);
+                                defer allocator.free(single_line);
+
+                                step_buf.clearRetainingCapacity();
+                                try driver.handleCommandJson(single_line, &step_buf.writer);
+                                if (responseIsError(allocator, step_buf.written())) {
+                                    const err_code = extractErrorCode(allocator, step_buf.written());
+                                    app.inspector_scroll = saved_scroll;
+                                    driver.renderCurrent();
+                                    try writer.writeAll("{\"ok\":false,\"error\":");
+                                    try std.json.Stringify.encodeJsonString(err_code, .{}, writer);
+                                    try writer.print(",\"failed_step\":{d},\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{
+                                        idx,
+                                        steps_executed,
+                                        driver.session.clock.frame_index,
+                                        driver.session.settled,
+                                    });
+                                    if (include_snapshot) {
+                                        step_buf.clearRetainingCapacity();
+                                        try driver.handleCommandJson("{\"op\":\"snapshot\"}", &step_buf.writer);
+                                        const snap_trim = std.mem.trimEnd(u8, step_buf.written(), "\r\n");
+                                        if (snap_trim.len > 0) {
+                                            try writer.writeAll(",\"snapshot\":");
+                                            try writer.writeAll(snap_trim);
+                                        }
+                                    }
+                                    try writer.writeAll("}\n");
+                                    return false;
+                                }
+                                steps_executed += 1;
+                            }
+
+                            try writer.print("{{\"ok\":true,\"frame\":{d},\"steps_executed\":{d},\"settled\":{}", .{
+                                driver.session.clock.frame_index,
+                                steps_executed,
+                                driver.session.settled,
+                            });
+                            if (include_snapshot) {
+                                step_buf.clearRetainingCapacity();
+                                try driver.handleCommandJson("{\"op\":\"snapshot\"}", &step_buf.writer);
+                                const snap_trim = std.mem.trimEnd(u8, step_buf.written(), "\r\n");
+                                if (snap_trim.len > 0) {
+                                    try writer.writeAll(",\"snapshot\":");
+                                    try writer.writeAll(snap_trim);
+                                }
+                            }
+                            try writer.writeAll("}\n");
+                            return true;
+                        }
+                    }
+                } else if (extractTargetId(root)) |tid| {
+                    if (app.scrollInspectorTargetIntoView(&driver.session.semantics, tid)) {
+                        driver.renderCurrent();
+                    }
+                }
+            }
+        }
+    }
+
+    var act_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer act_buf.deinit();
+    try driver.handleCommandJson(line, &act_buf.writer);
+    const failed = responseIsError(allocator, act_buf.written());
+    if (failed) {
+        app.inspector_scroll = saved_scroll;
+        driver.renderCurrent();
+    }
+    try writer.writeAll(act_buf.written());
+    return !failed;
+}
+
 // ---------------------------------------------------------------------------
 // McpHost: wraps `kiln_agent.mcp.McpServer` behind our stability adapter
 // ---------------------------------------------------------------------------
@@ -476,7 +672,10 @@ pub const LiveStudioHost = struct {
 
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
         const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
-        const r = self.renderer orelse return;
+        const r = self.renderer orelse {
+            self.app.vp.emitDirectSemantics(self.app.viewportLogicalRect(), sem);
+            return;
+        };
         // Render into offscreen capture FBO when available (never touching swapped backbuffer 0).
         const target_fbo = self.ensureCaptureFbo() catch return;
         const prev_fbo = r.main_fbo;
@@ -686,8 +885,19 @@ pub const LiveStudioHost = struct {
             return;
         }
 
-        // Bound multi-step/drag budgets on live `kiln_act` so a single RPC can never freeze 60fps UI.
+        // Bound multi-step/drag budgets and enforce drag/Inspect guards on live `kiln_act` so a single RPC
+        // can never freeze 60fps UI or mutate/scroll while the human is dragging or in Inspect mode.
         if (is_act) {
+            if (self.app.isUserDragging()) {
+                try writeDollyErr(writer, "action_refused", "user_dragging");
+                try writer.writeByte('\n');
+                return;
+            }
+            if (self.app.agent_policy == .inspect) {
+                try writeDollyErr(writer, "action_refused", "inspect_mode");
+                try writer.writeByte('\n');
+                return;
+            }
             if (root.get("steps")) |st_val| {
                 switch (st_val) {
                     .array => |arr| {
@@ -739,16 +949,32 @@ pub const LiveStudioHost = struct {
         if (is_seek) self.in_live_seek = true;
         defer self.in_live_seek = prev_seek;
         if (is_act) {
-            var act_buf: std.Io.Writer.Allocating = .init(self.allocator);
-            defer act_buf.deinit();
-            try self.agent_session.handleCommandJson(self.backendHooks(), line, &act_buf.writer);
-            if (responseIsError(self.allocator, act_buf.written())) {
+            const LiveDriverAdapter = struct {
+                host: *LiveStudioHost,
+                session: *session_mod.AgentSession,
+
+                pub fn renderCurrent(a: *@This()) void {
+                    a.session.renderCurrent(a.host.backendHooks());
+                }
+
+                pub fn handleCommandJson(a: *@This(), cmd_line: []const u8, w: *std.Io.Writer) !void {
+                    try a.session.handleCommandJson(a.host.backendHooks(), cmd_line, w);
+                }
+            };
+            var adapter = LiveDriverAdapter{ .host = self, .session = &self.agent_session };
+            const ok = try executeKilnActWithAutoScroll(
+                self.allocator,
+                self.app,
+                &adapter,
+                line,
+                writer,
+            );
+            if (!ok) {
                 _ = self.app.rollbackAgentBatch();
             } else {
                 self.app.endAgentBatch();
             }
             batch_closed = true;
-            try writer.writeAll(act_buf.written());
         } else {
             try self.agent_session.handleCommandJson(self.backendHooks(), line, writer);
         }
@@ -819,12 +1045,18 @@ pub const LiveStudioHost = struct {
                 }
             }
 
-            try domain.writeTelemetryJson(
+            const loupe_state = domain.LoupeState{
+                .enabled = self.app.vp.loupe_enabled,
+                .uv = self.app.vp.loupe_uv,
+            };
+            try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 req_mode,
+                loupe_state,
                 rendered_png,
                 render_ms,
+                null,
                 writer,
             );
             return;
@@ -845,12 +1077,18 @@ pub const LiveStudioHost = struct {
             };
             self.app.vp.playing = false;
             self.app.seek(target_t);
-            try domain.writeTelemetryJson(
+            const loupe_state = domain.LoupeState{
+                .enabled = self.app.vp.loupe_enabled,
+                .uv = self.app.vp.loupe_uv,
+            };
+            try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
+                loupe_state,
                 null,
                 0.0,
+                null,
                 writer,
             );
             return;
@@ -874,12 +1112,17 @@ pub const LiveStudioHost = struct {
                 _ = self.app.rollbackAgentBatch();
             };
 
+            var loupe_state = domain.LoupeState{
+                .enabled = self.app.vp.loupe_enabled,
+                .uv = self.app.vp.loupe_uv,
+            };
             const res = domain.executeAct(
                 self.allocator,
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 &self.app.vp.mode,
                 &self.app.vp.stage_cam,
+                &loupe_state,
                 args,
                 true,
             ) catch |err| {
@@ -889,20 +1132,27 @@ pub const LiveStudioHost = struct {
             self.app.endAgentBatch();
             act_committed = true;
 
+            self.app.vp.loupe_enabled = loupe_state.enabled;
+            self.app.vp.loupe_uv = loupe_state.uv;
+            if (res.focus_distance_m) |dist| {
+                self.app.vp.focus_spring.setTarget(dist, false);
+                self.app.vp.focus_override_active = true;
+            }
             if (res.focus_uv) |uv| {
-                if (res.focus_distance_m) |dist| {
-                    self.app.vp.focus_spring.setTarget(dist, false);
-                    self.app.vp.focus_override_active = true;
-                }
                 self.app.vp.last_click_uv = uv;
                 self.app.vp.loupe_uv = uv;
                 self.app.vp.triggerGhostReticle(uv);
             }
             self.app.ui_dirty = true;
-            try domain.writeTelemetryJsonWithWarning(
+            const final_loupe = domain.LoupeState{
+                .enabled = self.app.vp.loupe_enabled,
+                .uv = self.app.vp.loupe_uv,
+            };
+            try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
+                final_loupe,
                 null,
                 0.0,
                 res.warning,

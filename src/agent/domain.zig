@@ -15,7 +15,7 @@ const vp_bridge = @import("../studio/viewport_bridge.zig");
 
 pub const MCP_INSTRUCTIONS =
     "Call get_stage or snapshot first to inspect the 3D stage and optics. " ++
-    "Use seek and act (set_param, click_to_focus, upsert_keyframe, upsert_cue, apply_preset) to direct the shot. " ++
+    "Use seek and act (set_param, click_to_focus with uv or virtual_px, set_loupe, upsert_keyframe, upsert_cue, apply_preset) to direct the shot. " ++
     "Call render for 4K/1080p stills or video (which automatically runs FFmpeg cue verification). " ++
     "Built-in kiln_* tools (kiln_snapshot, kiln_act, kiln_seek, kiln_resize, kiln_export_frame) inspect and drive the live Studio UI semantic tree.";
 
@@ -29,11 +29,13 @@ pub const SCHEMA_SNAPSHOT =
     "\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}}}";
 pub const SCHEMA_ACT =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
-    "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
+    "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"set_loupe\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
     "\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"}," ++
     "\"value\":{\"description\":\"Numeric, boolean, or string value for set_param / set_stem_param.\"}," ++
     "\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"}," ++
-    "\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus.\"}," ++
+    "\"enabled\":{\"type\":\"boolean\",\"description\":\"Enable or disable the 6x Glass Witness optical subpixel loupe for set_loupe.\"}," ++
+    "\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus or set_loupe.\"}," ++
+    "\"virtual_px\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"UI-plane pixel coordinates [x, y] in surface.virtual_resolution space for click_to_focus or set_loupe (camera-framing independent).\"}," ++
     "\"preset\":{\"type\":\"string\",\"enum\":[\"macro_reveal\",\"cinematic_orbit\",\"focus_rack\",\"hero_tilt\"]}," ++
     "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]}," ++
     "\"yaw_deg\":{\"type\":\"number\"}," ++
@@ -118,6 +120,21 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
 };
 
+pub const LoupeState = struct {
+    enabled: bool = false,
+    uv: [2]f32 = .{ 0.5, 0.5 },
+};
+
+pub const LoupeTelemetry = struct {
+    enabled: bool,
+    uv: [2]f32,
+    virtual_px: [2]f32,
+    subpixel_vis: f32,
+    coc_px: f32,
+    depth_m: f32,
+    hit_plane: bool,
+};
+
 pub const ActWarning = struct {
     code: []const u8,
     detail: []const u8,
@@ -185,7 +202,7 @@ pub fn writeTelemetryJson(
     render_ms: f64,
     writer: *std.Io.Writer,
 ) !void {
-    return writeTelemetryJsonWithWarning(session, playhead_sec, mode, png_path, render_ms, null, writer);
+    return writeTelemetryJsonFull(session, playhead_sec, mode, .{}, png_path, render_ms, null, writer);
 }
 
 pub fn writeTelemetryJsonWithWarning(
@@ -197,10 +214,36 @@ pub fn writeTelemetryJsonWithWarning(
     warning: ?ActWarning,
     writer: *std.Io.Writer,
 ) !void {
+    return writeTelemetryJsonFull(session, playhead_sec, mode, .{}, png_path, render_ms, warning, writer);
+}
+
+pub fn writeTelemetryJsonFull(
+    session: *const watcher_mod.StageSession,
+    playhead_sec: f64,
+    mode: pipe_mod.RenderMode,
+    loupe: LoupeState,
+    png_path: ?[]const u8,
+    render_ms: f64,
+    warning: ?ActWarning,
+    writer: *std.Io.Writer,
+) !void {
     const s = &session.current;
     const eval = evalAt(session, playhead_sec);
     const tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
     const fr = vp_bridge.computeFraming(s, &eval, session.plane_aspect);
+    const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+    const loupe_tel: ?LoupeTelemetry = if (loupe.enabled) blk: {
+        const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, aspect, loupe.uv);
+        break :blk .{
+            .enabled = true,
+            .uv = pr.uv,
+            .virtual_px = pr.virtual_px,
+            .subpixel_vis = pr.subpixel_vis,
+            .coc_px = pr.coc_px,
+            .depth_m = pr.depth_m,
+            .hit_plane = pr.hit_plane,
+        };
+    } else null;
     const state_id = s.states[eval.curr_state_idx].id;
     const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
 
@@ -235,6 +278,7 @@ pub fn writeTelemetryJsonWithWarning(
             subpixel_peak: f32,
             shadowed_by_keyframe: ?[]const u8 = null,
         },
+        loupe: ?LoupeTelemetry = null,
         framing: vp_bridge.FramingStats,
         png_path: ?[]const u8 = null,
         render_ms: ?f64 = null,
@@ -276,6 +320,7 @@ pub fn writeTelemetryJsonWithWarning(
             .subpixel_peak = s.surface.subpixel_peak,
             .shadowed_by_keyframe = findShadowingKeyframe(s),
         },
+        .loupe = loupe_tel,
         .framing = fr,
         .png_path = png_path,
         .render_ms = if (png_path != null) render_ms else null,
@@ -333,6 +378,8 @@ pub fn formatActUndoLabel(buf: []u8, args: ?std.json.ObjectMap) []const u8 {
         }
     } else if (std.mem.eql(u8, action, "click_to_focus")) {
         return "click to focus";
+    } else if (std.mem.eql(u8, action, "set_loupe")) {
+        return "aim loupe";
     } else if (std.mem.eql(u8, action, "upsert_keyframe")) {
         return "edit keyframe";
     } else if (std.mem.eql(u8, action, "upsert_cue")) {
@@ -345,7 +392,7 @@ pub fn formatActUndoLabel(buf: []u8, args: ?std.json.ObjectMap) []const u8 {
     return action;
 }
 
-/// Executes a Dolly `act` mutation against `session`, `mode`, and `stage_cam`.
+/// Executes a Dolly `act` mutation against `session`, `mode`, `stage_cam`, and `loupe`.
 /// When `record_checkpoint` is true (live Studio mode), records a provenance-tagged `.agent`
 /// checkpoint before mutating the stage so the human can `Ctrl+Z` cleanly.
 pub fn executeAct(
@@ -354,6 +401,7 @@ pub fn executeAct(
     playhead_sec: f64,
     mode: *pipe_mod.RenderMode,
     stage_cam: *gizmos_mod.StageCamera,
+    loupe: *LoupeState,
     args: ?std.json.ObjectMap,
     record_checkpoint: bool,
 ) !ActResult {
@@ -400,34 +448,117 @@ pub fn executeAct(
     }
 
     if (std.mem.eql(u8, action, "click_to_focus")) {
-        const uv = getVec2(args, "uv") orelse return error.MissingUv;
+        const has_uv = hasKey(args, "uv");
+        const has_vpx = hasKey(args, "virtual_px");
+        if (has_uv and has_vpx) return error.AmbiguousFocusTarget;
+
         const eval = evalAt(session, playhead_sec);
         const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
         const plane_w = s.stage.plane_width_m;
         const plane_h = plane_w / @max(0.1, session.plane_aspect);
-        const hit = cam_mod.raycastUiPlane(
-            eval.camera_pos,
-            eval.camera_target,
-            eval.roll_deg,
-            eval.focal_length_mm,
-            aspect,
-            uv,
-            plane_w,
-            plane_h,
-        ) orelse return error.RaycastMissedPlane;
+
+        var focus_dist: f32 = 0.0;
+        var focus_plane_uv: ?[2]f32 = null;
+        var reticle_uv: ?[2]f32 = null;
+
+        if (has_vpx) {
+            const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
+            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
+            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
+            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
+                return error.VirtualPxOutOfBounds;
+            }
+            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
+            const proj = cam_mod.projectPlaneUvToViewport(
+                eval.camera_pos,
+                eval.camera_target,
+                eval.roll_deg,
+                eval.focal_length_mm,
+                aspect,
+                plane_uv,
+                plane_w,
+                plane_h,
+            ) orelse return error.TargetBehindCamera;
+            focus_dist = proj.distance_m;
+            focus_plane_uv = plane_uv;
+            if (proj.in_viewport) reticle_uv = proj.viewport_uv;
+        } else {
+            const uv = getVec2(args, "uv") orelse return error.MissingUv;
+            const hit = cam_mod.raycastUiPlane(
+                eval.camera_pos,
+                eval.camera_target,
+                eval.roll_deg,
+                eval.focal_length_mm,
+                aspect,
+                uv,
+                plane_w,
+                plane_h,
+            ) orelse return error.RaycastMissedPlane;
+            focus_dist = hit.distance_m;
+            focus_plane_uv = if (hit.inside_plane) hit.plane_uv else null;
+            reticle_uv = uv;
+        }
 
         if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);
         const prev_lens = s.lens;
         errdefer s.lens = prev_lens;
-        s.lens.focus_distance_m = hit.distance_m;
-        s.lens.focus_point_uv = if (hit.inside_plane) hit.plane_uv else null;
+        s.lens.focus_distance_m = focus_dist;
+        s.lens.focus_point_uv = focus_plane_uv;
         if (getBool(args, "apply_to_keyframes") orelse true) {
             try clearConflictingKeyframeOverrides(allocator, session, "lens.focus_distance_m");
         } else {
             session.markDirty();
             try session.flushSave();
         }
-        return .{ .mutated_stage = true, .focus_uv = uv, .focus_distance_m = hit.distance_m };
+        return .{ .mutated_stage = true, .focus_uv = reticle_uv, .focus_distance_m = focus_dist };
+    }
+
+    if (std.mem.eql(u8, action, "set_loupe")) {
+        const has_uv = hasKey(args, "uv");
+        const has_vpx = hasKey(args, "virtual_px");
+        if (has_uv and has_vpx) return error.AmbiguousLoupeTarget;
+        const explicit_enabled: ?bool = if (hasKey(args, "enabled"))
+            (getBool(args, "enabled") orelse return error.InvalidArgument)
+        else
+            null;
+
+        var next_uv = loupe.uv;
+        if (has_uv) {
+            const uv = getVec2(args, "uv") orelse return error.InvalidUv;
+            next_uv = .{ std.math.clamp(uv[0], 0.0, 1.0), std.math.clamp(uv[1], 0.0, 1.0) };
+        } else if (has_vpx) {
+            const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
+            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
+            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
+            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
+                return error.VirtualPxOutOfBounds;
+            }
+            const eval = evalAt(session, playhead_sec);
+            const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+            const plane_w = s.stage.plane_width_m;
+            const plane_h = plane_w / @max(0.1, session.plane_aspect);
+            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
+            const proj = cam_mod.projectPlaneUvToViewport(
+                eval.camera_pos,
+                eval.camera_target,
+                eval.roll_deg,
+                eval.focal_length_mm,
+                aspect,
+                plane_uv,
+                plane_w,
+                plane_h,
+            ) orelse return error.TargetBehindCamera;
+            if (!proj.in_viewport) return error.TargetOutOfFrame;
+            next_uv = proj.viewport_uv;
+        }
+
+        const next_enabled = explicit_enabled orelse (if (has_uv or has_vpx) true else !loupe.enabled);
+        loupe.enabled = next_enabled;
+        loupe.uv = next_uv;
+        if (next_enabled and mode.* != .film) {
+            mode.* = .film;
+        }
+        return .{ .mutated_stage = false };
     }
 
     if (std.mem.eql(u8, action, "apply_preset")) {

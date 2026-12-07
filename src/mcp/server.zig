@@ -50,6 +50,7 @@ pub const McpServer = struct {
     playhead_sec: f64 = 0.0,
     mode: pipe_mod.RenderMode = .film,
     stage_cam: gizmos_mod.StageCamera = .{},
+    loupe: domain.LoupeState = .{},
 
     /// Non-null when attached to a live `dolly open` Studio Unix-domain socket.
     live_socket_path: ?[]u8 = null,
@@ -357,6 +358,10 @@ pub const McpServer = struct {
         _ = app.session.pollExternalReload();
         app.vp.seekTo(self.playhead_sec);
         app.vp.mode = self.mode;
+        app.vp.loupe_enabled = self.loupe.enabled;
+        app.vp.loupe_uv = self.loupe.uv;
+        drv.renderCurrent();
+        app.vp.emitDirectSemantics(app.viewportLogicalRect(), &drv.session.semantics);
 
         if (is_act) app.beginAgentBatch("Studio action");
         var batch_closed = !is_act;
@@ -365,16 +370,19 @@ pub const McpServer = struct {
         };
 
         if (is_act) {
-            var act_buf: std.Io.Writer.Allocating = .init(self.allocator);
-            defer act_buf.deinit();
-            try drv.handleCommandJson(line, &act_buf.writer);
-            if (agent_bridge.responseIsError(self.allocator, act_buf.written())) {
+            const ok = try agent_bridge.executeKilnActWithAutoScroll(
+                self.allocator,
+                app,
+                drv,
+                line,
+                writer,
+            );
+            if (!ok) {
                 _ = app.rollbackAgentBatch();
             } else {
                 app.endAgentBatch();
             }
             batch_closed = true;
-            try writer.writeAll(act_buf.written());
         } else {
             try drv.handleCommandJson(line, writer);
         }
@@ -385,6 +393,10 @@ pub const McpServer = struct {
         }
         self.playhead_sec = app.vp.playhead_sec;
         self.mode = app.vp.mode;
+        self.loupe = .{
+            .enabled = app.vp.loupe_enabled,
+            .uv = app.vp.loupe_uv,
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -537,13 +549,17 @@ pub const McpServer = struct {
             self.playhead_sec,
             &self.mode,
             &self.stage_cam,
+            &self.loupe,
             args,
             false,
         ) catch |err| {
             try writeToolErrJson(out, @errorName(err));
             return;
         };
-        try domain.writeTelemetryJsonWithWarning(&self.session, self.playhead_sec, self.mode, null, 0.0, res.warning, out);
+        if (res.focus_uv) |uv| {
+            self.loupe.uv = uv;
+        }
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, self.mode, self.loupe, null, 0.0, res.warning, out);
     }
 
     fn toolSeekCb(ctx: ?*anyopaque, _: std.mem.Allocator, args_json: []const u8, out: *std.Io.Writer) anyerror!void {
@@ -571,7 +587,7 @@ pub const McpServer = struct {
             try writeToolErrJson(out, @errorName(err));
             return;
         };
-        try domain.writeTelemetryJson(&self.session, self.playhead_sec, self.mode, null, 0.0, out);
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, self.mode, self.loupe, null, 0.0, null, out);
     }
 
     fn toolRenderCb(ctx: ?*anyopaque, _: std.mem.Allocator, args_json: []const u8, out: *std.Io.Writer) anyerror!void {
@@ -734,7 +750,7 @@ pub const McpServer = struct {
             rendered_png = png_path;
         }
 
-        try domain.writeTelemetryJson(&self.session, self.playhead_sec, req_mode, rendered_png, render_ms, writer);
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, req_mode, self.loupe, rendered_png, render_ms, null, writer);
     }
 
     fn toolRenderHeadless(self: *McpServer, args: ?std.json.ObjectMap, frozen_stage_path: ?[]const u8, writer: *std.Io.Writer) !void {

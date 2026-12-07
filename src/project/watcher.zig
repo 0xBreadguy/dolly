@@ -1,7 +1,10 @@
 const std = @import("std");
+const kiln = @import("kiln");
 const stage_mod = @import("stage.zig");
 const safe_fs = @import("safe_fs.zig");
 const video_source = @import("../renderer/video_source.zig");
+
+pub const InputSource = kiln.host.types.InputSource;
 
 /// Manages live two-way sync between Dolly's in-memory mutable `Stage` and `<dir>/stage.json`:
 /// - UI edits mark `dirty = true` and debounce (~150ms) an atomic `.tmp` + rename write.
@@ -34,16 +37,42 @@ pub const StageSession = struct {
     preset_kf_buf: [8]stage_mod.Keyframe = undefined,
 
     /// Undo and redo stacks. Each entry is the whole stage serialised as it was before (undo) or
-    /// after (redo) one user action, so a restore can never leave dangling slices.
+    /// after (redo) one user or agent action, so a restore can never leave dangling slices.
     undo_stack: std.ArrayList(HistoryEntry) = .empty,
     redo_stack: std.ArrayList(HistoryEntry) = .empty,
+    /// Stable storage for the label returned by `undo()` / `redo()` after popping an entry.
+    last_history_label_buf: [96]u8 = undefined,
+    last_history_label_len: usize = 0,
+    /// Multi-step agent batch coalescing state: all mutations inside a single agent batch
+    /// collapse into one labeled `InputSource.agent` undo checkpoint.
+    agent_batch_depth: u32 = 0,
+    agent_batch_checkpointed: bool = false,
+    agent_batch_mutated: bool = false,
+    agent_batch_label_buf: [96]u8 = undefined,
+    agent_batch_label_len: usize = 0,
 
     pub const HISTORY_MAX: usize = 64;
 
     pub const HistoryEntry = struct {
         bytes: []u8,
-        /// Plain-words name of the action, a static string ("Change aperture").
-        label: []const u8,
+        label_buf: [96]u8 = undefined,
+        label_len: usize = 0,
+        source: InputSource = .user,
+
+        pub fn label(self: *const HistoryEntry) []const u8 {
+            return self.label_buf[0..self.label_len];
+        }
+
+        pub fn init(bytes: []u8, text: []const u8, source: InputSource) HistoryEntry {
+            var e = HistoryEntry{
+                .bytes = bytes,
+                .source = source,
+            };
+            const n = @min(text.len, e.label_buf.len);
+            @memcpy(e.label_buf[0..n], text[0..n]);
+            e.label_len = n;
+            return e;
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
@@ -87,16 +116,68 @@ pub const StageSession = struct {
         stack.clearRetainingCapacity();
     }
 
+    /// Begins an agent batch so multiple mutations coalesce into a single `InputSource.agent`
+    /// undo entry (`"Agent: <label>"`). Nestable; pair every call with `endAgentBatch()`.
+    pub fn beginAgentBatch(self: *StageSession, label: []const u8) void {
+        if (self.agent_batch_depth == 0) {
+            const formatted = if (std.mem.startsWith(u8, label, "Agent:"))
+                std.fmt.bufPrint(&self.agent_batch_label_buf, "{s}", .{label}) catch self.agent_batch_label_buf[0..0]
+            else
+                std.fmt.bufPrint(&self.agent_batch_label_buf, "Agent: {s}", .{label}) catch self.agent_batch_label_buf[0..0];
+            self.agent_batch_label_len = formatted.len;
+            self.agent_batch_checkpointed = false;
+            self.agent_batch_mutated = false;
+        }
+        self.agent_batch_depth += 1;
+    }
+
+    /// Ends the outermost agent batch. Returns the coalesced undo label when a local mutation
+    /// occurred and the agent checkpoint is still on top of the undo stack; otherwise discards
+    /// any unused checkpoint and returns `null`.
+    pub fn endAgentBatch(self: *StageSession) ?[]const u8 {
+        if (self.agent_batch_depth == 0) return null;
+        self.agent_batch_depth -= 1;
+        if (self.agent_batch_depth > 0) return null;
+
+        if (!self.agent_batch_checkpointed) return null;
+        self.agent_batch_checkpointed = false;
+        if (!self.agent_batch_mutated) {
+            if (self.lastUndoSource() == .agent) self.discardCheckpoint();
+            return null;
+        }
+        self.agent_batch_mutated = false;
+        if (self.lastUndoSource() != .agent) return null;
+        return self.agent_batch_label_buf[0..self.agent_batch_label_len];
+    }
+
     /// Records the stage as it is now, before one user action changes it. Call once per action
     /// (once per drag, not once per pointer move). A new action discards anything left to redo.
     pub fn checkpoint(self: *StageSession, label: []const u8) void {
-        const bytes = stage_mod.serializeAlloc(self.allocator, &self.current) catch return;
+        self.checkpointWithSource(label, if (self.agent_batch_depth > 0) .agent else .user);
+    }
+
+    /// Provenance-tagged checkpoint. When an agent batch is active, collapses subsequent
+    /// checkpoints in the same batch into the single batch undo entry.
+    pub fn checkpointWithSource(self: *StageSession, label: []const u8, source: InputSource) void {
+        var effective_label = label;
+        var effective_source = source;
+        if (self.agent_batch_depth > 0) {
+            if (self.agent_batch_checkpointed) return;
+            self.agent_batch_checkpointed = true;
+            effective_label = self.agent_batch_label_buf[0..self.agent_batch_label_len];
+            effective_source = .agent;
+        }
+        const bytes = stage_mod.serializeAlloc(self.allocator, &self.current) catch {
+            if (self.agent_batch_depth > 0) self.agent_batch_checkpointed = false;
+            return;
+        };
         if (self.undo_stack.items.len >= HISTORY_MAX) {
             const oldest = self.undo_stack.orderedRemove(0);
             self.allocator.free(oldest.bytes);
         }
-        self.undo_stack.append(self.allocator, .{ .bytes = bytes, .label = label }) catch {
+        self.undo_stack.append(self.allocator, HistoryEntry.init(bytes, effective_label, effective_source)) catch {
             self.allocator.free(bytes);
+            if (self.agent_batch_depth > 0) self.agent_batch_checkpointed = false;
             return;
         };
         self.clearHistory(&self.redo_stack);
@@ -104,7 +185,18 @@ pub const StageSession = struct {
 
     /// Drops the newest checkpoint without restoring it (the action turned out to change nothing).
     pub fn discardCheckpoint(self: *StageSession) void {
+        if (self.agent_batch_depth > 0) return;
         if (self.undo_stack.pop()) |e| self.allocator.free(e.bytes);
+    }
+
+    pub fn lastUndoSource(self: *const StageSession) ?InputSource {
+        if (self.undo_stack.items.len == 0) return null;
+        return self.undo_stack.items[self.undo_stack.items.len - 1].source;
+    }
+
+    pub fn lastUndoLabel(self: *const StageSession) ?[]const u8 {
+        if (self.undo_stack.items.len == 0) return null;
+        return self.undo_stack.items[self.undo_stack.items.len - 1].label();
     }
 
     pub fn canUndo(self: *const StageSession) bool {
@@ -140,14 +232,19 @@ pub const StageSession = struct {
             self.allocator.free(entry.bytes);
             return null;
         };
-        to.append(self.allocator, .{ .bytes = now_bytes, .label = entry.label }) catch self.allocator.free(now_bytes);
+        const lbl = entry.label();
+        const n = @min(lbl.len, self.last_history_label_buf.len);
+        @memcpy(self.last_history_label_buf[0..n], lbl[0..n]);
+        self.last_history_label_len = n;
+
+        to.append(self.allocator, HistoryEntry.init(now_bytes, lbl, entry.source)) catch self.allocator.free(now_bytes);
         self.allocator.free(entry.bytes);
 
         self.loaded.deinit();
         self.loaded = next_loaded;
         self.current = self.loaded.stage().*;
         self.markDirty();
-        return entry.label;
+        return self.last_history_label_buf[0..self.last_history_label_len];
     }
 
     /// Re-homes `current` into a fresh arena after an edit pointed one of its slices at
@@ -167,6 +264,9 @@ pub const StageSession = struct {
         self.dirty_since_ns = safe_fs.nowNs();
         self.status_label = "EDITING";
         self.revision += 1;
+        if (self.agent_batch_depth > 0 and self.agent_batch_checkpointed) {
+            self.agent_batch_mutated = true;
+        }
     }
 
     pub fn applyPreset(self: *StageSession, preset: stage_mod.PresetKind) void {
@@ -241,6 +341,9 @@ pub const StageSession = struct {
         self.dirty = false;
         self.status_label = "SYNCED";
         self.revision += 1;
+        if (self.agent_batch_depth > 0 and self.agent_batch_checkpointed) {
+            self.agent_batch_mutated = true;
+        }
         self.refreshDiskFingerprint();
         self.refreshAssetMetadata();
     }

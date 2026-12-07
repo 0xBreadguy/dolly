@@ -1,0 +1,868 @@
+//! Shared Dolly domain operations for `get_stage`, `snapshot` telemetry, `act`, and `seek`.
+//!
+//! Used by BOTH:
+//! - Live Studio (`LiveStudioHost` in `src/agent/bridge.zig`) mutating Studio's authoritative
+//!   `StageSession` + `DollyViewport` in-process with provenance-tagged coalesced undo.
+//! - Headless `dolly mcp` (`src/mcp/server.zig`) when no Studio window is open or `--headless` is set.
+const std = @import("std");
+const stage_mod = @import("../project/stage.zig");
+const timeline_mod = @import("../project/timeline.zig");
+const watcher_mod = @import("../project/watcher.zig");
+const cam_mod = @import("../renderer/camera.zig");
+const pipe_mod = @import("../renderer/pipeline.zig");
+const gizmos_mod = @import("../renderer/gizmos.zig");
+const vp_bridge = @import("../studio/viewport_bridge.zig");
+
+pub const MCP_INSTRUCTIONS =
+    "Call get_stage or snapshot first to inspect the 3D stage and optics. " ++
+    "Use seek and act (set_param, click_to_focus, upsert_keyframe, upsert_cue, apply_preset) to direct the shot. " ++
+    "Call render for 4K/1080p stills or video (which automatically runs FFmpeg cue verification). " ++
+    "Built-in kiln_* tools (kiln_snapshot, kiln_act, kiln_seek, kiln_resize, kiln_export_frame) inspect and drive the live Studio UI semantic tree.";
+
+pub const SCHEMA_GET_STAGE = "{\"type\":\"object\",\"properties\":{}}";
+pub const SCHEMA_SNAPSHOT =
+    "{\"type\":\"object\",\"properties\":{" ++
+    "\"png_path\":{\"type\":\"string\",\"description\":\"Optional output path to render a still PNG of the current frame or sound sheet.\"}," ++
+    "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\"]}," ++
+    "\"width\":{\"type\":\"integer\",\"minimum\":160,\"maximum\":3840}," ++
+    "\"height\":{\"type\":\"integer\",\"minimum\":90,\"maximum\":2160}," ++
+    "\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}}}";
+pub const SCHEMA_ACT =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
+    "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
+    "\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"}," ++
+    "\"value\":{\"description\":\"Numeric, boolean, or string value for set_param / set_stem_param.\"}," ++
+    "\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"}," ++
+    "\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus.\"}," ++
+    "\"preset\":{\"type\":\"string\",\"enum\":[\"macro_reveal\",\"cinematic_orbit\",\"focus_rack\",\"hero_tilt\"]}," ++
+    "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\"]}," ++
+    "\"yaw_deg\":{\"type\":\"number\"}," ++
+    "\"pitch_deg\":{\"type\":\"number\"}," ++
+    "\"distance\":{\"type\":\"number\"}," ++
+    "\"id\":{\"type\":\"string\"}," ++
+    "\"label\":{\"type\":\"string\"}," ++
+    "\"stem_id\":{\"type\":\"string\"}," ++
+    "\"t_sec\":{\"type\":\"number\",\"minimum\":0}," ++
+    "\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\"]}," ++
+    "\"position\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"roll_deg\":{\"type\":\"number\"}," ++
+    "\"fov_deg\":{\"type\":\"number\"}," ++
+    "\"aperture_fstop\":{\"type\":\"number\"}," ++
+    "\"focus_distance_m\":{\"type\":\"number\"}," ++
+    "\"kind\":{\"type\":\"string\"}," ++
+    "\"tol_ms\":{\"type\":\"number\"}," ++
+    "\"state_id\":{\"type\":\"string\"}," ++
+    "\"duration_sec\":{\"type\":\"number\"}," ++
+    "\"fps\":{\"type\":\"integer\",\"enum\":[24,30,60]}," ++
+    "\"normalize\":{\"type\":\"boolean\"}," ++
+    "\"target_lufs\":{\"type\":\"number\"}," ++
+    "\"gain_db\":{\"type\":\"number\"}," ++
+    "\"ceiling_dbtp\":{\"type\":\"number\"}," ++
+    "\"highpass_hz\":{\"type\":\"number\"}," ++
+    "\"fade_out_sec\":{\"type\":\"number\"}}}";
+pub const SCHEMA_SEEK =
+    "{\"type\":\"object\",\"properties\":{" ++
+    "\"t_sec\":{\"type\":\"number\",\"minimum\":0}," ++
+    "\"frame\":{\"type\":\"integer\",\"minimum\":0}," ++
+    "\"state_id\":{\"type\":\"string\"}," ++
+    "\"keyframe_id\":{\"type\":\"string\"}," ++
+    "\"cue_id\":{\"type\":\"string\"}}}";
+pub const SCHEMA_RENDER =
+    "{\"type\":\"object\",\"required\":[\"out_path\"],\"properties\":{" ++
+    "\"out_path\":{\"type\":\"string\"}," ++
+    "\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":7680}," ++
+    "\"height\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":4320}," ++
+    "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\",\"bounce\"]}," ++
+    "\"still_sec\":{\"type\":\"number\",\"minimum\":0}," ++
+    "\"frame\":{\"type\":\"integer\",\"minimum\":0}," ++
+    "\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}," ++
+    "\"codec\":{\"type\":\"string\",\"enum\":[\"h264\",\"hevc10\",\"prores4444\"]}," ++
+    "\"transparent\":{\"type\":\"boolean\"}," ++
+    "\"stems\":{\"type\":\"boolean\"}," ++
+    "\"verify_cues\":{\"type\":\"boolean\"}}}";
+pub const SCHEMA_VERIFY_CUES =
+    "{\"type\":\"object\",\"required\":[\"media_path\"],\"properties\":{" ++
+    "\"media_path\":{\"type\":\"string\"}," ++
+    "\"report_path\":{\"type\":\"string\",\"description\":\"Optional path to write verify-cues.json.\"}}}";
+
+pub const ParamSpec = struct {
+    name: []const u8,
+    kind: []const u8,
+    min: ?f32 = null,
+    max: ?f32 = null,
+};
+
+pub const PARAM_SPECS = [_]ParamSpec{
+    .{ .name = "lens.focal_length_mm", .kind = "number", .min = 18.0, .max = 200.0 },
+    .{ .name = "lens.aperture_fstop", .kind = "number", .min = 0.95, .max = 22.0 },
+    .{ .name = "lens.focus_distance_m", .kind = "number", .min = 0.05, .max = 50.0 },
+    .{ .name = "lens.max_coc_px", .kind = "number", .min = 0.0, .max = 96.0 },
+    .{ .name = "surface.subpixel_layout", .kind = "enum(none|rgb_stripe|bgr_stripe|oled_stripe)" },
+    .{ .name = "surface.subpixel_strength", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "surface.subpixel_peak", .kind = "number", .min = 1.05, .max = 6.0 },
+    .{ .name = "surface.pixel_gap", .kind = "number", .min = 0.0, .max = 0.45 },
+    .{ .name = "surface.glass_reflectivity", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "surface.glass_roughness", .kind = "number", .min = 0.02, .max = 1.0 },
+    .{ .name = "surface.light_pool_intensity", .kind = "number", .min = 0.0, .max = 4.0 },
+    .{ .name = "film.bloom_intensity", .kind = "number", .min = 0.0, .max = 2.0 },
+    .{ .name = "film.bloom_threshold", .kind = "number", .min = 0.0, .max = 4.0 },
+    .{ .name = "film.exposure_ev", .kind = "number", .min = -4.0, .max = 4.0 },
+    .{ .name = "film.highlight_shoulder", .kind = "number", .min = 0.5, .max = 1.0 },
+    .{ .name = "film.vignette", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "film.grain_amount", .kind = "number", .min = 0.0, .max = 0.25 },
+    .{ .name = "film.chromatic_aberration", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "film.axial_ca", .kind = "number", .min = 0.0, .max = 0.3 },
+    .{ .name = "stage.background_mode", .kind = "enum(void|cyclorama|transparent)" },
+    .{ .name = "stage.bezel_mm", .kind = "number", .min = 0.0, .max = 50.0 },
+    .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
+};
+
+pub const ActResult = struct {
+    mutated_stage: bool = false,
+    focus_uv: ?[2]f32 = null,
+    focus_distance_m: ?f32 = null,
+};
+
+pub fn writeGetStageJson(session: *const watcher_mod.StageSession, writer: *std.Io.Writer) !void {
+    try writer.writeAll("{\"ok\":true,\"stage\":");
+    try std.json.Stringify.value(session.current, .{ .emit_null_optional_fields = false }, writer);
+    try writer.writeAll(",\"parameters\":");
+    try std.json.Stringify.value(&PARAM_SPECS, .{ .emit_null_optional_fields = false }, writer);
+    try writer.writeByte('}');
+}
+
+pub fn evalAt(session: *const watcher_mod.StageSession, playhead_sec: f64) timeline_mod.EvaluatedFrame {
+    const s = &session.current;
+    const fidx: u64 = @intFromFloat(@round(playhead_sec * @as(f64, @floatFromInt(s.meta.fps))));
+    return timeline_mod.evaluate(s, playhead_sec, fidx, session.plane_aspect);
+}
+
+pub fn findShadowingKeyframe(s: *const stage_mod.Stage) ?[]const u8 {
+    for (s.keyframes) |kf| {
+        if (kf.overrides) |ov| {
+            if (ov.aperture_fstop != null or ov.focus_distance_m != null or ov.focus_point_uv != null) {
+                return kf.id;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn writeTelemetryJson(
+    session: *const watcher_mod.StageSession,
+    playhead_sec: f64,
+    mode: pipe_mod.RenderMode,
+    png_path: ?[]const u8,
+    render_ms: f64,
+    writer: *std.Io.Writer,
+) !void {
+    const s = &session.current;
+    const eval = evalAt(session, playhead_sec);
+    const tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
+    const fr = vp_bridge.computeFraming(s, &eval, session.plane_aspect);
+    const state_id = s.states[eval.curr_state_idx].id;
+    const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
+
+    const SnapshotPayload = struct {
+        ok: bool = true,
+        project: []const u8,
+        mode: []const u8,
+        playhead_sec: f64,
+        frame_index: u64,
+        fps: u32,
+        duration_sec: f64,
+        active_state_id: []const u8,
+        transition_mix: f32,
+        camera: struct {
+            position: [3]f32,
+            target: [3]f32,
+            roll_deg: f32,
+            focal_length_mm: f32,
+        },
+        telemetry: timeline_mod.Telemetry,
+        optics: struct {
+            aperture_fstop: f32,
+            focus_distance_m: f32,
+            focus_point_uv: ?[2]f32,
+            max_coc_px: f32,
+            center_coc_px: f32,
+            subpixel_layout: []const u8,
+            subpixel_visibility: f32,
+            subpixel_peak: f32,
+            shadowed_by_keyframe: ?[]const u8 = null,
+        },
+        framing: vp_bridge.FramingStats,
+        png_path: ?[]const u8 = null,
+        render_ms: ?f64 = null,
+        counts: struct {
+            states: usize,
+            keyframes: usize,
+            cues: usize,
+            stems: usize,
+        },
+    };
+
+    const body = SnapshotPayload{
+        .project = s.meta.name,
+        .mode = @tagName(mode),
+        .playhead_sec = eval.time_sec,
+        .frame_index = eval.frame_index,
+        .fps = s.meta.fps,
+        .duration_sec = s.meta.duration_sec,
+        .active_state_id = state_id,
+        .transition_mix = eval.transition_mix,
+        .camera = .{
+            .position = eval.camera_pos,
+            .target = eval.camera_target,
+            .roll_deg = eval.roll_deg,
+            .focal_length_mm = eval.focal_length_mm,
+        },
+        .telemetry = tel,
+        .optics = .{
+            .aperture_fstop = eval.aperture_fstop,
+            .focus_distance_m = eval.focus_distance_m,
+            .focus_point_uv = s.lens.focus_point_uv,
+            .max_coc_px = s.lens.max_coc_px,
+            .center_coc_px = fr.center_coc_px,
+            .subpixel_layout = s.surface.subpixel_layout,
+            .subpixel_visibility = fr.subpixel_visibility,
+            .subpixel_peak = s.surface.subpixel_peak,
+            .shadowed_by_keyframe = findShadowingKeyframe(s),
+        },
+        .framing = fr,
+        .png_path = png_path,
+        .render_ms = if (png_path != null) render_ms else null,
+        .counts = .{
+            .states = s.states.len,
+            .keyframes = s.keyframes.len,
+            .cues = s.cues.len,
+            .stems = stem_count,
+        },
+    };
+    try std.json.Stringify.value(body, .{ .emit_null_optional_fields = false }, writer);
+}
+
+pub fn resolveSeekTarget(session: *const watcher_mod.StageSession, args: ?std.json.ObjectMap) !f64 {
+    const s = &session.current;
+    if (getFloat(args, "t_sec")) |t| {
+        return std.math.clamp(t, 0.0, s.meta.duration_sec);
+    }
+    if (getInt(args, "frame")) |f| {
+        if (f < 0) return error.InvalidArgument;
+        const t = timeline_mod.timeSecForFrame(@intCast(f), s.meta.fps);
+        return std.math.clamp(t, 0.0, s.meta.duration_sec);
+    }
+    if (getStr(args, "state_id")) |sid| {
+        for (s.states) |st| {
+            if (std.mem.eql(u8, st.id, sid)) return st.t_sec;
+        }
+        return error.StateNotFound;
+    }
+    if (getStr(args, "keyframe_id")) |kid| {
+        for (s.keyframes) |kf| {
+            if (std.mem.eql(u8, kf.id, kid)) return kf.t_sec;
+        }
+        return error.KeyframeNotFound;
+    }
+    if (getStr(args, "cue_id")) |cid| {
+        for (s.cues) |c| {
+            if (std.mem.eql(u8, c.id, cid)) return c.t_sec;
+        }
+        return error.CueNotFound;
+    }
+    return error.MissingSeekTarget;
+}
+
+/// Formats a concise human-readable undo label for an incoming Dolly `act` request.
+pub fn formatActUndoLabel(buf: []u8, args: ?std.json.ObjectMap) []const u8 {
+    const action = getStr(args, "action") orelse "edit";
+    if (std.mem.eql(u8, action, "set_param")) {
+        if (getStr(args, "param")) |p| {
+            return std.fmt.bufPrint(buf, "set {s}", .{p}) catch action;
+        }
+    } else if (std.mem.eql(u8, action, "apply_preset")) {
+        if (getStr(args, "preset")) |p| {
+            return std.fmt.bufPrint(buf, "apply {s}", .{p}) catch action;
+        }
+    } else if (std.mem.eql(u8, action, "click_to_focus")) {
+        return "click to focus";
+    } else if (std.mem.eql(u8, action, "upsert_keyframe")) {
+        return "edit keyframe";
+    } else if (std.mem.eql(u8, action, "upsert_cue")) {
+        return "edit cue";
+    } else if (std.mem.eql(u8, action, "set_stem_param")) {
+        return "edit audio stem";
+    } else if (std.mem.eql(u8, action, "set_audio_master")) {
+        return "edit audio master";
+    }
+    return action;
+}
+
+/// Executes a Dolly `act` mutation against `session`, `mode`, and `stage_cam`.
+/// When `record_checkpoint` is true (live Studio mode), records a provenance-tagged `.agent`
+/// checkpoint before mutating the stage so the human can `Ctrl+Z` cleanly.
+pub fn executeAct(
+    allocator: std.mem.Allocator,
+    session: *watcher_mod.StageSession,
+    playhead_sec: f64,
+    mode: *pipe_mod.RenderMode,
+    stage_cam: *gizmos_mod.StageCamera,
+    args: ?std.json.ObjectMap,
+    record_checkpoint: bool,
+) !ActResult {
+    const action = getStr(args, "action") orelse return error.MissingAction;
+    const s = &session.current;
+
+    if (std.mem.eql(u8, action, "set_param")) {
+        const param = getStr(args, "param") orelse return error.MissingParam;
+        const val = if (args) |a| (a.get("value") orelse return error.MissingValue) else return error.MissingValue;
+        // Validate before taking a checkpoint so invalid inputs never pollute undo history.
+        var probe_stage = s.*;
+        try applyStageParam(&probe_stage, param, val);
+        if (record_checkpoint) {
+            var lbl_buf: [64]u8 = undefined;
+            session.checkpointWithSource(formatActUndoLabel(&lbl_buf, args), .agent);
+        }
+        const prev_lens = s.lens;
+        const prev_surface = s.surface;
+        const prev_film = s.film;
+        const prev_stage = s.stage;
+        errdefer {
+            s.lens = prev_lens;
+            s.surface = prev_surface;
+            s.film = prev_film;
+            s.stage = prev_stage;
+        }
+        try applyStageParam(s, param, val);
+        if (getBool(args, "apply_to_keyframes") orelse false) {
+            try clearConflictingKeyframeOverrides(allocator, session, param);
+        } else {
+            session.markDirty();
+            try session.flushSave();
+        }
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "click_to_focus")) {
+        const uv = getVec2(args, "uv") orelse return error.MissingUv;
+        const eval = evalAt(session, playhead_sec);
+        const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+        const plane_w = s.stage.plane_width_m;
+        const plane_h = plane_w / @max(0.1, session.plane_aspect);
+        const hit = cam_mod.raycastUiPlane(
+            eval.camera_pos,
+            eval.camera_target,
+            eval.roll_deg,
+            eval.focal_length_mm,
+            aspect,
+            uv,
+            plane_w,
+            plane_h,
+        ) orelse return error.RaycastMissedPlane;
+
+        if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);
+        const prev_lens = s.lens;
+        errdefer s.lens = prev_lens;
+        s.lens.focus_distance_m = hit.distance_m;
+        s.lens.focus_point_uv = if (hit.inside_plane) hit.plane_uv else null;
+        if (getBool(args, "apply_to_keyframes") orelse true) {
+            try clearConflictingKeyframeOverrides(allocator, session, "lens.focus_distance_m");
+        } else {
+            session.markDirty();
+            try session.flushSave();
+        }
+        return .{ .mutated_stage = true, .focus_uv = uv, .focus_distance_m = hit.distance_m };
+    }
+
+    if (std.mem.eql(u8, action, "apply_preset")) {
+        const pstr = getStr(args, "preset") orelse return error.MissingPreset;
+        const preset = try stage_mod.PresetKind.fromString(pstr);
+        if (record_checkpoint) {
+            var lbl_buf: [64]u8 = undefined;
+            session.checkpointWithSource(formatActUndoLabel(&lbl_buf, args), .agent);
+        }
+        session.applyPreset(preset);
+        try session.forceSaveAndReload();
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "set_mode")) {
+        const mstr = getStr(args, "mode") orelse return error.MissingMode;
+        mode.* = try parseMode(mstr);
+        return .{ .mutated_stage = false };
+    }
+
+    if (std.mem.eql(u8, action, "orbit_stage")) {
+        if (getFloat(args, "yaw_deg")) |v| stage_cam.yaw_deg = @floatCast(v);
+        if (getFloat(args, "pitch_deg")) |v| stage_cam.pitch_deg = std.math.clamp(@as(f32, @floatCast(v)), -80.0, 80.0);
+        if (getFloat(args, "distance")) |v| stage_cam.distance = std.math.clamp(@as(f32, @floatCast(v)), 0.55, 14.0);
+        return .{ .mutated_stage = false };
+    }
+
+    if (std.mem.eql(u8, action, "upsert_keyframe")) {
+        try actUpsertKeyframe(allocator, session, playhead_sec, args, record_checkpoint);
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "upsert_cue")) {
+        try actUpsertCue(allocator, session, playhead_sec, args, record_checkpoint);
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "set_meta")) {
+        var next_dur: ?f64 = null;
+        var next_fps: ?u32 = null;
+        if (getFloat(args, "duration_sec")) |d| {
+            if (d <= 0.0 or d > 600.0) return error.InvalidDuration;
+            next_dur = d;
+        }
+        if (getInt(args, "fps")) |f| {
+            if (f != 24 and f != 30 and f != 60) return error.InvalidFps;
+            next_fps = @intCast(f);
+        }
+        if (record_checkpoint) session.checkpointWithSource("set_meta", .agent);
+        if (next_dur) |d| s.meta.duration_sec = d;
+        if (next_fps) |f| s.meta.fps = f;
+        session.markDirty();
+        try session.flushSave();
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "set_stem_param")) {
+        try actSetStemParam(allocator, session, args, record_checkpoint);
+        return .{ .mutated_stage = true };
+    }
+
+    if (std.mem.eql(u8, action, "set_audio_master")) {
+        try actSetAudioMaster(session, args, record_checkpoint);
+        return .{ .mutated_stage = true };
+    }
+
+    return error.UnknownAction;
+}
+
+fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *watcher_mod.StageSession, param: []const u8) !void {
+    const is_ap = std.mem.eql(u8, param, "lens.aperture_fstop");
+    const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
+    if (!is_ap and !is_foc) {
+        session.markDirty();
+        try session.flushSave();
+        return;
+    }
+    const orig = session.current.keyframes;
+    const copy = try allocator.dupe(stage_mod.Keyframe, orig);
+    defer allocator.free(copy);
+    for (copy) |*kf| {
+        if (kf.overrides) |*ov| {
+            if (is_ap) ov.aperture_fstop = null;
+            if (is_foc) {
+                ov.focus_distance_m = null;
+                ov.focus_point_uv = null;
+            }
+        }
+    }
+    const prev = session.current.keyframes;
+    session.current.keyframes = copy;
+    session.forceSaveAndReload() catch |err| {
+        session.current.keyframes = prev;
+        return err;
+    };
+}
+
+fn actUpsertKeyframe(
+    allocator: std.mem.Allocator,
+    session: *watcher_mod.StageSession,
+    playhead_sec: f64,
+    args: ?std.json.ObjectMap,
+    record_checkpoint: bool,
+) !void {
+    const s = &session.current;
+    const t_sec = std.math.clamp(getFloat(args, "t_sec") orelse playhead_sec, 0.0, s.meta.duration_sec);
+    const eval = evalAt(session, playhead_sec);
+    var id_buf: [64]u8 = undefined;
+    const id = getStr(args, "id") orelse try std.fmt.bufPrint(&id_buf, "kf_{d}", .{@as(u64, @intFromFloat(@round(t_sec * 1000.0)))});
+    const easing = getStr(args, "easing") orelse "ease_in_out";
+    _ = try stage_mod.EasingKind.fromString(easing);
+
+    var ov = stage_mod.KeyframeOverrides{};
+    var has_ov = false;
+    if (getFloat(args, "aperture_fstop")) |a| {
+        ov.aperture_fstop = std.math.clamp(@as(f32, @floatCast(a)), 0.95, 22.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "focus_distance_m")) |fd| {
+        ov.focus_distance_m = std.math.clamp(@as(f32, @floatCast(fd)), 0.05, 50.0);
+        has_ov = true;
+    }
+
+    const new_kf = stage_mod.Keyframe{
+        .id = id,
+        .t_sec = t_sec,
+        .easing = easing,
+        .camera = .{
+            .position = getVec3(args, "position") orelse eval.camera_pos,
+            .target = getVec3(args, "target") orelse eval.camera_target,
+            .roll_deg = if (getFloat(args, "roll_deg")) |r| @floatCast(r) else eval.roll_deg,
+            .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else null,
+        },
+        .overrides = if (has_ov) ov else null,
+    };
+
+    var list: std.ArrayList(stage_mod.Keyframe) = .empty;
+    defer list.deinit(allocator);
+    var replaced = false;
+    for (s.keyframes) |kf| {
+        if (std.mem.eql(u8, kf.id, id)) {
+            try list.append(allocator, new_kf);
+            replaced = true;
+        } else {
+            try list.append(allocator, kf);
+        }
+    }
+    if (!replaced) try list.append(allocator, new_kf);
+
+    std.mem.sort(stage_mod.Keyframe, list.items, {}, struct {
+        fn lessThan(_: void, a: stage_mod.Keyframe, b: stage_mod.Keyframe) bool {
+            return a.t_sec < b.t_sec;
+        }
+    }.lessThan);
+
+    if (record_checkpoint) session.checkpointWithSource("edit keyframe", .agent);
+    const prev = session.current.keyframes;
+    session.current.keyframes = list.items;
+    session.forceSaveAndReload() catch |err| {
+        session.current.keyframes = prev;
+        return err;
+    };
+}
+
+fn actUpsertCue(
+    allocator: std.mem.Allocator,
+    session: *watcher_mod.StageSession,
+    playhead_sec: f64,
+    args: ?std.json.ObjectMap,
+    record_checkpoint: bool,
+) !void {
+    const s = &session.current;
+    const id = getStr(args, "id") orelse return error.MissingCueId;
+    const t_sec = std.math.clamp(getFloat(args, "t_sec") orelse playhead_sec, 0.0, s.meta.duration_sec);
+    const kind = getStr(args, "kind") orelse "state_cut";
+    const tol_ms = std.math.clamp(getFloat(args, "tol_ms") orelse 34.0, 1.0, 500.0);
+    const is_marker = std.mem.eql(u8, kind, "marker");
+
+    const new_cue = stage_mod.Cue{
+        .id = id,
+        .label = getStr(args, "label"),
+        .t_sec = t_sec,
+        .kind = kind,
+        .expect = if (is_marker) null else .{
+            .state_id = getStr(args, "state_id"),
+            .stem_id = getStr(args, "stem_id"),
+            .tol_ms = tol_ms,
+        },
+    };
+
+    var list: std.ArrayList(stage_mod.Cue) = .empty;
+    defer list.deinit(allocator);
+    var replaced = false;
+    for (s.cues) |c| {
+        if (std.mem.eql(u8, c.id, id)) {
+            try list.append(allocator, new_cue);
+            replaced = true;
+        } else {
+            try list.append(allocator, c);
+        }
+    }
+    if (!replaced) try list.append(allocator, new_cue);
+
+    std.mem.sort(stage_mod.Cue, list.items, {}, struct {
+        fn lessThan(_: void, a: stage_mod.Cue, b: stage_mod.Cue) bool {
+            return a.t_sec < b.t_sec;
+        }
+    }.lessThan);
+
+    if (record_checkpoint) session.checkpointWithSource("edit cue", .agent);
+    const prev = session.current.cues;
+    session.current.cues = list.items;
+    session.forceSaveAndReload() catch |err| {
+        session.current.cues = prev;
+        return err;
+    };
+}
+
+fn actSetStemParam(
+    allocator: std.mem.Allocator,
+    session: *watcher_mod.StageSession,
+    args: ?std.json.ObjectMap,
+    record_checkpoint: bool,
+) !void {
+    const stem_id = getStr(args, "stem_id") orelse return error.MissingStemId;
+    const param = getStr(args, "param") orelse return error.MissingParam;
+    if (std.mem.eql(u8, param, "solo")) return error.SoloCannotBePersisted;
+    const val = if (args) |a| (a.get("value") orelse return error.MissingValue) else return error.MissingValue;
+
+    const aud_opt = &session.current.audio;
+    if (aud_opt.* == null) return error.NoAudioConfigured;
+    const orig_stems = aud_opt.*.?.stems orelse return error.AudioNotMultiStem;
+
+    const copy = try allocator.dupe(stage_mod.AudioStem, orig_stems);
+    defer allocator.free(copy);
+
+    var found = false;
+    for (copy) |*st| {
+        if (!std.mem.eql(u8, st.id, stem_id)) continue;
+        found = true;
+        if (std.mem.eql(u8, param, "gain_db")) {
+            st.gain_db = std.math.clamp(try jsonF32(val), -60.0, 12.0);
+        } else if (std.mem.eql(u8, param, "pan")) {
+            st.pan = std.math.clamp(try jsonF32(val), -1.0, 1.0);
+        } else if (std.mem.eql(u8, param, "send")) {
+            st.send = std.math.clamp(try jsonF32(val), 0.0, 2.0);
+        } else if (std.mem.eql(u8, param, "lowpass_hz")) {
+            st.lowpass_hz = std.math.clamp(try jsonF32(val), 20.0, 20_000.0);
+        } else if (std.mem.eql(u8, param, "lowpass_q")) {
+            st.lowpass_q = std.math.clamp(try jsonF32(val), 0.25, 18.0);
+        } else if (std.mem.eql(u8, param, "highpass_hz")) {
+            st.highpass_hz = std.math.clamp(try jsonF32(val), 15.0, 12_000.0);
+        } else if (std.mem.eql(u8, param, "mute")) {
+            st.mute = switch (val) {
+                .bool => |b| b,
+                else => return error.InvalidValueType,
+            };
+        } else if (std.mem.eql(u8, param, "active_take")) {
+            switch (st.source) {
+                .wav => |*w| {
+                    w.active_take = switch (val) {
+                        .string => |str| str,
+                        .null => null,
+                        else => return error.InvalidValueType,
+                    };
+                },
+                else => return error.NotAWavStem,
+            }
+        } else {
+            return error.UnknownStemParam;
+        }
+        break;
+    }
+    if (!found) return error.StemNotFound;
+
+    if (record_checkpoint) session.checkpointWithSource("edit audio stem", .agent);
+    const prev_schema = session.current.schema_version;
+    const prev_stems = aud_opt.*.?.stems;
+    session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    aud_opt.*.?.stems = copy;
+    session.forceSaveAndReload() catch |err| {
+        session.current.schema_version = prev_schema;
+        aud_opt.*.?.stems = prev_stems;
+        return err;
+    };
+}
+
+fn actSetAudioMaster(
+    session: *watcher_mod.StageSession,
+    args: ?std.json.ObjectMap,
+    record_checkpoint: bool,
+) !void {
+    if (session.current.audio == null) return error.NoAudioConfigured;
+    var m = session.current.audio.?.master orelse stage_mod.AudioMaster{};
+    if (getBool(args, "normalize")) |b| m.normalize = b;
+    if (getFloat(args, "target_lufs")) |v| m.target_lufs = std.math.clamp(@as(f32, @floatCast(v)), -36.0, -6.0);
+    if (getFloat(args, "gain_db")) |v| m.gain_db = std.math.clamp(@as(f32, @floatCast(v)), -24.0, 24.0);
+    if (getFloat(args, "ceiling_dbtp")) |v| m.ceiling_dbtp = std.math.clamp(@as(f32, @floatCast(v)), -6.0, 0.0);
+    if (getFloat(args, "highpass_hz")) |v| m.highpass_hz = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 120.0);
+    if (getFloat(args, "fade_out_sec")) |v| m.fade_out_sec = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 10.0);
+    if (record_checkpoint) session.checkpointWithSource("edit audio master", .agent);
+    session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    session.current.audio.?.master = m;
+    session.markDirty();
+    try session.flushSave();
+}
+
+pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Value) !void {
+    if (std.mem.eql(u8, param, "surface.subpixel_layout")) {
+        const str = switch (val) {
+            .string => |st| st,
+            else => return error.ExpectedString,
+        };
+        const layout = try stage_mod.SubpixelLayout.fromString(str);
+        s.surface.subpixel_layout = layout.toString();
+        return;
+    }
+    if (std.mem.eql(u8, param, "stage.background_mode")) {
+        const str = switch (val) {
+            .string => |st| st,
+            else => return error.ExpectedString,
+        };
+        const bg = try stage_mod.BackgroundMode.fromString(str);
+        s.stage.background_mode = bg.toString();
+        return;
+    }
+
+    const num_f64: f64 = switch (val) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => return error.ExpectedNumber,
+    };
+    if (!std.math.isFinite(num_f64)) return error.NonFiniteParameter;
+    const num: f32 = @floatCast(num_f64);
+
+    if (std.mem.eql(u8, param, "lens.focal_length_mm")) {
+        s.lens.focal_length_mm = std.math.clamp(num, 18.0, 200.0);
+    } else if (std.mem.eql(u8, param, "lens.aperture_fstop")) {
+        s.lens.aperture_fstop = std.math.clamp(num, 0.95, 22.0);
+    } else if (std.mem.eql(u8, param, "lens.focus_distance_m")) {
+        s.lens.focus_distance_m = std.math.clamp(num, 0.05, 50.0);
+        s.lens.focus_point_uv = null;
+    } else if (std.mem.eql(u8, param, "lens.max_coc_px")) {
+        s.lens.max_coc_px = std.math.clamp(num, 0.0, 96.0);
+    } else if (std.mem.eql(u8, param, "surface.subpixel_strength")) {
+        s.surface.subpixel_strength = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "surface.subpixel_peak")) {
+        s.surface.subpixel_peak = std.math.clamp(num, 1.05, 6.0);
+    } else if (std.mem.eql(u8, param, "surface.pixel_gap")) {
+        s.surface.pixel_gap = std.math.clamp(num, 0.0, 0.45);
+    } else if (std.mem.eql(u8, param, "surface.glass_reflectivity")) {
+        s.surface.glass_reflectivity = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "surface.glass_roughness")) {
+        s.surface.glass_roughness = std.math.clamp(num, 0.02, 1.0);
+    } else if (std.mem.eql(u8, param, "surface.light_pool_intensity")) {
+        s.surface.light_pool_intensity = std.math.clamp(num, 0.0, 4.0);
+    } else if (std.mem.eql(u8, param, "film.bloom_intensity")) {
+        s.film.bloom_intensity = std.math.clamp(num, 0.0, 2.0);
+    } else if (std.mem.eql(u8, param, "film.bloom_threshold")) {
+        s.film.bloom_threshold = std.math.clamp(num, 0.0, 4.0);
+    } else if (std.mem.eql(u8, param, "film.exposure_ev")) {
+        s.film.exposure_ev = std.math.clamp(num, -4.0, 4.0);
+    } else if (std.mem.eql(u8, param, "film.highlight_shoulder")) {
+        s.film.highlight_shoulder = std.math.clamp(num, 0.5, 1.0);
+    } else if (std.mem.eql(u8, param, "film.vignette")) {
+        s.film.vignette = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "film.grain_amount")) {
+        s.film.grain_amount = std.math.clamp(num, 0.0, 0.25);
+    } else if (std.mem.eql(u8, param, "film.chromatic_aberration")) {
+        s.film.chromatic_aberration = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "film.axial_ca")) {
+        s.film.axial_ca = std.math.clamp(num, 0.0, 0.3);
+    } else if (std.mem.eql(u8, param, "stage.bezel_mm")) {
+        s.stage.bezel_mm = std.math.clamp(num, 0.0, 50.0);
+    } else if (std.mem.eql(u8, param, "stage.corner_radius_px")) {
+        s.stage.corner_radius_px = std.math.clamp(num, 0.0, 256.0);
+    } else {
+        return error.UnknownParameter;
+    }
+}
+
+pub fn parseMode(s: []const u8) !pipe_mod.RenderMode {
+    if (std.mem.eql(u8, s, "film")) return .film;
+    if (std.mem.eql(u8, s, "stage")) return .stage;
+    if (std.mem.eql(u8, s, "passes")) return .passes;
+    return error.InvalidMode;
+}
+
+pub fn hasKey(obj: ?std.json.ObjectMap, key: []const u8) bool {
+    const o = obj orelse return false;
+    return o.get(key) != null;
+}
+
+pub fn getStr(obj: ?std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+pub fn getInt(obj: ?std.json.ObjectMap, key: []const u8) ?i64 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| {
+            if (!std.math.isFinite(f)) return null;
+            if (f < @as(f64, @floatFromInt(std.math.minInt(i64))) or f >= 9223372036854775808.0) return null;
+            return @intFromFloat(f);
+        },
+        else => null,
+    };
+}
+
+pub fn getClampedU32(obj: ?std.json.ObjectMap, key: []const u8, default_val: u32, min_val: u32, max_val: u32) !u32 {
+    if (!hasKey(obj, key)) return default_val;
+    const raw = getInt(obj, key) orelse return error.InvalidArgument;
+    if (raw < 0) return error.InvalidArgument;
+    const cast_val = std.math.cast(u32, raw) orelse return error.InvalidArgument;
+    return std.math.clamp(cast_val, min_val, max_val);
+}
+
+pub fn jsonF32(v: std.json.Value) !f32 {
+    const f: f64 = switch (v) {
+        .float => |x| x,
+        .integer => |i| @floatFromInt(i),
+        else => return error.InvalidValueType,
+    };
+    if (!std.math.isFinite(f)) return error.NonFiniteParameter;
+    return @floatCast(f);
+}
+
+pub fn getFloat(obj: ?std.json.ObjectMap, key: []const u8) ?f64 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+pub fn getBool(obj: ?std.json.ObjectMap, key: []const u8) ?bool {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    return switch (v) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
+pub fn getVec2(obj: ?std.json.ObjectMap, key: []const u8) ?[2]f32 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    const arr = switch (v) {
+        .array => |a| a,
+        else => return null,
+    };
+    if (arr.items.len < 2) return null;
+    const x: f64 = switch (arr.items[0]) {
+        .float => |f| if (std.math.isFinite(f)) f else return null,
+        .integer => |i| @floatFromInt(i),
+        else => return null,
+    };
+    const y: f64 = switch (arr.items[1]) {
+        .float => |f| if (std.math.isFinite(f)) f else return null,
+        .integer => |i| @floatFromInt(i),
+        else => return null,
+    };
+    return .{ @floatCast(x), @floatCast(y) };
+}
+
+pub fn getVec3(obj: ?std.json.ObjectMap, key: []const u8) ?[3]f32 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    const arr = switch (v) {
+        .array => |a| a,
+        else => return null,
+    };
+    if (arr.items.len < 3) return null;
+    var out: [3]f32 = undefined;
+    for (0..3) |idx| {
+        const val: f64 = switch (arr.items[idx]) {
+            .float => |f| if (std.math.isFinite(f)) f else return null,
+            .integer => |i| @floatFromInt(i),
+            else => return null,
+        };
+        out[idx] = @floatCast(val);
+    }
+    return out;
+}

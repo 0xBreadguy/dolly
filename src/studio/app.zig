@@ -40,6 +40,7 @@ const ui_mod = @import("ui.zig");
 const inspector = @import("inspector.zig");
 const dock = @import("dock.zig");
 const overlays = @import("overlays.zig");
+const agent_bridge = @import("../agent/bridge.zig");
 
 const STUDIO_ATLAS = @embedFile("studio_atlas");
 
@@ -60,6 +61,25 @@ pub const EXPORT_FILE = "film-4k.mp4";
 const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
 
 pub const Menu = enum { none, presets, easing };
+
+pub const AgentPolicy = enum {
+    co_direct,
+    inspect,
+
+    pub fn label(self: AgentPolicy) []const u8 {
+        return switch (self) {
+            .co_direct => "Agent: Co-Direct",
+            .inspect => "Agent: Inspect",
+        };
+    }
+
+    pub fn value(self: AgentPolicy) []const u8 {
+        return switch (self) {
+            .co_direct => "co_direct",
+            .inspect => "inspect",
+        };
+    }
+};
 
 pub const Notice = struct {
     buf: [200]u8 = undefined,
@@ -191,6 +211,10 @@ pub const StudioApp = struct {
 
     // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
+    drag_source: host_types.InputSource = .user,
+    picture_drag: bool = false,
+    agent_policy: AgentPolicy = .co_direct,
+    active_input_source: host_types.InputSource = .user,
     shift_down: bool = false,
     edit: ?NumericEdit = null,
     menu_nav: behaviors.ListNav = .{ .wrap = true },
@@ -258,6 +282,34 @@ pub const StudioApp = struct {
             .on_event = onEventCb,
             .on_action = onActionCb,
         };
+    }
+
+    pub fn beginAgentBatch(self: *StudioApp, label: []const u8) void {
+        self.session.beginAgentBatch(label);
+    }
+
+    pub fn endAgentBatch(self: *StudioApp) void {
+        if (self.session.endAgentBatch()) |lbl| {
+            self.setNotice(true, "{s}", .{lbl});
+            self.ui_dirty = true;
+        }
+    }
+
+    /// Kiln `AgentSession.AllowFn` policy gate for live co-directing:
+    /// - Refuses mutating agent actions while the human is dragging a control or the 3D viewport.
+    /// - In `Inspect` mode, refuses all mutating `act` calls (including toggling `agent.policy`).
+    /// - Even in `Co-Direct` mode, refuses starting a second export while `ExportJob` is active.
+    pub fn policyAllowCb(raw: ?*anyopaque, act_in: kiln.headless.session.PolicyAction) bool {
+        const self: *StudioApp = @ptrCast(@alignCast(raw orelse return false));
+        if (self.isUserDragging()) return false;
+        if (self.agent_policy == .inspect) return false;
+        if ((std.mem.eql(u8, act_in.action, "export_start") or
+            std.mem.eql(u8, act_in.target_id, "export.render") or
+            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.export_job.isRunning())
+        {
+            return false;
+        }
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -611,6 +663,10 @@ pub const StudioApp = struct {
     }
 
     fn startExport(self: *StudioApp) void {
+        if (self.export_job.isRunning()) {
+            self.setNotice(false, "An export is already running.", .{});
+            return;
+        }
         self.session.current.validate() catch {
             self.setNotice(false, "This project has a problem and cannot be exported yet.", .{});
             return;
@@ -630,6 +686,19 @@ pub const StudioApp = struct {
         switch (action) {
             .none, .block, .scrub, .slider, .number => {},
             .set_view => |m| self.vp.mode = m,
+            .loupe_toggle => {
+                self.vp.loupe_enabled = !self.vp.loupe_enabled;
+                if (self.vp.loupe_enabled and self.vp.mode != .film) {
+                    self.vp.mode = .film;
+                }
+            },
+            .agent_policy_toggle => {
+                self.agent_policy = if (self.agent_policy == .co_direct) .inspect else .co_direct;
+                self.setNotice(false, "{s}", .{switch (self.agent_policy) {
+                    .co_direct => "Co-Direct enabled: connected agents can edit with Undo",
+                    .inspect => "Inspect only: agents can observe, edits are blocked",
+                }});
+            },
             .undo => self.doUndo(),
             .redo => self.doRedo(),
             .play_toggle => {
@@ -1246,7 +1315,9 @@ pub const StudioApp = struct {
     // -----------------------------------------------------------------------
 
     fn isViewportNode(id: []const u8) bool {
-        return std.mem.eql(u8, id, "stage.viewport") or std.mem.eql(u8, id, "stage.camera_focus");
+        return std.mem.eql(u8, id, "stage.viewport") or
+            std.mem.eql(u8, id, "stage.camera_focus") or
+            std.mem.eql(u8, id, "stage.loupe");
     }
 
     /// Topmost interactive semantic node at `(x, y)`, respecting scroll clipping and modal barriers.
@@ -1335,6 +1406,12 @@ pub const StudioApp = struct {
         return self.drag != .none;
     }
 
+    pub fn isUserDragging(self: *const StudioApp) bool {
+        return (self.drag != .none and self.drag_source == .user) or
+            self.picture_drag or
+            (self.vp.dragging_orbit and self.vp.orbit_source == .user);
+    }
+
     fn timeAtX(self: *StudioApp, x: f32) f64 {
         const layout = self.layout_ptr orelse return 0.0;
         const lane = ui_mod.rectOf(layout, clay_mod.id("tl.ruler.lane")) orelse return 0.0;
@@ -1411,7 +1488,7 @@ pub const StudioApp = struct {
                 const cur_frac = params.toFrac(sp, self.paramGet(p));
                 var st = behaviors.SliderState.init(0.0, 1.0, cur_frac, 0.0);
                 const before_undo = self.session.undo_stack.items.len;
-                self.session.checkpoint("Change a setting");
+                self.session.checkpointWithSource("Change a setting", self.active_input_source);
                 const expected_undo = if (self.session.undo_stack.items.len > before_undo or before_undo == watcher_mod.StageSession.HISTORY_MAX)
                     self.session.undo_stack.items.len
                 else
@@ -1419,6 +1496,7 @@ pub const StudioApp = struct {
                 _ = st.beginDrag(x, full_rect.x, @max(1.0, full_rect.w));
                 const inserted = self.paramSet(p, params.fromFrac(sp, st.value));
                 if (inserted) self.noticeKeyAdded();
+                self.drag_source = self.active_input_source;
                 self.drag = .{ .slider = .{
                     .param = p,
                     .state = st,
@@ -1430,19 +1508,23 @@ pub const StudioApp = struct {
                 } };
             },
             .number => |p| {
+                self.drag_source = self.active_input_source;
                 self.drag = .{ .number = .{ .param = p, .start_x = x, .last_x = x, .value = self.paramGet(p) } };
             },
             .reset => |p| if (double) self.perform(.{ .reset = p }),
             .scrub => {
+                self.drag_source = self.active_input_source;
                 self.drag = .scrub;
                 self.scrubTo(x);
             },
             .select_key => |i| {
                 self.selectKey(i);
+                self.drag_source = self.active_input_source;
                 self.drag = .{ .key_move = .{ .idx = i, .start_x = x } };
             },
             .stem_select => |i| {
                 self.perform(.{ .stem_select = i });
+                self.drag_source = self.active_input_source;
                 self.drag = .scrub;
                 self.scrubTo(x);
             },
@@ -1786,7 +1868,7 @@ pub const StudioApp = struct {
             .down, .page_down, .right_bracket => self.perform(.{ .key_jump = 1 }),
             .delete, .backspace => self.perform(.key_delete),
             .k => self.perform(.add_key),
-            .l => self.perform(.loop_toggle),
+            .l => if (mods.shift) self.perform(.loop_toggle) else self.perform(.loupe_toggle),
             .m => self.perform(.mute_toggle),
             .enter => if (self.export_open and !self.export_job.isRunning()) self.perform(.export_start),
             else => {},
@@ -1843,6 +1925,17 @@ pub const StudioApp = struct {
 
     fn onActionCb(raw: *anyopaque, act_in: kiln.headless.driver.SemanticAction) kiln.headless.driver.ActionResult {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
+        if (act_in.source == .agent and self.isUserDragging()) {
+            return .{ .err = "action_refused" };
+        }
+        const prev_source = self.active_input_source;
+        const prev_vp_source = self.vp.active_input_source;
+        self.active_input_source = act_in.source;
+        self.vp.active_input_source = act_in.source;
+        defer {
+            self.active_input_source = prev_source;
+            self.vp.active_input_source = prev_vp_source;
+        }
         self.ui_dirty = true;
 
         // Standard semantic verbs
@@ -1869,7 +1962,7 @@ pub const StudioApp = struct {
             const v = params.parseTyped(sp, txt) orelse return .{ .err = "invalid_number" };
             self.cancelEdit();
             if (@abs(v - self.paramGet(p)) >= 1e-6) {
-                self.session.checkpoint("Type a value");
+                self.session.checkpointWithSource("Type a value", act_in.source);
                 const inserted = self.paramSet(p, v);
                 if (inserted) self.noticeKeyAdded();
             }
@@ -1888,7 +1981,7 @@ pub const StudioApp = struct {
                 break :blk st.value;
             } else return .{ .err = "missing_delta" };
             if (@abs(next_val - self.paramGet(p)) >= 1e-6) {
-                self.session.checkpoint("Change a setting");
+                self.session.checkpointWithSource("Change a setting", act_in.source);
                 const inserted = self.paramSet(p, next_val);
                 if (inserted) self.noticeKeyAdded();
             }
@@ -1990,7 +2083,31 @@ pub const StudioApp = struct {
             }
             return .ok;
         }
+        if (std.mem.eql(u8, act_in.action, "toggle_loupe")) {
+            self.perform(.loupe_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "set_loupe")) {
+            self.vp.loupe_enabled = true;
+            self.vp.mode = .film;
+            if (act_in.args.len >= 2) {
+                const u = std.fmt.parseFloat(f32, act_in.args[0]) catch return .{ .err = "invalid_uv" };
+                const v = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_uv" };
+                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
+                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
+            } else if (act_in.value) |txt| {
+                var it = std.mem.splitScalar(u8, txt, ',');
+                const us = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
+                const vs = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
+                const u = std.fmt.parseFloat(f32, us) catch return .{ .err = "invalid_uv" };
+                const v = std.fmt.parseFloat(f32, vs) catch return .{ .err = "invalid_uv" };
+                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
+                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
+            }
+            return .ok;
+        }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
+            if (self.export_job.isRunning()) return .{ .err = "action_refused" };
             self.perform(.export_start);
             return .ok;
         }
@@ -2002,8 +2119,32 @@ pub const StudioApp = struct {
         return .{ .err = "action_not_handled" };
     }
 
+    fn eventSource(ev: host_types.Event) host_types.InputSource {
+        return switch (ev) {
+            .pointer_move => |p| p.source,
+            .pointer_down => |p| p.source,
+            .pointer_up => |p| p.source,
+            .wheel => |w| w.source,
+            .key_down => |k| k.source,
+            .key_up => |k| k.source,
+            .text_input => |t| t.source,
+            .paste => |p| p.source,
+            else => .user,
+        };
+    }
+
     fn onEventCb(raw: *anyopaque, ev: host_types.Event) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
+        const src = eventSource(ev);
+        if (src == .agent and self.isUserDragging()) return;
+        const prev_src = self.active_input_source;
+        const prev_vp_src = self.vp.active_input_source;
+        self.active_input_source = src;
+        self.vp.active_input_source = src;
+        defer {
+            self.active_input_source = prev_src;
+            self.vp.active_input_source = prev_vp_src;
+        }
         switch (ev) {
             .quit, .resize => {},
             .file_drop => |fd| self.handleFileDrop(fd.path, fd.x, fd.y),
@@ -2011,6 +2152,7 @@ pub const StudioApp = struct {
                 if (!wf.focused) {
                     self.shift_down = false;
                     self.drag = .none;
+                    self.picture_drag = false;
                     self.vp.dragging_orbit = false;
                 }
             },
@@ -2183,6 +2325,16 @@ pub const StudioApp = struct {
         _ = ui_mod.button(ui, "mode.stage", "Stage", .{ .style = .ghost, .role = .tab, .active = self.vp.mode == .stage, .hint = "2", .pad_x = 11 });
         _ = ui_mod.button(ui, "mode.passes", "Passes", .{ .style = .ghost, .role = .tab, .active = self.vp.mode == .passes, .hint = "3", .pad_x = 11 });
         ui_mod.close();
+        ui_mod.gapW(6);
+        _ = ui_mod.button(ui, "view.loupe", "Loupe", .{
+            .style = .plain,
+            .role = .toggle,
+            .active = self.vp.loupe_enabled,
+            .hint = "L",
+            .height = 26,
+            .pad_x = 9,
+            .sem_label = "Glass Witness Optical Loupe",
+        });
 
         ui_mod.open(.{ .layout = .{
             .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
@@ -2190,6 +2342,8 @@ pub const StudioApp = struct {
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
         } });
+        self.drawAgentPolicyPill(ui);
+        ui_mod.gapW(4);
         _ = ui_mod.button(ui, "history.undo", "Undo", .{ .style = .ghost, .disabled = !self.session.canUndo(), .height = 28 });
         _ = ui_mod.button(ui, "history.redo", "Redo", .{ .style = .ghost, .disabled = !self.session.canRedo(), .height = 28 });
         ui_mod.gapW(8);
@@ -2198,6 +2352,46 @@ pub const StudioApp = struct {
 
         ui_mod.close();
         ui_mod.hrule(col.line);
+    }
+
+    fn drawAgentPolicyPill(self: *StudioApp, ui: *Ui) void {
+        const eid = clay_mod.id("agent.policy");
+        const hot = ui.hovered(eid);
+        const focused = ui.isFocused("agent.policy");
+        const ring = ui.showFocusRing("agent.policy");
+        const is_co = self.agent_policy == .co_direct;
+        ui_mod.open(.{
+            .id = eid,
+            .layout = .{
+                .sizing = .{ .width = ui_mod.fit(), .height = ui_mod.fixed(26) },
+                .padding = .{ .left = 9, .right = 9, .top = 0, .bottom = 0 },
+                .childGap = 6,
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+            },
+            .backgroundColor = if (hot) col.hover else col.ground,
+            .cornerRadius = clay_mod.cornerRadius(13),
+            .border = .{
+                .color = if (ring) col.white else if (is_co) col.line else col.anim_dim,
+                .width = clay_mod.borderAll(1),
+            },
+        });
+        ui_mod.open(.{
+            .layout = .{ .sizing = .{ .width = ui_mod.fixed(6), .height = ui_mod.fixed(6) } },
+            .backgroundColor = if (is_co) col.positive else col.anim,
+            .cornerRadius = clay_mod.cornerRadius(3),
+        });
+        ui_mod.close();
+        ui_mod.text(self.agent_policy.label(), ui_mod.FONT_UI, 12, if (is_co) col.ink2 else col.anim);
+        ui_mod.close();
+        ui.sem.annotate(eid, .{
+            .id = "agent.policy",
+            .role = .toggle,
+            .label = self.agent_policy.label(),
+            .value = self.agent_policy.value(),
+            .focused = focused,
+            .actions = .{ .click = true, .focus = true },
+        });
     }
 
     fn drawViewer(self: *StudioApp, ui: *Ui, m: Metrics) void {
@@ -2211,6 +2405,9 @@ pub const StudioApp = struct {
         });
 
         const vp_id = clay_mod.id("stage.viewport");
+        // Keep Ghost Reticle `CustomPass` `.dynamic` ONLY while visible so paused idle replay stays intact.
+        // Do NOT include `ghost_reticle_active` in 3D `is_animating` so the 3D viewport stays `.keyed`!
+        self.passes.reticle_pass.retention = if (self.vp.ghost_reticle_active) .dynamic else .retained;
         const is_animating = self.vp.playing or self.vp.dragging_orbit or self.vp.focus_override_active;
         const vp_elem = ui.layout.allocCustom(custom.CustomElement.gpuViewport(.{
             .id = 1,
@@ -2397,6 +2594,23 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var audio_player = audio_playback.AudioPlayer.init();
     defer audio_player.deinit();
 
+    // Start project-hash-scoped live agent socket (`dolly-<8hex>`) with short 50ms write timeout.
+    // Strictly resilient: if socket bind fails (e.g. restricted sandbox), Studio opens normally.
+    const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout, .{
+        .resilient = true,
+        .write_timeout_ms = agent_bridge.INTERACTIVE_WRITE_TIMEOUT_MS,
+        .renderer = renderer,
+        .fb_w = win.fb_w,
+        .fb_h = win.fb_h,
+        .logical_w = win.logical_w,
+        .logical_h = win.logical_h,
+        .dpr = win.dpr,
+        .clear_color = CLEAR_COLOR,
+    });
+    defer live_host.deinit();
+    // Release offscreen capture FBO before SDL3 destroys the GL context.
+    defer live_host.releaseGl(true);
+
     var running = true;
     var timer = safe_fs.Timer.start();
     var elapsed: f64 = 0.0;
@@ -2410,7 +2624,11 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var has_rendered = false;
 
     while (running) {
-        const wait_ms = pacer.status.waitTimeoutMs();
+        const raw_wait_ms = pacer.status.waitTimeoutMs();
+        const wait_ms: i32 = if (live_host.hasServer())
+            (if (raw_wait_ms < 0) 50 else @min(raw_wait_ms, 50))
+        else
+            raw_wait_ms;
         var pointer_moved = false;
         if (win.nextEvent(wait_ms)) |first_ev| {
             var ev: ?host_types.Event = first_ev;
@@ -2424,7 +2642,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         app.ui_dirty = true;
                     },
                     .window_focus => |wf| {
-                        if (!wf.focused) picture_drag = false;
+                        if (!wf.focused) {
+                            picture_drag = false;
+                            app.picture_drag = false;
+                        }
                         StudioApp.onEventCb(app, cur);
                         app.ui_dirty = true;
                     },
@@ -2439,6 +2660,11 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                             app.ui_dirty = true;
                         } else if (renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
                             app.ui_dirty = true;
+                        } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
+                            if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
+                                app.vp.loupe_uv = uv;
+                                app.ui_dirty = true;
+                            }
                         }
                         win.setCursor(app.desiredCursor(p.x, p.y));
                     },
@@ -2452,6 +2678,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                             StudioApp.onEventCb(app, cur);
                             if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
                                 picture_drag = true;
+                                app.picture_drag = true;
                             }
                         }
                         app.ui_dirty = true;
@@ -2464,6 +2691,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         if (picture_drag) {
                             _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
                             picture_drag = false;
+                            app.picture_drag = false;
                         }
                         StudioApp.onEventCb(app, cur);
                         app.ui_dirty = true;
@@ -2519,6 +2747,14 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lapNs())) / 1_000_000_000.0);
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
+
+        // Pump the live agent Unix socket once per frame between input and render.
+        live_host.syncFrame(win.fb_w, win.fb_h, win.logical_w, win.logical_h, win.dpr, elapsed, frame_idx);
+        const agent_cmds = live_host.pollOnce();
+        if (agent_cmds > 0) {
+            pacer.invalidate();
+            app.ui_dirty = true;
+        }
 
         const playhead_before = app.vp.playhead_sec;
         const moving = StudioApp.updateCb(app, dt, elapsed, frame_idx);
@@ -2628,6 +2864,7 @@ pub const VerifyStudioSummary = struct {
 
 pub const VERIFY_SHOTS = [_][]const u8{
     "studio-film.png",
+    "studio-loupe.png",
     "studio-key.png",
     "studio-presets.png",
     "studio-stage.png",
@@ -2707,6 +2944,9 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     // 1. Film, nothing selected.
     try snapshot(&driver, &resp, &peak_elements, "studio-film.png");
     if (std.mem.find(u8, resp.written(), "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
+    if (std.mem.find(u8, resp.written(), "\"screen_coverage\":") == null) return error.Missing3DMetaJson;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"agent.policy\"") == null) return error.MissingAgentPolicyPill;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"view.loupe\"") == null) return error.MissingLoupeToggle;
     if (std.mem.find(u8, resp.written(), "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
     if (std.mem.find(u8, resp.written(), "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
     {
@@ -2714,6 +2954,16 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         defer allocator.free(nodes_path);
         try safe_fs.writeFileAtomicNoSymlink(nodes_path, resp.written());
     }
+
+    // 1b. Glass Witness optical subpixel loupe toggled via `view.loupe`, emitting `stage.loupe` meta_json.
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"view.loupe\"}");
+    if (!app.vp.loupe_enabled) return error.LoupeToggleFailed;
+    app.vp.loupe_uv = .{ 0.48, 0.46 };
+    try snapshot(&driver, &resp, &peak_elements, "studio-loupe.png");
+    if (std.mem.find(u8, resp.written(), "\"id\":\"stage.loupe\"") == null) return error.MissingLoupeSemantics;
+    if (std.mem.find(u8, resp.written(), "\"subpixel_vis\":") == null) return error.MissingLoupeMetaJson;
+    try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"view.loupe\"}");
+    if (app.vp.loupe_enabled) return error.LoupeUntoggleFailed;
 
     // 2. Click the picture to set focus, then let the focus pull settle.
     const before_click = try stage_mod.serializeAlloc(allocator, &app.session.current);

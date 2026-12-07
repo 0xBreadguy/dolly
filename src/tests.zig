@@ -14,6 +14,7 @@ const png_io = @import("renderer/png_io.zig");
 const tex_mod = @import("renderer/textures.zig");
 const video_source = @import("renderer/video_source.zig");
 const mcp_server = @import("mcp/server.zig");
+const agent_bridge = @import("agent/bridge.zig");
 const capture_mod = @import("capture/capture.zig");
 const render_4k = @import("export/render_4k.zig");
 const studio_app = @import("studio/app.zig");
@@ -306,14 +307,37 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
         try std.testing.expect(p.value.object.get("result").?.object.get("instructions") != null);
     }
 
-    // 2. tools/list exposes all 6 MCP tools on a single NDJSON line
+    // 2. tools/list exposes all 6 Dolly tools + 5 Kiln built-in tools on a single NDJSON line
     out.clearRetainingCapacity();
     try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &out.writer);
     {
         var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         const tools = p.value.object.get("result").?.object.get("tools").?.array.items;
-        try std.testing.expectEqual(@as(usize, 6), tools.len);
+        try std.testing.expectEqual(@as(usize, 11), tools.len);
+        const expected_names = [_][]const u8{
+            "get_stage",
+            "snapshot",
+            "act",
+            "seek",
+            "render",
+            "verify_cues",
+            "kiln_snapshot",
+            "kiln_act",
+            "kiln_seek",
+            "kiln_resize",
+            "kiln_export_frame",
+        };
+        for (expected_names) |want| {
+            var found = false;
+            for (tools) |t| {
+                if (std.mem.eql(u8, t.object.get("name").?.string, want)) {
+                    found = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found);
+        }
     }
 
     // 3. get_stage returns stage + parameter catalog
@@ -2899,4 +2923,733 @@ test "Phase 2 CpuDriver: stress element budget (16 stems, 24 screens, 12 keys) a
         app.callbacks().on_event.?(app, .{ .paste = .{ .text = "not json at all", .source = .user } });
         try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.session.current.keyframes[2].camera.position[0], 1e-4);
     }
+}
+
+// === Phase 4: Live Co-Director, kiln-agent & Glass Witness Tests ===
+
+fn makeShortTestSockDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
+    const pid = std.c.getpid();
+    const path = try std.fmt.allocPrint(allocator, "/tmp/dolly-{s}-{d}", .{ tag, pid });
+    errdefer allocator.free(path);
+    try safe_fs.ensureDirPath(path);
+    return path;
+}
+
+fn runSocketClientRpc(
+    allocator: std.mem.Allocator,
+    srv: *mcp_server.McpServer,
+    live_host: *agent_bridge.LiveStudioHost,
+    req_line: []const u8,
+) ![]u8 {
+    const Job = struct {
+        alloc: std.mem.Allocator,
+        mcp: *mcp_server.McpServer,
+        line: []const u8,
+        out: ?[]u8 = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var w: std.Io.Writer.Allocating = .init(self.alloc);
+            self.mcp.handleJsonLine(self.line, &w.writer) catch |e| {
+                w.deinit();
+                self.err = e;
+                return;
+            };
+            self.out = w.toOwnedSlice() catch |e| {
+                w.deinit();
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var job = Job{ .alloc = allocator, .mcp = srv, .line = req_line };
+    var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
+
+    const timer = safe_fs.Timer.start();
+    var handled: usize = 0;
+    while (handled == 0 and timer.readMs() < 4000.0) {
+        handled += live_host.pollOnce();
+        if (handled == 0) {
+            if (live_host.listenFd()) |lfd| {
+                var pfd = [1]std.c.pollfd{.{ .fd = lfd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, 5);
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+    thr.join();
+
+    if (job.err) |e| return e;
+    return job.out orelse error.NoSocketResponse;
+}
+
+test "Phase 4: live Unix-socket attach, coalesced agent undo + Ctrl+Z rollback, Ghost Reticle, and drag refusal" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p4-live-sock", .macro_reveal);
+    preset.meta.duration_sec = 4.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Two distinct project directories yield distinct project-hash-scoped `dolly-<8hex>` socket names.
+    var proj2 = try TestProject.init(&preset);
+    defer proj2.deinit();
+    var name1_buf: [32]u8 = undefined;
+    var name2_buf: [32]u8 = undefined;
+    const name1 = try agent_bridge.projectAppName(allocator, proj.dir_path, &name1_buf);
+    const name2 = try agent_bridge.projectAppName(allocator, proj2.dir_path, &name2_buf);
+    try std.testing.expect(std.mem.startsWith(u8, name1, "dolly-"));
+    try std.testing.expect(!std.mem.eql(u8, name1, name2));
+
+    // Short `/tmp` socket directory avoids long-path fallback in Kiln v1.0.0-rc.1 (issue #37).
+    const sock_dir = try makeShortTestSockDir(allocator, "p4live");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, sock_dir) catch {};
+        allocator.free(sock_dir);
+    }
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    const measure = struct {
+        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.55, .height = @floatFromInt(sz) };
+        }
+    }.call;
+    const layout_ctx = try kiln.layout.clay.LayoutContext.init(allocator, .{ .width = 1600, .height = 960, .max_elements = 4096 }, measure, null);
+    defer layout_ctx.deinit();
+
+    const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+        .dir_override = sock_dir,
+        .resilient = false,
+        .write_timeout_ms = 50,
+    });
+    defer live_host.deinit();
+    try std.testing.expect(live_host.hasServer());
+    live_host.syncFrame(1600, 960, 1600, 960, 1.0, 12.5, 100);
+
+    // Attach `McpServer` over the real Unix socket via `--attach` semantics.
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .attach,
+        .socket_dir_override = sock_dir,
+        .socket_timeout_ms = 2000,
+    });
+    defer srv.deinit();
+    try std.testing.expect(srv.isAttachedLive());
+
+    // 1. `get_stage` reads directly from live Studio's authoritative session.
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"p4-live-sock\"") != null);
+        try std.testing.expect(std.mem.find(u8, txt, "\"parameters\":[") != null);
+    }
+
+    // 2. `snapshot` returns live telemetry without touching disk or EGL.
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"framing\":{") != null);
+    }
+
+    // 3. `seek` pauses live playback and updates Studio's authoritative playhead.
+    app.vp.playing = true;
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"t_sec\":1.25}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expect(!app.vp.playing);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.25), app.vp.playhead_sec, 1e-4);
+    }
+
+    // 4. `act` (`set_param`) mutates live StudioApp.session, tags `.agent` undo, sets `ui_dirty`, and shows Undo notice.
+    const orig_subpixel = try allocator.dupe(u8, app.session.current.surface.subpixel_layout);
+    defer allocator.free(orig_subpixel);
+    app.ui_dirty = false;
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"surface.subpixel_layout\",\"value\":\"oled_stripe\"}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expectEqualStrings("oled_stripe", app.session.current.surface.subpixel_layout);
+        try std.testing.expect(app.ui_dirty);
+        try std.testing.expectEqual(@as(?kiln.host.types.InputSource, .agent), app.session.lastUndoSource());
+        try std.testing.expect(std.mem.startsWith(u8, app.session.lastUndoLabel().?, "Agent:"));
+        try std.testing.expect(app.notice != null and app.notice.?.undo);
+    }
+
+    // 5. `act` (`click_to_focus`) activates the Ghost Reticle gliding to the target UV.
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"click_to_focus\",\"uv\":[0.42,0.58]}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expect(app.vp.ghost_reticle_active);
+        try std.testing.expect(app.vp.ghost_reticle_alpha > 0.5);
+    }
+
+    // 6. Multi-step `kiln_act` batch coalesces into ONE `.agent` undo entry, and single Ctrl+Z rolls back ALL steps!
+    const undo_depth_before_batch = app.session.undo_stack.items.len;
+    const focal_before_batch = app.session.current.lens.focal_length_mm;
+    const bloom_before_batch = app.session.current.film.bloom_intensity;
+    {
+        const batch_req =
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{" ++
+            "\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":12.0}," ++
+            "{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.25}]}}}";
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, batch_req);
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        // Both parameters mutated, yet ONLY ONE undo entry was pushed!
+        try std.testing.expect(@abs(app.session.current.lens.focal_length_mm - focal_before_batch) > 5.0);
+        try std.testing.expect(@abs(app.session.current.film.bloom_intensity - bloom_before_batch) > 0.1);
+        try std.testing.expectEqual(undo_depth_before_batch + 1, app.session.undo_stack.items.len);
+        try std.testing.expectEqual(@as(?kiln.host.types.InputSource, .agent), app.session.lastUndoSource());
+        // Single Ctrl+Z restores BOTH parameters atomically.
+        app.callbacks().on_event.?(app, .{ .key_down = .{ .key = .z, .repeat = false, .mods = .{ .ctrl = true }, .source = .user } });
+        try std.testing.expectApproxEqAbs(focal_before_batch, app.session.current.lens.focal_length_mm, 1e-4);
+        try std.testing.expectApproxEqAbs(bloom_before_batch, app.session.current.film.bloom_intensity, 1e-4);
+        // Live monotonic clock was never rewound by AgentSession.stepOne().
+        try std.testing.expect(app.clock_sec >= 12.0);
+    }
+
+    // 7. Live windowed `kiln_resize` is safely refused.
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_resize\",\"arguments\":{\"width\":640,\"height\":480}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+
+    // 8. User-drag protection refuses both Dolly `act` and `kiln_act` with `action_refused`.
+    app.picture_drag = true;
+    defer app.picture_drag = false;
+    const focal_during_drag = app.session.current.lens.focal_length_mm;
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":120}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"action_refused\"") != null);
+        try std.testing.expect(std.mem.find(u8, txt, "\"user_dragging\"") != null);
+        try std.testing.expectApproxEqAbs(focal_during_drag, app.session.current.lens.focal_length_mm, 1e-4);
+    }
+    {
+        const resp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":10.0}}}");
+        defer allocator.free(resp);
+        var p = try expectValidSingleLineRpc(allocator, resp);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"action_refused\"") != null);
+        try std.testing.expectApproxEqAbs(focal_during_drag, app.session.current.lens.focal_length_mm, 1e-4);
+    }
+}
+
+test "Phase 4: Policy Pill (Inspect vs Co-Direct), double-export block, and solo non-persistence" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p4-policy", .macro_reveal);
+    preset.meta.duration_sec = 2.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const sock_dir = try makeShortTestSockDir(allocator, "p4pol");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, sock_dir) catch {};
+        allocator.free(sock_dir);
+    }
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    const measure = struct {
+        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.55, .height = @floatFromInt(sz) };
+        }
+    }.call;
+    const layout_ctx = try kiln.layout.clay.LayoutContext.init(allocator, .{ .width = 1600, .height = 960, .max_elements = 4096 }, measure, null);
+    defer layout_ctx.deinit();
+
+    const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+        .dir_override = sock_dir,
+        .resilient = false,
+        .write_timeout_ms = 50,
+    });
+    defer live_host.deinit();
+
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .attach,
+        .socket_dir_override = sock_dir,
+        .socket_timeout_ms = 2000,
+    });
+    defer srv.deinit();
+
+    // Switch Policy Pill to `Inspect` (human toggle).
+    app.perform(.agent_policy_toggle);
+    try std.testing.expectEqual(studio_app.AgentPolicy.inspect, app.agent_policy);
+
+    // 1. Reads (`get_stage`, `snapshot`, `kiln_snapshot`) SUCCEED in Inspect mode.
+    {
+        const r_stage = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}");
+        defer allocator.free(r_stage);
+        var p = try expectValidSingleLineRpc(allocator, r_stage);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+
+        const r_snap = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}");
+        defer allocator.free(r_snap);
+        var ps = try expectValidSingleLineRpc(allocator, r_snap);
+        defer ps.deinit();
+        try std.testing.expectEqual(false, ps.value.object.get("result").?.object.get("isError").?.bool);
+
+        const r_ksnap = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}");
+        defer allocator.free(r_ksnap);
+        var pk = try expectValidSingleLineRpc(allocator, r_ksnap);
+        defer pk.deinit();
+        try std.testing.expectEqual(false, pk.value.object.get("result").?.object.get("isError").?.bool);
+        const ktxt = pk.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, ktxt, "\"id\":\"agent.policy\"") != null);
+        try std.testing.expect(std.mem.find(u8, ktxt, "\"value\":\"inspect\"") != null);
+    }
+
+    // 2. All mutating actions (`act`, `kiln_act`, and self-escalating `agent.policy` click) are REFUSED in Inspect mode.
+    const focal_orig = app.session.current.lens.focal_length_mm;
+    {
+        const r_dact = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":110}}}");
+        defer allocator.free(r_dact);
+        var p = try expectValidSingleLineRpc(allocator, r_dact);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"action_refused\"") != null);
+        try std.testing.expectApproxEqAbs(focal_orig, app.session.current.lens.focal_length_mm, 1e-4);
+
+        const r_escalate = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"click\",\"target\":\"agent.policy\"}}}");
+        defer allocator.free(r_escalate);
+        var pe = try expectValidSingleLineRpc(allocator, r_escalate);
+        defer pe.deinit();
+        try std.testing.expectEqual(true, pe.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expectEqual(studio_app.AgentPolicy.inspect, app.agent_policy);
+    }
+
+    // 3. Switch back to Co-Direct: mutations succeed, double export is refused, and `solo` never persists.
+    app.perform(.agent_policy_toggle);
+    try std.testing.expectEqual(studio_app.AgentPolicy.co_direct, app.agent_policy);
+    {
+        const r_ok = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":95}}}");
+        defer allocator.free(r_ok);
+        var p = try expectValidSingleLineRpc(allocator, r_ok);
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expectApproxEqAbs(@as(f32, 95.0), app.session.current.lens.focal_length_mm, 1e-3);
+    }
+
+    // Simulate an active ExportJob -> both `kiln_act` export_start and `dolly_prepare_render` (`render`) are refused!
+    app.export_job.phase.store(@backingInt(export_job.Phase.frames), .release);
+    defer app.export_job.phase.store(@backingInt(export_job.Phase.idle), .release);
+    {
+        const r_exp = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"export_start\"}}}");
+        defer allocator.free(r_exp);
+        var p = try expectValidSingleLineRpc(allocator, r_exp);
+        defer p.deinit();
+        try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"action_refused\"") != null);
+
+        const r_ren = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"out_path\":\"/tmp/never.mp4\"}}}");
+        defer allocator.free(r_ren);
+        var pr = try expectValidSingleLineRpc(allocator, r_ren);
+        defer pr.deinit();
+        try std.testing.expectEqual(true, pr.value.object.get("result").?.object.get("isError").?.bool);
+        const rtxt = pr.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, rtxt, "\"action_refused\"") != null);
+    }
+
+    // `solo` is rejected by `set_stem_param` and never appears on disk.
+    {
+        const r_solo = try runSocketClientRpc(allocator, &srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"solo\",\"value\":true}}}");
+        defer allocator.free(r_solo);
+        var ps = try expectValidSingleLineRpc(allocator, r_solo);
+        defer ps.deinit();
+        try std.testing.expectEqual(true, ps.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    try app.session.flushSave();
+    const raw_disk = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, app.session.stage_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(raw_disk);
+    try std.testing.expect(std.mem.find(u8, raw_disk, "\"solo\"") == null);
+}
+
+test "Phase 4: headless fallback dolly mcp regression (--headless, --attach failure, and in-process kiln_* tools)" {
+    const allocator = std.testing.allocator;
+    var scored = stage_mod.makeScoredPreset("p4-headless", .macro_reveal);
+    scored.meta.duration_sec = 1.0;
+    var proj = try TestProject.init(&scored);
+    defer proj.deinit();
+
+    const empty_sock_dir = try makeShortTestSockDir(allocator, "p4empty");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, empty_sock_dir) catch {};
+        allocator.free(empty_sock_dir);
+    }
+
+    // Explicit `--attach` fails cleanly when no Studio is open.
+    try std.testing.expectError(error.NoLiveStudioSocket, mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .attach,
+        .socket_dir_override = empty_sock_dir,
+    }));
+
+    // Explicit `--headless` works with zero socket and lazy GPU.
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .headless,
+        .socket_dir_override = empty_sock_dir,
+    });
+    defer srv.deinit();
+    try std.testing.expect(!srv.isAttachedLive());
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // `kiln_snapshot` + `kiln_act` run in-process via pure-CPU CpuDriver with zero EGL!
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}", &out.writer);
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, txt, "\"id\":\"agent.policy\"") != null);
+        try std.testing.expect(!srv.egl_ready);
+    }
+
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"set_mode\",\"value\":\"stage\"}}}", &out.writer);
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expectEqual(pipe_mod.RenderMode.stage, srv.mode);
+    }
+
+    // All 6 Dolly tools remain functional in headless mode.
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"t_sec\":0.5}}}", &out.writer);
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), srv.playhead_sec, 1e-6);
+    }
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":75}}}", &out.writer);
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+        try std.testing.expectApproxEqAbs(@as(f32, 75.0), srv.session.current.lens.focal_length_mm, 1e-3);
+        try std.testing.expect(!srv.egl_ready);
+    }
+}
+
+test "Phase 4: rich describe() meta_json, Glass Witness stage.loupe semantic node + GPU render, and Ghost Reticle retention" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    var preset = stage_mod.makeScoredPreset("p4-witness", .macro_reveal);
+    preset.meta.duration_sec = 2.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Create sample PNG frames so DollyViewport renders a real HDR scene for Glass Witness sampling.
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02-command-palette.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 256, 144, .{ 44, 128, 212, 255 });
+    try writeSolidTestPng(allocator, f2, 256, 144, .{ 212, 96, 64, 255 });
+
+    const out_dir = try proj.path(&.{"out"});
+    defer allocator.free(out_dir);
+    try safe_fs.ensureDirPath(out_dir);
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    gl_mod.preferSyncSoftwareJit();
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+        .width = 1280,
+        .height = 720,
+        .dpr = 1.0,
+        .output_dir = out_dir,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer driver.deinit();
+    defer app.passes.releaseGl(true);
+
+    driver.stepOne();
+    driver.stepOne();
+
+    // 1. Verify `stage.camera_focus` publishes structured `meta_json` with all optical telemetry fields.
+    const cam_node = driver.semantics().find("stage.camera_focus").?;
+    try std.testing.expect(cam_node.meta_json != null);
+    {
+        var parsed_meta = try std.json.parseFromSlice(std.json.Value, allocator, cam_node.meta_json.?, .{});
+        defer parsed_meta.deinit();
+        const m = parsed_meta.value.object;
+        try std.testing.expectEqualStrings("film", m.get("mode").?.string);
+        try std.testing.expect(m.get("focus_distance_m") != null);
+        try std.testing.expect(m.get("aperture_fstop") != null);
+        try std.testing.expect(m.get("focal_length_mm") != null);
+        try std.testing.expect((try jsonFloat(m.get("screen_coverage").?)) > 0.1);
+        try std.testing.expect(m.get("center_coc_px") != null);
+        try std.testing.expect(m.get("subpixel_vis") != null);
+        try std.testing.expect(m.get("playhead_sec") != null);
+    }
+
+    // 2. Toggle Glass Witness via `L` key -> renders circular CustomPass loupe + emits `stage.loupe` meta_json.
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"key\",\"key\":\"l\"}", &resp.writer);
+    try std.testing.expect(app.vp.loupe_enabled);
+
+    app.vp.loupe_uv = .{ 0.48, 0.52 };
+    driver.stepOne();
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"loupe-check.png\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
+
+    const loupe_node = driver.semantics().find("stage.loupe").?;
+    try std.testing.expectEqual(kiln.layout.semantics.Role.viewport_object, loupe_node.role);
+    try std.testing.expect(loupe_node.meta_json != null);
+    {
+        var parsed_l = try std.json.parseFromSlice(std.json.Value, allocator, loupe_node.meta_json.?, .{});
+        defer parsed_l.deinit();
+        const lm = parsed_l.value.object;
+        try std.testing.expectEqual(@as(usize, 2), lm.get("uv").?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 2), lm.get("virtual_px").?.array.items.len);
+        try std.testing.expect(lm.get("subpixel_vis") != null);
+        try std.testing.expect(lm.get("coc_px") != null);
+        try std.testing.expect((try jsonFloat(lm.get("depth_m").?)) > 0.05);
+    }
+
+    const loupe_png = try std.Io.Dir.path.join(allocator, &.{ out_dir, "loupe-check.png" });
+    defer allocator.free(loupe_png);
+    const lstat = try std.Io.Dir.cwd().statFile(std.testing.io, loupe_png, .{});
+    try std.testing.expect(lstat.size > 4096);
+
+    // 3. Ghost Reticle switches `reticle_pass.retention` to `.dynamic` while animating and reverts to `.retained` when settled.
+    try std.testing.expectEqual(kiln.gfx.pass.Retention.retained, app.passes.reticle_pass.retention);
+    app.vp.triggerGhostReticle(.{ 0.35, 0.40 });
+    driver.stepOne();
+    try std.testing.expect(app.vp.ghost_reticle_active);
+    try std.testing.expectEqual(kiln.gfx.pass.Retention.dynamic, app.passes.reticle_pass.retention);
+    _ = driver.settle(240);
+    driver.stepOne();
+    try std.testing.expect(!app.vp.ghost_reticle_active);
+    try std.testing.expectEqual(kiln.gfx.pass.Retention.retained, app.passes.reticle_pass.retention);
+}
+
+test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalidation, stale-tree refresh, and dynamic auto-attach" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    var preset = stage_mod.makeScoredPreset("p4-live-gl", .macro_reveal);
+    preset.meta.duration_sec = 2.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02-command-palette.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 256, 144, .{ 52, 136, 224, 255 });
+    try writeSolidTestPng(allocator, f2, 256, 144, .{ 220, 108, 72, 255 });
+
+    const sock_dir = try makeShortTestSockDir(allocator, "p4gl");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, sock_dir) catch {};
+        allocator.free(sock_dir);
+    }
+
+    // 1. Start `McpServer` in `.auto` mode BEFORE Studio opens -> starts headless.
+    var auto_srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .auto,
+        .socket_dir_override = sock_dir,
+        .socket_timeout_ms = 2000,
+    });
+    defer auto_srv.deinit();
+    try std.testing.expect(!auto_srv.isAttachedLive());
+
+    // 2. Start a real GL-backed `LiveStudioHost` (exercises offscreen capture FBO, probe, and still render!).
+    // Create `app` before `renderer` so `renderer.deinit()` runs viewport teardown while `app.vp` is still alive.
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    gl_mod.preferSyncSoftwareJit();
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 1280, .height = 720, .format = .rgba8 });
+    defer egl.deinit();
+    defer app.passes.releaseGl(true);
+    const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
+        .fb_width = 1280,
+        .fb_height = 720,
+        .logical_width = 1280.0,
+        .logical_height = 720.0,
+    }, @embedFile("studio_atlas"));
+    defer renderer.deinit();
+    renderer.setMainFbo(egl.fbo);
+
+    const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+        allocator,
+        .{ .width = 1280.0, .height = 720.0, .max_elements = 4096 },
+        kiln.text.atlas.TextAtlas.measureCallback,
+        renderer.text_atlas,
+    );
+    defer layout_ctx.deinit();
+
+    {
+        const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .write_timeout_ms = 50,
+            .renderer = renderer,
+            .fb_w = 1280,
+            .fb_h = 720,
+            .logical_w = 1280.0,
+            .logical_h = 720.0,
+            .dpr = 1.0,
+        });
+        defer live_host.deinit();
+        defer live_host.releaseGl(true);
+        live_host.syncFrame(1280, 720, 1280.0, 720.0, 1.0, 4.2, 10);
+
+        // First call on `auto_srv` dynamically discovers and attaches to live Studio!
+        // `kiln_snapshot` with `png` renders into the offscreen capture FBO (not backbuffer 0).
+        {
+            const resp = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"live-ui.png\"}}}");
+            defer allocator.free(resp);
+            var p = try expectValidSingleLineRpc(allocator, resp);
+            defer p.deinit();
+            try std.testing.expect(auto_srv.isAttachedLive());
+            try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+            try std.testing.expect(live_host.cap_fbo != 0);
+            const png_abs = try proj.path(&.{ "out", "live-ui.png" });
+            defer allocator.free(png_abs);
+            const st = try std.Io.Dir.cwd().statFile(std.testing.io, png_abs, .{});
+            try std.testing.expect(st.size > 4096);
+        }
+
+        // Stale-tree fix: human selects a keyframe -> next `kiln_snapshot` immediately reflects `key.time`.
+        app.perform(.{ .select_key = 0 });
+        {
+            const resp = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}");
+            defer allocator.free(resp);
+            var p = try expectValidSingleLineRpc(allocator, resp);
+            defer p.deinit();
+            const txt = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+            try std.testing.expect(std.mem.find(u8, txt, "\"id\":\"key.time\"") != null);
+        }
+
+        // Live `dolly_snapshot` with `png_path` renders offscreen still AND bumps `contentKey()`!
+        const key_before = app.vp.contentKey();
+        const still_abs = try proj.path(&.{ "out", "live-still.png" });
+        defer allocator.free(still_abs);
+        {
+            const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"snapshot\",\"arguments\":{{\"png_path\":{f},\"mode\":\"passes\",\"width\":640,\"height\":360,\"dof_taps\":16}}}}}}", .{std.json.fmt(still_abs, .{})});
+            defer allocator.free(req);
+            const resp = try runSocketClientRpc(allocator, &auto_srv, live_host, req);
+            defer allocator.free(resp);
+            var p = try expectValidSingleLineRpc(allocator, resp);
+            defer p.deinit();
+            try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+            try std.testing.expect(app.vp.contentKey() != key_before);
+            const st = try std.Io.Dir.cwd().statFile(std.testing.io, still_abs, .{});
+            try std.testing.expect(st.size > 2048);
+        }
+
+        // Heavy 4K live `snapshot` and `kiln_export_frame` `time_ms` and huge `kiln_seek` are cleanly refused.
+        {
+            const req_4k = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"snapshot\",\"arguments\":{{\"png_path\":{f},\"width\":3840,\"height\":2160,\"dof_taps\":256}}}}}}", .{std.json.fmt(still_abs, .{})});
+            defer allocator.free(req_4k);
+            const r4k = try runSocketClientRpc(allocator, &auto_srv, live_host, req_4k);
+            defer allocator.free(r4k);
+            var p4 = try expectValidSingleLineRpc(allocator, r4k);
+            defer p4.deinit();
+            try std.testing.expectEqual(true, p4.value.object.get("result").?.object.get("isError").?.bool);
+
+            const r_ef = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_export_frame\",\"arguments\":{\"png\":\"bad.png\",\"time_ms\":500}}}");
+            defer allocator.free(r_ef);
+            var pef = try expectValidSingleLineRpc(allocator, r_ef);
+            defer pef.deinit();
+            try std.testing.expectEqual(true, pef.value.object.get("result").?.object.get("isError").?.bool);
+
+            const r_sk = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_seek\",\"arguments\":{\"frames\":120}}}");
+            defer allocator.free(r_sk);
+            var psk = try expectValidSingleLineRpc(allocator, r_sk);
+            defer psk.deinit();
+            try std.testing.expectEqual(true, psk.value.object.get("result").?.object.get("isError").?.bool);
+        }
+
+        // `Inspect` mode blocks `seek` and `kiln_seek` too!
+        app.agent_policy = .inspect;
+        {
+            const r_is = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"t_sec\":1.0}}}");
+            defer allocator.free(r_is);
+            var pis = try expectValidSingleLineRpc(allocator, r_is);
+            defer pis.deinit();
+            try std.testing.expectEqual(true, pis.value.object.get("result").?.object.get("isError").?.bool);
+
+            const r_iks = try runSocketClientRpc(allocator, &auto_srv, live_host, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_seek\",\"arguments\":{\"time_ms\":1000}}}");
+            defer allocator.free(r_iks);
+            var piks = try expectValidSingleLineRpc(allocator, r_iks);
+            defer piks.deinit();
+            try std.testing.expectEqual(true, piks.value.object.get("result").?.object.get("isError").?.bool);
+        }
+        app.agent_policy = .co_direct;
+
+        // `--headless` server refuses mutations while live Studio is running (no Inspect/drag bypass!).
+        var headless_srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+            .attach_mode = .headless,
+            .socket_dir_override = sock_dir,
+        });
+        defer headless_srv.deinit();
+        var hout: std.Io.Writer.Allocating = .init(allocator);
+        defer hout.deinit();
+        try headless_srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":120}}}", &hout.writer);
+        var ph = try expectValidSingleLineRpc(allocator, hout.written());
+        defer ph.deinit();
+        try std.testing.expectEqual(true, ph.value.object.get("result").?.object.get("isError").?.bool);
+        const htxt = ph.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.mem.find(u8, htxt, "\"live_studio_running\"") != null);
+    }
+
+    // 3. After live Studio exits, `auto_srv` detects the dead socket and cleanly falls back to headless!
+    var fb_out: std.Io.Writer.Allocating = .init(allocator);
+    defer fb_out.deinit();
+    try auto_srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}", &fb_out.writer);
+    var pfb = try expectValidSingleLineRpc(allocator, fb_out.written());
+    defer pfb.deinit();
+    try std.testing.expect(!auto_srv.isAttachedLive());
+    try std.testing.expectEqual(false, pfb.value.object.get("result").?.object.get("isError").?.bool);
 }

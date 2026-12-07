@@ -31,7 +31,7 @@ const USAGE =
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
-    \\  dolly mcp <dir>
+    \\  dolly mcp <dir> [--attach | --headless]
     \\  dolly inspect <dir>
     \\  dolly --version
     \\
@@ -102,8 +102,31 @@ fn failExit(stderr: *std.Io.Writer, comptime fmt: []const u8, args: anytype) nor
 }
 
 fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) !void {
-    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir>\n", .{});
-    var srv = try mcp_server.McpServer.init(allocator, args[0]);
+    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir> [--attach | --headless]\n", .{});
+    const dir = args[0];
+    var attach_mode: mcp_server.AttachMode = .auto;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--attach")) {
+            if (attach_mode == .headless) failExit(stderr, "Cannot combine --attach and --headless.\n", .{});
+            attach_mode = .attach;
+        } else if (std.mem.eql(u8, args[i], "--headless")) {
+            if (attach_mode == .attach) failExit(stderr, "Cannot combine --attach and --headless.\n", .{});
+            attach_mode = .headless;
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly mcp`.\n", .{args[i]});
+        }
+    }
+
+    var srv = mcp_server.McpServer.initWithOptions(allocator, dir, .{
+        .attach_mode = attach_mode,
+    }) catch |err| {
+        if (err == error.NoLiveStudioSocket) {
+            failExit(stderr, "No live `dolly open` Studio window found for '{s}' (--attach requires a running Studio).\n", .{dir});
+        }
+        return err;
+    };
     defer srv.deinit();
     try srv.runStdio();
 }

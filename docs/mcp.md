@@ -1,8 +1,12 @@
 # Driving Dolly from an agent (MCP)
 
-`dolly mcp <dir>` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can inspect the shot, change it, render stills or a full film, and check the delivered file without anyone watching or listening. Every change it makes is saved to `stage.json`, so you can open the same project in `dolly open` and keep going by hand.
+`dolly mcp <dir> [--attach | --headless]` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can inspect the shot, change it, render stills or a full film, and check the delivered file — either **live inside an open `dolly open <dir>` Studio window** (co-directing alongside you) or **headlessly** with no display or audio device required.
 
-The server speaks JSON-RPC 2.0, one message per line, MCP protocol version `2024-11-05`. It needs a headless GPU context (EGL on Linux, CGL on macOS) for visual tools, with no display or audio device required.
+- **Auto-attach (default):** probes for a running `dolly open <dir>` Studio window via its per-user, project-hash-scoped Unix-domain socket (`dolly-<8hex>`) and re-probes dynamically per request if Studio opens or closes later. When found, Dolly domain edits (`act`, `seek`, `get_stage`, `snapshot`) and built-in `kiln_*` UI tools route straight into Studio's authoritative in-memory `StageSession` — never mutating competing copies of `stage.json`.
+- **`--attach`:** requires an already-running `dolly open <dir>` Studio window and exits with an error if none is found.
+- **`--headless`:** skips live socket attachment and runs headlessly with lazy GPU initialization. If a live Studio window is open for `<dir>`, mutating `--headless` calls are refused (`live_studio_running`) so Studio's Policy Pill, drag protection, and undo history cannot be bypassed.
+
+Every stage change persists atomically to `stage.json` (`solo` is never persisted). The server speaks JSON-RPC 2.0, one message per line, MCP protocol version `2024-11-05`, backed by Kiln's `kiln-agent` MCP server isolated behind `src/agent/bridge.zig`. There are **zero LLMs inside Dolly** — Dolly is a shared deterministic multiplayer stage driven by you and whatever external agent connects over MCP.
 
 ## Hook it up
 
@@ -50,14 +54,31 @@ The server's own instructions say the same thing: look first, then direct, then 
 
 ## Tools
 
+Dolly exposes its 6 domain tools alongside Kiln's 5 built-in semantic UI tools (`kiln_*`):
+
 | Tool | Use it to | Key arguments |
 | :--- | :--- | :--- |
 | `get_stage` | Read the whole project and the parameter catalog | none |
 | `snapshot` | Read telemetry at the playhead, optionally render a PNG | `png_path`, `mode` (`film`/`stage`/`passes`/`sound`), `width`, `height`, `dof_taps` |
-| `act` | Change the stage (saved to `stage.json`) | `action` plus the arguments for it, below |
-| `seek` | Move the playhead | one of `t_sec`, `frame`, `state_id`, `keyframe_id`, `cue_id` |
-| `render` | Still, sound sheet, audio bounce or full video | `out_path` (required), `mode` (`film`/`stage`/`passes`/`sound`/`bounce`), `still_sec` or `frame`, `width`, `height`, `dof_taps`, `codec` (`h264`/`prores4444`), `transparent`, `stems`, `verify_cues` |
+| `act` | Change the stage (saved to `stage.json`, coalesced into an `Agent:` undo step when live) | `action` plus the arguments for it, below |
+| `seek` | Move the playhead (pauses live playback cleanly when attached) | one of `t_sec`, `frame`, `state_id`, `keyframe_id`, `cue_id` |
+| `render` | Still, sound sheet, audio bounce or full video | `out_path` (required), `mode` (`film`/`stage`/`passes`/`sound`/`bounce`), `still_sec` or `frame`, `width`, `height`, `dof_taps`, `codec` (`h264`/`hevc10`/`prores4444`), `transparent`, `stems`, `verify_cues` |
 | `verify_cues` | Check a delivered MP4/MOV against the stage's cues and loudness targets | `media_path` (required), `report_path` |
+| `kiln_snapshot` | Inspect the live Studio semantic tree (including `stage.camera_focus` and `stage.loupe` `meta` JSON) and optional jailed PNG | `include_hidden`, `png`, `probe` |
+| `kiln_act` | Click/adjust/type/key or batch `steps` against Studio semantic controls | `action`, `target`, `value`, `delta`, `key`, `steps`, `include_snapshot` |
+| `kiln_seek` | Step or settle Studio simulation/springs or seek by `time_ms` | `frames`, `time_ms`, `settle`, `max_frames` |
+| `kiln_resize` | Resize headless viewport dimensions (safely refused in live windowed Studio) | `width`, `height`, `dpr` |
+| `kiln_export_frame` | Capture an offscreen-FBO PNG of Studio relative to `<dir>/out` | `png` |
+
+## Live Co-Director Controls in Studio
+
+When `dolly open <dir>` is running alongside an attached MCP agent:
+
+- **Policy Pill (`agent.policy`):** Toggle between **`Agent: Co-Direct`** (agents can edit with provenance-tagged Undo; second concurrent exports and `solo` persistence remain blocked) and **`Agent: Inspect`** (strictly read-only: `get_stage`, `snapshot`, and `kiln_snapshot` succeed while all mutating `act` / `kiln_act` and `seek` / `kiln_seek` calls are refused with `action_refused`).
+- **Drag Protection:** While you are dragging a slider, timeline handle, or 3D viewport orbit, mutating agent actions and seeks (`act`, `seek`, `kiln_act`, `kiln_seek`) are automatically refused (`action_refused` / `user_dragging`).
+- **Live Interactive Guardrails:** In live-attach mode, synchronous `snapshot` PNG captures are capped at `1920×1080` and `64` DoF taps so Studio stays responsive (use `render` for 4K / 256-tap stills and video, which run out-of-process in `dolly mcp`), `kiln_seek` / `kiln_act` step budgets are capped at 16 steps per RPC, and `kiln_export_frame` refuses `time_ms` (use `seek` to move Studio's authoritative playhead first).
+- **Coalesced Agent Undo & Ghost Reticle:** Multi-step agent batches collapse into a single `Agent: ...` undo checkpoint with a one-click `Undo` notice (`Ctrl+Z` rolls the whole batch back). Agent focus-rack / viewport actions animate a translucent **Ghost Reticle** gliding to the target UV and fading out.
+- **The Glass Witness (`L` or `view.loupe`):** Toggles a live circular 6× optical subpixel loupe sampling the live HDR scene/final frame at the pointer UV, and publishes a `stage.loupe` `viewport_object` semantic node (`meta`: `uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`) alongside rich `stage.camera_focus` optical `meta` so agents can inspect subpixel visibility and focus sharpness without OCR.
 
 With a visual mode, `render` makes a still PNG when you pass `still_sec` or `frame`, and the full film (`.mp4` or `.mov`) when you pass neither.
 

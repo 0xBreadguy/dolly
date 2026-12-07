@@ -123,6 +123,8 @@ pub const Action = union(enum) {
     /// Swallows the click so it does not fall through to whatever is underneath.
     block,
     set_view: pipe_mod.RenderMode,
+    loupe_toggle,
+    agent_policy_toggle,
     undo,
     redo,
     play_toggle,
@@ -177,6 +179,8 @@ pub fn actionFromSemId(id: []const u8) Action {
     if (std.mem.eql(u8, id, "mode.film")) return .{ .set_view = .film };
     if (std.mem.eql(u8, id, "mode.stage")) return .{ .set_view = .stage };
     if (std.mem.eql(u8, id, "mode.passes")) return .{ .set_view = .passes };
+    if (std.mem.eql(u8, id, "view.loupe")) return .loupe_toggle;
+    if (std.mem.eql(u8, id, "agent.policy")) return .agent_policy_toggle;
     if (std.mem.eql(u8, id, "history.undo")) return .undo;
     if (std.mem.eql(u8, id, "history.redo")) return .redo;
     if (std.mem.eql(u8, id, "export.button")) return .export_toggle;

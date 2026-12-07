@@ -285,7 +285,7 @@ fn transport(app: *StudioApp, ui: *Ui) void {
             .size = 12,
         });
     }
-    _ = ui_mod.button(ui, "transport.loop", "Loop", .{ .style = .ghost, .role = .toggle, .active = app.vp.loop, .hint = "L", .size = 12 });
+    _ = ui_mod.button(ui, "transport.loop", "Loop", .{ .style = .ghost, .role = .toggle, .active = app.vp.loop, .hint = "Shift+L", .size = 12 });
 
     ui_mod.close();
 }

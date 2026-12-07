@@ -92,7 +92,7 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 | `dolly bounce <dir>` | Bounces the score to a 48 kHz `master.wav` with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet` for a PNG you can read without listening. |
 | `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` and records its SHA-256 and provenance (`--prompt`, `--tool`). |
 | `dolly verify-cues <dir> <media>` | Checks a delivered video independently with FFmpeg: visual cuts, audio onsets and loudness against the stage's cues. Writes `verify-cues.json` and exits non-zero on a miss. |
-| `dolly mcp <dir>` | Stdio MCP server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues`), so an agent can frame, render and verify shots in a loop. |
+| `dolly mcp <dir> [--attach \| --headless]` | Stdio MCP server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues` plus Kiln's `kiln_*` UI tools). Auto-attaches live to an open `dolly open <dir>` Studio window (with Policy Pill, drag protection, Ghost Reticle, and coalesced Undo) or falls back cleanly to headless mode. |
 | `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |
 
 Run `dolly` with no arguments for the full flag list.
@@ -101,7 +101,8 @@ Run `dolly` with no arguments for the full flag list.
 
 `dolly open <dir>` is one window: the picture, a settings panel on the right, and a timeline along the bottom.
 
-- **The picture** shows Film (the finished frame), Stage (where the camera is, in 3D) or Passes (the six steps that build a frame). In Film, click anywhere to focus there.
+- **The picture** shows Film (the finished frame), Stage (where the camera is, in 3D) or Passes (the six steps that build a frame). In Film, click anywhere to focus there, or press `L` to open **The Glass Witness** (a live 6× circular optical subpixel loupe showing RGB subpixels and focus sharpness).
+- **Live Co-Director:** When `dolly mcp <dir>` attaches to your open studio window, the topbar **Policy Pill** (`Agent: Co-Direct` / `Agent: Inspect`) controls whether connected agents can edit alongside you. Agent batches coalesce into one labeled `Undo` step, focus pulls animate a translucent **Ghost Reticle**, and edits are automatically paused while you are dragging.
 - **The settings panel** shows whatever is selected. Nothing selected: the look of the whole film. A keyframe: its time, camera position and how the camera arrives. A sound: its level, filters and camera ride.
 - **The timeline** has one playhead for everything: time and sync cues, the screens the film shows, the camera's keyframes, and the sound. Open the Camera row for curves, and the Audio row for one row per sound with levels beside the picture.
 - **Amber means "this changes over time".** A setting with an amber diamond is stored on keyframes. Changing it records the new value at the playhead, on the keyframe there or on a new one. Click a grey diamond to start storing a setting on keyframes.
@@ -118,7 +119,8 @@ Run `dolly` with no arguments for the full flag list.
 | `Home` `End` | Start or end of the film |
 | `K` | Add a keyframe at the playhead |
 | `Delete` | Delete the selected keyframe |
-| `L` `M` | Loop on or off, speakers on or off |
+| `L` / `Shift+L` | Glass Witness optical loupe on or off / Loop on or off |
+| `M` | Speakers on or off |
 | `Ctrl+Z` / `Cmd+Z`, `Shift` to redo | Undo, redo |
 | `Ctrl+E` / `Cmd+E` | Open the export panel |
 | `Esc` | Close a menu or panel, or clear the selection |
@@ -128,7 +130,7 @@ Numbers can be dragged sideways or clicked and typed. Hold `Shift` while draggin
 
 ## Using Dolly from an agent
 
-`dolly mcp <dir>` gives an agent the whole loop: inspect the shot, change it, render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
+`dolly mcp <dir> [--attach | --headless]` gives an agent the whole loop: inspect the shot, change it live inside an open Studio window (or headlessly with no display), render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
 
 ## Contributing
 

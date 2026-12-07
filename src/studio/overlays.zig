@@ -7,6 +7,7 @@ const clay = clay_mod.c;
 
 const app_mod = @import("app.zig");
 const ui_mod = @import("ui.zig");
+const passes_mod = @import("passes.zig");
 const edit_mod = @import("../project/edit.zig");
 const stage_mod = @import("../project/stage.zig");
 const export_job_mod = @import("export_job.zig");
@@ -117,6 +118,69 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
         ui_mod.mono(ui.fmt("{d:.0} mm", .{app.eval.focal_length_mm}), col.ink2);
         ui_mod.mono(ui.fmt("f/{d:.1}", .{app.eval.aperture_fstop}), if (edit_mod.isAnimated(s, .aperture)) col.anim else col.ink2);
         ui_mod.mono(ui.fmt("focus {d:.2} m", .{app.paramGet(.{ .look = .focus_dist })}), if (edit_mod.isAnimated(s, .focus)) col.anim else col.ink2);
+        ui_mod.close();
+    }
+
+    // Phase 4: Ghost Reticle (`InputSource.agent` focus-rack / viewport target feedback)
+    if (app.vp.ghost_reticle_active and app.vp.ghost_reticle_alpha > 0.005 and app.vp.mode == .film) {
+        const ret_sz: f32 = 52.0;
+        const gx = std.math.clamp(app.vp.ghost_reticle_x.value, 0.0, 1.0);
+        const gy = std.math.clamp(app.vp.ghost_reticle_y.value, 0.0, 1.0);
+        const rx = @round(x0 + gx * m.pic_w - ret_sz * 0.5);
+        const ry = @round(y0 + gy * m.pic_h - ret_sz * 0.5);
+        const pulse = std.math.clamp(1.0 - app.vp.ghost_reticle_alpha, 0.0, 1.0);
+        const payload = ui.layout.allocCustom(passes_mod.ReticlePayload{
+            .alpha = app.vp.ghost_reticle_alpha,
+            .color = .{ 77.0 / 255.0, 214.0 / 255.0, 152.0 / 255.0, 0.92 },
+            .pulse = pulse,
+        });
+        const elem = ui.layout.allocCustom(ui_mod.custom.CustomElement.customPass(&ui.passes.reticle_pass, payload));
+        ui_mod.open(.{
+            .id = clay_mod.id("stage.ghost_reticle"),
+            .layout = .{ .sizing = .{ .width = fixed(ret_sz), .height = fixed(ret_sz) } },
+            .custom = .{ .customData = elem },
+            .floating = ui_mod.floatAt(rx, ry, 5),
+        });
+        ui_mod.close();
+    }
+
+    // Phase 4: The Glass Witness live optical subpixel loupe
+    if (app.vp.loupe_enabled and app.vp.mode == .film) {
+        const loupe_sz: f32 = 168.0;
+        const probe = app.vp.currentLoupeProbe();
+        const uv = probe.uv;
+        // Anchor in bottom-right of the picture unless the inspected point is in that corner.
+        const in_br = uv[0] > 0.68 and uv[1] > 0.55;
+        const lx = @round(x0 + m.pic_w - loupe_sz - 16.0);
+        const ly = @round(if (in_br) y0 + 16.0 else y0 + m.pic_h - loupe_sz - 38.0);
+        const tex_w: f32 = if (app.vp.pipeline_ready and app.vp.pipeline.width > 0) @floatFromInt(app.vp.pipeline.width) else @max(16.0, m.pic_w);
+        const tex_h: f32 = if (app.vp.pipeline_ready and app.vp.pipeline.height > 0) @floatFromInt(app.vp.pipeline.height) else @max(16.0, m.pic_h);
+        const payload = ui.layout.allocCustom(passes_mod.LoupePayload{
+            .scene_tex = if (app.vp.pipeline_ready) app.vp.pipeline.scene_tex else 0,
+            .final_tex = if (app.vp.pipeline_ready) app.vp.pipeline.final_tex else 0,
+            .sample_uv = uv,
+            .tex_size = .{ tex_w, tex_h },
+            .zoom = app.vp.loupe_zoom,
+            .coc_px = probe.coc_px,
+            .subpixel_vis = probe.subpixel_vis,
+        });
+        const elem = ui.layout.allocCustom(ui_mod.custom.CustomElement.customPass(&ui.passes.loupe_pass, payload));
+        ui_mod.open(.{
+            .id = clay_mod.id("glass.witness.lens"),
+            .layout = .{ .sizing = .{ .width = fixed(loupe_sz), .height = fixed(loupe_sz) } },
+            .custom = .{ .customData = elem },
+            .floating = ui_mod.floatAt(lx, ly, 6),
+        });
+        ui_mod.close();
+
+        var cf = ui_mod.floatAt(lx + loupe_sz * 0.5, ly + loupe_sz + 8.0, 6);
+        cf.attachPoints.element = clay.CLAY_ATTACH_POINT_CENTER_TOP;
+        chipOpen(cf);
+        const sharp = @abs(probe.coc_px) < 0.75;
+        dot(if (sharp) col.positive else col.anim);
+        ui_mod.mono(ui.fmt("{d:.0}x", .{app.vp.loupe_zoom}), col.text);
+        ui_mod.mono(ui.fmt("CoC {d:.1}px", .{probe.coc_px}), if (sharp) col.ink2 else col.anim);
+        ui_mod.mono(ui.fmt("subpx {d:.0}%", .{probe.subpixel_vis * 100.0}), col.muted);
         ui_mod.close();
     }
 }

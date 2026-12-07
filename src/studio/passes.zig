@@ -49,6 +49,22 @@ pub const GraphPayload = struct {
     color: [4]f32,
 };
 
+pub const ReticlePayload = struct {
+    alpha: f32,
+    color: [4]f32,
+    pulse: f32 = 0.0,
+};
+
+pub const LoupePayload = struct {
+    scene_tex: gl.GLuint,
+    final_tex: gl.GLuint,
+    sample_uv: [2]f32,
+    tex_size: [2]f32,
+    zoom: f32 = 6.0,
+    coc_px: f32 = 0.0,
+    subpixel_vis: f32 = 0.0,
+};
+
 const GlyphInstance = extern struct {
     rect: [4]f32, // logical x, y, w, h
     color: [4]f32, // straight-alpha RGBA 0..1
@@ -61,9 +77,23 @@ const GraphInstance = extern struct {
     params: [4]f32, // x = row_v, y = mode (0=waveform, 1=area), z = bins, w = dpr
 };
 
+const ReticleInstance = extern struct {
+    rect: [4]f32, // logical x, y, w, h
+    color: [4]f32, // straight-alpha RGBA 0..1
+    params: [4]f32, // x = alpha, y = pulse, z = dpr, w = 0
+};
+
+const LoupeInstance = extern struct {
+    rect: [4]f32, // logical x, y, w, h
+    sample: [4]f32, // xy = sample_uv (top-left), zw = tex_size
+    params: [4]f32, // x = zoom, y = coc_px, z = subpixel_vis, w = dpr
+};
+
 comptime {
     if (@sizeOf(GlyphInstance) != 48) @compileError("GlyphInstance must be 48 bytes");
     if (@sizeOf(GraphInstance) != 48) @compileError("GraphInstance must be 48 bytes");
+    if (@sizeOf(ReticleInstance) != 48) @compileError("ReticleInstance must be 48 bytes");
+    if (@sizeOf(LoupeInstance) != 48) @compileError("LoupeInstance must be 48 bytes");
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +304,196 @@ const GRAPH_FRAG_SRC =
     \\}
     ;
 
+const RETICLE_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\layout(location = 0) in vec4 aRect;
+    \\layout(location = 1) in vec4 aColor;
+    \\layout(location = 2) in vec4 aParams;
+    \\
+    \\uniform vec2 uVirtualRes;
+    \\
+    \\out vec2 vLocalPx;
+    \\flat out float vRadius;
+    \\flat out vec4 vColor;
+    \\flat out vec4 vParams;
+    \\
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\
+    \\void main() {
+    \\    vec2 c = CORNER[gl_VertexID];
+    \\    vec2 local = c * aRect.zw;
+    \\    vec2 px = aRect.xy + local;
+    \\    gl_Position = vec4(
+    \\        (px.x / uVirtualRes.x) * 2.0 - 1.0,
+    \\        1.0 - (px.y / uVirtualRes.y) * 2.0,
+    \\        0.0,
+    \\        1.0
+    \\    );
+    \\    vLocalPx = local - aRect.zw * 0.5;
+    \\    vRadius = min(aRect.z, aRect.w) * 0.5;
+    \\    vColor = aColor;
+    \\    vParams = aParams;
+    \\}
+;
+
+const RETICLE_FRAG_SRC =
+    "#version 300 es\nprecision highp float;\n" ++
+    shaders.DITHER_GLSL ++
+    \\in vec2 vLocalPx;
+    \\flat in float vRadius;
+    \\flat in vec4 vColor;
+    \\flat in vec4 vParams;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\void main() {
+    \\    float alpha = vParams.x;
+    \\    float pulse = vParams.y;
+    \\    float aa = 0.7 / max(vParams.z, 1.0);
+    \\    float r = length(vLocalPx);
+    \\
+    \\    // Outer crisp focus ring (expands gently on arrival).
+    \\    float ringR = (vRadius - 4.0) * mix(1.0, 1.12, pulse);
+    \\    float dRing = abs(r - ringR) - 0.85;
+    \\    float ringCov = 1.0 - smoothstep(-aa, aa, dRing);
+    \\
+    \\    // Subtle outer halo ring.
+    \\    float dHalo = abs(r - ringR) - 3.5;
+    \\    float haloCov = (1.0 - smoothstep(-aa, 3.0, dHalo)) * 0.22;
+    \\
+    \\    // Four hairline ticks around the focus ring.
+    \\    vec2 ap = abs(vLocalPx);
+    \\    float tickLen = 5.5;
+    \\    float onHoriz = step(ringR - 3.0, ap.x) * step(ap.x, ringR + tickLen) * (1.0 - smoothstep(0.65 - aa, 0.65 + aa, ap.y));
+    \\    float onVert = step(ringR - 3.0, ap.y) * step(ap.y, ringR + tickLen) * (1.0 - smoothstep(0.65 - aa, 0.65 + aa, ap.x));
+    \\    float tickCov = max(onHoriz, onVert) * 0.85;
+    \\
+    \\    // Crisp center pip.
+    \\    float pipCov = 1.0 - smoothstep(1.8 - aa, 1.8 + aa, r);
+    \\
+    \\    float cov = clamp(max(max(ringCov, tickCov), max(pipCov, haloCov)), 0.0, 1.0);
+    \\    float outA = vColor.a * alpha * cov;
+    \\    if (outA < 0.002) discard;
+    \\    fragColor = vec4(dither8(vColor.rgb), outA);
+    \\}
+    ;
+
+const LOUPE_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\layout(location = 0) in vec4 aRect;
+    \\layout(location = 1) in vec4 aSample;
+    \\layout(location = 2) in vec4 aParams;
+    \\
+    \\uniform vec2 uVirtualRes;
+    \\
+    \\out vec2 vLocalPx;
+    \\flat out float vRadius;
+    \\flat out vec4 vSample;
+    \\flat out vec4 vParams;
+    \\
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\
+    \\void main() {
+    \\    const float shadowPad = 10.0;
+    \\    vec2 c = CORNER[gl_VertexID];
+    \\    vec2 size = aRect.zw + vec2(shadowPad * 2.0);
+    \\    vec2 local = c * size;
+    \\    vec2 px = (aRect.xy - vec2(shadowPad)) + local;
+    \\    gl_Position = vec4(
+    \\        (px.x / uVirtualRes.x) * 2.0 - 1.0,
+    \\        1.0 - (px.y / uVirtualRes.y) * 2.0,
+    \\        0.0,
+    \\        1.0
+    \\    );
+    \\    vLocalPx = local - vec2(shadowPad) - aRect.zw * 0.5;
+    \\    vRadius = min(aRect.z, aRect.w) * 0.5;
+    \\    vSample = aSample;
+    \\    vParams = aParams;
+    \\}
+;
+
+const LOUPE_FRAG_SRC =
+    "#version 300 es\nprecision highp float;\n" ++
+    shaders.DITHER_GLSL ++
+    \\in vec2 vLocalPx;
+    \\flat in float vRadius;
+    \\flat in vec4 vSample;
+    \\flat in vec4 vParams;
+    \\
+    \\uniform sampler2D uSceneTex;
+    \\uniform sampler2D uFinalTex;
+    \\uniform float uHasScene;
+    \\uniform float uHasFinal;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\vec3 linearToSrgb(vec3 c) {
+    \\    vec3 lo = c * 12.92;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    \\    return mix(lo, hi, step(vec3(0.0031308), c));
+    \\}
+    \\
+    \\void main() {
+    \\    float zoom = max(1.0, vParams.x);
+    \\    float absCoc = abs(vParams.y);
+    \\    float dpr = max(vParams.w, 1.0);
+    \\    float aa = 0.65 / dpr;
+    \\    float r = length(vLocalPx);
+    \\    float outerR = vRadius;
+    \\    float lensR = outerR - 2.0;
+    \\
+    \\    // Soft outer drop shadow around the circular loupe.
+    \\    float shadowCov = (1.0 - smoothstep(outerR - 1.0, outerR + 9.0, r)) * 0.55;
+    \\
+    \\    // Lens interior sampling live Final + RGBA16F Scene textures with nearest-texel clarity.
+    \\    float insideLens = 1.0 - smoothstep(lensR - aa, lensR + aa, r);
+    \\    vec3 lensRgb = vec3(0.055, 0.055, 0.062);
+    \\    if (insideLens > 0.001) {
+    \\        vec2 texSize = max(vSample.zw, vec2(16.0));
+    \\        vec2 centerGlUv = vec2(vSample.x, 1.0 - vSample.y);
+    \\        vec2 deltaPx = vec2(vLocalPx.x, -vLocalPx.y) * (dpr / zoom);
+    \\        vec2 uv = clamp(centerGlUv + deltaPx / texSize, vec2(0.0), vec2(1.0));
+    \\        // Quantize to exact texel centers so RGB subpixels and DoF bokeh read crisply without bilinear haze.
+    \\        vec2 qUv = (floor(uv * texSize) + vec2(0.5)) / texSize;
+    \\        vec3 finalRgb = uHasFinal > 0.5 ? texture(uFinalTex, qUv).rgb : vec3(0.0);
+    \\        vec3 sceneHdr = uHasScene > 0.5 ? texture(uSceneTex, qUv).rgb : vec3(0.0);
+    \\        vec3 sceneMapped = linearToSrgb(sceneHdr / (vec3(1.0) + max(sceneHdr, vec3(0.0))));
+    \\        lensRgb = uHasFinal > 0.5 ? finalRgb : sceneMapped;
+    \\        // Subtle glass rim reflection along top edge.
+    \\        float rimLight = smoothstep(lensR * 0.55, lensR, -vLocalPx.y) * 0.06;
+    \\        lensRgb = clamp(lensRgb + vec3(rimLight), 0.0, 1.0);
+    \\
+    \\        // Center optical crosshair (open center window so target subpixel stays visible).
+    \\        vec2 ap = abs(vLocalPx);
+    \\        float chH = step(6.0, ap.x) * step(ap.x, 16.0) * (1.0 - smoothstep(0.5 - aa, 0.5 + aa, ap.y));
+    \\        float chV = step(6.0, ap.y) * step(ap.y, 16.0) * (1.0 - smoothstep(0.5 - aa, 0.5 + aa, ap.x));
+    \\        float chCov = max(chH, chV) * 0.65;
+    \\        lensRgb = mix(lensRgb, vec3(0.96, 0.97, 0.99), chCov);
+    \\    }
+    \\
+    \\    // Machined bezel ring: crisp emerald when sharp (|CoC| < 0.75 px), warm amber when defocusing.
+    \\    vec3 focusTint = mix(vec3(0.25, 0.78, 0.52), vec3(0.91, 0.71, 0.30), smoothstep(0.35, 1.5, absCoc));
+    \\    float dBezel = abs(r - (outerR - 1.0)) - 1.1;
+    \\    float bezelCov = 1.0 - smoothstep(-aa, aa, dBezel);
+    \\    float dInnerEdge = abs(r - (lensR - 0.5)) - 0.55;
+    \\    float innerEdgeCov = (1.0 - smoothstep(-aa, aa, dInnerEdge)) * 0.35;
+    \\
+    \\    vec3 outRgb = vec3(0.0);
+    \\    float outA = shadowCov;
+    \\    outRgb = mix(outRgb, lensRgb, insideLens);
+    \\    outA = max(outA, insideLens);
+    \\    outRgb = mix(outRgb, vec3(0.08, 0.08, 0.09), innerEdgeCov);
+    \\    outRgb = mix(outRgb, focusTint, bezelCov);
+    \\    outA = max(outA, bezelCov);
+    \\    if (outA < 0.002) discard;
+    \\    fragColor = vec4(dither8(outRgb), outA);
+    \\}
+    ;
+
 // ---------------------------------------------------------------------------
 // StudioPasses: owns GlyphPass, GraphPass, and ThumbSyncPass
 // ---------------------------------------------------------------------------
@@ -299,6 +519,26 @@ pub const StudioPasses = struct {
     graph_rows: [MAX_GRAPH_ROWS][GRAPH_BINS]u8 = @splat(@splat(0)),
     graph_row_count: u16 = 0,
     graph_tex_dirty: bool = true,
+
+    // Ghost Reticle CustomPass state (`retention = .dynamic` only while visible)
+    reticle_pass: pass_mod.CustomPass = undefined,
+    reticle_prog: gl.GLuint = 0,
+    reticle_vao: gl.GLuint = 0,
+    reticle_loc_res: gl.GLint = -1,
+    reticle_gl_gen: u32 = 0,
+
+    // Glass Witness Optical Subpixel Loupe CustomPass state
+    loupe_pass: pass_mod.CustomPass = undefined,
+    loupe_prog: gl.GLuint = 0,
+    loupe_vao: gl.GLuint = 0,
+    loupe_loc_res: gl.GLint = -1,
+    loupe_loc_scene: gl.GLint = -1,
+    loupe_loc_final: gl.GLint = -1,
+    loupe_loc_has_scene: gl.GLint = -1,
+    loupe_loc_has_final: gl.GLint = -1,
+    loupe_gl_gen: u32 = 0,
+    loupe_scene_tex: gl.GLuint = 0,
+    loupe_final_tex: gl.GLuint = 0,
 
     // Screens lane filmstrip thumbnail sync state (up to MAX_THUMBS = 8 slots)
     thumb_pass: pass_mod.CustomPass = undefined,
@@ -332,6 +572,20 @@ pub const StudioPasses = struct {
             .draw = null,
             .retention = .retained,
         };
+        self.reticle_pass = .{
+            .ctx = self,
+            .instance_stride = @sizeOf(ReticleInstance),
+            .emit = emitReticle,
+            .draw = drawReticle,
+            .retention = .retained,
+        };
+        self.loupe_pass = .{
+            .ctx = self,
+            .instance_stride = @sizeOf(LoupeInstance),
+            .emit = emitLoupe,
+            .draw = drawLoupe,
+            .retention = .retained,
+        };
     }
 
     pub fn releaseGl(self: *StudioPasses, gl_valid: bool) void {
@@ -341,6 +595,10 @@ pub const StudioPasses = struct {
             if (self.graph_prog != 0) gl.glDeleteProgram(self.graph_prog);
             if (self.graph_vao != 0) gl.glDeleteVertexArrays(1, &self.graph_vao);
             if (self.graph_tex != 0) gl.glDeleteTextures(1, &self.graph_tex);
+            if (self.reticle_prog != 0) gl.glDeleteProgram(self.reticle_prog);
+            if (self.reticle_vao != 0) gl.glDeleteVertexArrays(1, &self.reticle_vao);
+            if (self.loupe_prog != 0) gl.glDeleteProgram(self.loupe_prog);
+            if (self.loupe_vao != 0) gl.glDeleteVertexArrays(1, &self.loupe_vao);
         }
         self.glyph_prog = 0;
         self.glyph_vao = 0;
@@ -350,6 +608,14 @@ pub const StudioPasses = struct {
         self.graph_tex = 0;
         self.graph_gl_gen = 0;
         self.graph_tex_dirty = true;
+        self.reticle_prog = 0;
+        self.reticle_vao = 0;
+        self.reticle_gl_gen = 0;
+        self.loupe_prog = 0;
+        self.loupe_vao = 0;
+        self.loupe_gl_gen = 0;
+        self.loupe_scene_tex = 0;
+        self.loupe_final_tex = 0;
     }
 
     pub fn beginLayout(self: *StudioPasses, project_dir: []const u8, states: []const stage_mod.UiState, sources_hash: u64) void {
@@ -735,5 +1001,130 @@ pub const StudioPasses = struct {
             gl.glVertexAttribDivisor(loc, 1);
         }
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
+    }
+
+    fn emitReticle(
+        raw: *anyopaque,
+        r: *renderer_mod.Renderer,
+        box: viewport_mod.LogicalRect,
+        _: u32,
+        data: ?*const anyopaque,
+        frame: *const pass_mod.PassFrame,
+    ) void {
+        const self: *StudioPasses = @ptrCast(@alignCast(raw));
+        const p: *const ReticlePayload = @ptrCast(@alignCast(data orelse return));
+        const inst = ReticleInstance{
+            .rect = .{ box.x, box.y, box.w, box.h },
+            .color = p.color,
+            .params = .{ p.alpha, p.pulse, frame.dpr, 0.0 },
+        };
+        r.queuePassInstance(&self.reticle_pass, box, std.mem.asBytes(&inst));
+    }
+
+    fn drawReticle(raw: *anyopaque, run: pass_mod.PassRun, frame: *const pass_mod.PassFrame) void {
+        const self: *StudioPasses = @ptrCast(@alignCast(raw));
+        if (self.reticle_gl_gen != frame.gl_generation) {
+            self.reticle_prog = 0;
+            self.reticle_vao = 0;
+            self.reticle_gl_gen = frame.gl_generation;
+        }
+        if (self.reticle_prog == 0) {
+            self.reticle_prog = frame.program_cache.link(RETICLE_VERT_SRC, RETICLE_FRAG_SRC) catch return;
+            self.reticle_loc_res = gl.glGetUniformLocation(self.reticle_prog, "uVirtualRes");
+            gl.glGenVertexArrays(1, &self.reticle_vao);
+        }
+
+        gl.glUseProgram(self.reticle_prog);
+        gl.glUniform2f(self.reticle_loc_res, frame.logical_w, frame.logical_h);
+        gl.glBindVertexArray(self.reticle_vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, run.vbo);
+        const stride: gl.GLsizei = @sizeOf(ReticleInstance);
+        inline for (.{ "rect", "color", "params" }, 0..) |field, loc| {
+            gl.glEnableVertexAttribArray(loc);
+            gl.glVertexAttribPointer(
+                loc,
+                4,
+                gl.GL_FLOAT,
+                gl.GL_FALSE,
+                stride,
+                @ptrFromInt(run.byte_offset + @offsetOf(ReticleInstance, field)),
+            );
+            gl.glVertexAttribDivisor(loc, 1);
+        }
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
+    }
+
+    fn emitLoupe(
+        raw: *anyopaque,
+        r: *renderer_mod.Renderer,
+        box: viewport_mod.LogicalRect,
+        _: u32,
+        data: ?*const anyopaque,
+        frame: *const pass_mod.PassFrame,
+    ) void {
+        const self: *StudioPasses = @ptrCast(@alignCast(raw));
+        const p: *const LoupePayload = @ptrCast(@alignCast(data orelse return));
+        self.loupe_scene_tex = p.scene_tex;
+        self.loupe_final_tex = p.final_tex;
+        const inst = LoupeInstance{
+            .rect = .{ box.x, box.y, box.w, box.h },
+            .sample = .{ p.sample_uv[0], p.sample_uv[1], p.tex_size[0], p.tex_size[1] },
+            .params = .{ p.zoom, p.coc_px, p.subpixel_vis, frame.dpr },
+        };
+        const pad_box = viewport_mod.LogicalRect{
+            .x = box.x - 10.0,
+            .y = box.y - 10.0,
+            .w = box.w + 20.0,
+            .h = box.h + 20.0,
+        };
+        r.queuePassInstance(&self.loupe_pass, pad_box, std.mem.asBytes(&inst));
+    }
+
+    fn drawLoupe(raw: *anyopaque, run: pass_mod.PassRun, frame: *const pass_mod.PassFrame) void {
+        const self: *StudioPasses = @ptrCast(@alignCast(raw));
+        if (self.loupe_gl_gen != frame.gl_generation) {
+            self.loupe_prog = 0;
+            self.loupe_vao = 0;
+            self.loupe_gl_gen = frame.gl_generation;
+        }
+        if (self.loupe_prog == 0) {
+            self.loupe_prog = frame.program_cache.link(LOUPE_VERT_SRC, LOUPE_FRAG_SRC) catch return;
+            self.loupe_loc_res = gl.glGetUniformLocation(self.loupe_prog, "uVirtualRes");
+            self.loupe_loc_scene = gl.glGetUniformLocation(self.loupe_prog, "uSceneTex");
+            self.loupe_loc_final = gl.glGetUniformLocation(self.loupe_prog, "uFinalTex");
+            self.loupe_loc_has_scene = gl.glGetUniformLocation(self.loupe_prog, "uHasScene");
+            self.loupe_loc_has_final = gl.glGetUniformLocation(self.loupe_prog, "uHasFinal");
+            gl.glGenVertexArrays(1, &self.loupe_vao);
+        }
+
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.loupe_scene_tex);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.loupe_final_tex);
+
+        gl.glUseProgram(self.loupe_prog);
+        gl.glUniform2f(self.loupe_loc_res, frame.logical_w, frame.logical_h);
+        gl.glUniform1i(self.loupe_loc_scene, 0);
+        gl.glUniform1i(self.loupe_loc_final, 1);
+        gl.glUniform1f(self.loupe_loc_has_scene, if (self.loupe_scene_tex != 0) 1.0 else 0.0);
+        gl.glUniform1f(self.loupe_loc_has_final, if (self.loupe_final_tex != 0) 1.0 else 0.0);
+
+        gl.glBindVertexArray(self.loupe_vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, run.vbo);
+        const stride: gl.GLsizei = @sizeOf(LoupeInstance);
+        inline for (.{ "rect", "sample", "params" }, 0..) |field, loc| {
+            gl.glEnableVertexAttribArray(loc);
+            gl.glVertexAttribPointer(
+                loc,
+                4,
+                gl.GL_FLOAT,
+                gl.GL_FALSE,
+                stride,
+                @ptrFromInt(run.byte_offset + @offsetOf(LoupeInstance, field)),
+            );
+            gl.glVertexAttribDivisor(loc, 1);
+        }
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
+        gl.glActiveTexture(gl.GL_TEXTURE0);
     }
 };

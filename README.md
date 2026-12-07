@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml/badge.svg)](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml)
 ![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat-square)
-[![Kiln v1.0.0](https://img.shields.io/badge/kiln-v1.0.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v1.0.0)
+[![Kiln v1.1.0](https://img.shields.io/badge/kiln-v1.1.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v1.1.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 **Turn flat screenshots of your app into close-up 3D product films.**

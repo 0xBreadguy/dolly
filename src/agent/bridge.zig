@@ -1,6 +1,6 @@
 //! Single adapter boundary isolating experimental `kiln-agent` imports from the rest of Dolly.
 //!
-//! Stability contract (Kiln v1.0.0):
+//! Stability contract (Kiln v1.1.0):
 //! - `kiln-agent` is experimental; `AgentSession` and the NDJSON wire contract are stable.
 //! - ONLY this file imports `@import("kiln-agent")`.
 //! - Exposes:
@@ -869,11 +869,7 @@ pub const LiveStudioHost = struct {
     /// Returns true if any connected Unix-socket client still has unsent outbound bytes buffered
     /// (for example while draining a large `kiln_snapshot` over macOS's 8 KiB `SO_SNDBUF`).
     pub fn hasPendingWrites(self: *const LiveStudioHost) bool {
-        if (self.server) |*srv| {
-            for (srv.clients.items) |*slot| {
-                if (slot.out_offset < slot.out_buf.items.len) return true;
-            }
-        }
+        if (self.server) |*srv| return srv.hasPendingWrites();
         return false;
     }
 
@@ -932,18 +928,8 @@ pub const LiveStudioHost = struct {
         var timer = safe_fs.Timer.start();
         while (self.hasPendingWrites() and timer.readMs() < max_budget_ms) {
             if (self.server) |*srv| {
-                var pfds: [kiln_agent.socket.MAX_CLIENTS]std.c.pollfd = undefined;
-                var n: usize = 0;
-                for (srv.clients.items) |*slot| {
-                    if (n >= pfds.len) break;
-                    if (slot.out_offset < slot.out_buf.items.len) {
-                        pfds[n] = .{ .fd = slot.fd, .events = std.posix.POLL.OUT, .revents = 0 };
-                        n += 1;
-                    }
-                }
-                if (n == 0) break;
                 const rem_ms: i32 = @max(1, @as(i32, @intFromFloat(@ceil(max_budget_ms - timer.readMs()))));
-                _ = std.c.poll(&pfds, @intCast(n), @min(rem_ms, 2));
+                _ = srv.waitForWork(@min(rem_ms, 2));
             }
             total += self.pollOnce();
         }

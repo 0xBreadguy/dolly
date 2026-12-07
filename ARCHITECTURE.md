@@ -2,7 +2,7 @@
 
 **Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
-- **Stack:** Zig `0.17.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v1.0.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL on Linux, OpenGL 4.1 Core + CGL on macOS) + native `ffmpeg` (`MP4` / `ProRes 4444`).
+- **Stack:** Zig `0.17.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v1.1.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL on Linux, OpenGL 4.1 Core + CGL on macOS) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
 - **Project Format:** Git-native folder (`stage.json` + `frames/*.png` + optional audio), two-way synced between the live Kiln UI and disk.
 
@@ -296,7 +296,7 @@ The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.
 
 ## 4. Kiln GPU Viewport & Headless Contract
 
-Dolly depends on [Kiln](https://github.com/0xBreadguy/kiln) as a pinned git dependency in `build.zig.zon` (currently `v1.0.0`). This section is **aligned directly with Kiln's contract** in [kiln/ARCHITECTURE.md](https://github.com/0xBreadguy/kiln/blob/v1.0.0/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
+Dolly depends on [Kiln](https://github.com/0xBreadguy/kiln) as a pinned git dependency in `build.zig.zon` (currently `v1.1.0`). This section is **aligned directly with Kiln's contract** in [kiln/ARCHITECTURE.md](https://github.com/0xBreadguy/kiln/blob/v1.1.0/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
 
 ### 4.1 Locked Two-Phase Custom GPU Viewport (`kiln.gfx.viewport`)
 Aligned with Kiln's tagged `CustomElement.payload` pattern (preserving the `ReleaseFast` tagged-union guardrail):

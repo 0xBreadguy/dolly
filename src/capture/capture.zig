@@ -46,6 +46,9 @@ pub const StarterFrameGuard = struct {
     }
 };
 
+/// Largest `--scale` (Chromium device scale factor) `dolly capture` accepts.
+pub const MAX_CAPTURE_SCALE: u32 = 8;
+
 pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
     if (args.len < 1) return error.MissingUrl;
     var opts = CaptureOptions{
@@ -66,9 +69,11 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
             opts.project_dir = args[i];
         } else if (std.mem.eql(u8, arg, "--scale") and i + 1 < args.len) {
             i += 1;
-            // Documented as `--scale 3|4` (1280x720 -> 4K or 5K); digits only, like `init`/`meta`.
+            // Recommended `--scale 3|4` (1280x720 -> 4K or 5K), but any whole device scale factor
+            // from 1 to `MAX_CAPTURE_SCALE` keeps working as it did in v0.2.0; digits only, like
+            // `init`/`meta`.
             const sc = stage_mod.parseStrictUnsigned(u32, args[i]) orelse return error.InvalidScale;
-            if (sc != 3 and sc != 4) return error.InvalidScale;
+            if (sc < 1 or sc > MAX_CAPTURE_SCALE) return error.InvalidScale;
             opts.scale = sc;
         } else if (std.mem.eql(u8, arg, "--wait-ms") and i + 1 < args.len) {
             i += 1;

@@ -7443,10 +7443,11 @@ test "WS-C follow-up: capture numeric flags parse strictly" {
         .{ "--wait-ms", "0x10", error.InvalidWaitMs },
         .{ "--wait-ms", "1e3", error.InvalidWaitMs },
         .{ "--wait-ms", "-1", error.InvalidWaitMs },
-        .{ "--scale", "2", error.InvalidScale },
-        .{ "--scale", "5", error.InvalidScale },
+        .{ "--scale", "0", error.InvalidScale },
+        .{ "--scale", "9", error.InvalidScale },
         .{ "--scale", "3_", error.InvalidScale },
         .{ "--scale", "+4", error.InvalidScale },
+        .{ "--scale", "2.5", error.InvalidScale },
     };
     for (rejects) |c| {
         const args = [_][]const u8{ "https://example.com", c[0], c[1] };
@@ -7459,6 +7460,13 @@ test "WS-C follow-up: capture numeric flags parse strictly" {
     try std.testing.expectEqual(@as(u32, 900), opts.height);
     try std.testing.expectEqual(@as(u32, 4), opts.scale);
     try std.testing.expectEqual(@as(u32, 0), opts.wait_ms);
+
+    // v0.2.0 passed any whole scale straight to Chromium; the values that worked still do.
+    for ([_][]const u8{ "1", "2", "5", "8" }) |sc| {
+        const sc_args = [_][]const u8{ "https://example.com", "--scale", sc };
+        const o = try capture_mod.parseCliArgs(&sc_args);
+        try std.testing.expectEqual(try std.fmt.parseInt(u32, sc, 10), o.scale);
+    }
 }
 
 test "WS-C follow-up: past-end warnings follow the rendered frame grid" {

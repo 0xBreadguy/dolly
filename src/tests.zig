@@ -6756,6 +6756,13 @@ test "WS-C review: the crossfade verifier measures the transition that actually 
     try std.testing.expectApproxEqAbs(@as(f64, 0.05), shifted.center_t_sec - shifted.expected_center_t_sec, 1e-6);
     try std.testing.expect(!shifted.looksLikeHardCut());
 
+    // 3b. A 0.2 s fade two frames late. Its last interval is tiny, so the on-time placement keeps
+    //     the lead inside the hysteresis and clips it, but that costs only ~2 ms of the 33 ms shift.
+    var d12: [60]f64 = undefined;
+    wscSmoothDeltas(&d12, first, fps, t0 + 2.0 / 60.0, 0.2, 0.1, 0.002);
+    const tail = verify_cues.measureCrossfade(&d12, first, fps, t0, 0.2, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(2.0 / 60.0, tail.center_t_sec - tail.expected_center_t_sec, 0.0025);
+
     // 4. A one-frame fade at 24 fps changes in exactly one interval. Expected and measured use the
     //    same midpoint convention (no 20.8 ms half-frame gap), and it isn't mistaken for a cut.
     var d24: [24]f64 = undefined;
@@ -6956,6 +6963,92 @@ test "WS-C review: verify-cues fails visual cues on a variable-frame-rate file" 
     try std.testing.expect(!rep_vfr.ok);
     try std.testing.expect(!rep_vfr.cues[0].passed);
     try std.testing.expectEqualStrings("nonuniform_frame_timing", rep_vfr.cues[0].reason);
+}
+
+test "WS-C review: a one-frame crossfade is timed on the same convention as its expectation" {
+    const allocator = std.testing.allocator;
+    var s = stage_mod.makeScoredPreset("wsc-xf1", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0;
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .label = "Palette", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 1.0 / 24.0 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "xf", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 10.0 } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "xf1.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+
+    // What the renderer draws for a one-frame smoothstep at 1.0 s: frame 24 still shows the old
+    // state (mix 0) and frame 25 the new one (mix 1), so the only change is frames 24 -> 25.
+    const mk = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=1.041666667", "-f", "lavfi", "-i", "color=c=0xE0E0E0:s=160x90:r=24:d=0.958333333", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]", "-c:v", "mpeg4", "-q:v", "2", media },
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(mk.stdout);
+    defer allocator.free(mk.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk.term.exited);
+
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    try std.testing.expect(rep.cues[0].passed);
+    try std.testing.expectApproxEqAbs(1.0 + 0.5 / 24.0, rep.cues[0].expected_peak_t_sec, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), rep.cues[0].delta_ms.?, 1.0);
+}
+
+test "WS-C review: a stale stem WAV beside the media never certifies an audio beat" {
+    const allocator = std.testing.allocator;
+    var s = stage_mod.makeScoredPreset("wsc-stem", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0;
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "tick", .t_sec = 1.0, .kind = "audio_beat", .expect = .{ .stem_id = "ticks", .tol_ms = 34.0 } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    if (s.audio) |*aud| aud.master = null; // no loudness gate on the synthetic mix
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+
+    const media = try proj.path(&.{ "out", "late.mkv" });
+    defer allocator.free(media);
+    const stem = try proj.path(&.{ "out", "audio", "stems", "ticks.wav" });
+    defer allocator.free(stem);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(stem).?);
+
+    // The delivered mix has the tick 100 ms late; the stem WAV left beside it has it on time.
+    const tick_late = "aevalsrc=0.5*sin(2*PI*2500*t)*exp(-(t-1.1)/0.008)*gte(t\\,1.1):s=48000:d=2";
+    const tick_on = "aevalsrc=0.5*sin(2*PI*2500*t)*exp(-(t-1.0)/0.008)*gte(t\\,1.0):s=48000:d=2";
+    const mk = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=2", "-f", "lavfi", "-i", tick_late, "-c:v", "mpeg4", "-c:a", "pcm_s16le", "-shortest", media },
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(mk.stdout);
+    defer allocator.free(mk.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk.term.exited);
+    const mk2 = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", tick_on, "-c:a", "pcm_f32le", stem },
+    });
+    defer allocator.free(mk2.stdout);
+    defer allocator.free(mk2.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk2.term.exited);
+
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expect(!rep.ok);
+    try std.testing.expect(!rep.cues[0].passed);
+    try std.testing.expectEqualStrings("audio_sync_drift_exceeds_tol", rep.cues[0].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.1), rep.cues[0].measured_t_sec.?, 0.005);
 }
 
 test "WS-C: strict CLI numbers and the shared duration/fps validators" {

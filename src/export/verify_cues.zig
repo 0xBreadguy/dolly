@@ -358,8 +358,9 @@ pub const CROSSFADE_SPAN_MARGIN_FRAMES: usize = 1;
 /// Frame intervals on each side of a candidate span used for its local baselines.
 pub const CROSSFADE_FLANK_FRAMES: usize = 4;
 /// A placement further from the expected span must carry this much more excess (relative) to win,
-/// so camera residue doesn't nudge an on-time fade a frame over, while a fade two frames late
-/// (whose on-time placement loses its last interval) still gets measured whole.
+/// so camera residue doesn't nudge an on-time fade a frame over. A fade a frame or two off can then
+/// lose a tail interval worth under this share of its energy, which moves the centroid by at most
+/// a couple of milliseconds; anything later shifts the winning placement and is measured whole.
 pub const CROSSFADE_SHIFT_HYSTERESIS: f64 = 0.05;
 
 pub const CrossfadeMeasure = struct {

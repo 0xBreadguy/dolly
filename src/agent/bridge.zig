@@ -9,7 +9,6 @@
 //!   3. `LiveStudioHost` hosting `kiln_agent.socket.LiveSocketServer` + live `AgentSession` +
 //!      offscreen FBO capture + Dolly domain command routing into Studio's authoritative `StageSession`.
 const std = @import("std");
-const builtin = @import("builtin");
 const kiln = @import("kiln");
 const kiln_agent = @import("kiln-agent");
 const gl_mod = kiln.gfx.gl;
@@ -33,6 +32,8 @@ pub const Transport = kiln_agent.mcp.Transport;
 pub const DEFAULT_SOCKET_TIMEOUT_MS: i32 = kiln_agent.socket.DEFAULT_TIMEOUT_MS;
 /// Short write timeout for the interactive 60fps Studio loop so a slow client never stalls UI.
 pub const INTERACTIVE_WRITE_TIMEOUT_MS: i32 = 50;
+/// 4 MiB line limit for MCP and live Unix-socket traffic so full `stage.json` / semantic snapshots fit cleanly.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Project-hash-scoped Unix socket naming & discovery (`dolly-<8hex>`)
@@ -47,65 +48,6 @@ pub fn projectAppName(allocator: std.mem.Allocator, project_dir: []const u8, out
     const key = canon orelse project_dir;
     const h: u32 = @truncate(std.hash.Wyhash.hash(0xD011_A6E7, key));
     return try std.fmt.bufPrint(out, "dolly-{x:0>8}", .{h});
-}
-
-/// Local security guard (https://github.com/0xBreadguy/kiln/issues/60):
-/// Kiln's `ensureSecureDir` does not verify directory UID ownership or `chmod` errors.
-/// Verify via `O_NOFOLLOW | O_DIRECTORY` + `fstat` that the socket directory is owned by the
-/// current UID and locked to `0o700` before creating or discovering sockets inside it.
-fn verifySecureSocketDir(allocator: std.mem.Allocator, dir_override: ?[]const u8, create_if_missing: bool) !void {
-    const dir_path = try kiln_agent.socket.resolveSocketDir(allocator, dir_override);
-    defer allocator.free(dir_path);
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
-
-    if (create_if_missing) {
-        if (std.c.mkdir(dir_z, 0o700) != 0) {
-            const e = std.c.errno(-1);
-            if (e != .EXIST) return error.DirCreateFailed;
-        }
-    }
-
-    const io = safe_fs.defaultIo();
-    // `.iterate = true` avoids Linux `O_PATH` so `fchmod(dir.handle, 0o700)` operates on the pinned fd.
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true }) catch |err| {
-        if (!create_if_missing and err == error.FileNotFound) return error.NoLiveSocket;
-        return error.InsecureSocketDir;
-    };
-    defer dir.close(io);
-
-    const OwnerMode = struct { uid: std.c.uid_t, mode: u32, is_dir: bool };
-    const statFd = struct {
-        fn call(fd: std.c.fd_t) !OwnerMode {
-            if (comptime builtin.os.tag == .linux) {
-                const linux = std.os.linux;
-                var sx = std.mem.zeroes(linux.Statx);
-                const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true, .TYPE = true }, &sx);
-                if (linux.errno(rc) != .SUCCESS) return error.InsecureSocketDir;
-                return .{
-                    .uid = sx.uid,
-                    .mode = sx.mode,
-                    .is_dir = (sx.mode & linux.S.IFMT) == linux.S.IFDIR,
-                };
-            } else {
-                var st: std.c.Stat = undefined;
-                if (std.c.fstat(fd, &st) != 0) return error.InsecureSocketDir;
-                return .{
-                    .uid = st.uid,
-                    .mode = @intCast(st.mode),
-                    .is_dir = (st.mode & std.c.S.IFMT) == std.c.S.IFDIR,
-                };
-            }
-        }
-    }.call;
-
-    var info = try statFd(dir.handle);
-    if (!info.is_dir or info.uid != std.c.getuid()) return error.InsecureSocketDir;
-    if ((info.mode & 0o077) != 0) {
-        if (std.c.fchmod(dir.handle, 0o700) != 0) return error.InsecureSocketDir;
-        info = try statFd(dir.handle);
-        if ((info.mode & 0o077) != 0) return error.InsecureSocketDir;
-    }
 }
 
 /// Non-blocking kernel `connect()` liveness probe for a candidate Unix socket.
@@ -137,17 +79,14 @@ pub fn probeSocketListening(socket_path: []const u8) bool {
 }
 
 /// Probes for a live `dolly open` Studio Unix socket for `project_dir`.
-/// Verifies directory UID ownership (`0o700`) and non-blocking socket liveness.
+/// Kiln's `discoverSocket` enforces strict `0o700` dir / `0o600` socket permissions and UID ownership;
+/// we additionally confirm the socket is actively listening before attaching.
 /// Returns owned socket path if a live Studio instance is running, or `null` if none exists.
 pub fn discoverLiveSocket(
     allocator: std.mem.Allocator,
     project_dir: []const u8,
     dir_override: ?[]const u8,
 ) !?[]u8 {
-    verifySecureSocketDir(allocator, dir_override, false) catch |err| switch (err) {
-        error.NoLiveSocket => return null,
-        else => return err,
-    };
     var name_buf: [32]u8 = undefined;
     const app_name = try projectAppName(allocator, project_dir, &name_buf);
     const sock = kiln_agent.socket.discoverSocket(allocator, app_name, dir_override) catch |err| switch (err) {
@@ -168,7 +107,10 @@ pub fn sendSocketLine(
     line: []const u8,
     timeout_ms: i32,
 ) ![]u8 {
-    return kiln_agent.socket.sendLine(allocator, socket_path, line, timeout_ms);
+    return kiln_agent.socket.sendLineWithOptions(allocator, socket_path, line, .{
+        .timeout_ms = timeout_ms,
+        .max_line_bytes = MAX_LINE_BYTES,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +121,7 @@ pub const McpHostConfig = struct {
     server_name: []const u8 = "dolly",
     server_version: []const u8,
     instructions: ?[]const u8 = null,
+    max_line_bytes: usize = MAX_LINE_BYTES,
     transport: Transport,
     custom_tools: []const CustomTool = &.{},
 };
@@ -186,7 +129,6 @@ pub const McpHostConfig = struct {
 pub const McpHost = struct {
     allocator: std.mem.Allocator,
     inner: kiln_agent.mcp.McpServer,
-    instructions: ?[]const u8,
 
     pub fn init(allocator: std.mem.Allocator, cfg: McpHostConfig) McpHost {
         return .{
@@ -194,10 +136,11 @@ pub const McpHost = struct {
             .inner = kiln_agent.mcp.McpServer.init(allocator, .{
                 .server_name = cfg.server_name,
                 .server_version = cfg.server_version,
+                .instructions = cfg.instructions,
+                .max_line_bytes = cfg.max_line_bytes,
                 .transport = cfg.transport,
                 .custom_tools = cfg.custom_tools,
             }),
-            .instructions = cfg.instructions,
         };
     }
 
@@ -210,97 +153,16 @@ pub const McpHost = struct {
         try self.inner.processLine(line, &raw_buf.writer);
         const trimmed = std.mem.trimEnd(u8, raw_buf.written(), "\r\n");
         if (trimmed.len == 0) return;
-
-        // Adapter shim 1 (https://github.com/0xBreadguy/kiln/issues/55): `kiln_agent.mcp.ServerConfig` omits an
-        // optional `instructions` field on `initialize`, so inject `instructions` when present.
-        if (self.instructions) |instr| {
-            if (std.mem.find(u8, trimmed, "\"protocolVersion\":") != null and
-                std.mem.find(u8, trimmed, "\"instructions\":") == null and
-                trimmed.len >= 2 and trimmed[trimmed.len - 1] == '}' and trimmed[trimmed.len - 2] == '}')
-            {
-                try writer.writeAll(trimmed[0 .. trimmed.len - 2]);
-                try writer.writeAll(",\"instructions\":");
-                try std.json.Stringify.encodeJsonString(instr, .{}, writer);
-                try writer.writeAll("}}");
-                return;
-            }
-        }
-
-        // Adapter shim 2 (https://github.com/0xBreadguy/kiln/issues/55): `kiln_agent.mcp.McpServer` hardcodes
-        // `"isError":false` for `CustomTool` results even when the custom tool returns a structured
-        // failure/refusal JSON (`{"ok":false,...}`). Flip `isError` to `true` for those responses.
-        const false_suffix = ",\"isError\":false}}";
-        if (std.mem.endsWith(u8, trimmed, false_suffix) and
-            std.mem.find(u8, trimmed, "\"text\":\"{\\\"ok\\\":false") != null)
-        {
-            try writer.writeAll(trimmed[0 .. trimmed.len - false_suffix.len]);
-            try writer.writeAll(",\"isError\":true}}");
-            return;
-        }
-
-        // Adapter shim 3 (https://github.com/0xBreadguy/kiln/issues/54): `kiln_agent.mcp.writeJsonRpcError`
-        // emits three closing braces (`}}}`) for a two-brace error envelope (`{"jsonrpc":...,"error":{...}}`).
-        if (std.mem.find(u8, trimmed, ",\"error\":{\"code\":") != null and
-            std.mem.endsWith(u8, trimmed, "}}}"))
-        {
-            try writer.writeAll(trimmed[0 .. trimmed.len - 1]);
-            return;
-        }
-
         try writer.writeAll(trimmed);
     }
 
     /// Runs the blocking stdio JSON-RPC 2.0 loop over stdin/stdout until EOF.
-    /// Accepts lines up to 4 MiB while routing all JSON-RPC dispatch through `kiln_agent.mcp.McpServer`.
     pub fn runStdio(self: *McpHost) !void {
-        const io = safe_fs.defaultIo();
-        var stdin_buf: [16 * 1024]u8 = undefined;
-        var stdout_buf: [16 * 1024]u8 = undefined;
-        var stdin_r = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
-        var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
-        try self.runStream(&stdin_r.interface, &stdout_w.interface);
+        try self.inner.runStdio();
     }
 
     pub fn runStream(self: *McpHost, stdin: *std.Io.Reader, stdout: *std.Io.Writer) !void {
-        var line_w: std.Io.Writer.Allocating = .init(self.allocator);
-        defer line_w.deinit();
-        var resp_w: std.Io.Writer.Allocating = .init(self.allocator);
-        defer resp_w.deinit();
-
-        const max_line_bytes: usize = 4 * 1024 * 1024;
-        while (true) {
-            line_w.clearRetainingCapacity();
-            var eof = false;
-            if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(max_line_bytes + 1))) |_| {
-                _ = stdin.takeByte() catch |err| switch (err) {
-                    error.EndOfStream => eof = true,
-                    error.ReadFailed => return error.ReadFailed,
-                };
-                if (eof and line_w.written().len == 0) break;
-                const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
-                if (trimmed.len > 0) {
-                    resp_w.clearRetainingCapacity();
-                    try self.handleJsonLine(trimmed, &resp_w.writer);
-                    if (resp_w.written().len > 0) {
-                        try stdout.writeAll(resp_w.written());
-                        try stdout.writeByte('\n');
-                        try stdout.flush();
-                    }
-                }
-            } else |err| switch (err) {
-                error.StreamTooLong => {
-                    _ = stdin.discardDelimiterInclusive('\n') catch |de| switch (de) {
-                        error.EndOfStream => eof = true,
-                        error.ReadFailed => return error.ReadFailed,
-                    };
-                    try stdout.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Line too long\"}}\n");
-                    try stdout.flush();
-                },
-                error.ReadFailed => return error.ReadFailed,
-                error.WriteFailed => return error.OutOfMemory,
-            }
-            if (eof) break;
-        }
+        try self.inner.runStream(stdin, stdout);
     }
 };
 
@@ -396,25 +258,16 @@ pub const LiveStudioHost = struct {
 
         var name_buf: [32]u8 = undefined;
         const app_name = projectAppName(allocator, app.session.project_dir, &name_buf) catch "dolly";
-        const dir_ok: bool = blk: {
-            verifySecureSocketDir(allocator, cfg.dir_override, true) catch |err| {
-                if (!cfg.resilient) return err;
-                std.log.warn("Dolly live agent socket disabled ({s}); Studio will continue normally.", .{@errorName(err)});
-                break :blk false;
-            };
-            break :blk true;
-        };
-        if (dir_ok) {
-            if (kiln_agent.socket.LiveSocketServer.init(allocator, .{
-                .app_name = app_name,
-                .dir_override = cfg.dir_override,
-                .write_timeout_ms = cfg.write_timeout_ms,
-            })) |srv| {
-                self.server = srv;
-            } else |err| {
-                if (!cfg.resilient) return err;
-                std.log.warn("Dolly live agent socket disabled ({s}); Studio will continue normally.", .{@errorName(err)});
-            }
+        if (kiln_agent.socket.LiveSocketServer.init(allocator, .{
+            .app_name = app_name,
+            .dir_override = cfg.dir_override,
+            .write_timeout_ms = cfg.write_timeout_ms,
+            .max_line_bytes = MAX_LINE_BYTES,
+        })) |srv| {
+            self.server = srv;
+        } else |err| {
+            if (!cfg.resilient) return err;
+            std.log.warn("Dolly live agent socket disabled ({s}); Studio will continue normally.", .{@errorName(err)});
         }
 
         return self;
@@ -470,6 +323,13 @@ pub const LiveStudioHost = struct {
         self.dpr = dpr;
         self.elapsed_sec = elapsed_sec;
         self.frame_index = frame_index;
+        self.agent_session.syncClock(elapsed_sec);
+    }
+
+    /// Monotonic session timestamp (seconds) so live interactive hosts never step backwards
+    /// behind multi-tick agent commands.
+    pub fn sessionTimeSecs(self: *const LiveStudioHost) f64 {
+        return self.agent_session.timeSecs();
     }
 
     /// Non-blocking single-frame pump for the live Unix-domain socket.
@@ -497,15 +357,35 @@ pub const LiveStudioHost = struct {
             .layout = liveLayoutCb,
             .on_event = liveOnEventCb,
             .on_action = liveOnActionCb,
+            .on_batch_begin = liveOnBatchBeginCb,
+            .on_batch_end = liveOnBatchEndCb,
+            .now_secs = liveNowSecsCb,
         };
     }
 
-    fn liveUpdateCb(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
+    fn liveNowSecsCb(raw: *anyopaque) f64 {
         const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
-        // Adapter shim (https://github.com/0xBreadguy/kiln/issues/56): keep StudioApp's monotonic
-        // live clock and playhead intact instead of letting AgentSession's VirtualClock rewind
-        // `app.clock_sec` or drift playback. During explicit `kiln_seek`, step UI/focus/reticle
-        // springs only so `settle:true` settles smoothly without advancing film playback.
+        return self.elapsed_sec;
+    }
+
+    fn liveOnBatchBeginCb(raw: *anyopaque, batch: session_mod.BatchBegin) void {
+        const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
+        if (batch.source == .agent) {
+            self.app.beginAgentBatch("Studio batch");
+        }
+    }
+
+    fn liveOnBatchEndCb(raw: *anyopaque, batch: session_mod.BatchEnd) void {
+        const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
+        if (batch.source == .agent) {
+            self.app.endAgentBatch();
+        }
+    }
+
+    fn liveUpdateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
+        const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
+        // During explicit `kiln_seek`, step UI/focus/reticle springs only so `settle:true` settles
+        // smoothly without advancing film playback; monotonic `time_secs` comes from `AgentSession.now_secs`.
         if (self.in_live_seek and dt > 0.0) {
             const vp_moving = self.app.vp.stepSpringsOnly(dt);
             const scroll_moving = self.app.inspector_scroll.step(dt);
@@ -513,7 +393,7 @@ pub const LiveStudioHost = struct {
             return vp_moving or scroll_moving;
         }
         const cbs = self.app.callbacks();
-        return cbs.update(cbs.ctx, 0.0, self.elapsed_sec, self.frame_index);
+        return cbs.update(cbs.ctx, 0.0, @max(self.elapsed_sec, time_secs), self.frame_index);
     }
 
     fn liveLayoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
@@ -543,6 +423,7 @@ pub const LiveStudioHost = struct {
             .render_frame = renderFrameCb,
             .viewport_info = viewportInfoCb,
             .route_viewport_input = routeViewportInputCb,
+            .viewport_input_gated = true,
             .resize = resizeCb,
             .capture_png = if (self.renderer != null) capturePngCb else null,
             .probe_pixel = if (self.renderer != null) probePixelCb else null,
@@ -593,13 +474,21 @@ pub const LiveStudioHost = struct {
         delta: [2]f32,
         button: u8,
         mods: u8,
+        source: kiln.host.types.InputSource,
     ) bool {
         const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
         const r = self.renderer orelse return false;
-        const prev_src = self.app.vp.active_input_source;
-        self.app.vp.active_input_source = .agent;
-        defer self.app.vp.active_input_source = prev_src;
-        return r.routeViewportInput(kind, x, y, delta, button, mods);
+        return r.routeViewportInputCheckedWithSource(
+            self.layout_ctx,
+            &self.agent_session.semantics,
+            kind,
+            x,
+            y,
+            delta,
+            button,
+            mods,
+            source,
+        );
     }
 
     fn resizeCb(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {
@@ -704,13 +593,8 @@ pub const LiveStudioHost = struct {
 
         // 2. Kiln built-in ops (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
         const prev_src = self.app.active_input_source;
-        const prev_vp_src = self.app.vp.active_input_source;
         self.app.active_input_source = .agent;
-        self.app.vp.active_input_source = .agent;
-        defer {
-            self.app.active_input_source = prev_src;
-            self.app.vp.active_input_source = prev_vp_src;
-        }
+        defer self.app.active_input_source = prev_src;
 
         const is_act = std.mem.eql(u8, op, "act");
         const is_seek = std.mem.eql(u8, op, "seek");

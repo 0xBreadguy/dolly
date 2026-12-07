@@ -3,9 +3,8 @@ const kiln = @import("kiln");
 
 pub const c = kiln.gfx.gl.c;
 pub const is_macos = kiln.gfx.gl.is_macos;
-/// OpenGL 4.1 Core on macOS does not guarantee `glTexStorage2D` (OpenGL 4.2 / ARB_texture_storage),
-/// even though `kiln.gfx.gl.c` declares it unconditionally (https://github.com/0xBreadguy/kiln/issues/30).
-/// Use mutable `glTexImage2D` mip allocation on macOS and keep immutable `glTexStorage2D` on GLES 3.x.
+/// OpenGL 4.1 Core on macOS does not guarantee `glTexStorage2D` (OpenGL 4.2 / ARB_texture_storage);
+/// Kiln gates `glTexStorage2D` off macOS so `has_tex_storage` is true on GLES 3.x only.
 pub const has_tex_storage = !is_macos and @hasDecl(c, "glTexStorage2D");
 pub const GL_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_TEXTURE_MAX_ANISOTROPY_EXT;
 pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT;
@@ -15,8 +14,6 @@ pub const GL_R8: c.GLint = 0x8229;
 pub const GL_SRGB8_ALPHA8: c.GLint = 0x8C43;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-// Local shim (https://github.com/0xBreadguy/kiln/issues/32): `kiln.gfx.gl.c` omits desktop `glClearDepth(f64)`.
-pub extern "c" fn glClearDepth(d: f64) void;
 
 /// Makes Apple's OpenGL Software Renderer (`GLRendererFloat`, the only GL on GitHub's
 /// arm64 macOS runners and other GPU-less Macs) deterministic.
@@ -49,9 +46,6 @@ pub const GlCaps = struct {
     max_texture_size: i32 = 4096,
 
     pub fn fromKiln(k: kiln.gfx.gl.GlCaps) GlCaps {
-        // Local shim (https://github.com/0xBreadguy/kiln/issues/31): inside `zig test`, Kiln's
-        // `GlCaps.probe()` returns a stub; query the live GL/EGL/CGL context instead.
-        if (@import("builtin").is_test) return queryLive();
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);

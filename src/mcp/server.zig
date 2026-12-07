@@ -215,6 +215,7 @@ pub const McpServer = struct {
             .{ .unix_socket = .{
                 .socket_path = sock,
                 .timeout_ms = self.socket_timeout_ms,
+                .max_line_bytes = agent_bridge.MAX_LINE_BYTES,
             } }
         else
             .{ .in_process = .{
@@ -226,6 +227,7 @@ pub const McpServer = struct {
             .server_name = "dolly",
             .server_version = build_options.version,
             .instructions = domain.MCP_INSTRUCTIONS,
+            .max_line_bytes = agent_bridge.MAX_LINE_BYTES,
             .transport = transport,
             .custom_tools = tools_buf,
         });
@@ -248,7 +250,7 @@ pub const McpServer = struct {
         var resp_w: std.Io.Writer.Allocating = .init(self.allocator);
         defer resp_w.deinit();
 
-        const max_line_bytes: usize = 4 * 1024 * 1024;
+        const max_line_bytes: usize = agent_bridge.MAX_LINE_BYTES;
         while (true) {
             line_w.clearRetainingCapacity();
             var eof = false;

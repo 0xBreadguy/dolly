@@ -712,13 +712,7 @@ pub const Pipeline = struct {
             gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
             gl.glDisable(gl.GL_DEPTH_TEST);
             gl.glDepthMask(gl.GL_TRUE);
-            if (gl_mod.is_macos) {
-                // Desktop OpenGL 4.1 Core: prefer `glClearDepth` over the ES-compat
-                // `glClearDepthf` (Apple's Software Renderer can ignore `glClearDepthf`).
-                gl_mod.glClearDepth(1.0);
-            } else {
-                gl.glClearDepthf(1.0);
-            }
+            kiln.gfx.gl.clearDepth(1.0);
             gl.glClear(gl.GL_DEPTH_BUFFER_BIT);
 
             gl.glUseProgram(self.bg_prog);

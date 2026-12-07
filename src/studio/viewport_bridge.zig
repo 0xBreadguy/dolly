@@ -192,9 +192,6 @@ pub const DollyViewport = struct {
     loupe_uv: [2]f32 = .{ 0.5, 0.5 },
     loupe_zoom: f32 = 6.0,
 
-    // Local shim (https://github.com/0xBreadguy/kiln/issues/56): Kiln's `ViewportInput` omits `InputSource`.
-    active_input_source: kiln.host.types.InputSource = .user,
-
     // Drag state for Stage orbit
     dragging_orbit: bool = false,
     orbit_source: kiln.host.types.InputSource = .user,
@@ -460,9 +457,7 @@ pub const DollyViewport = struct {
 
     fn onInputCb(raw: *anyopaque, input: kiln.gfx.viewport.ViewportInput) bool {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
-        // Local shim (https://github.com/0xBreadguy/kiln/issues/29): Kiln's AgentSession.dispatchPointer
-        // routes to GpuViewport before app.on_event even when a floating/modal overlay sits above the
-        // viewport. Decline input when the studio owns the pointer at this logical position.
+        // Defense-in-depth guard: decline viewport input if Studio chrome owns this logical point.
         if (input.kind == .pointer_down or input.kind == .wheel or !self.dragging_orbit) {
             if (self.pointer_blocked_fn) |blocked| {
                 const lx = self.last_logical.x + input.uv[0] * self.last_logical.w;
@@ -475,7 +470,7 @@ pub const DollyViewport = struct {
                 switch (input.kind) {
                     .pointer_down => {
                         self.dragging_orbit = true;
-                        self.orbit_source = self.active_input_source;
+                        self.orbit_source = input.source;
                         return true;
                     },
                     .pointer_up => {
@@ -502,7 +497,7 @@ pub const DollyViewport = struct {
                 }
                 if (input.kind == .pointer_down) {
                     self.loupe_uv = input.uv;
-                    if (self.active_input_source == .agent) {
+                    if (input.source == .agent) {
                         self.triggerGhostReticle(input.uv);
                     }
                     const eval = self.currentEval();
@@ -525,7 +520,7 @@ pub const DollyViewport = struct {
                         self.focus_clicks += 1;
 
                         // Save the new focus. One undo step takes the whole click back.
-                        self.session.checkpointWithSource("Set focus", self.active_input_source);
+                        self.session.checkpointWithSource("Set focus", input.source);
                         const uv: ?[2]f32 = if (hit.inside_plane) hit.plane_uv else null;
                         if (edit_mod.isAnimated(&self.session.current, .focus)) {
                             // Focus changes over time here, so the click belongs to the

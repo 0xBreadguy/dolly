@@ -3,9 +3,6 @@ const kiln = @import("kiln");
 const sdl = kiln.host.sdl3.sdl;
 const wav_mod = @import("wav.zig");
 
-// Local shim (https://github.com/0xBreadguy/kiln/issues/33): `kiln.host.sdl3.sdl` omits `SDL_SetAudioStreamGain`.
-extern "c" fn SDL_SetAudioStreamGain(stream: ?*sdl.SDL_AudioStream, gain: f32) bool;
-
 /// Thin SDL3 audio stream bridge for `dolly open` interactive desktop playback ONLY.
 /// Never referenced by `dolly render`, `dolly bounce`, `dolly mcp`, or headless tests.
 /// During playback, the audio device's consumed sample count is the master playhead clock.
@@ -56,7 +53,7 @@ pub const AudioPlayer = struct {
         const st = self.stream orelse return;
         if (muted == self.muted) return;
         self.muted = muted;
-        _ = SDL_SetAudioStreamGain(st, if (muted) 0.0 else 1.0);
+        _ = sdl.SDL_SetAudioStreamGain(st, if (muted) 0.0 else 1.0);
     }
 
     pub fn setPlaying(self: *AudioPlayer, want_play: bool, playhead_sec: f64, total_samples: usize) void {

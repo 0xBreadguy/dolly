@@ -286,7 +286,23 @@ pub const StudioApp = struct {
             .layout = layoutCb,
             .on_event = onEventCb,
             .on_action = onActionCb,
+            .on_batch_begin = onBatchBeginCb,
+            .on_batch_end = onBatchEndCb,
         };
+    }
+
+    fn onBatchBeginCb(raw: *anyopaque, batch: kiln.headless.session.BatchBegin) void {
+        const self: *StudioApp = @ptrCast(@alignCast(raw));
+        if (batch.source == .agent) {
+            self.beginAgentBatch("Studio batch");
+        }
+    }
+
+    fn onBatchEndCb(raw: *anyopaque, batch: kiln.headless.session.BatchEnd) void {
+        const self: *StudioApp = @ptrCast(@alignCast(raw));
+        if (batch.source == .agent) {
+            self.endAgentBatch();
+        }
     }
 
     pub fn beginAgentBatch(self: *StudioApp, label: []const u8) void {
@@ -1330,28 +1346,12 @@ pub const StudioApp = struct {
             std.mem.eql(u8, id, "stage.loupe");
     }
 
-    /// Topmost interactive semantic node at `(x, y)`, respecting scroll clipping and modal barriers.
+    /// Topmost interactive semantic node at `(x, y)`, respecting scroll clipping, paint rank,
+    /// and modal barriers (Kiln's `SemanticWriter` rotates `viewport_object` nodes to their owning
+    /// viewport's paint rank and marks nodes behind modals occluded).
     fn hitInteractiveNode(self: *const StudioApp, x: f32, y: f32) ?*const semantics_mod.ResolvedNode {
         const sem = self.sem_ptr orelse return null;
-        const node = sem.hitTest(x, y) orelse return null;
-        // Local workaround (https://github.com/0xBreadguy/kiln/issues/41): `SemanticWriter.emit`
-        // appends `stage.camera_focus` after floating overlays (modals and notice banners).
-        if (isViewportNode(node.id)) {
-            if (self.menu != .none or self.export_open) return null;
-            if (self.pointInsideOverlay(x, y)) {
-                const min_idx = sem.modal_barrier_index orelse 0;
-                var i = sem.nodes.items.len;
-                while (i > min_idx) {
-                    i -= 1;
-                    const n = &sem.nodes.items[i];
-                    if (isViewportNode(n.id)) continue;
-                    if (!n.visible or n.occluded or n.disabled or !n.actions.any()) continue;
-                    if (n.visible_bounds.containsPoint(x, y)) return n;
-                }
-                return null;
-            }
-        }
-        return node;
+        return sem.hitTest(x, y);
     }
 
     fn pointInsideOverlay(self: *const StudioApp, x: f32, y: f32) bool {
@@ -1939,13 +1939,8 @@ pub const StudioApp = struct {
             return .{ .err = "action_refused" };
         }
         const prev_source = self.active_input_source;
-        const prev_vp_source = self.vp.active_input_source;
         self.active_input_source = act_in.source;
-        self.vp.active_input_source = act_in.source;
-        defer {
-            self.active_input_source = prev_source;
-            self.vp.active_input_source = prev_vp_source;
-        }
+        defer self.active_input_source = prev_source;
         self.ui_dirty = true;
 
         // Standard semantic verbs
@@ -2148,13 +2143,8 @@ pub const StudioApp = struct {
         const src = eventSource(ev);
         if (src == .agent and self.isUserDragging()) return;
         const prev_src = self.active_input_source;
-        const prev_vp_src = self.vp.active_input_source;
         self.active_input_source = src;
-        self.vp.active_input_source = src;
-        defer {
-            self.active_input_source = prev_src;
-            self.vp.active_input_source = prev_vp_src;
-        }
+        defer self.active_input_source = prev_src;
         switch (ev) {
             .quit, .resize => {},
             .file_drop => |fd| self.handleFileDrop(fd.path, fd.x, fd.y),
@@ -2547,23 +2537,12 @@ pub const StudioApp = struct {
 // ---------------------------------------------------------------------------
 
 const sdl = kiln.host.sdl3.sdl;
-// Local shim (https://github.com/0xBreadguy/kiln/issues/33): `kiln.host.sdl3.sdl` omits `SDL_SetWindowMinimumSize`.
-extern "c" fn SDL_SetWindowMinimumSize(window: ?*sdl.SDL_Window, min_w: c_int, min_h: c_int) bool;
-
-// Local shim (https://github.com/0xBreadguy/kiln/issues/42): `DesktopWindow.setClipboardText` calls
-// `allocator.dupeZ` which was removed in Zig 0.17.1.
-fn setClipboardTextShim(allocator: std.mem.Allocator, text: []const u8) void {
-    const z = allocator.dupeSentinel(u8, text, 0) catch return;
-    defer allocator.free(z);
-    _ = sdl.SDL_SetClipboardText(z.ptr);
-}
 
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
-    // Headless Studio verification stays 100% deterministic (sync bounce, no wall-clock debounce).
-    app.deterministic_headless = true;
-    app.live_mix.async_enabled = false;
+    // Interactive Studio runs audio bounces off-thread so dragging never drops frames.
+    app.live_mix.async_enabled = true;
 
     const title = try std.fmt.allocPrintSentinel(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name}, 0);
     defer allocator.free(title);
@@ -2573,6 +2552,8 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         .title = title,
         .width = 1600,
         .height = 960,
+        .min_width = 1100,
+        .min_height = 680,
         .resizable = true,
         .high_dpi = true,
         .vsync = true,
@@ -2580,7 +2561,6 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer win.deinit();
     // Release CustomPass GL handles while the GL context is still current.
     defer app.passes.releaseGl(true);
-    _ = SDL_SetWindowMinimumSize(win.window, 1100, 680);
 
     const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
         .fb_width = win.fb_w,
@@ -2669,7 +2649,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         if (app.isDragging()) {
                             StudioApp.onEventCb(app, cur);
                             app.ui_dirty = true;
-                        } else if (renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
+                        } else if (renderer.routeViewportInputChecked(layout, &sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
                             app.ui_dirty = true;
                         } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
                             if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
@@ -2687,7 +2667,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                             StudioApp.onEventCb(app, cur);
                         } else {
                             StudioApp.onEventCb(app, cur);
-                            if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
+                            if (renderer.routeViewportInputChecked(layout, &sem, .pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
                                 picture_drag = true;
                                 app.picture_drag = true;
                             }
@@ -2700,7 +2680,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         last_mouse_y = p.y;
                         layout.setPointerState(p.x, p.y, false);
                         if (picture_drag) {
-                            _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
+                            _ = renderer.routeViewportInputChecked(layout, &sem, .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
                             picture_drag = false;
                             app.picture_drag = false;
                         }
@@ -2710,7 +2690,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                     },
                     .wheel => |w| {
                         if (!app.wheel(w.x, w.y, w.dy)) {
-                            _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
+                            _ = renderer.routeViewportInputChecked(layout, &sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
                         }
                         app.ui_dirty = true;
                     },
@@ -2720,10 +2700,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                         } else if ((k.mods.ctrl or k.mods.super) and k.key == .c) {
                             if (app.edit) |*e| {
                                 const clip = if (e.ed.hasSelection()) e.ed.selectedText() else e.text();
-                                setClipboardTextShim(allocator, clip);
+                                _ = win.setClipboardText(allocator, clip) catch {};
                             } else if (app.copyCameraPoseAlloc(allocator)) |json| {
                                 defer allocator.free(json);
-                                setClipboardTextShim(allocator, json);
+                                _ = win.setClipboardText(allocator, json) catch {};
                             }
                         } else if ((k.mods.ctrl or k.mods.super) and k.key == .v) {
                             if (win.getClipboardText(allocator) catch null) |clip| {
@@ -2763,6 +2743,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         live_host.syncFrame(win.fb_w, win.fb_h, win.logical_w, win.logical_h, win.dpr, elapsed, frame_idx);
         const agent_cmds = live_host.pollOnce();
         if (agent_cmds > 0) {
+            elapsed = @max(elapsed, live_host.sessionTimeSecs());
             pacer.invalidate();
             app.ui_dirty = true;
         }

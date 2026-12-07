@@ -3776,3 +3776,92 @@ test "Audit fixes: headless kiln_act first click, live export lock, live seek sp
         try std.testing.expectEqualStrings(sentinel, after);
     }
 }
+
+test "Kiln post-rc.1 upstream APIs: sRGB PNG chunk, live clock sync, batch undo hook, and native MCP errors/instructions" {
+    const allocator = std.testing.allocator;
+    const io = safe_fs.defaultIo();
+    const preset = stage_mod.makePreset("kiln-upstream-apis", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // 1. Kiln #46: `png_io.savePng` (via `kiln.headless.png.encodePng`) emits an `sRGB` chunk natively.
+    {
+        const out_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out" });
+        defer allocator.free(out_dir);
+        try safe_fs.ensureDirPath(out_dir);
+        const out_png = try std.Io.Dir.path.join(allocator, &.{ out_dir, "srgb-check.png" });
+        defer allocator.free(out_png);
+        const px = [_]u8{
+            200, 100, 50, 255, 200, 100, 50, 255,
+            200, 100, 50, 255, 200, 100, 50, 255,
+        };
+        try png_io.savePng(allocator, out_png, 2, 2, &px, false);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, out_png, allocator, .limited(64 * 1024));
+        defer allocator.free(bytes);
+        try std.testing.expect(std.mem.find(u8, bytes, "sRGB") != null);
+    }
+
+    // 2. Kiln #54 + #55: `McpHost` delegates directly to `kiln-agent` (no string-patching shims)
+    //    and produces valid JSON-RPC errors + `initialize.result.instructions`.
+    {
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var init_p = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+        defer init_p.deinit();
+        try std.testing.expect(init_p.value.object.get("result").?.object.get("instructions") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no_such_method\"}", &out.writer);
+        var err_p = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+        defer err_p.deinit();
+        try std.testing.expectEqual(@as(i64, -32601), err_p.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    // 3. Kiln #56: LiveStudioHost `syncFrame` monotonically advances `AgentSession.timeSecs()`
+    //    (never rewinding live `app.clock_sec` to 0), and `on_batch_begin`/`on_batch_end` collapse
+    //    a multi-step `act.steps[]` batch into a single undo entry.
+    {
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const MeasureStub = struct {
+            fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+                return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+            }
+        };
+        const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+            allocator,
+            .{ .width = 1600, .height = 960, .max_elements = 4096 },
+            MeasureStub.measure,
+            null,
+        );
+        defer layout_ctx.deinit();
+
+        const sock_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "sock-up" });
+        defer allocator.free(sock_dir);
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .renderer = null,
+        });
+        defer host.deinit();
+
+        host.syncFrame(1600, 960, 1600, 960, 1.0, 42.5, 100);
+        try std.testing.expect(host.sessionTimeSecs() >= 42.5);
+
+        const undo_before = app.session.undo_stack.items.len;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try host.handleCommandJson(
+            "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.aperture\",\"value\":\"2.8\"},{\"action\":\"adjust\",\"target\":\"film.exposure_ev\",\"value\":\"0.35\"}]}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expect(app.clock_sec >= 42.5);
+        try std.testing.expect(host.sessionTimeSecs() >= 42.5);
+        try std.testing.expectEqual(undo_before + 1, app.session.undo_stack.items.len);
+    }
+}

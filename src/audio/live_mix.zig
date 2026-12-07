@@ -16,10 +16,66 @@ pub const PlayheadLevels = struct {
     stem_count: usize = 0,
 };
 
+/// Immutable background bounce job owned on the heap so the worker thread never
+/// aliases `LiveMix` or `StageSession` memory during slider drags.
+const BounceJob = struct {
+    allocator: std.mem.Allocator,
+    stage_json: []u8,
+    project_dir: []u8,
+    plane_aspect: f32,
+    revision: u64,
+
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Keeps the parsed `Stage` arena alive alongside `result` because `mixer.BounceResult`
+    /// borrows stem `id`/`label`/`color` slices from the stage passed to `mixer.bounce()`.
+    loaded: ?stage_mod.LoadedStage = null,
+    result: ?mixer_mod.BounceResult = null,
+    elapsed_ms: f64 = 0.0,
+    failed: bool = false,
+
+    fn destroy(self: *BounceJob) void {
+        const a = self.allocator;
+        if (self.result) |*r| r.deinit(a);
+        if (self.loaded) |*ld| ld.deinit();
+        a.free(self.stage_json);
+        a.free(self.project_dir);
+        a.destroy(self);
+    }
+};
+
+fn bounceWorkerMain(job: *BounceJob) void {
+    defer job.done.store(true, .release);
+    if (job.cancelled.load(.acquire)) return;
+    var timer = safe_fs.Timer.start();
+    var loaded = stage_mod.loadFromSlice(job.allocator, job.stage_json) catch |err| {
+        std.log.warn("Dolly Studio async audio bounce snapshot parse failed: {}", .{err});
+        job.failed = true;
+        return;
+    };
+    if (job.cancelled.load(.acquire)) {
+        loaded.deinit();
+        return;
+    }
+
+    const bounced = mixer_mod.bounce(job.allocator, loaded.stage(), job.project_dir, job.plane_aspect, null) catch |err| {
+        loaded.deinit();
+        std.log.warn("Dolly Studio async audio bounce failed: {}", .{err});
+        job.failed = true;
+        return;
+    };
+    job.loaded = loaded;
+    job.result = bounced;
+    job.elapsed_ms = timer.readMs();
+}
+
 /// Studio-side cached audio bounce + session-only solo mixer + waveform/ride preview bins.
 /// Invariant: `solo_mask` is strictly session-local and NEVER persisted to `stage.json`.
 pub const LiveMix = struct {
     allocator: std.mem.Allocator,
+    /// Backing stage arena for `bounced` so `bounced.stems[*].{id,label,color}` remain valid
+    /// across `StageSession` undo/redo/rebuild and off-thread bounces.
+    bounced_stage: ?stage_mod.LoadedStage = null,
     bounced: ?mixer_mod.BounceResult = null,
     /// When `solo_mask != 0`, holds the instant live sum of soloed dry stems (+ reverb if sent);
     /// when `solo_mask == 0`, playback reads `bounced.master` directly (byte-identical to offline export!).
@@ -28,10 +84,18 @@ pub const LiveMix = struct {
     solo_mask: u16 = 0,
     bounced_revision: u64 = 0,
     pending_revision: u64 = 0,
-    pending_since_ns: i128 = 0,
+    /// Debounce timestamp in monotonic simulation seconds (virtual clock in headless/tests, elapsed in desktop).
+    pending_since_sec: f64 = 0.0,
     dirty_bounce: bool = false,
     last_bounce_ms: f64 = 0.0,
     status: []const u8 = "IDLE",
+
+    /// When true (interactive desktop Studio), debounced re-bounces run on a background worker thread
+    /// so slider drags never stall the 60 fps loop. Headless/CpuDriver sessions leave this false for
+    /// 100% deterministic, zero-wall-clock execution.
+    async_enabled: bool = false,
+    worker_thread: ?std.Thread = null,
+    worker_job: ?*BounceJob = null,
 
     /// Normalized [0..1] waveform peaks computed once per bounce.
     master_peaks: [WAVE_BINS]f32 = @splat(0.0),
@@ -45,10 +109,42 @@ pub const LiveMix = struct {
     }
 
     pub fn deinit(self: *LiveMix) void {
-        if (self.solo_buf) |*sb| sb.deinit(self.allocator);
-        if (self.bounced) |*b| b.deinit(self.allocator);
-        self.solo_buf = null;
-        self.bounced = null;
+        self.joinAndDiscardWorker();
+        if (self.solo_buf) |*sb| {
+            sb.deinit(self.allocator);
+            self.solo_buf = null;
+        }
+        if (self.bounced) |*b| {
+            b.deinit(self.allocator);
+            self.bounced = null;
+        }
+        if (self.bounced_stage) |*ld| {
+            ld.deinit();
+            self.bounced_stage = null;
+        }
+    }
+
+    fn cancelActiveWorker(self: *LiveMix) void {
+        if (self.worker_job) |job| {
+            job.cancelled.store(true, .release);
+        }
+    }
+
+    fn joinAndDiscardWorker(self: *LiveMix) void {
+        self.cancelActiveWorker();
+        if (self.worker_thread) |t| {
+            t.join();
+            self.worker_thread = null;
+        }
+        if (self.worker_job) |job| {
+            job.destroy();
+            self.worker_job = null;
+        }
+    }
+
+    pub fn isBouncingAsync(self: *const LiveMix) bool {
+        const job = self.worker_job orelse return false;
+        return !job.cancelled.load(.acquire);
     }
 
     pub fn hasAudio(self: *const LiveMix) bool {
@@ -80,28 +176,193 @@ pub const LiveMix = struct {
         self.solo_mask = 0;
     }
 
-    /// Marks that `stage` changed; schedules a 150 ms debounced re-bounce.
-    pub fn notifyStageRevision(self: *LiveMix, revision: u64, has_audio: bool) void {
+    /// Marks that `stage` changed; schedules a 150 ms debounced re-bounce on `clock_sec`.
+    pub fn notifyStageRevisionAt(self: *LiveMix, revision: u64, has_audio: bool, clock_sec: f64) void {
         if (!has_audio) {
-            if (self.bounced != null) {
-                self.deinit();
-                self.solo_mask = 0;
+            // Cancel any in-flight worker without blocking the UI thread; it will be reaped when done.
+            self.cancelActiveWorker();
+            if (self.solo_buf) |*sb| {
+                sb.deinit(self.allocator);
+                self.solo_buf = null;
             }
+            if (self.bounced) |*b| {
+                b.deinit(self.allocator);
+                self.bounced = null;
+            }
+            if (self.bounced_stage) |*ld| {
+                ld.deinit();
+                self.bounced_stage = null;
+            }
+            self.solo_mask = 0;
             self.bounced_revision = revision;
+            self.pending_revision = revision;
             self.dirty_bounce = false;
             self.status = "NO AUDIO";
             return;
         }
         if (revision != self.bounced_revision and revision != self.pending_revision) {
             self.pending_revision = revision;
-            self.pending_since_ns = safe_fs.nowNs();
+            self.pending_since_sec = clock_sec;
             self.dirty_bounce = true;
             self.status = "BOUNCING";
         }
     }
 
-    /// Executes the debounced bounce once 150 ms have elapsed (or immediately if `force == true`).
-    /// Returns true if a new bounce landed.
+    /// Legacy convenience wrapper using monotonic wall clock.
+    pub fn notifyStageRevision(self: *LiveMix, revision: u64, has_audio: bool) void {
+        const sec = @as(f64, @floatFromInt(safe_fs.nowNs())) / 1_000_000_000.0;
+        self.notifyStageRevisionAt(revision, has_audio, sec);
+    }
+
+    /// Reaps a finished worker thread and atomically publishes its buffers unless cancelled.
+    fn pollCompletedWorker(self: *LiveMix) bool {
+        const job = self.worker_job orelse return false;
+        if (!job.done.load(.acquire)) return false;
+
+        if (self.worker_thread) |t| {
+            t.join();
+            self.worker_thread = null;
+        }
+        self.worker_job = null;
+        defer job.destroy();
+
+        if (job.cancelled.load(.acquire)) return false;
+
+        if (job.failed or job.result == null or job.loaded == null) {
+            self.bounced_revision = job.revision;
+            if (self.pending_revision == job.revision) self.dirty_bounce = false;
+            self.status = "ERR";
+            return false;
+        }
+
+        const next = job.result.?;
+        job.result = null;
+        const next_stage = job.loaded.?;
+        job.loaded = null;
+        self.publishBounce(next, next_stage, job.revision, job.elapsed_ms);
+        return true;
+    }
+
+    fn publishBounce(
+        self: *LiveMix,
+        next: mixer_mod.BounceResult,
+        next_stage: stage_mod.LoadedStage,
+        revision: u64,
+        elapsed_ms: f64,
+    ) void {
+        if (self.bounced) |*old| old.deinit(self.allocator);
+        if (self.bounced_stage) |*old_st| old_st.deinit();
+        self.bounced = next;
+        self.bounced_stage = next_stage;
+        self.bounced_revision = revision;
+        if (self.pending_revision == revision) {
+            self.dirty_bounce = false;
+            self.status = "SYNCED";
+        } else {
+            self.dirty_bounce = true;
+            self.status = "BOUNCING";
+        }
+        self.last_bounce_ms = elapsed_ms;
+
+        const sc = self.bounced.?.stems.len;
+        if (sc < MAX_STUDIO_STEMS) {
+            const valid_mask: u16 = (@as(u16, 1) << @intCast(sc)) - 1;
+            self.solo_mask &= valid_mask;
+        }
+
+        self.computePreviewBins();
+        self.rebuildSoloBuffer() catch {};
+    }
+
+    fn startAsyncBounce(
+        self: *LiveMix,
+        s: *const stage_mod.Stage,
+        project_dir: []const u8,
+        plane_aspect: f32,
+        revision: u64,
+    ) !void {
+        const stage_json = try stage_mod.serializeAlloc(self.allocator, s);
+        errdefer self.allocator.free(stage_json);
+        const dir_copy = try self.allocator.dupe(u8, project_dir);
+        errdefer self.allocator.free(dir_copy);
+
+        const job = try self.allocator.create(BounceJob);
+        errdefer self.allocator.destroy(job);
+        job.* = .{
+            .allocator = self.allocator,
+            .stage_json = stage_json,
+            .project_dir = dir_copy,
+            .plane_aspect = plane_aspect,
+            .revision = revision,
+        };
+
+        const thread = try std.Thread.spawn(.{}, bounceWorkerMain, .{job});
+        self.worker_job = job;
+        self.worker_thread = thread;
+        self.status = "BOUNCING";
+    }
+
+    /// Executes or polls the debounced bounce using caller-supplied `clock_sec` (deterministic VirtualClock
+    /// in headless/tests, monotonic elapsed seconds in interactive desktop).
+    pub fn tickAt(
+        self: *LiveMix,
+        s: *const stage_mod.Stage,
+        project_dir: []const u8,
+        plane_aspect: f32,
+        revision: u64,
+        clock_sec: f64,
+        force: bool,
+    ) bool {
+        self.notifyStageRevisionAt(revision, s.audio != null, clock_sec);
+        const landed = self.pollCompletedWorker();
+        if (s.audio == null) return false;
+
+        if (force) {
+            self.joinAndDiscardWorker();
+            if (!self.dirty_bounce and self.bounced != null and self.bounced_revision == revision) return landed;
+            self.rebounceNow(s, project_dir, plane_aspect, revision) catch |err| {
+                std.log.warn("Dolly Studio audio bounce failed: {}", .{err});
+                self.dirty_bounce = false;
+                self.bounced_revision = revision;
+                self.status = "ERR";
+                return landed;
+            };
+            return true;
+        }
+
+        if (self.worker_job != null) return landed;
+        if (!self.dirty_bounce and self.bounced != null) return landed;
+
+        if (self.bounced != null and (clock_sec - self.pending_since_sec) < 0.15) {
+            return landed;
+        }
+
+        if (self.async_enabled) {
+            self.startAsyncBounce(s, project_dir, plane_aspect, revision) catch |err| {
+                std.log.warn("Dolly Studio async audio bounce spawn failed, falling back sync: {}", .{err});
+                self.rebounceNow(s, project_dir, plane_aspect, revision) catch |sync_err| {
+                    std.log.warn("Dolly Studio audio bounce failed: {}", .{sync_err});
+                    self.dirty_bounce = false;
+                    self.bounced_revision = revision;
+                    self.status = "ERR";
+                    return landed;
+                };
+                return true;
+            };
+            return landed;
+        }
+
+        self.rebounceNow(s, project_dir, plane_aspect, revision) catch |err| {
+            std.log.warn("Dolly Studio audio bounce failed: {}", .{err});
+            self.dirty_bounce = false;
+            self.bounced_revision = revision;
+            self.status = "ERR";
+            return landed;
+        };
+        return true;
+    }
+
+    /// Backwards-compatible wrapper using monotonic wall clock.
     pub fn tick(
         self: *LiveMix,
         s: *const stage_mod.Stage,
@@ -110,23 +371,8 @@ pub const LiveMix = struct {
         revision: u64,
         force: bool,
     ) bool {
-        self.notifyStageRevision(revision, s.audio != null);
-        if (s.audio == null) return false;
-        if (!self.dirty_bounce and self.bounced != null and !force) return false;
-
-        const now = safe_fs.nowNs();
-        if (!force and self.bounced != null and (now - self.pending_since_ns) < 150 * std.time.ns_per_ms) {
-            return false;
-        }
-
-        self.rebounceNow(s, project_dir, plane_aspect, revision) catch |err| {
-            std.log.warn("Dolly Studio audio bounce failed: {}", .{err});
-            self.dirty_bounce = false;
-            self.bounced_revision = revision;
-            self.status = "ERR";
-            return false;
-        };
-        return true;
+        const sec = @as(f64, @floatFromInt(safe_fs.nowNs())) / 1_000_000_000.0;
+        return self.tickAt(s, project_dir, plane_aspect, revision, sec, force);
     }
 
     pub fn rebounceNow(
@@ -137,27 +383,16 @@ pub const LiveMix = struct {
         revision: u64,
     ) !void {
         if (s.audio == null) return;
+        self.joinAndDiscardWorker();
         var timer = safe_fs.Timer.start();
-        var next = try mixer_mod.bounce(self.allocator, s, project_dir, plane_aspect, null);
+        const stage_json = try stage_mod.serializeAlloc(self.allocator, s);
+        defer self.allocator.free(stage_json);
+        var loaded = try stage_mod.loadFromSlice(self.allocator, stage_json);
+        errdefer loaded.deinit();
+        var next = try mixer_mod.bounce(self.allocator, loaded.stage(), project_dir, plane_aspect, null);
         errdefer next.deinit(self.allocator);
-
-        if (self.bounced) |*old| old.deinit(self.allocator);
-        self.bounced = next;
-        self.bounced_revision = revision;
         self.pending_revision = revision;
-        self.dirty_bounce = false;
-        self.last_bounce_ms = timer.readMs();
-        self.status = "SYNCED";
-
-        // Clear any solo bits beyond new stem count
-        const sc = self.bounced.?.stems.len;
-        if (sc < MAX_STUDIO_STEMS) {
-            const valid_mask: u16 = (@as(u16, 1) << @intCast(sc)) - 1;
-            self.solo_mask &= valid_mask;
-        }
-
-        self.computePreviewBins();
-        try self.rebuildSoloBuffer();
+        self.publishBounce(next, loaded, revision, timer.readMs());
     }
 
     fn computePreviewBins(self: *LiveMix) void {
@@ -187,7 +422,10 @@ pub const LiveMix = struct {
         if (self.solo_mask == 0) return;
         const b = &(self.bounced orelse return);
         const n = b.master.frames;
-        if (self.solo_buf) |*old| old.deinit(self.allocator);
+        if (self.solo_buf) |*old| {
+            old.deinit(self.allocator);
+            self.solo_buf = null;
+        }
         var buf = try wav_mod.StereoBuffer.initZero(self.allocator, n);
         errdefer buf.deinit(self.allocator);
 

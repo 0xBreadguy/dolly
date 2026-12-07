@@ -9,10 +9,13 @@
 //! - Every change can be undone (Ctrl+Z). Presets apply on one click and offer Undo.
 //! - Export runs in the background (`export_job.zig`) and ends with the film's sync checks.
 //!
-//! Interaction model: the layout pass records a list of clickable regions (`ui.HitList`); the
-//! event handler looks the pointer up in that list and runs the region's `ui.Action`.
+//! Interaction model: unified on Kiln `SemanticTree` v1 (`hitTest`, `visible_bounds`, `.modal`)
+//! and `kiln-behaviors` (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`) so
+//! human desktop interaction, `CpuDriver` tests, and live `kiln-agent` actuation share one truth.
 const std = @import("std");
+const builtin = @import("builtin");
 const kiln = @import("kiln");
+const behaviors = @import("kiln-behaviors");
 const clay_mod = kiln.layout.clay;
 const clay = clay_mod.c;
 const custom = kiln.layout.custom;
@@ -27,10 +30,12 @@ const edit_mod = @import("../project/edit.zig");
 const vp_bridge = @import("viewport_bridge.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
+const wav_mod = @import("../audio/wav.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
 const export_job_mod = @import("export_job.zig");
 const params = @import("params.zig");
+const passes_mod = @import("passes.zig");
 const ui_mod = @import("ui.zig");
 const inspector = @import("inspector.zig");
 const dock = @import("dock.zig");
@@ -52,6 +57,8 @@ pub const GUT: f32 = 224;
 pub const INSET: f32 = 14;
 pub const EXPORT_FILE = "film-4k.mp4";
 
+const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
+
 pub const Menu = enum { none, presets, easing };
 
 pub const Notice = struct {
@@ -67,24 +74,54 @@ pub const Notice = struct {
     }
 };
 
-pub const TextEdit = struct {
+/// Active numeric input backed by `kiln-behaviors.TextEdit` (caret, selection, paste, validation).
+pub const NumericEdit = struct {
     param: Param,
-    buf: [24]u8 = undefined,
-    len: usize = 0,
-    /// The field still shows its starting value; the first keystroke replaces it.
-    fresh: bool = true,
+    ed: behaviors.TextEdit = .{ .max_bytes = 24 },
 
-    pub fn text(self: *const TextEdit) []const u8 {
-        return self.buf[0..self.len];
+    pub fn text(self: *const NumericEdit) []const u8 {
+        return self.ed.text();
+    }
+
+    pub fn deinit(self: *NumericEdit, allocator: std.mem.Allocator) void {
+        self.ed.deinit(allocator);
     }
 };
 
 const Drag = union(enum) {
     none,
-    slider: struct { param: Param, frac: f32, last_x: f32, width: f32 },
-    number: struct { param: Param, start_x: f32, last_x: f32, value: f32, moved: bool = false },
+    slider: struct {
+        param: Param,
+        state: behaviors.SliderState,
+        track_x: f32,
+        track_w: f32,
+        last_x: f32,
+        used_fine: bool = false,
+        expected_undo_len: usize = 0,
+    },
+    number: struct {
+        param: Param,
+        start_x: f32,
+        last_x: f32,
+        value: f32,
+        moved: bool = false,
+        expected_undo_len: usize = 0,
+    },
     scrub,
-    key_move: struct { idx: usize, start_x: f32, moved: bool = false },
+    key_move: struct { idx: usize, start_x: f32, moved: bool = false, expected_undo_len: usize = 0 },
+};
+
+/// Cached 96-bin normalized camera curves keyed by `(stage.revision, duration, lane_w, plane_aspect)`.
+pub const CurveCache = struct {
+    valid: bool = false,
+    revision: u64 = 0,
+    duration_sec: f64 = 0.0,
+    lane_w: f32 = 0.0,
+    plane_aspect: f32 = 0.0,
+    eval_rebuilds: u64 = 0,
+    dist: [passes_mod.GRAPH_BINS]f32 = @splat(0.45),
+    aper: [passes_mod.GRAPH_BINS]f32 = @splat(0.45),
+    focus: [passes_mod.GRAPH_BINS]f32 = @splat(0.45),
 };
 
 /// Sizes worked out once per frame from the window size and what is open.
@@ -136,6 +173,7 @@ pub const StudioApp = struct {
     vp: vp_bridge.DollyViewport,
     live_mix: live_mix_mod.LiveMix,
     export_job: export_job_mod.ExportJob,
+    passes: passes_mod.StudioPasses = undefined,
 
     // What is selected and what is open.
     selected_key: ?usize = null,
@@ -146,28 +184,38 @@ pub const StudioApp = struct {
     menu: Menu = .none,
     /// Sections the user folded or unfolded by hand; null means "follow the selection".
     section_user: [3]?bool = .{ null, null, null },
-    inspector_scroll: f32 = 0.0,
+    inspector_scroll: behaviors.ScrollState = .{},
 
     muted: bool = false,
     audio_seek_requested: bool = false,
 
-    // Pointer and keyboard state.
+    // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
     shift_down: bool = false,
-    edit: ?TextEdit = null,
-    /// True in the desktop window, where typed characters arrive through SDL directly.
-    text_from_watch: bool = false,
+    edit: ?NumericEdit = null,
+    menu_nav: behaviors.ListNav = .{ .wrap = true },
+    typeahead_buf: [16]u8 = undefined,
+    typeahead_len: usize = 0,
+    typeahead_last_sec: f64 = -10.0,
+    focused_id_buf: [64]u8 = undefined,
+    focused_id_len: usize = 0,
+    focus_visible: bool = false,
+    copied_pose: ?stage_mod.CameraPose = null,
+
     /// Monotonic simulation clock driven by `AppCallbacks.update`'s `time_secs` (VirtualClock when headless).
     clock_sec: f64 = 0.0,
     last_down_sec: f64 = -1.0,
-    last_down_id: u32 = 0,
+    last_down_hash: u64 = 0,
     notice: ?Notice = null,
 
-    // Rebuilt by every layout pass.
-    hits: ui_mod.HitList = .{},
+    // Rebuilt or updated by every layout pass.
     layout_ptr: ?*clay_mod.LayoutContext = null,
+    sem_ptr: ?*const semantics_mod.SemanticTree = null,
     eval: timeline_mod.EvaluatedFrame = undefined,
     metrics: Metrics = undefined,
+    curve_cache: CurveCache = .{},
+    /// Set whenever interactive state changes so `runInteractive` knows when to rebuild layout vs replay.
+    ui_dirty: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !*StudioApp {
         const self = try allocator.create(StudioApp);
@@ -181,6 +229,7 @@ pub const StudioApp = struct {
             .live_mix = live_mix_mod.LiveMix.init(allocator),
             .export_job = export_job_mod.ExportJob.init(allocator),
         };
+        self.passes.init(allocator);
         self.vp = vp_bridge.DollyViewport.init(allocator, &self.session);
         self.vp.pointer_blocked_ctx = self;
         self.vp.pointer_blocked_fn = viewportPointerBlockedCb;
@@ -192,8 +241,10 @@ pub const StudioApp = struct {
     }
 
     pub fn deinit(self: *StudioApp) void {
+        self.cancelEdit();
         self.export_job.deinit();
         self.live_mix.deinit();
+        self.passes.releaseGl(false);
         self.vp.deinit();
         self.session.deinit();
         self.allocator.destroy(self);
@@ -207,6 +258,85 @@ pub const StudioApp = struct {
             .on_event = onEventCb,
             .on_action = onActionCb,
         };
+    }
+
+    // -----------------------------------------------------------------------
+    // Focus & curve cache helpers
+    // -----------------------------------------------------------------------
+
+    pub fn focusedId(self: *const StudioApp) ?[]const u8 {
+        if (self.focused_id_len == 0) return null;
+        return self.focused_id_buf[0..self.focused_id_len];
+    }
+
+    pub fn setFocusedId(self: *StudioApp, id_opt: ?[]const u8) void {
+        if (id_opt) |id| {
+            const n = @min(id.len, self.focused_id_buf.len);
+            @memcpy(self.focused_id_buf[0..n], id[0..n]);
+            self.focused_id_len = n;
+        } else {
+            self.focused_id_len = 0;
+        }
+        self.ui_dirty = true;
+    }
+
+    fn ensureFocusedVisible(self: *StudioApp) void {
+        const fid = self.focusedId() orelse return;
+        const sem = self.sem_ptr orelse return;
+        const layout = self.layout_ptr orelse return;
+        const node = sem.find(fid) orelse return;
+        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return;
+        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return;
+        // Only auto-scroll if the focused node lies inside the inspector's horizontal column.
+        if (node.bounds.x + node.bounds.w < panel.x or node.bounds.x > panel.x + panel.w) return;
+        self.inspector_scroll.setExtents(panel.w, panel.h, content.w, content.h);
+        const rel_y = node.bounds.y - content.y;
+        _ = self.inspector_scroll.ensureVisibleY(rel_y, node.bounds.h, 16.0);
+    }
+
+    pub fn cachedCurves(self: *StudioApp, lane_w: f32) *const CurveCache {
+        const s = &self.session.current;
+        const dur = s.meta.duration_sec;
+        const rev = self.session.revision;
+        const asp = self.session.plane_aspect;
+        const c = &self.curve_cache;
+        if (c.valid and c.revision == rev and c.duration_sec == dur and c.lane_w == lane_w and c.plane_aspect == asp) {
+            return c;
+        }
+        const fps: f64 = @floatFromInt(@max(@as(u32, 1), s.meta.fps));
+        for (0..passes_mod.GRAPH_BINS) |i| {
+            const t = dur * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(passes_mod.GRAPH_BINS - 1));
+            const ev = timeline_mod.evaluate(s, t, @intFromFloat(@round(t * fps)), asp);
+            const dx = ev.camera_pos[0] - ev.camera_target[0];
+            const dy = ev.camera_pos[1] - ev.camera_target[1];
+            const dz = ev.camera_pos[2] - ev.camera_target[2];
+            c.dist[i] = @sqrt(dx * dx + dy * dy + dz * dz);
+            c.aper[i] = ev.aperture_fstop;
+            c.focus[i] = ev.focus_distance_m;
+        }
+        normalizeCurve(&c.dist);
+        normalizeCurve(&c.aper);
+        normalizeCurve(&c.focus);
+        c.valid = true;
+        c.revision = rev;
+        c.duration_sec = dur;
+        c.lane_w = lane_w;
+        c.plane_aspect = asp;
+        c.eval_rebuilds += 1;
+        return c;
+    }
+
+    fn normalizeCurve(values: *[passes_mod.GRAPH_BINS]f32) void {
+        var lo: f32 = values[0];
+        var hi: f32 = values[0];
+        for (values) |v| {
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+        }
+        const range = hi - lo;
+        for (values) |*v| {
+            v.* = if (range < 1e-4) 0.45 else 0.12 + 0.88 * (v.* - lo) / range;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -278,6 +408,7 @@ pub const StudioApp = struct {
     /// Writes a value. For a setting that changes over time this records it at the playhead.
     /// Returns true when a keyframe had to be added to hold it.
     pub fn paramSet(self: *StudioApp, p: Param, v_in: f32) bool {
+        self.ui_dirty = true;
         const sp = self.spec(p);
         const v = std.math.clamp(v_in, sp.min, sp.max);
         const s = &self.session.current;
@@ -339,11 +470,13 @@ pub const StudioApp = struct {
         const out = std.fmt.bufPrint(&n.buf, format, args) catch n.buf[0..0];
         n.len = out.len;
         self.notice = n;
+        self.ui_dirty = true;
     }
 
     pub fn seek(self: *StudioApp, t_sec: f64) void {
         self.vp.seekTo(t_sec);
         self.audio_seek_requested = true;
+        self.ui_dirty = true;
     }
 
     fn snappedTime(self: *const StudioApp, t_sec: f64) f64 {
@@ -368,7 +501,8 @@ pub const StudioApp = struct {
         self.vp.focus_override_active = false;
         self.vp.seekTo(@min(self.vp.playhead_sec, s.meta.duration_sec));
         self.audio_seek_requested = true;
-        self.edit = null;
+        self.cancelEdit();
+        self.ui_dirty = true;
     }
 
     fn doUndo(self: *StudioApp) void {
@@ -383,6 +517,34 @@ pub const StudioApp = struct {
             self.afterHistory();
             self.setNotice(false, "Redid: {s}", .{what});
         }
+    }
+
+    fn openMenu(self: *StudioApp, next: Menu) void {
+        self.menu = next;
+        self.typeahead_len = 0;
+        self.menu_nav = .{ .wrap = true };
+        switch (next) {
+            .none => {},
+            .presets => {
+                self.menu_nav.setCount(PRESETS.len);
+                _ = self.menu_nav.first();
+            },
+            .easing => {
+                self.menu_nav.setCount(EASINGS.len);
+                if (self.selectedKey()) |kf| {
+                    const cur = stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out;
+                    for (EASINGS, 0..) |ek, i| {
+                        if (ek == cur) {
+                            self.menu_nav.active = i;
+                            self.menu_nav.selected = i;
+                            break;
+                        }
+                    }
+                }
+                if (self.menu_nav.active == null) _ = self.menu_nav.first();
+            },
+        }
+        self.ui_dirty = true;
     }
 
     fn applyPreset(self: *StudioApp, kind: stage_mod.PresetKind) void {
@@ -436,7 +598,7 @@ pub const StudioApp = struct {
         defer self.allocator.free(out_dir);
         const abs_out = std.Io.Dir.cwd().realPathFileAlloc(io, out_dir, self.allocator) catch return;
         defer self.allocator.free(abs_out);
-        const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
+        const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
         _ = std.process.spawn(io, .{
             .argv = &.{ opener, abs_out },
             .stdin = .ignore,
@@ -446,7 +608,6 @@ pub const StudioApp = struct {
             self.setNotice(false, "The film is in {s}", .{out_dir});
             return;
         };
-        // Not waited on: the file manager outlives this click.
     }
 
     fn startExport(self: *StudioApp) void {
@@ -459,10 +620,12 @@ pub const StudioApp = struct {
         self.export_job.start(self.session.project_dir, EXPORT_FILE, bytes) catch {
             self.setNotice(false, "Could not start the export.", .{});
         };
+        self.ui_dirty = true;
     }
 
     /// Runs one discrete action. Drags (sliders, numbers, scrubbing) start in `pointerDown`.
     pub fn perform(self: *StudioApp, action: Action) void {
+        self.ui_dirty = true;
         const s = &self.session.current;
         switch (action) {
             .none, .block, .scrub, .slider, .number => {},
@@ -471,7 +634,6 @@ pub const StudioApp = struct {
             .redo => self.doRedo(),
             .play_toggle => {
                 self.vp.playing = !self.vp.playing;
-                // Play from the top when the playhead is parked on the last frame.
                 if (self.vp.playing and self.vp.playhead_sec >= s.meta.duration_sec - 1e-6) self.vp.seekTo(0.0);
                 self.audio_seek_requested = true;
             },
@@ -492,7 +654,7 @@ pub const StudioApp = struct {
                 self.audio_open = !self.audio_open;
                 if (!self.audio_open) self.selected_stem = null;
             },
-            .presets_toggle => self.menu = if (self.menu == .presets) .none else .presets,
+            .presets_toggle => self.openMenu(if (self.menu == .presets) .none else .presets),
             .preset_apply => |k| self.applyPreset(k),
             .add_key => self.addKey(),
             .key_duplicate => if (self.selected_key) |i| {
@@ -513,7 +675,7 @@ pub const StudioApp = struct {
                     self.setNotice(false, "A film needs at least one keyframe.", .{});
                 }
             },
-            .easing_menu_toggle => self.menu = if (self.menu == .easing) .none else .easing,
+            .easing_menu_toggle => self.openMenu(if (self.menu == .easing) .none else .easing),
             .easing_pick => |kind| {
                 self.menu = .none;
                 if (self.selected_key != null) {
@@ -618,19 +780,34 @@ pub const StudioApp = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Typing a number
+    // Typing a number (`kiln-behaviors.TextEdit`)
     // -----------------------------------------------------------------------
 
-    fn beginEdit(self: *StudioApp, p: Param) void {
-        var e = TextEdit{ .param = p };
-        const txt = params.formatForEdit(&e.buf, self.spec(p), self.paramGet(p));
-        e.len = txt.len;
+    pub fn beginEdit(self: *StudioApp, p: Param) void {
+        self.cancelEdit();
+        var e = NumericEdit{ .param = p };
+        var tmp: [32]u8 = undefined;
+        const txt = params.formatForEdit(&tmp, self.spec(p), self.paramGet(p));
+        e.ed.setText(self.allocator, txt) catch return;
+        e.ed.selectAll();
         self.edit = e;
+        self.ui_dirty = true;
     }
 
-    fn commitEdit(self: *StudioApp) void {
-        const e = self.edit orelse return;
+    pub fn cancelEdit(self: *StudioApp) void {
+        if (self.edit) |*e| {
+            e.deinit(self.allocator);
+            self.edit = null;
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn commitEdit(self: *StudioApp) void {
+        var e = self.edit orelse return;
         self.edit = null;
+        defer e.deinit(self.allocator);
+        self.ui_dirty = true;
+
         const sp = self.spec(e.param);
         const v = params.parseTyped(sp, e.text()) orelse return;
         if (@abs(v - self.paramGet(e.param)) < 1e-6) return;
@@ -639,29 +816,29 @@ pub const StudioApp = struct {
         if (inserted) self.noticeKeyAdded();
     }
 
-    /// One typed character for the open number field. Called from the window's key watcher.
-    pub fn typeChar(self: *StudioApp, ch: u8) void {
-        const e = &(self.edit orelse return);
-        if (e.fresh) {
-            e.len = 0;
-            e.fresh = false;
-        }
-        if (e.len < e.buf.len) {
-            e.buf[e.len] = ch;
-            e.len += 1;
-        }
-    }
-
-    /// Filters UTF-8 text or paste payloads down to characters accepted by numeric fields.
+    /// Filters UTF-8 text or paste payloads down to characters accepted by numeric fields
+    /// and inserts them through `kiln-behaviors.TextEdit` (preserving caret & selection semantics).
     pub fn typeText(self: *StudioApp, bytes: []const u8) void {
-        if (self.edit == null) return;
+        const e = &(self.edit orelse return);
+        var filtered: [64]u8 = undefined;
+        var n: usize = 0;
         for (bytes) |ch| {
+            if (n >= filtered.len) break;
             switch (ch) {
-                '0'...'9', '.', '-' => self.typeChar(ch),
-                ',' => self.typeChar('.'),
+                '0'...'9', '.', '-' => {
+                    filtered[n] = ch;
+                    n += 1;
+                },
+                ',' => {
+                    filtered[n] = '.';
+                    n += 1;
+                },
                 else => {},
             }
         }
+        if (n == 0) return;
+        _ = e.ed.insertText(self.allocator, filtered[0..n]) catch return;
+        self.ui_dirty = true;
     }
 
     fn noticeKeyAdded(self: *StudioApp) void {
@@ -670,31 +847,441 @@ pub const StudioApp = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Pointer and keyboard
+    // Clipboard camera-pose copy/paste (`Ctrl+C` / `Ctrl+V`)
     // -----------------------------------------------------------------------
 
-    const Found = struct { hit: ui_mod.Hit, rect: ui_mod.Rect };
+    const ClipboardPosePayload = struct {
+        dolly_camera_pose: stage_mod.CameraPose,
+    };
 
-    /// The topmost clickable region under the pointer. Floating layers win, then later-drawn
-    /// regions win over earlier ones.
-    pub fn hitAt(self: *StudioApp, x: f32, y: f32) ?Found {
-        const layout = self.layout_ptr orelse return null;
-        for ([_]bool{ true, false }) |want_overlay| {
-            var i = self.hits.len;
-            while (i > 0) {
-                i -= 1;
-                const h = self.hits.items[i];
-                if (h.overlay != want_overlay) continue;
-                const r = ui_mod.rectOf(layout, h.id) orelse continue;
-                if (!r.contains(x, y)) continue;
-                if (h.clip) |clip_id| {
-                    const cr = ui_mod.rectOf(layout, clip_id) orelse continue;
-                    if (!cr.contains(x, y)) continue;
+    /// Copies the selected keyframe's camera pose into internal state and returns JSON for OS clipboard.
+    pub fn copyCameraPoseAlloc(self: *StudioApp, allocator: std.mem.Allocator) ?[]u8 {
+        const kf = self.selectedKey() orelse return null;
+        self.copied_pose = kf.camera;
+        self.setNotice(false, "Copied camera pose from {s}", .{kf.id});
+        const payload = ClipboardPosePayload{ .dolly_camera_pose = kf.camera };
+        return std.json.Stringify.valueAlloc(allocator, payload, .{}) catch null;
+    }
+
+    /// Pastes a camera pose (from OS clipboard JSON or internal copy) onto the selected keyframe.
+    pub fn pasteCameraPose(self: *StudioApp, clipboard_text: ?[]const u8) bool {
+        const idx = self.selected_key orelse return false;
+        const s = &self.session.current;
+        if (idx >= s.keyframes.len) return false;
+
+        var pose_opt: ?stage_mod.CameraPose = null;
+        if (clipboard_text) |txt| {
+            if (std.json.parseFromSlice(ClipboardPosePayload, self.allocator, txt, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                const cam = parsed.value.dolly_camera_pose;
+                if (isFiniteVec3(cam.position) and isFiniteVec3(cam.target) and std.math.isFinite(cam.roll_deg)) {
+                    pose_opt = cam;
                 }
-                return .{ .hit = h, .rect = r };
+            } else |_| {}
+            if (pose_opt == null) return false;
+        }
+        const pose = pose_opt orelse self.copied_pose orelse return false;
+
+        self.session.checkpoint("Paste camera pose");
+        const next = self.allocator.dupe(stage_mod.Keyframe, s.keyframes) catch {
+            self.session.discardCheckpoint();
+            return false;
+        };
+        defer self.allocator.free(next);
+        next[idx].camera = pose;
+        const prev = s.keyframes;
+        s.keyframes = next;
+        self.session.rebuild() catch {
+            s.keyframes = prev;
+            self.session.discardCheckpoint();
+            return false;
+        };
+        self.session.markDirty();
+        self.setNotice(true, "Pasted camera pose onto {s}", .{self.session.current.keyframes[idx].id});
+        return true;
+    }
+
+    fn isFiniteVec3(v: [3]f32) bool {
+        return std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Context-aware drag-and-drop (`Event.file_drop`)
+    // -----------------------------------------------------------------------
+
+    const DropKind = enum { image, video, audio, unsupported };
+
+    fn classifyDropPath(path: []const u8) DropKind {
+        const ext = std.Io.Dir.path.extension(path);
+        if (std.ascii.eqlIgnoreCase(ext, ".png")) return .image;
+        if (std.ascii.eqlIgnoreCase(ext, ".mp4") or
+            std.ascii.eqlIgnoreCase(ext, ".mov") or
+            std.ascii.eqlIgnoreCase(ext, ".m4v") or
+            std.ascii.eqlIgnoreCase(ext, ".mkv") or
+            std.ascii.eqlIgnoreCase(ext, ".webm")) return .video;
+        if (std.ascii.eqlIgnoreCase(ext, ".wav") or
+            std.ascii.eqlIgnoreCase(ext, ".mp3") or
+            std.ascii.eqlIgnoreCase(ext, ".flac") or
+            std.ascii.eqlIgnoreCase(ext, ".ogg") or
+            std.ascii.eqlIgnoreCase(ext, ".m4a") or
+            std.ascii.eqlIgnoreCase(ext, ".aac")) return .audio;
+        return .unsupported;
+    }
+
+    fn deleteOrphanAsset(self: *const StudioApp, rel_path: []const u8) void {
+        const io = safe_fs.defaultIo();
+        const full = std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, rel_path }) catch return;
+        defer self.allocator.free(full);
+        std.Io.Dir.cwd().deleteFile(io, full) catch {};
+    }
+
+    fn sanitizeStemName(buf: []u8, raw: []const u8) []const u8 {
+        var n: usize = 0;
+        for (raw) |ch| {
+            if (n >= buf.len) break;
+            if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-') {
+                buf[n] = ch;
+                n += 1;
+            } else if (ch >= 'A' and ch <= 'Z') {
+                buf[n] = ch + 32;
+                n += 1;
+            } else if (ch == ' ' or ch == '.') {
+                buf[n] = '_';
+                n += 1;
             }
         }
-        return null;
+        if (n == 0) {
+            const fallback = "drop";
+            @memcpy(buf[0..fallback.len], fallback);
+            return buf[0..fallback.len];
+        }
+        return buf[0..n];
+    }
+
+    fn copyDroppedAssetIntoProject(self: *StudioApp, subdir: []const u8, src_path: []const u8, ext: []const u8) ![]u8 {
+        const io = safe_fs.defaultIo();
+        var sub = try safe_fs.ensureSubdirNoSymlink(self.session.project_dir, &.{subdir});
+        defer sub.close(io);
+
+        const base = std.Io.Dir.path.stem(src_path);
+        var clean_buf: [48]u8 = undefined;
+        const clean = sanitizeStemName(&clean_buf, base);
+
+        // Pick a unique destination filename inside `<project>/<subdir>/`.
+        var idx: usize = 0;
+        var rel_path: []u8 = undefined;
+        while (true) : (idx += 1) {
+            const fname = if (idx == 0)
+                try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ clean, ext })
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}_{d}{s}", .{ clean, idx, ext });
+            defer self.allocator.free(fname);
+            const exists = if (sub.statFile(io, fname, .{ .follow_symlinks = false })) |_| true else |_| false;
+            if (!exists) {
+                rel_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ subdir, fname });
+                break;
+            }
+        }
+        errdefer self.allocator.free(rel_path);
+
+        const dst_full = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, rel_path });
+        defer self.allocator.free(dst_full);
+        try safe_fs.ensureParentUnderProjectNoSymlink(self.allocator, self.session.project_dir, dst_full);
+
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, src_path, self.allocator, .limited(256 * 1024 * 1024));
+        defer self.allocator.free(raw);
+        try stage_mod.writeBytesAtomic(dst_full, raw);
+        return rel_path;
+    }
+
+    fn importDroppedAudio(self: *StudioApp, src_path: []const u8) ![]u8 {
+        const io = safe_fs.defaultIo();
+        var sub = try safe_fs.ensureSubdirNoSymlink(self.session.project_dir, &.{"audio"});
+        defer sub.close(io);
+
+        const base = std.Io.Dir.path.stem(src_path);
+        var clean_buf: [48]u8 = undefined;
+        const clean = sanitizeStemName(&clean_buf, base);
+
+        var idx: usize = 0;
+        var rel_path: []u8 = undefined;
+        while (true) : (idx += 1) {
+            const fname = if (idx == 0)
+                try std.fmt.allocPrint(self.allocator, "{s}.wav", .{clean})
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}_{d}.wav", .{ clean, idx });
+            defer self.allocator.free(fname);
+            const exists = if (sub.statFile(io, fname, .{ .follow_symlinks = false })) |_| true else |_| false;
+            if (!exists) {
+                rel_path = try std.fmt.allocPrint(self.allocator, "audio/{s}", .{fname});
+                break;
+            }
+        }
+        errdefer self.allocator.free(rel_path);
+
+        const dst_full = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, rel_path });
+        defer self.allocator.free(dst_full);
+        try safe_fs.ensureParentUnderProjectNoSymlink(self.allocator, self.session.project_dir, dst_full);
+
+        // Native 48 kHz WAVs normalize straight to canonical 48 kHz f32 WAV without requiring ffmpeg;
+        // MP3/FLAC/OGG/44.1 kHz files go through Dolly's ffmpeg 48 kHz f32 WAV import pipeline.
+        if (wav_mod.readWavStereo48k(self.allocator, src_path)) |buf_val| {
+            var buf = buf_val;
+            defer buf.deinit(self.allocator);
+            try wav_mod.writeWavF32(self.allocator, dst_full, &buf);
+        } else |_| {
+            _ = try wav_mod.importWithFfmpeg(self.allocator, src_path, dst_full);
+        }
+        return rel_path;
+    }
+
+    /// Context-aware file drop handler:
+    /// - PNG/MP4 onto Picture (`stage.viewport`) -> replace active state's frame cleanly.
+    /// - PNG/MP4 onto Screens lane -> copy into `frames/` and insert a `UiState` at `timeAtX(x)`.
+    /// - WAV/MP3/FLAC onto Audio lane -> import via 48 kHz f32 WAV pipeline and append stem.
+    pub fn handleFileDrop(self: *StudioApp, path: []const u8, x: f32, y: f32) void {
+        const kind = classifyDropPath(path);
+        if (kind == .unsupported) {
+            self.setNotice(false, "Unsupported file type. Drop PNG/MP4 for screens or WAV/MP3/FLAC for sound.", .{});
+            return;
+        }
+
+        const on_viewport = if (self.sem_ptr) |sem| blk: {
+            if (sem.find("stage.viewport")) |vp_node| {
+                break :blk vp_node.visible_bounds.containsPoint(x, y);
+            }
+            break :blk false;
+        } else false;
+
+        if (kind == .audio) {
+            const rel = self.importDroppedAudio(path) catch {
+                self.setNotice(false, "Could not import audio file.", .{});
+                return;
+            };
+            defer self.allocator.free(rel);
+
+            self.session.checkpoint("Import audio stem");
+            const s = &self.session.current;
+            const prev_schema = s.schema_version;
+            const prev_audio = s.audio;
+            var aud = s.audio orelse stage_mod.AudioSpec{ .master = .{} };
+            const prev_stems = aud.stems orelse &.{};
+
+            const stem_base = std.Io.Dir.path.stem(path);
+            var id_buf: [48]u8 = undefined;
+            const clean_id = sanitizeStemName(&id_buf, stem_base);
+            const unique_id = self.uniqueStemId(prev_stems, clean_id) catch {
+                self.session.discardCheckpoint();
+                self.deleteOrphanAsset(rel);
+                self.setNotice(false, "Could not add audio stem.", .{});
+                return;
+            };
+            defer self.allocator.free(unique_id);
+
+            const next_stems = self.allocator.alloc(stage_mod.AudioStem, prev_stems.len + 1) catch {
+                self.session.discardCheckpoint();
+                self.deleteOrphanAsset(rel);
+                self.setNotice(false, "Could not add audio stem.", .{});
+                return;
+            };
+            defer self.allocator.free(next_stems);
+            @memcpy(next_stems[0..prev_stems.len], prev_stems);
+            next_stems[prev_stems.len] = .{
+                .id = unique_id,
+                .label = stem_base,
+                .source = .{ .wav = .{ .path = rel, .offset_sec = 0.0, .loop = false } },
+            };
+            s.schema_version = stage_mod.SCHEMA_VERSION_V2;
+            aud.stems = next_stems;
+            s.audio = aud;
+            self.session.rebuild() catch {
+                s.schema_version = prev_schema;
+                s.audio = prev_audio;
+                self.session.discardCheckpoint();
+                self.deleteOrphanAsset(rel);
+                self.setNotice(false, "Could not add audio stem (maximum 16 stems).", .{});
+                return;
+            };
+            self.session.markDirty();
+            self.session.flushSave() catch {};
+            self.audio_open = true;
+            self.selected_stem = self.session.current.audio.?.stems.?.len - 1;
+            self.selected_key = null;
+            self.setNotice(true, "Added audio stem {s}", .{stem_base});
+            return;
+        }
+
+        // Image or video drop: copy into `<project>/frames/`.
+        const ext = std.Io.Dir.path.extension(path);
+        const rel = self.copyDroppedAssetIntoProject("frames", path, ext) catch {
+            self.setNotice(false, "Could not copy dropped screen into frames/.", .{});
+            return;
+        };
+        defer self.allocator.free(rel);
+
+        const s = &self.session.current;
+        if (on_viewport and s.states.len > 0) {
+            const active_idx = @min(self.eval.next_state_idx, s.states.len - 1);
+            self.session.checkpoint("Replace screen");
+            const next_states = self.allocator.dupe(stage_mod.UiState, s.states) catch {
+                self.session.discardCheckpoint();
+                self.deleteOrphanAsset(rel);
+                self.setNotice(false, "Could not replace screen.", .{});
+                return;
+            };
+            defer self.allocator.free(next_states);
+            next_states[active_idx].source = rel;
+            const prev = s.states;
+            s.states = next_states;
+            self.session.rebuild() catch {
+                s.states = prev;
+                self.session.discardCheckpoint();
+                self.deleteOrphanAsset(rel);
+                self.setNotice(false, "Could not replace screen.", .{});
+                return;
+            };
+            self.session.markDirty();
+            self.session.flushSave() catch {};
+            self.setNotice(true, "Replaced screen {s}", .{self.session.current.states[active_idx].id});
+            return;
+        }
+
+        // Insert a new UiState at `timeAtX(x)` (or playhead if dropped outside timeline).
+        const on_timeline = if (self.layout_ptr) |layout| blk: {
+            if (ui_mod.rectOf(layout, clay_mod.id("tl.ruler.lane"))) |lane| {
+                break :blk x >= lane.x and x <= lane.x + lane.w;
+            }
+            break :blk false;
+        } else false;
+        const drop_t = if (on_timeline) self.snappedTime(self.timeAtX(x)) else self.snappedTime(self.vp.playhead_sec);
+
+        self.session.checkpoint("Add screen");
+        const state_base = std.Io.Dir.path.stem(path);
+        var sid_buf: [48]u8 = undefined;
+        const clean_sid = sanitizeStemName(&sid_buf, state_base);
+        const unique_sid = self.uniqueStateId(s.states, clean_sid) catch {
+            self.session.discardCheckpoint();
+            self.deleteOrphanAsset(rel);
+            self.setNotice(false, "Could not add screen.", .{});
+            return;
+        };
+        defer self.allocator.free(unique_sid);
+
+        var insert_pos: usize = s.states.len;
+        for (s.states, 0..) |st, i| {
+            if (st.t_sec > drop_t) {
+                insert_pos = i;
+                break;
+            }
+        }
+        const next_states = self.allocator.alloc(stage_mod.UiState, s.states.len + 1) catch {
+            self.session.discardCheckpoint();
+            self.deleteOrphanAsset(rel);
+            self.setNotice(false, "Could not add screen.", .{});
+            return;
+        };
+        defer self.allocator.free(next_states);
+        @memcpy(next_states[0..insert_pos], s.states[0..insert_pos]);
+        next_states[insert_pos] = .{
+            .id = unique_sid,
+            .label = state_base,
+            .t_sec = drop_t,
+            .source = rel,
+        };
+        @memcpy(next_states[insert_pos + 1 ..], s.states[insert_pos..]);
+        const prev = s.states;
+        s.states = next_states;
+        self.session.rebuild() catch {
+            s.states = prev;
+            self.session.discardCheckpoint();
+            self.deleteOrphanAsset(rel);
+            self.setNotice(false, "Could not add screen.", .{});
+            return;
+        };
+        self.session.markDirty();
+        self.session.flushSave() catch {};
+        self.setNotice(true, "Added screen {s} at {d:.2} s", .{ state_base, drop_t });
+    }
+
+    fn uniqueStateId(self: *StudioApp, states: []const stage_mod.UiState, base: []const u8) ![]u8 {
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const cand = if (n == 0)
+                try self.allocator.dupe(u8, base)
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}_{d}", .{ base, n });
+            var taken = false;
+            for (states) |st| {
+                if (std.mem.eql(u8, st.id, cand)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return cand;
+            self.allocator.free(cand);
+        }
+    }
+
+    fn uniqueStemId(self: *StudioApp, stems: []const stage_mod.AudioStem, base: []const u8) ![]u8 {
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const cand = if (n == 0)
+                try self.allocator.dupe(u8, base)
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}_{d}", .{ base, n });
+            var taken = false;
+            for (stems) |st| {
+                if (std.mem.eql(u8, st.id, cand)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return cand;
+            self.allocator.free(cand);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pointer, cursor, and keyboard (unified on SemanticTree v1)
+    // -----------------------------------------------------------------------
+
+    fn isViewportNode(id: []const u8) bool {
+        return std.mem.eql(u8, id, "stage.viewport") or std.mem.eql(u8, id, "stage.camera_focus");
+    }
+
+    /// Topmost interactive semantic node at `(x, y)`, respecting scroll clipping and modal barriers.
+    fn hitInteractiveNode(self: *const StudioApp, x: f32, y: f32) ?*const semantics_mod.ResolvedNode {
+        const sem = self.sem_ptr orelse return null;
+        const node = sem.hitTest(x, y) orelse return null;
+        // Local workaround (https://github.com/0xBreadguy/kiln/issues/41): `SemanticWriter.emit`
+        // appends `stage.camera_focus` after floating overlays (modals and notice banners).
+        if (isViewportNode(node.id)) {
+            if (self.menu != .none or self.export_open) return null;
+            if (self.pointInsideOverlay(x, y)) {
+                const min_idx = sem.modal_barrier_index orelse 0;
+                var i = sem.nodes.items.len;
+                while (i > min_idx) {
+                    i -= 1;
+                    const n = &sem.nodes.items[i];
+                    if (isViewportNode(n.id)) continue;
+                    if (!n.visible or n.occluded or n.disabled or !n.actions.any()) continue;
+                    if (n.visible_bounds.containsPoint(x, y)) return n;
+                }
+                return null;
+            }
+        }
+        return node;
+    }
+
+    fn pointInsideOverlay(self: *const StudioApp, x: f32, y: f32) bool {
+        const sem = self.sem_ptr orelse return false;
+        const overlay_ids = [_][]const u8{ "presets.menu", "easing.menu", "export.panel", "notice" };
+        for (overlay_ids) |oid| {
+            if (sem.find(oid)) |node| {
+                if (node.visible and !node.occluded and node.visible_bounds.containsPoint(x, y)) return true;
+            }
+        }
+        return false;
     }
 
     fn viewportPointerBlockedCb(raw: *anyopaque, x: f32, y: f32) bool {
@@ -704,9 +1291,44 @@ pub const StudioApp = struct {
 
     /// True when the studio's own controls should get this pointer press, rather than the
     /// picture underneath (click to focus, orbit).
-    pub fn wantsPointer(self: *StudioApp, x: f32, y: f32) bool {
-        if (self.menu != .none or self.edit != null) return true;
-        return self.hitAt(x, y) != null;
+    pub fn wantsPointer(self: *const StudioApp, x: f32, y: f32) bool {
+        if (self.menu != .none or self.export_open or self.edit != null) return true;
+        if (self.pointInsideOverlay(x, y)) return true;
+        const node = self.hitInteractiveNode(x, y) orelse return false;
+        if (isViewportNode(node.id)) return false;
+        return ui_mod.actionFromSemId(node.id) != .none;
+    }
+
+    /// Cursor shape hint for `DesktopWindow.setCursor(...)` per hovered semantic role.
+    pub fn desiredCursor(self: *const StudioApp, x: f32, y: f32) host_types.CursorShape {
+        switch (self.drag) {
+            .slider, .number, .scrub, .key_move => return .ew_resize,
+            .none => {},
+        }
+        if (self.vp.dragging_orbit) return .grab;
+
+        const node = self.hitInteractiveNode(x, y) orelse return .default;
+        if (isViewportNode(node.id)) {
+            return switch (self.vp.mode) {
+                .film => .crosshair,
+                .stage => .grab,
+                .passes => .default,
+            };
+        }
+        if (node.role == .input) {
+            if (self.edit) |*e| {
+                const act_target = ui_mod.actionFromSemId(node.id);
+                if (act_target == .number and act_target.number.eql(e.param)) return .text;
+            }
+            return .text;
+        }
+        const action = ui_mod.actionFromSemId(node.id);
+        return switch (action) {
+            .slider, .scrub, .select_key => .ew_resize,
+            .number => .text,
+            .none, .block => .default,
+            else => .pointer,
+        };
     }
 
     pub fn isDragging(self: *const StudioApp) bool {
@@ -721,8 +1343,6 @@ pub const StudioApp = struct {
         return @as(f64, frac) * self.duration();
     }
 
-    /// Moves the playhead to the pointer. It lands on whole frames, and on a keyframe when
-    /// the pointer is within a few pixels of one, so "on a keyframe" is easy to hit.
     fn scrubTo(self: *StudioApp, x: f32) void {
         var t = self.snappedTime(self.timeAtX(x));
         const layout = self.layout_ptr orelse return;
@@ -740,42 +1360,74 @@ pub const StudioApp = struct {
 
     fn pointerDown(self: *StudioApp, x: f32, y: f32, mods: host_types.Modifiers) void {
         self.shift_down = mods.shift;
-        const found = self.hitAt(x, y);
+        self.ui_dirty = true;
 
-        // A click anywhere else finishes typing.
-        if (self.edit) |e| {
-            const same_field = if (found) |f| (f.hit.action == .number and f.hit.action.number.eql(e.param)) else false;
+        const hit_node = self.hitInteractiveNode(x, y);
+        const hit_action: Action = if (hit_node) |n| (if (isViewportNode(n.id)) .none else ui_mod.actionFromSemId(n.id)) else .none;
+
+        // A click anywhere outside the active numeric field commits typing.
+        if (self.edit) |*e| {
+            const same_field = (hit_action == .number and hit_action.number.eql(e.param));
             if (same_field) return;
             self.commitEdit();
         }
 
-        // An open menu closes on any click outside it, and that click does nothing else.
+        // Open modal menus/panels close on any click outside them, swallowing the click.
         if (self.menu != .none) {
-            const inside = if (found) |f| f.hit.overlay else false;
-            if (!inside) {
+            if (!self.pointInsideOverlay(x, y)) {
                 self.menu = .none;
                 return;
             }
         }
-        // The export panel is not modal: a click outside closes it and still lands.
         if (self.export_open) {
-            const inside = if (found) |f| f.hit.overlay else false;
-            if (!inside) self.export_open = false;
+            if (!self.pointInsideOverlay(x, y)) {
+                self.export_open = false;
+                return;
+            }
         }
 
-        const f = found orelse return;
+        const node = hit_node orelse return;
+        if (isViewportNode(node.id)) return;
+        const action = ui_mod.actionFromSemId(node.id);
+        if (action == .none or action == .block) return;
+
+        // Only assign focus on mouse click for non-slider controls so clicking a slider does not
+        // hijack Left/Right frame stepping; keyboard Tab / semantic focus still focuses sliders.
+        if (node.actions.focus and action != .slider) {
+            self.setFocusedId(node.id);
+            self.focus_visible = false;
+        }
+
         const now = self.clock_sec;
-        const double = f.hit.id.id == self.last_down_id and now >= self.last_down_sec and (now - self.last_down_sec) < 0.4;
-        self.last_down_id = f.hit.id.id;
+        const id_hash = std.hash.Wyhash.hash(0xD011_C11C, node.id);
+        const double = id_hash == self.last_down_hash and now >= self.last_down_sec and (now - self.last_down_sec) < 0.4;
+        self.last_down_hash = id_hash;
         self.last_down_sec = now;
 
-        switch (f.hit.action) {
+        const full_rect = ui_mod.Rect.fromBounds(node.bounds);
+        switch (action) {
             .slider => |p| {
+                const sp = self.spec(p);
+                const cur_frac = params.toFrac(sp, self.paramGet(p));
+                var st = behaviors.SliderState.init(0.0, 1.0, cur_frac, 0.0);
+                const before_undo = self.session.undo_stack.items.len;
                 self.session.checkpoint("Change a setting");
-                const frac = f.rect.fracX(x);
-                const inserted = self.paramSet(p, params.fromFrac(self.spec(p), frac));
+                const expected_undo = if (self.session.undo_stack.items.len > before_undo or before_undo == watcher_mod.StageSession.HISTORY_MAX)
+                    self.session.undo_stack.items.len
+                else
+                    0;
+                _ = st.beginDrag(x, full_rect.x, @max(1.0, full_rect.w));
+                const inserted = self.paramSet(p, params.fromFrac(sp, st.value));
                 if (inserted) self.noticeKeyAdded();
-                self.drag = .{ .slider = .{ .param = p, .frac = frac, .last_x = x, .width = @max(1.0, f.rect.w) } };
+                self.drag = .{ .slider = .{
+                    .param = p,
+                    .state = st,
+                    .track_x = full_rect.x,
+                    .track_w = @max(1.0, full_rect.w),
+                    .last_x = x,
+                    .used_fine = false,
+                    .expected_undo_len = expected_undo,
+                } };
             },
             .number => |p| {
                 self.drag = .{ .number = .{ .param = p, .start_x = x, .last_x = x, .value = self.paramGet(p) } };
@@ -791,7 +1443,6 @@ pub const StudioApp = struct {
             },
             .stem_select => |i| {
                 self.perform(.{ .stem_select = i });
-                // The sound rows share the timeline, so a press on one also moves the playhead.
                 self.drag = .scrub;
                 self.scrubTo(x);
             },
@@ -803,11 +1454,19 @@ pub const StudioApp = struct {
         switch (self.drag) {
             .none => {},
             .slider => |*d| {
-                // Hold Shift for fine steps: the value moves a tenth as far as the pointer.
-                const gear: f32 = if (self.shift_down) 0.1 else 1.0;
-                d.frac = std.math.clamp(d.frac + (x - d.last_x) / d.width * gear, 0.0, 1.0);
+                if (self.shift_down) {
+                    d.used_fine = true;
+                    const dx_norm = (x - d.last_x) / d.track_w;
+                    // Continuous SliderState.nudge uses 1% of span / fine_divisor(10), so *100 gives 1/10th tracking.
+                    _ = d.state.nudge(dx_norm * 100.0, true);
+                } else if (d.used_fine) {
+                    const dx_norm = (x - d.last_x) / d.track_w;
+                    _ = d.state.setNormalized(d.state.value + dx_norm);
+                } else {
+                    _ = d.state.updateDrag(x, d.track_x, d.track_w);
+                }
                 d.last_x = x;
-                const inserted = self.paramSet(d.param, params.fromFrac(self.spec(d.param), d.frac));
+                const inserted = self.paramSet(d.param, params.fromFrac(self.spec(d.param), d.state.value));
                 if (inserted) self.noticeKeyAdded();
             },
             .number => |*d| {
@@ -815,7 +1474,12 @@ pub const StudioApp = struct {
                 if (!d.moved) {
                     d.moved = true;
                     d.last_x = x;
+                    const before_undo = self.session.undo_stack.items.len;
                     self.session.checkpoint("Change a setting");
+                    d.expected_undo_len = if (self.session.undo_stack.items.len > before_undo or before_undo == watcher_mod.StageSession.HISTORY_MAX)
+                        self.session.undo_stack.items.len
+                    else
+                        0;
                 }
                 const sp = self.spec(d.param);
                 const gear: f32 = if (self.shift_down) 0.1 else 1.0;
@@ -829,7 +1493,12 @@ pub const StudioApp = struct {
                 if (!d.moved and @abs(x - d.start_x) < 4.0) return;
                 if (!d.moved) {
                     d.moved = true;
+                    const before_undo = self.session.undo_stack.items.len;
                     self.session.checkpoint("Move keyframe");
+                    d.expected_undo_len = if (self.session.undo_stack.items.len > before_undo or before_undo == watcher_mod.StageSession.HISTORY_MAX)
+                        self.session.undo_stack.items.len
+                    else
+                        0;
                 }
                 edit_mod.moveKey(&self.session, d.idx, self.timeAtX(x)) catch {};
                 if (d.idx < self.session.current.keyframes.len) self.seek(self.session.current.keyframes[d.idx].t_sec);
@@ -841,51 +1510,206 @@ pub const StudioApp = struct {
         const was = self.drag;
         self.drag = .none;
         switch (was) {
+            .slider => |d_in| {
+                var d = d_in;
+                d.state.endDrag();
+            },
             // A click on a number without dragging opens it for typing.
             .number => |d| if (!d.moved) self.beginEdit(d.param),
             else => {},
         }
     }
 
+    /// Cancels an active drag (e.g. Escape while dragging a slider) and restores pre-drag state cleanly.
+    fn cancelDrag(self: *StudioApp) bool {
+        switch (self.drag) {
+            .none => return false,
+            .slider => |*d| {
+                const expected = d.expected_undo_len;
+                _ = d.state.cancelDrag();
+                self.drag = .none;
+                self.rollbackDragCheckpoint(expected);
+                return true;
+            },
+            .number => |d| {
+                self.drag = .none;
+                if (d.moved) self.rollbackDragCheckpoint(d.expected_undo_len);
+                return true;
+            },
+            .key_move => |d| {
+                self.drag = .none;
+                if (d.moved) self.rollbackDragCheckpoint(d.expected_undo_len);
+                return true;
+            },
+            .scrub => {
+                self.drag = .none;
+                return true;
+            },
+        }
+    }
+
+    fn rollbackDragCheckpoint(self: *StudioApp, expected_undo_len: usize) void {
+        if (expected_undo_len == 0 or self.session.undo_stack.items.len != expected_undo_len) return;
+        if (self.session.undo() != null) {
+            if (self.session.redo_stack.pop()) |e| self.allocator.free(e.bytes);
+            self.afterHistory();
+        }
+    }
+
+    fn stepTabFocus(self: *StudioApp, reverse: bool) void {
+        const sem = self.sem_ptr orelse return;
+        // Start from the active modal barrier so large timelines can never push modals past the ring cap.
+        const start_idx = sem.modal_barrier_index orelse 0;
+        var ring_buf: [256]behaviors.FocusItem = undefined;
+        var len: usize = 0;
+        for (sem.nodes.items[start_idx..]) |node| {
+            if (len >= ring_buf.len) break;
+            if (node.modal and node.visible) {
+                ring_buf[len] = .{ .id = node.id, .focusable = false, .modal = true };
+                len += 1;
+            } else if (node.actions.focus and !isViewportNode(node.id)) {
+                ring_buf[len] = .{ .id = node.id, .focusable = true, .disabled = node.disabled };
+                len += 1;
+            }
+        }
+        if (behaviors.TabFocusOrder.step(ring_buf[0..len], self.focusedId(), reverse)) |next_id| {
+            self.setFocusedId(next_id);
+            self.focus_visible = true;
+            self.ensureFocusedVisible();
+        }
+    }
+
+    fn handleMenuKey(self: *StudioApp, key: host_types.Key) void {
+        switch (key) {
+            .escape => {
+                self.menu = .none;
+                self.ui_dirty = true;
+            },
+            .up => {
+                _ = self.menu_nav.move(-1);
+                self.ui_dirty = true;
+            },
+            .down => {
+                _ = self.menu_nav.move(1);
+                self.ui_dirty = true;
+            },
+            .home => {
+                _ = self.menu_nav.first();
+                self.ui_dirty = true;
+            },
+            .end => {
+                _ = self.menu_nav.last();
+                self.ui_dirty = true;
+            },
+            .enter, .space => {
+                if (self.menu_nav.commitActive()) |idx| {
+                    switch (self.menu) {
+                        .presets => if (idx < PRESETS.len) self.applyPreset(PRESETS[idx].kind),
+                        .easing => if (idx < EASINGS.len) self.perform(.{ .easing_pick = EASINGS[idx] }),
+                        .none => {},
+                    }
+                }
+            },
+            else => {
+                // Letter typeahead through `kiln-behaviors.ListNav.typeahead`.
+                const ki = @backingInt(key);
+                if (ki >= @backingInt(host_types.Key.a) and ki <= @backingInt(host_types.Key.z)) {
+                    const ch: u8 = @intCast('a' + (ki - @backingInt(host_types.Key.a)));
+                    if (self.clock_sec - self.typeahead_last_sec > 0.8 or self.typeahead_len >= self.typeahead_buf.len) {
+                        self.typeahead_len = 0;
+                    }
+                    self.typeahead_buf[self.typeahead_len] = ch;
+                    self.typeahead_len += 1;
+                    self.typeahead_last_sec = self.clock_sec;
+                    const prefix = self.typeahead_buf[0..self.typeahead_len];
+                    switch (self.menu) {
+                        .presets => {
+                            var labels: [PRESETS.len][]const u8 = undefined;
+                            for (PRESETS, 0..) |p, i| labels[i] = p.name;
+                            _ = self.menu_nav.typeahead(&labels, prefix);
+                            self.ui_dirty = true;
+                        },
+                        .easing => {
+                            var labels: [EASINGS.len][]const u8 = undefined;
+                            for (EASINGS, 0..) |ek, i| labels[i] = easingName(ek);
+                            _ = self.menu_nav.typeahead(&labels, prefix);
+                            self.ui_dirty = true;
+                        },
+                        .none => {},
+                    }
+                }
+            },
+        }
+    }
+
     fn escape(self: *StudioApp) void {
+        if (self.cancelDrag()) return;
         if (self.menu != .none) {
             self.menu = .none;
         } else if (self.export_open) {
             self.export_open = false;
         } else if (self.notice != null) {
             self.notice = null;
+        } else if (self.focused_id_len > 0) {
+            self.setFocusedId(null);
         } else {
             self.selected_key = null;
             self.selected_stem = null;
         }
+        self.ui_dirty = true;
     }
 
     fn keyDown(self: *StudioApp, key: host_types.Key, mods: host_types.Modifiers) void {
         self.shift_down = mods.shift;
+        self.ui_dirty = true;
 
+        // Active `kiln-behaviors.TextEdit` numeric input owns keys until Enter/Tab/Escape.
         if (self.edit) |*e| {
+            if (mods.ctrl or mods.super) {
+                switch (key) {
+                    .a => e.ed.selectAll(),
+                    else => {},
+                }
+                return;
+            }
             switch (key) {
-                .enter, .tab => self.commitEdit(),
-                .escape => self.edit = null,
-                .backspace, .delete => {
-                    if (e.fresh) {
-                        e.len = 0;
-                        e.fresh = false;
-                    } else if (e.len > 0) {
-                        e.len -= 1;
-                    }
+                .enter => self.commitEdit(),
+                .tab => {
+                    self.commitEdit();
+                    self.stepTabFocus(mods.shift);
                 },
-                .num0, .num1, .num2, .num3, .num4, .num5, .num6, .num7, .num8, .num9 => {
-                    // In the desktop window digits come from the key watcher, with "." and "-".
-                    if (!self.text_from_watch) {
-                        const digit: u8 = @intCast(@backingInt(key) - @backingInt(host_types.Key.num0));
-                        self.typeChar('0' + digit);
-                    }
-                },
-                .minus => if (!self.text_from_watch) self.typeChar('-'),
-                .period, .comma => if (!self.text_from_watch) self.typeChar('.'),
+                .escape => self.cancelEdit(),
+                .backspace => _ = e.ed.backspace(),
+                .delete => _ = e.ed.deleteForward(),
+                .left => e.ed.moveLeft(mods.shift),
+                .right => e.ed.moveRight(mods.shift),
+                .home => e.ed.moveHome(mods.shift),
+                .end => e.ed.moveEnd(mods.shift),
                 else => {},
             }
+            return;
+        }
+
+        // While dragging, only Escape (cancel drag) is allowed; swallow other shortcuts so undo/redo
+        // history can never diverge from the active drag checkpoint.
+        if (self.drag != .none) {
+            if (key == .escape) _ = self.cancelDrag();
+            return;
+        }
+
+        // Open Presets / Easing menus route navigation to `ListNav` (and Tab inside modal).
+        if (self.menu != .none) {
+            if (key == .tab) {
+                self.stepTabFocus(mods.shift);
+                return;
+            }
+            self.handleMenuKey(key);
+            return;
+        }
+
+        // Tab / Shift+Tab focus ring (`TabFocusOrder`, honoring modal barriers).
+        if (key == .tab) {
+            self.stepTabFocus(mods.shift);
             return;
         }
 
@@ -894,27 +1718,72 @@ pub const StudioApp = struct {
                 .z => if (mods.shift) self.doRedo() else self.doUndo(),
                 .y => self.doRedo(),
                 .e => self.perform(.export_toggle),
+                .c => if (self.copyCameraPoseAlloc(self.allocator)) |tmp| self.allocator.free(tmp),
+                .v => _ = self.pasteCameraPose(null),
                 else => {},
             }
             return;
         }
 
+        // Focused control keyboard handling: verify the node is still visible, unoccluded, and enabled.
+        if (self.focusedId()) |fid| {
+            const live_focused = if (self.sem_ptr) |sem| blk: {
+                const n = sem.find(fid) orelse break :blk false;
+                break :blk n.visible and !n.occluded and !n.disabled;
+            } else false;
+            if (!live_focused) {
+                self.setFocusedId(null);
+            } else {
+                const focused_act = ui_mod.actionFromSemId(fid);
+                if (focused_act == .slider and (key == .left or key == .right or key == .minus or key == .equals)) {
+                    const p = focused_act.slider;
+                    const sp = self.spec(p);
+                    var st = behaviors.SliderState.init(0.0, 1.0, params.toFrac(sp, self.paramGet(p)), 0.0);
+                    const dir: f32 = if (key == .right or key == .equals) 1.0 else -1.0;
+                    if (st.nudge(dir * 2.0, mods.shift)) {
+                        self.session.checkpoint("Change a setting");
+                        const inserted = self.paramSet(p, params.fromFrac(sp, st.value));
+                        if (inserted) self.noticeKeyAdded();
+                    }
+                    return;
+                }
+                if (key == .enter and !self.export_open) {
+                    switch (focused_act) {
+                        .number => |p| {
+                            self.beginEdit(p);
+                            return;
+                        },
+                        .none, .block, .slider, .scrub => {},
+                        else => {
+                            self.perform(focused_act);
+                            return;
+                        },
+                    }
+                }
+            }
+        }
+
         switch (key) {
             .escape => self.escape(),
-            .space => self.perform(.play_toggle),
+            .space, .media_play_pause => self.perform(.play_toggle),
+            .media_play => if (!self.vp.playing) self.perform(.play_toggle),
+            .media_pause => if (self.vp.playing) self.perform(.play_toggle),
+            .media_stop => self.perform(.to_start),
+            .media_rewind => self.stepFrames(-10),
+            .media_fast_forward => self.stepFrames(10),
             .num1 => self.vp.mode = .film,
             .num2 => self.vp.mode = .stage,
             .num3 => self.vp.mode = .passes,
             .num4 => self.perform(.audio_toggle),
-            .left => self.stepFrames(if (mods.shift) -10 else -1),
-            .right => self.stepFrames(if (mods.shift) 10 else 1),
+            .left, .comma => self.stepFrames(if (mods.shift) -10 else -1),
+            .right, .period => self.stepFrames(if (mods.shift) 10 else 1),
             .home => self.perform(.to_start),
             .end => {
                 self.vp.playing = false;
                 self.seek(self.duration());
             },
-            .up, .page_up => self.perform(.{ .key_jump = -1 }),
-            .down, .page_down => self.perform(.{ .key_jump = 1 }),
+            .up, .page_up, .left_bracket => self.perform(.{ .key_jump = -1 }),
+            .down, .page_down, .right_bracket => self.perform(.{ .key_jump = 1 }),
             .delete, .backspace => self.perform(.key_delete),
             .k => self.perform(.add_key),
             .l => self.perform(.loop_toggle),
@@ -924,25 +1793,81 @@ pub const StudioApp = struct {
         }
     }
 
-    /// Wheel over the settings panel scrolls it. Returns false when the wheel is not ours.
+    /// Wheel over the settings panel scrolls it via `kiln-behaviors.ScrollState`.
+    /// Returns false when the wheel is not ours.
     pub fn wheel(self: *StudioApp, x: f32, y: f32, dy: f32) bool {
         const layout = self.layout_ptr orelse return false;
         const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return false;
         if (!panel.contains(x, y)) return false;
         const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return true;
-        const max_scroll = @max(0.0, content.h - panel.h);
-        self.inspector_scroll = std.math.clamp(self.inspector_scroll - dy * 36.0, 0.0, max_scroll);
+        self.inspector_scroll.setExtents(panel.w, panel.h, content.w, content.h);
+        _ = self.inspector_scroll.scrollBy(0.0, -dy * 24.0);
+        self.inspector_scroll.addImpulse(0.0, -dy * 140.0);
+        self.ui_dirty = true;
         return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified `AppCallbacks.on_action` (CpuDriver & future Phase 4 kiln-agent)
+    // -----------------------------------------------------------------------
+
+    fn paramFromActionTarget(target: []const u8) ?Param {
+        if (std.mem.startsWith(u8, target, "num.")) return params.fromSemId(target["num.".len..]);
+        return params.fromSemId(target);
+    }
+
+    fn paramActionTargetAvailable(self: *const StudioApp, p: Param) ?[]const u8 {
+        return switch (p) {
+            .look => null,
+            .stem => |id| switch (id) {
+                .master_lufs, .master_ceiling, .master_fade => if (self.session.current.audio != null) null else "no_audio",
+                else => if (self.selected_stem != null) null else "no_stem_selected",
+            },
+            .key_time, .key_pos, .key_target, .key_roll, .key_focus_u, .key_focus_v => if (self.selectedKey() != null) null else "no_keyframe_selected",
+        };
+    }
+
+    fn parseBoundedIndex(act_in: kiln.headless.driver.SemanticAction, max_exclusive: usize) ?usize {
+        if (act_in.value) |v| {
+            const idx = std.fmt.parseUnsigned(usize, v, 10) catch return null;
+            return if (idx < max_exclusive) idx else null;
+        }
+        if (act_in.delta) |d| {
+            if (!std.math.isFinite(d) or d < 0.0) return null;
+            const rounded = @round(d);
+            if (rounded >= @as(f32, @floatFromInt(max_exclusive))) return null;
+            return @intFromFloat(rounded);
+        }
+        return null;
     }
 
     fn onActionCb(raw: *anyopaque, act_in: kiln.headless.driver.SemanticAction) kiln.headless.driver.ActionResult {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
-        const p = params.fromSemId(act_in.target) orelse return .{ .err = "unknown_target" };
-        const sp = self.spec(p);
+        self.ui_dirty = true;
+
+        // Standard semantic verbs
+        if (std.mem.eql(u8, act_in.action, "focus")) {
+            if (act_in.target.len == 0) return .{ .err = "missing_target" };
+            self.setFocusedId(act_in.target);
+            self.focus_visible = true;
+            self.ensureFocusedVisible();
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "click")) {
+            const action = ui_mod.actionFromSemId(act_in.target);
+            if (action == .none) return .{ .err = "unknown_target" };
+            self.perform(action);
+            return .ok;
+        }
         if (std.mem.eql(u8, act_in.action, "text")) {
+            const p = paramFromActionTarget(act_in.target) orelse return .{ .err = "unknown_target" };
+            if (self.paramActionTargetAvailable(p)) |err_code| return .{ .err = err_code };
             const txt = act_in.value orelse return .{ .err = "missing_text" };
+            const sp = self.spec(p);
+            // Parse & validate payload directly first so non-numeric strings fail cleanly instead
+            // of keeping the pre-filled TextEdit value.
             const v = params.parseTyped(sp, txt) orelse return .{ .err = "invalid_number" };
-            self.edit = null;
+            self.cancelEdit();
             if (@abs(v - self.paramGet(p)) >= 1e-6) {
                 self.session.checkpoint("Type a value");
                 const inserted = self.paramSet(p, v);
@@ -951,11 +1876,16 @@ pub const StudioApp = struct {
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "adjust")) {
+            const p = paramFromActionTarget(act_in.target) orelse return .{ .err = "unknown_target" };
+            if (self.paramActionTargetAvailable(p)) |err_code| return .{ .err = err_code };
+            const sp = self.spec(p);
             const next_val: f32 = if (act_in.value) |txt|
                 params.parseTyped(sp, txt) orelse return .{ .err = "invalid_number" }
             else if (act_in.delta) |d| blk: {
                 if (!std.math.isFinite(d)) return .{ .err = "invalid_delta" };
-                break :blk std.math.clamp(self.paramGet(p) + d, sp.min, sp.max);
+                var st = behaviors.SliderState.init(sp.min, sp.max, self.paramGet(p), 0.0);
+                _ = st.setValue(st.value + d);
+                break :blk st.value;
             } else return .{ .err = "missing_delta" };
             if (@abs(next_val - self.paramGet(p)) >= 1e-6) {
                 self.session.checkpoint("Change a setting");
@@ -964,13 +1894,119 @@ pub const StudioApp = struct {
             }
             return .ok;
         }
+
+        // Core Studio domain actions (shared by CpuDriver & Phase 4 kiln-agent)
+        if (std.mem.eql(u8, act_in.action, "seek")) {
+            const t_sec: f64 = if (act_in.value) |txt|
+                std.fmt.parseFloat(f64, txt) catch return .{ .err = "invalid_time" }
+            else if (act_in.delta) |d|
+                @as(f64, d)
+            else
+                return .{ .err = "missing_time" };
+            if (!std.math.isFinite(t_sec)) return .{ .err = "invalid_time" };
+            self.vp.playing = false;
+            self.seek(t_sec);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "play")) {
+            if (!self.vp.playing) self.perform(.play_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "pause")) {
+            if (self.vp.playing) self.perform(.play_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "toggle_play")) {
+            self.perform(.play_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "undo")) {
+            self.doUndo();
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "redo")) {
+            self.doRedo();
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "add_key")) {
+            self.perform(.add_key);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "delete_key")) {
+            self.perform(.key_delete);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "duplicate_key")) {
+            self.perform(.key_duplicate);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "select_key")) {
+            if (act_in.value == null and act_in.delta == null) return .{ .err = "missing_index" };
+            const idx = parseBoundedIndex(act_in, self.session.current.keyframes.len) orelse return .{ .err = "invalid_index" };
+            self.selectKey(idx);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "apply_preset")) {
+            const name = act_in.value orelse return .{ .err = "missing_preset" };
+            const kind = stage_mod.PresetKind.fromString(name) catch return .{ .err = "unknown_preset" };
+            self.applyPreset(kind);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "set_mode")) {
+            const name = act_in.value orelse return .{ .err = "missing_mode" };
+            const mode = std.meta.stringToEnum(pipe_mod.RenderMode, name) orelse return .{ .err = "unknown_mode" };
+            self.perform(.{ .set_view = mode });
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "toggle_camera")) {
+            self.perform(.camera_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "toggle_audio")) {
+            self.perform(.audio_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "toggle_loop")) {
+            self.perform(.loop_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "toggle_mute")) {
+            self.perform(.mute_toggle);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "select_stem") or
+            std.mem.eql(u8, act_in.action, "mute_stem") or
+            std.mem.eql(u8, act_in.action, "solo_stem"))
+        {
+            if (act_in.value == null and act_in.delta == null) return .{ .err = "missing_index" };
+            const stem_count = if (self.session.current.audio) |a| (if (a.stems) |st| st.len else 0) else 0;
+            const idx = parseBoundedIndex(act_in, @min(stem_count, live_mix_mod.MAX_STUDIO_STEMS)) orelse return .{ .err = "invalid_index" };
+            if (std.mem.eql(u8, act_in.action, "select_stem")) {
+                self.perform(.{ .stem_select = idx });
+            } else if (std.mem.eql(u8, act_in.action, "mute_stem")) {
+                self.perform(.{ .stem_mute = idx });
+            } else {
+                self.perform(.{ .stem_solo = idx });
+            }
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "export_start")) {
+            self.perform(.export_start);
+            return .ok;
+        }
+        if (std.mem.eql(u8, act_in.action, "export_cancel")) {
+            self.perform(.export_cancel);
+            return .ok;
+        }
+
         return .{ .err = "action_not_handled" };
     }
 
     fn onEventCb(raw: *anyopaque, ev: host_types.Event) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         switch (ev) {
-            .quit, .resize, .file_drop => {},
+            .quit, .resize => {},
+            .file_drop => |fd| self.handleFileDrop(fd.path, fd.x, fd.y),
             .window_focus => |wf| {
                 if (!wf.focused) {
                     self.shift_down = false;
@@ -984,10 +2020,14 @@ pub const StudioApp = struct {
             .key_down => |k| self.keyDown(k.key, k.mods),
             .key_up => |k| self.shift_down = k.mods.shift,
             .wheel => |w| _ = self.wheel(w.x, w.y, w.dy),
-            .text_input => |ti| {
-                if (!self.text_from_watch) self.typeText(ti.text);
+            .text_input => |ti| self.typeText(ti.text),
+            .paste => |pa| {
+                if (self.edit != null) {
+                    self.typeText(pa.text);
+                } else {
+                    _ = self.pasteCameraPose(pa.text);
+                }
             },
-            .paste => |pa| self.typeText(pa.text),
         }
     }
 
@@ -1000,9 +2040,10 @@ pub const StudioApp = struct {
         self.clock_sec = time_secs;
         const reloaded = self.session.tick(false);
         if (reloaded) self.afterHistory();
-        const bounced = self.live_mix.tick(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, false);
+        const bounced = self.live_mix.tickAt(&self.session.current, self.session.project_dir, self.session.plane_aspect, self.session.revision, time_secs, false);
         if (bounced) self.audio_seek_requested = true;
         const moving = self.vp.update(dt);
+        const scrolling = self.inspector_scroll.step(dt);
 
         if (self.vp.focus_edit) |res| {
             self.vp.focus_edit = null;
@@ -1010,6 +2051,7 @@ pub const StudioApp = struct {
                 self.selected_key = res.key_index;
                 self.noticeKeyAdded();
             }
+            self.ui_dirty = true;
         }
 
         const export_ended = self.export_job.poll();
@@ -1019,11 +2061,19 @@ pub const StudioApp = struct {
         if (self.notice) |*n| {
             if (time_secs < n.shown_sec) n.shown_sec = time_secs;
             const age = time_secs - n.shown_sec;
-            if (age > n.life_sec) self.notice = null else notice_live = true;
+            if (age > n.life_sec) {
+                self.notice = null;
+                self.ui_dirty = true;
+            } else {
+                notice_live = true;
+            }
         }
 
-        return moving or reloaded or bounced or self.live_mix.dirty_bounce or self.drag != .none or
-            self.vp.dragging_orbit or self.export_job.isRunning() or export_ended or notice_live or self.edit != null;
+        if (moving or scrolling or reloaded or bounced or export_ended) self.ui_dirty = true;
+
+        return moving or scrolling or reloaded or bounced or self.live_mix.dirty_bounce or
+            self.live_mix.isBouncingAsync() or self.drag != .none or self.vp.dragging_orbit or
+            self.export_job.isRunning() or export_ended or notice_live or self.edit != null;
     }
 
     // -----------------------------------------------------------------------
@@ -1032,14 +2082,12 @@ pub const StudioApp = struct {
 
     fn computeMetrics(self: *StudioApp, w: f32, h: f32) Metrics {
         const want_dock = dock.height(self);
-        // The picture always keeps at least 240 px of height; a very tall timeline is clipped.
         const dock_h = @min(want_dock, @max(120.0, h - TOPBAR_H - 1.0 - 240.0));
         const show_levels = self.audio_open and self.live_mix.hasAudio() and w >= 1200.0;
         const levels_w: f32 = if (show_levels) LEVELS_W else 0.0;
         const viewer_w = @max(64.0, w - INSPECTOR_W - 1.0 - levels_w);
         const viewer_h = @max(64.0, h - TOPBAR_H - 1.0 - dock_h);
 
-        // Fit a 16:9 picture: the export is 16:9, so the preview shows the same framing.
         var pic_w = viewer_w;
         var pic_h = @floor(pic_w * 9.0 / 16.0);
         if (pic_h > viewer_h) {
@@ -1085,7 +2133,6 @@ pub const StudioApp = struct {
             .backgroundColor = col.surface,
         });
 
-        // Left: which project, and whether it is saved.
         ui_mod.open(.{ .layout = .{
             .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
             .childGap = 9,
@@ -1118,7 +2165,6 @@ pub const StudioApp = struct {
         ui.sem.annotate(status_id, .{ .id = "project.status", .role = .text, .label = "Project file", .value = status.text });
         ui_mod.close();
 
-        // Centre: what the picture area shows.
         const tabs_id = clay_mod.id("view.tabs");
         ui_mod.open(.{
             .id = tabs_id,
@@ -1133,20 +2179,19 @@ pub const StudioApp = struct {
             .cornerRadius = clay_mod.cornerRadius(7),
             .border = .{ .color = col.line, .width = clay_mod.borderAll(1) },
         });
-        _ = ui_mod.button(ui, "mode.film", "Film", .{ .set_view = .film }, .{ .style = .ghost, .active = self.vp.mode == .film, .hint = "1", .pad_x = 11 });
-        _ = ui_mod.button(ui, "mode.stage", "Stage", .{ .set_view = .stage }, .{ .style = .ghost, .active = self.vp.mode == .stage, .hint = "2", .pad_x = 11 });
-        _ = ui_mod.button(ui, "mode.passes", "Passes", .{ .set_view = .passes }, .{ .style = .ghost, .active = self.vp.mode == .passes, .hint = "3", .pad_x = 11 });
+        _ = ui_mod.button(ui, "mode.film", "Film", .{ .style = .ghost, .role = .tab, .active = self.vp.mode == .film, .hint = "1", .pad_x = 11 });
+        _ = ui_mod.button(ui, "mode.stage", "Stage", .{ .style = .ghost, .role = .tab, .active = self.vp.mode == .stage, .hint = "2", .pad_x = 11 });
+        _ = ui_mod.button(ui, "mode.passes", "Passes", .{ .style = .ghost, .role = .tab, .active = self.vp.mode == .passes, .hint = "3", .pad_x = 11 });
         ui_mod.close();
 
-        // Right: undo, redo, export.
         ui_mod.open(.{ .layout = .{
             .sizing = .{ .width = ui_mod.grow(), .height = ui_mod.fit() },
             .childGap = 4,
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
         } });
-        _ = ui_mod.button(ui, "history.undo", "Undo", .undo, .{ .style = .ghost, .disabled = !self.session.canUndo(), .height = 28 });
-        _ = ui_mod.button(ui, "history.redo", "Redo", .redo, .{ .style = .ghost, .disabled = !self.session.canRedo(), .height = 28 });
+        _ = ui_mod.button(ui, "history.undo", "Undo", .{ .style = .ghost, .disabled = !self.session.canUndo(), .height = 28 });
+        _ = ui_mod.button(ui, "history.redo", "Redo", .{ .style = .ghost, .disabled = !self.session.canRedo(), .height = 28 });
         ui_mod.gapW(8);
         overlays.exportButton(self, ui);
         ui_mod.close();
@@ -1193,15 +2238,22 @@ pub const StudioApp = struct {
     fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.layout_ptr = layout;
-        self.hits.reset();
+        self.sem_ptr = sem;
         self.eval = self.vp.currentEval();
         if (self.selected_key) |i| {
             if (i >= self.session.current.keyframes.len) self.selected_key = null;
         }
+        self.passes.beginLayout(self.session.project_dir, self.session.current.states, self.session.sources_hash);
 
         const m = self.computeMetrics(layout.logical_w, layout.logical_h);
         self.metrics = m;
-        var ui = Ui{ .layout = layout, .sem = sem, .hits = &self.hits };
+        var ui = Ui{
+            .layout = layout,
+            .sem = sem,
+            .passes = &self.passes,
+            .focused_id = self.focusedId(),
+            .focus_visible = self.focus_visible,
+        };
 
         ui_mod.open(.{
             .id = clay_mod.id("studio.root"),
@@ -1228,12 +2280,58 @@ pub const StudioApp = struct {
 
         dock.draw(self, &ui, m);
 
-        // Floating layers last, so they draw and hit-test above everything else.
-        ui.overlay = true;
+        // Floating modal layers last so they draw and occlude above everything else.
         overlays.draw(self, &ui, m);
-        ui.overlay = false;
 
         ui_mod.close();
+    }
+
+    /// Attempts O(1) `replayPatched()` for meter / export progress updates when layout geometry
+    /// is stable and `renderer.retainedFrameValid()`. Returns true if patched slots were updated.
+    fn patchLiveProgressMeters(self: *const StudioApp, renderer: *kiln.gfx.renderer.Renderer) bool {
+        var patched = false;
+        if (self.live_mix.hasAudio()) {
+            const levels = self.live_mix.levelsAt(self.vp.playhead_sec);
+            const master_frac = if (self.muted) 0.0 else live_mix_mod.dbToMeterFrac(levels.master_db);
+            if (renderer.findRectSlot(clay_mod.id("meter.mix.bar").id)) |slot| {
+                renderer.patchRectFillFraction(slot, master_frac, ui_mod.colorU8(col.ink2));
+                patched = true;
+            }
+            if (self.audio_open) {
+                if (self.live_mix.bounced) |*b| {
+                    const n = @min(levels.stem_count, b.stems.len);
+                    var id_buf: [32]u8 = undefined;
+                    for (0..n) |i| {
+                        const sid = std.fmt.bufPrint(&id_buf, "meter.stem.{d}", .{i}) catch continue;
+                        if (renderer.findRectSlot(clay_mod.id(sid).id)) |slot| {
+                            const c = ui_mod.parseHex(b.stems[i].color) orelse col.stems[i % col.stems.len];
+                            renderer.patchRectFillFraction(slot, live_mix_mod.dbToMeterFrac(levels.stem_db[i]), ui_mod.colorU8(c));
+                            patched = true;
+                        }
+                    }
+                    if (renderer.findRectSlot(clay_mod.id("meter.room").id)) |slot| {
+                        renderer.patchRectFillFraction(slot, live_mix_mod.dbToMeterFrac(levels.reverb_db), ui_mod.colorU8(col.stems[3]));
+                        patched = true;
+                    }
+                    if (renderer.findRectSlot(clay_mod.id("meter.master").id)) |slot| {
+                        renderer.patchRectFillFraction(slot, live_mix_mod.dbToMeterFrac(levels.master_db), ui_mod.colorU8(col.white));
+                        patched = true;
+                    }
+                }
+            }
+        }
+        if (self.export_job.isRunning()) {
+            const frac = self.export_job.fraction();
+            if (renderer.findRectSlot(clay_mod.id("export.btn.progress").id)) |slot| {
+                renderer.patchRectFillFraction(slot, frac, ui_mod.colorU8(col.white));
+                patched = true;
+            }
+            if (renderer.findRectSlot(clay_mod.id("export.panel.progress").id)) |slot| {
+                renderer.patchRectFillFraction(slot, frac, ui_mod.colorU8(col.white));
+                patched = true;
+            }
+        }
+        return patched;
     }
 };
 
@@ -1242,48 +2340,22 @@ pub const StudioApp = struct {
 // ---------------------------------------------------------------------------
 
 const sdl = kiln.host.sdl3.sdl;
-
-const SdlEventFilter = *const fn (userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool;
 // Local shim (https://github.com/0xBreadguy/kiln/issues/33): `kiln.host.sdl3.sdl` omits `SDL_SetWindowMinimumSize`.
 extern "c" fn SDL_SetWindowMinimumSize(window: ?*sdl.SDL_Window, min_w: c_int, min_h: c_int) bool;
-// Temporary desktop text watcher; Phase 2 replaces this with Kiln 1.0 `startTextInput()` + `.text_input`.
-extern "c" fn SDL_AddEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) bool;
-extern "c" fn SDL_RemoveEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) void;
 
-// SDL keycodes for the characters a number field accepts. Kiln's key enum covers letters,
-// top-row digits and navigation, so "." and "-" and the number pad are read here instead.
-const SDLK_COMMA: u32 = 0x2c;
-const SDLK_MINUS: u32 = 0x2d;
-const SDLK_PERIOD: u32 = 0x2e;
-const SDLK_KP_MINUS: u32 = 0x40000056;
-const SDLK_KP_1: u32 = 0x40000059;
-const SDLK_KP_9: u32 = 0x40000061;
-const SDLK_KP_0: u32 = 0x40000062;
-const SDLK_KP_PERIOD: u32 = 0x40000063;
-
-fn charForKeycode(k: u32) ?u8 {
-    return switch (k) {
-        '0'...'9' => @intCast(k),
-        SDLK_PERIOD, SDLK_KP_PERIOD, SDLK_COMMA => '.',
-        SDLK_MINUS, SDLK_KP_MINUS => '-',
-        SDLK_KP_0 => '0',
-        SDLK_KP_1...SDLK_KP_9 => @intCast('1' + (k - SDLK_KP_1)),
-        else => null,
-    };
-}
-
-fn textWatch(userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool {
-    const app: *StudioApp = @ptrCast(@alignCast(userdata orelse return true));
-    if (event.*.type == sdl.SDL_EVENT_KEY_DOWN and app.edit != null) {
-        if (charForKeycode(@intCast(event.*.key.key))) |ch| app.typeChar(ch);
-    }
-    return true;
+// Local shim (https://github.com/0xBreadguy/kiln/issues/42): `DesktopWindow.setClipboardText` calls
+// `allocator.dupeZ` which was removed in Zig 0.17.1.
+fn setClipboardTextShim(allocator: std.mem.Allocator, text: []const u8) void {
+    const z = allocator.dupeSentinel(u8, text, 0) catch return;
+    defer allocator.free(z);
+    _ = sdl.SDL_SetClipboardText(z.ptr);
 }
 
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
-    app.text_from_watch = true;
+    // Interactive desktop Studio runs debounced audio re-bounces off-thread so slider drags never stall 60 fps.
+    app.live_mix.async_enabled = true;
 
     const title = try std.fmt.allocPrintSentinel(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name}, 0);
     defer allocator.free(title);
@@ -1298,11 +2370,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         .vsync = true,
     });
     defer win.deinit();
-    // Below this the timeline's label column and the settings panel leave no room for the picture.
+    // Release CustomPass GL handles while the GL context is still current.
+    defer app.passes.releaseGl(true);
     _ = SDL_SetWindowMinimumSize(win.window, 1100, 680);
-
-    _ = SDL_AddEventWatch(textWatch, app);
-    defer SDL_RemoveEventWatch(textWatch, app);
 
     const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
         .fb_width = win.fb_w,
@@ -1314,7 +2384,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 
     const layout = try clay_mod.LayoutContext.init(
         allocator,
-        .{ .width = win.logical_w, .height = win.logical_h, .max_elements = 8192 },
+        .{ .width = win.logical_w, .height = win.logical_h, .max_elements = 4096 },
         kiln.text.atlas.TextAtlas.measureCallback,
         renderer.text_atlas,
     );
@@ -1331,71 +2401,120 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var timer = safe_fs.Timer.start();
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
-    // Presses that started on the picture keep going to the picture until release.
     var picture_drag = false;
+    var text_input_active = false;
+    var last_mouse_x: f32 = 0.0;
+    var last_mouse_y: f32 = 0.0;
+    var last_hover_hash: u64 = 0;
+    var last_export_pct: u32 = 999;
+    var has_rendered = false;
 
     while (running) {
         const wait_ms = pacer.status.waitTimeoutMs();
+        var pointer_moved = false;
         if (win.nextEvent(wait_ms)) |first_ev| {
             var ev: ?host_types.Event = first_ev;
             while (ev) |cur| : (ev = win.pollEvent()) {
-                // Keep event-time clock fresh across 4 Hz idle waits so double-click detection stays accurate.
                 app.clock_sec = elapsed + @as(f64, @floatFromInt(timer.readNs())) / 1_000_000_000.0;
                 pacer.invalidate();
                 switch (cur) {
                     .quit => running = false,
-                    .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
+                    .resize => |r| {
+                        layout.setDimensions(r.logical_w, r.logical_h);
+                        app.ui_dirty = true;
+                    },
                     .window_focus => |wf| {
                         if (!wf.focused) picture_drag = false;
                         StudioApp.onEventCb(app, cur);
+                        app.ui_dirty = true;
                     },
                     .pointer_move => |p| {
+                        last_mouse_x = p.x;
+                        last_mouse_y = p.y;
+                        pointer_moved = true;
                         app.shift_down = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
                         layout.setPointerState(p.x, p.y, app.isDragging() or picture_drag);
                         if (app.isDragging()) {
                             StudioApp.onEventCb(app, cur);
-                        } else {
-                            _ = renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0);
+                            app.ui_dirty = true;
+                        } else if (renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
+                            app.ui_dirty = true;
                         }
+                        win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_down => |p| {
+                        last_mouse_x = p.x;
+                        last_mouse_y = p.y;
                         layout.setPointerState(p.x, p.y, true);
                         if (app.wantsPointer(p.x, p.y)) {
                             StudioApp.onEventCb(app, cur);
                         } else {
-                            // Finish any typing and close the export panel before the picture
-                            // takes the press.
                             StudioApp.onEventCb(app, cur);
                             if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
                                 picture_drag = true;
                             }
                         }
+                        app.ui_dirty = true;
+                        win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_up => |p| {
+                        last_mouse_x = p.x;
+                        last_mouse_y = p.y;
                         layout.setPointerState(p.x, p.y, false);
                         if (picture_drag) {
                             _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
                             picture_drag = false;
                         }
                         StudioApp.onEventCb(app, cur);
+                        app.ui_dirty = true;
+                        win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .wheel => |w| {
                         if (!app.wheel(w.x, w.y, w.dy)) {
                             _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
                         }
+                        app.ui_dirty = true;
                     },
                     .key_down => |k| {
-                        // Esc closes a menu or panel, or clears the selection. It never quits:
-                        // close the window, or press Ctrl+Q.
-                        if (k.key == .q and (k.mods.ctrl or k.mods.super)) running = false else StudioApp.onEventCb(app, cur);
+                        if (k.key == .q and (k.mods.ctrl or k.mods.super)) {
+                            running = false;
+                        } else if ((k.mods.ctrl or k.mods.super) and k.key == .c) {
+                            if (app.edit) |*e| {
+                                const clip = if (e.ed.hasSelection()) e.ed.selectedText() else e.text();
+                                setClipboardTextShim(allocator, clip);
+                            } else if (app.copyCameraPoseAlloc(allocator)) |json| {
+                                defer allocator.free(json);
+                                setClipboardTextShim(allocator, json);
+                            }
+                        } else if ((k.mods.ctrl or k.mods.super) and k.key == .v) {
+                            if (win.getClipboardText(allocator) catch null) |clip| {
+                                defer allocator.free(clip);
+                                StudioApp.onEventCb(app, .{ .paste = .{ .text = clip, .source = .user } });
+                            } else {
+                                StudioApp.onEventCb(app, cur);
+                            }
+                        } else {
+                            StudioApp.onEventCb(app, cur);
+                        }
+                        app.ui_dirty = true;
+                        win.setCursor(app.desiredCursor(last_mouse_x, last_mouse_y));
                     },
                     .key_up => StudioApp.onEventCb(app, cur),
-                    .text_input, .paste => StudioApp.onEventCb(app, cur),
-                    .file_drop => {},
+                    .text_input, .paste, .file_drop => {
+                        StudioApp.onEventCb(app, cur);
+                        app.ui_dirty = true;
+                    },
                 }
             }
         }
         if (!running) break;
+
+        // Sync SDL3 IME / text input lifecycle with `kiln-behaviors.TextEdit`.
+        const want_text = app.edit != null;
+        if (want_text != text_input_active) {
+            if (want_text) win.startTextInput() else win.stopTextInput();
+            text_input_active = want_text;
+        }
 
         const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lapNs())) / 1_000_000_000.0);
         const dt = pacer.motionDt(raw_dt);
@@ -1404,7 +2523,6 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         const playhead_before = app.vp.playhead_sec;
         const moving = StudioApp.updateCb(app, dt, elapsed, frame_idx);
 
-        // When there is a soundtrack, the sound card's clock drives the playhead during playback.
         if (app.live_mix.playbackBuffer()) |pb| {
             audio_player.setMuted(app.muted);
             if (app.audio_seek_requested) {
@@ -1416,37 +2534,79 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                 if (audio_player.pumpAndClockSec(pb)) |audio_t| {
                     const dur = app.session.current.meta.duration_sec;
                     if (!app.vp.loop and audio_t + 0.25 < playhead_before) {
-                        // The sound wrapped back to the start: with Loop off, stop on the last frame.
                         app.vp.playing = false;
                         app.vp.playhead_sec = dur;
                         audio_player.setPlaying(false, dur, pb.frames);
                     } else {
                         app.vp.playhead_sec = std.math.clamp(audio_t, 0.0, dur);
                     }
+                    app.ui_dirty = true;
                 }
             }
         } else {
             audio_player.setPlaying(false, 0.0, 0);
         }
 
-        layout.beginLayout();
-        sem.reset();
-        StudioApp.layoutCb(app, layout, &sem);
-        const cmds = layout.endLayout();
-        sem.resolve(layout);
+        // Check whether hover target or integer export percentage changed since the last full frame.
+        if (pointer_moved) {
+            const cur_hover_hash: u64 = if (app.hitInteractiveNode(last_mouse_x, last_mouse_y)) |n|
+                std.hash.Wyhash.hash(0, n.id)
+            else
+                0;
+            if (cur_hover_hash != last_hover_hash) {
+                last_hover_hash = cur_hover_hash;
+                app.ui_dirty = true;
+            }
+        }
+        const cur_export_pct: u32 = if (app.export_job.isRunning())
+            @intFromFloat(@round(app.export_job.fraction() * 100.0))
+        else
+            999;
+        const export_pct_changed = cur_export_pct != last_export_pct;
+        if (export_pct_changed) {
+            last_export_pct = cur_export_pct;
+            app.ui_dirty = true;
+        }
 
-        renderer.render(cmds, .{
-            .logical_w = win.logical_w,
-            .logical_h = win.logical_h,
-            .fb_w = win.fb_w,
-            .fb_h = win.fb_h,
-            .dpr = win.dpr,
-            .time_secs = elapsed,
-            .dt_secs = dt,
-            .frame_index = frame_idx,
-            .headless = false,
-            .semantics = &sem,
-        });
+        // Upload filmstrip thumbnails ONLY when the thumbnail fingerprint changes (before render snapshots revision).
+        const thumbs_fp = passes_mod.StudioPasses.thumbFingerprint(app.session.current.states, app.session.sources_hash);
+        if (app.passes.thumb_sources_hash != thumbs_fp) {
+            app.passes.syncThumbnails(&renderer.textures, app.session.project_dir, app.session.current.states, app.session.sources_hash);
+            app.ui_dirty = true;
+        }
+
+        // Retained fast paths: skip Clay layout & VBO rebuild when frame geometry is stable.
+        const can_replay = has_rendered and !app.ui_dirty and renderer.retainedFrameValid();
+        if (can_replay) {
+            if (app.export_job.isRunning() and app.patchLiveProgressMeters(renderer)) {
+                renderer.replayPatched(CLEAR_COLOR);
+            } else {
+                renderer.replayStable(CLEAR_COLOR);
+            }
+        } else {
+            layout.beginLayout();
+            sem.reset();
+            StudioApp.layoutCb(app, layout, &sem);
+            const cmds = layout.endLayout();
+            sem.resolve(layout);
+
+            renderer.render(cmds, .{
+                .logical_w = win.logical_w,
+                .logical_h = win.logical_h,
+                .fb_w = win.fb_w,
+                .fb_h = win.fb_h,
+                .dpr = win.dpr,
+                .clear_color = CLEAR_COLOR,
+                .time_secs = elapsed,
+                .dt_secs = dt,
+                .frame_index = frame_idx,
+                .headless = false,
+                .semantics = &sem,
+            });
+            app.ui_dirty = false;
+            has_rendered = true;
+        }
+
         win.swapBuffers();
         frame_idx += 1;
         _ = pacer.finishFrame(false, null, moving, true, false, false);
@@ -1463,6 +2623,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 pub const VerifyStudioSummary = struct {
     prepare_calls: u64,
     focus_clicks: u64,
+    peak_elements: i32,
 };
 
 pub const VERIFY_SHOTS = [_][]const u8{
@@ -1483,10 +2644,11 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     var out_buf: [4096]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const stdout = &stdout_w.interface;
-    try stdout.print("[dolly-studio-verify] PASS: {d} studio states rendered ({d} prepares, {d} focus click, undo and two-way stage.json verified)\n", .{
+    try stdout.print("[dolly-studio-verify] PASS: {d} studio states rendered ({d} prepares, {d} focus click, peak {d} elements, undo and two-way stage.json verified)\n", .{
         VERIFY_SHOTS.len,
         summary.prepare_calls,
         summary.focus_clicks,
+        summary.peak_elements,
     });
     try stdout.writeAll("  screenshots:");
     for (VERIFY_SHOTS) |name| {
@@ -1498,19 +2660,18 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     try stdout.flush();
 }
 
-/// Kiln's headless layout currently hardcodes 2048 elements (https://github.com/0xBreadguy/kiln/issues/34);
-/// staying under it keeps every state drawable.
-const HEADLESS_ELEMENT_BUDGET: i32 = 2000;
+/// Phase 2 `CustomPass` timeline collapses worst-case Clay element count well below 600.
+const HEADLESS_ELEMENT_BUDGET: i32 = 600;
 
-fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, comptime name: []const u8) !void {
-    // The driver only draws when it is stepped, so step it to pick up whatever just changed.
-    // Twice, because a few sizes (the scroll thumb) are read back from the frame before.
+fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, peak_elements: *i32, comptime name: []const u8) !void {
     driver.stepOne();
     driver.stepOne();
     resp.clearRetainingCapacity();
     try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"" ++ name ++ "\"}", &resp.writer);
     if (std.mem.find(u8, resp.written(), "\"ok\":true") == null) return error.StudioSnapshotFailed;
-    if (driver.layout_ctx.elementCount() > HEADLESS_ELEMENT_BUDGET) return error.StudioLayoutTooLarge;
+    const elems = driver.layout_ctx.elementCount();
+    if (elems > peak_elements.*) peak_elements.* = elems;
+    if (elems > HEADLESS_ELEMENT_BUDGET) return error.StudioLayoutTooLarge;
 }
 
 fn act(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, comptime json: []const u8) !void {
@@ -1525,6 +2686,8 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
 
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
+    // Interactive desktop Studio runs debounced audio re-bounces off-thread so slider drags never stall 60 fps.
+    app.live_mix.async_enabled = true;
 
     gl_mod.preferSyncSoftwareJit();
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
@@ -1534,17 +2697,18 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         .output_dir = out_dir,
     }, STUDIO_ATLAS, app.callbacks());
     defer driver.deinit();
+    // Release CustomPass GL resources before HeadlessDriver tears down its EGL context.
+    defer app.passes.releaseGl(true);
 
     var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
+    var peak_elements: i32 = 0;
 
-    // 1. Film, nothing selected. File names are relative: Kiln confines writes to `output_dir`.
-    try snapshot(&driver, &resp, "studio-film.png");
+    // 1. Film, nothing selected.
+    try snapshot(&driver, &resp, &peak_elements, "studio-film.png");
     if (std.mem.find(u8, resp.written(), "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
     if (std.mem.find(u8, resp.written(), "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
     if (std.mem.find(u8, resp.written(), "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
-    // Keep the list of named controls beside the screenshots, so the studio can be checked
-    // (and driven) by reading as well as by looking.
     {
         const nodes_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, "studio-film.json" });
         defer allocator.free(nodes_path);
@@ -1559,9 +2723,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     resp.clearRetainingCapacity();
     try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":90}", &resp.writer);
 
-    // 3. Undo takes the focus click back, byte for byte; redo restores it. (On a project
-    //    this check has already run on, the click lands on the focus it set last time, so
-    //    the two states can be equal; what must hold is that each step is exact.)
+    // 3. Undo takes the focus click back, byte for byte; redo restores it.
     {
         if (!app.session.canUndo()) return error.FocusClickNotUndoable;
         const after_click = try stage_mod.serializeAlloc(allocator, &app.session.current);
@@ -1581,7 +2743,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     app.perform(.camera_toggle);
     const mid_key = app.session.current.keyframes.len / 2;
     app.perform(.{ .select_key = mid_key });
-    try snapshot(&driver, &resp, "studio-key.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-key.png");
     if (std.mem.find(u8, resp.written(), "\"id\":\"key.time\"") == null) return error.MissingKeyframeInspector;
     if (app.selected_key != mid_key) return error.KeySelectFailed;
 
@@ -1589,9 +2751,8 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     app.perform(.camera_toggle);
     app.perform(.deselect);
     app.perform(.presets_toggle);
-    try snapshot(&driver, &resp, "studio-presets.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-presets.png");
     {
-        // Background controls must be blocked by the modal presets menu under Kiln 1.0 semantics.
         resp.clearRetainingCapacity();
         try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}", &resp.writer);
         if (std.mem.find(u8, resp.written(), "\"target_occluded\"") == null) return error.ModalOcclusionNotEnforced;
@@ -1614,10 +2775,10 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     // 6. Stage and Passes views.
     try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.stage\"}");
     if (app.vp.mode != .stage) return error.StageModeSwitchFailed;
-    try snapshot(&driver, &resp, "studio-stage.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-stage.png");
     try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.passes\"}");
     if (app.vp.mode != .passes) return error.PassesModeSwitchFailed;
-    try snapshot(&driver, &resp, "studio-passes.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-passes.png");
     try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"mode.film\"}");
 
     // 7. Sound rows open in the timeline, with the first camera-ridden sound selected.
@@ -1633,17 +2794,16 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         }
         app.vp.seekTo(@min(2.2, app.session.current.meta.duration_sec));
     }
-    try snapshot(&driver, &resp, "studio-audio.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-audio.png");
     if (app.vp.mode != .film) return error.PictureLeftTheScreen;
     if (app.live_mix.hasAudio()) {
         if (std.mem.find(u8, resp.written(), "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
     }
 
-    // 8. The export panel: before rendering, then as it looks part-way through. The second
-    //    one sets the progress by hand, because a real 4K render is far too slow for a check.
+    // 8. The export panel (modal): before rendering, then part-way through.
     app.perform(.audio_toggle);
     app.perform(.export_toggle);
-    try snapshot(&driver, &resp, "studio-export.png");
+    try snapshot(&driver, &resp, &peak_elements, "studio-export.png");
     if (std.mem.find(u8, resp.written(), "\"id\":\"export.render\"") == null) return error.MissingExportPanel;
     {
         const total = app.session.current.totalFrames();
@@ -1655,13 +2815,12 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
             app.export_job.frame.store(0, .release);
             app.export_job.total.store(0, .release);
         }
-        try snapshot(&driver, &resp, "studio-exporting.png");
+        try snapshot(&driver, &resp, &peak_elements, "studio-exporting.png");
         if (std.mem.find(u8, resp.written(), "\"id\":\"export.cancel\"") == null) return error.MissingExportCancel;
     }
     app.perform(.export_toggle);
 
-    // 9. A film with no soundtrack says so and offers one. Taking the sound away is an edit
-    //    like any other, so undo brings it back exactly.
+    // 9. A film with no soundtrack says so and offers one.
     if (app.session.current.audio != null) {
         const with_sound = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(with_sound);
@@ -1669,7 +2828,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         app.session.current.audio = null;
         app.session.markDirty();
         app.vp.seekTo(0.0);
-        try snapshot(&driver, &resp, "studio-no-audio.png");
+        try snapshot(&driver, &resp, &peak_elements, "studio-no-audio.png");
         if (std.mem.find(u8, resp.written(), "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
         if (app.session.undo() == null) return error.UndoDidNothing;
         const back = try stage_mod.serializeAlloc(allocator, &app.session.current);
@@ -1677,7 +2836,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         if (!std.mem.eql(u8, with_sound, back)) return error.SoundtrackUndoMismatch;
         _ = app.live_mix.tick(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, true);
     } else {
-        try snapshot(&driver, &resp, "studio-no-audio.png");
+        try snapshot(&driver, &resp, &peak_elements, "studio-no-audio.png");
         if (std.mem.find(u8, resp.written(), "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
     }
 
@@ -1704,5 +2863,6 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     return .{
         .prepare_calls = app.vp.prepare_calls,
         .focus_clicks = app.vp.focus_clicks,
+        .peak_elements = peak_elements,
     };
 }

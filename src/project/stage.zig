@@ -171,6 +171,16 @@ pub fn parseStrictUnsigned(comptime T: type, s: []const u8) ?T {
     return std.fmt.parseInt(T, s, 10) catch null;
 }
 
+/// Strict `WxH` size for CLI values such as `dolly capture --size`: two strict unsigned integers
+/// (see `parseStrictUnsigned`) joined by one `x`, both non-zero, with nothing before or after.
+pub fn parseStrictSize(s: []const u8) ?[2]u32 {
+    const x = std.mem.indexOfScalar(u8, s, 'x') orelse return null;
+    const w = parseStrictUnsigned(u32, s[0..x]) orelse return null;
+    const h = parseStrictUnsigned(u32, s[x + 1 ..]) orelse return null;
+    if (w == 0 or h == 0) return null;
+    return .{ w, h };
+}
+
 pub const Meta = struct {
     name: []const u8 = "dolly-stage",
     fps: u32 = 60,
@@ -649,10 +659,23 @@ pub const Stage = struct {
     }
 
     pub fn totalFrames(self: *const Stage) u64 {
-        const raw = @round(self.meta.duration_sec * @as(f64, @floatFromInt(self.meta.fps)));
-        return @max(@as(u64, 1), @as(u64, @intFromFloat(raw)));
+        return totalFramesFor(self.meta.duration_sec, self.meta.fps);
     }
 };
+
+/// Frames a film of `duration_sec` at `fps` renders: indices `0..<total`, frame `k` shown at
+/// `k / fps`. Export, recording and the audio length (`wav.samplesForStage`) all derive from this.
+pub fn totalFramesFor(duration_sec: f64, fps: u32) u64 {
+    const raw = @round(duration_sec * @as(f64, @floatFromInt(fps)));
+    return @max(@as(u64, 1), @as(u64, @intFromFloat(raw)));
+}
+
+/// Index of the first rendered frame whose time is at or after `t_sec` (the frame on which a
+/// state switch or cue at `t_sec` first appears). The tolerance absorbs float noise in times
+/// that sit exactly on a frame, such as 47/24.
+fn firstFrameAtOrAfter(t_sec: f64, fps: u32) f64 {
+    return @ceil(t_sec * @as(f64, @floatFromInt(fps)) - 1e-6);
+}
 
 /// Timeline items a duration would leave unplayable. Changing `meta.duration_sec` never retimes
 /// anything, so `dolly meta` and MCP `set_meta` report these instead of silently dropping them.
@@ -693,25 +716,34 @@ pub const PastEnd = struct {
     }
 };
 
-pub fn pastEnd(s: *const Stage, duration_sec: f64) PastEnd {
+/// What a film of `duration_sec` at `fps` leaves unplayable, judged on the frame grid the renderer
+/// uses (`totalFramesFor`): an item is past the end when no rendered frame reaches it, even if its
+/// time is below `duration_sec`. Shared by `dolly meta` and MCP `set_meta`.
+pub fn pastEnd(s: *const Stage, duration_sec: f64, fps: u32) PastEnd {
     const eps = 1e-9;
+    const total: f64 = @floatFromInt(totalFramesFor(duration_sec, fps));
+    // The rendered film (and its audio) ends at `total / fps`. Terminal items (the last keyframe,
+    // a stem envelope's end) may sit at the declared duration even when rounding ends the film a
+    // fraction of a frame earlier.
+    const film_end = total / @as(f64, @floatFromInt(fps));
+    const terminal_end = @max(duration_sec, film_end);
     var r = PastEnd{};
     for (s.keyframes) |kf| {
-        if (kf.t_sec > duration_sec + eps) r.keyframes += 1;
+        if (kf.t_sec > terminal_end + eps) r.keyframes += 1;
     }
     for (s.states, 0..) |st, i| {
-        if (i > 0 and st.t_sec >= duration_sec - eps) r.states += 1;
+        if (i > 0 and firstFrameAtOrAfter(st.t_sec, fps) >= total) r.states += 1;
     }
     for (s.cues) |c| {
-        if (c.t_sec > 0.0 and c.t_sec >= duration_sec - eps) r.cues += 1;
+        if (c.t_sec > 0.0 and firstFrameAtOrAfter(c.t_sec, fps) >= total) r.cues += 1;
     }
     if (s.audio) |aud| {
         if (aud.stems) |stems| {
             for (stems) |st| {
                 const late = switch (st.source) {
-                    .tone => |tn| tn.start_sec >= duration_sec - eps or (if (tn.end_sec) |e| e > duration_sec + eps else false),
-                    .noise => |ns| ns.start_sec >= duration_sec - eps or (if (ns.end_sec) |e| e > duration_sec + eps else false),
-                    .wav => |wv| wv.offset_sec >= duration_sec - eps,
+                    .tone => |tn| tn.start_sec >= film_end - eps or (if (tn.end_sec) |e| e > terminal_end + eps else false),
+                    .noise => |ns| ns.start_sec >= film_end - eps or (if (ns.end_sec) |e| e > terminal_end + eps else false),
+                    .wav => |wv| wv.offset_sec >= film_end - eps,
                     else => false,
                 };
                 if (late) r.stem_ends += 1;

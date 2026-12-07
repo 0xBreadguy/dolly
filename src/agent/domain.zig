@@ -609,17 +609,24 @@ pub fn executeAct(
     if (std.mem.eql(u8, action, "set_meta")) {
         var next_dur = s.meta.duration_sec;
         var next_fps = s.meta.fps;
-        const dur_arg = getFloat(args, "duration_sec");
+        // Validate every supplied value before touching the stage, so a rejected call writes nothing.
+        const dur_arg = try strictMetaNumber(args, "duration_sec");
         if (dur_arg) |d| {
             try stage_mod.validateDuration(d);
             next_dur = d;
         }
-        if (getInt(args, "fps")) |f| next_fps = try stage_mod.validateFps(f);
+        const fps_arg = try strictMetaNumber(args, "fps");
+        if (fps_arg) |f| {
+            // 24.0 is 24; 24.9 is not silently truncated.
+            if (@trunc(f) != f or f < 0.0 or f > 1000.0) return error.InvalidFps;
+            next_fps = try stage_mod.validateFps(@intFromFloat(f));
+        }
 
-        // `set_meta` never retimes the timeline; say what a new duration leaves unplayable.
+        // `set_meta` never retimes the timeline; say what a new duration or frame grid leaves
+        // unplayable.
         var warning: ?ActWarning = null;
-        if (dur_arg != null) {
-            const past = stage_mod.pastEnd(s, next_dur);
+        if (dur_arg != null or fps_arg != null) {
+            const past = stage_mod.pastEnd(s, next_dur, next_fps);
             if (past.any()) {
                 var w = ActWarning{
                     .code = "timeline_past_duration",
@@ -979,6 +986,20 @@ pub fn parseMode(s: []const u8) !pipe_mod.RenderMode {
 pub fn hasKey(obj: ?std.json.ObjectMap, key: []const u8) bool {
     const o = obj orelse return false;
     return o.get(key) != null;
+}
+
+/// A `set_meta` number: null when the key is absent, `error.ExpectedNumber` when it is present with
+/// any other JSON type (string, bool, null, ...) or is not finite.
+fn strictMetaNumber(obj: ?std.json.ObjectMap, key: []const u8) !?f64 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    const f: f64 = switch (v) {
+        .float => |x| x,
+        .integer => |i| @floatFromInt(i),
+        else => return error.ExpectedNumber,
+    };
+    if (!std.math.isFinite(f)) return error.ExpectedNumber;
+    return f;
 }
 
 pub fn getStr(obj: ?std.json.ObjectMap, key: []const u8) ?[]const u8 {

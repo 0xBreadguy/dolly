@@ -7092,8 +7092,8 @@ test "WS-C: meta edits write only on change, warn about items past the end, and 
     // 1. pastEnd counts what a shorter duration strands; the default length strands nothing.
     {
         const scored = stage_mod.makeScoredPreset("past", .macro_reveal);
-        try std.testing.expect(!stage_mod.pastEnd(&scored, 4.0).any());
-        const short = stage_mod.pastEnd(&scored, 1.5);
+        try std.testing.expect(!stage_mod.pastEnd(&scored, 4.0, scored.meta.fps).any());
+        const short = stage_mod.pastEnd(&scored, 1.5, scored.meta.fps);
         try std.testing.expectEqual(@as(usize, 2), short.keyframes); // palette_rack + terminal
         try std.testing.expectEqual(@as(usize, 1), short.states);
         try std.testing.expectEqual(@as(usize, 2), short.cues); // palette_open + palette_tick
@@ -7334,5 +7334,250 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
             try std.testing.expect(rep.ok);
             try std.testing.expect(rep.max_abs_delta_ms <= 25.0);
         }
+    }
+}
+
+// ---- v0.3.0 review fixes: WS-C follow-ups ----
+
+/// A project holding Dolly's unmodified starter frames plus one captured frame to replace them.
+fn wscStarterProject(allocator: std.mem.Allocator, name: []const u8) !TestProject {
+    const preset = stage_mod.makePreset(name, .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    errdefer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    try sample_assets.generateSampleFrames(allocator, frames_dir);
+    const p_cap = try proj.path(&.{ "frames", "01-capture.png" });
+    defer allocator.free(p_cap);
+    const px: [64]u8 = @splat(80);
+    try png_io.savePng(allocator, p_cap, 4, 4, &px, false);
+    return proj;
+}
+
+fn wscStarterFramesPresent(allocator: std.mem.Allocator, proj: *const TestProject) ![2]bool {
+    var present: [2]bool = undefined;
+    for ([_][]const u8{ sample_assets.SAMPLE_STUDIO_FILE, sample_assets.SAMPLE_PALETTE_FILE }, 0..) |name, i| {
+        const p = try proj.path(&.{ "frames", name });
+        defer allocator.free(p);
+        present[i] = if (std.Io.Dir.cwd().statFile(std.testing.io, p, .{})) |_| true else |_| false;
+    }
+    return present;
+}
+
+test "WS-C follow-up: capture re-checks for a live Studio right before deleting starter frames" {
+    const allocator = std.testing.allocator;
+    const captured = [_]capture_mod.CapturedState{
+        .{ .id = "home", .label = "Home", .rel_path = "frames/01-capture.png", .t_sec = 0.0 },
+    };
+
+    const sock_dir = try makeShortTestSockDir(allocator, "wscprobe");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, sock_dir) catch {};
+        allocator.free(sock_dir);
+    }
+    const probe = capture_mod.LiveStudioProbe{ .ctx = @ptrCast(&sock_dir), .func = agent_bridge.liveStudioServing };
+
+    // 1. No Studio when the capture starts; one opens before the sync. The start-of-capture answer
+    //    (keep = false) is stale, and the cleanup-time probe keeps both starter frames.
+    {
+        var proj = try wscStarterProject(allocator, "cap-race");
+        defer proj.deinit();
+        try std.testing.expect(!probe.serving(allocator, proj.dir_path));
+
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const layout_ctx = try kiln.layout.clay.LayoutContext.init(allocator, .{ .width = 640, .height = 360, .max_elements = 4096 }, WsmLiveRig.measure, null);
+        defer layout_ctx.deinit();
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .renderer = null,
+            .fb_w = 640,
+            .fb_h = 360,
+            .logical_w = 640,
+            .logical_h = 360,
+        });
+        defer host.deinit();
+        try std.testing.expect(host.hasServer());
+        try std.testing.expect(probe.serving(allocator, proj.dir_path));
+
+        try capture_mod.syncCapturedStatesIntoStageGuarded(allocator, proj.dir_path, 1280, 720, &captured, .{
+            .keep = false,
+            .live_studio_probe = probe,
+        });
+        const present = try wscStarterFramesPresent(allocator, &proj);
+        try std.testing.expect(present[0] and present[1]);
+        var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("frames/01-capture.png", loaded.stage().states[0].source);
+    }
+
+    // 2. Control: with no Studio at cleanup time the same probe lets the cleanup run.
+    {
+        var proj = try wscStarterProject(allocator, "cap-clean");
+        defer proj.deinit();
+        try capture_mod.syncCapturedStatesIntoStageGuarded(allocator, proj.dir_path, 1280, 720, &captured, .{
+            .keep = false,
+            .live_studio_probe = probe,
+        });
+        const present = try wscStarterFramesPresent(allocator, &proj);
+        try std.testing.expect(!present[0] and !present[1]);
+    }
+}
+
+test "WS-C follow-up: capture numeric flags parse strictly" {
+    const Case = struct { []const u8, []const u8, anyerror };
+    const rejects = [_]Case{
+        .{ "--size", "1280x720xBAD", error.InvalidSize },
+        .{ "--size", "1280x720x", error.InvalidSize },
+        .{ "--size", "1_280x720", error.InvalidSize },
+        .{ "--size", "+1280x720", error.InvalidSize },
+        .{ "--size", "0x10x720", error.InvalidSize },
+        .{ "--size", "1280X720", error.InvalidSize },
+        .{ "--size", "1280x", error.InvalidSize },
+        .{ "--size", "0x720", error.InvalidSize },
+        .{ "--size", "1280 x720", error.InvalidSize },
+        .{ "--wait-ms", "1_0", error.InvalidWaitMs },
+        .{ "--wait-ms", "+10", error.InvalidWaitMs },
+        .{ "--wait-ms", "0x10", error.InvalidWaitMs },
+        .{ "--wait-ms", "1e3", error.InvalidWaitMs },
+        .{ "--wait-ms", "-1", error.InvalidWaitMs },
+        .{ "--scale", "2", error.InvalidScale },
+        .{ "--scale", "5", error.InvalidScale },
+        .{ "--scale", "3_", error.InvalidScale },
+        .{ "--scale", "+4", error.InvalidScale },
+    };
+    for (rejects) |c| {
+        const args = [_][]const u8{ "https://example.com", c[0], c[1] };
+        try std.testing.expectError(c[2], capture_mod.parseCliArgs(&args));
+    }
+
+    const ok_args = [_][]const u8{ "https://example.com", "--size", "1440x900", "--scale", "4", "--wait-ms", "0" };
+    const opts = try capture_mod.parseCliArgs(&ok_args);
+    try std.testing.expectEqual(@as(u32, 1440), opts.width);
+    try std.testing.expectEqual(@as(u32, 900), opts.height);
+    try std.testing.expectEqual(@as(u32, 4), opts.scale);
+    try std.testing.expectEqual(@as(u32, 0), opts.wait_ms);
+}
+
+test "WS-C follow-up: past-end warnings follow the rendered frame grid" {
+    const allocator = std.testing.allocator;
+    const t47: f64 = 47.0 / 24.0; // ≈ 1.9583 s: frame 47, which a 1.96 s film (47 frames) never shows
+
+    var s = stage_mod.makeScoredPreset("grid", .macro_reveal);
+    s.meta.fps = 24;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "late", .t_sec = t47, .source = "frames/02.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "start", .t_sec = 0.0, .kind = "marker" },
+        .{ .id = "late_cut", .t_sec = t47, .kind = "state_cut", .expect = .{ .state_id = "late" } },
+    };
+    // The terminal keyframe sits at the declared duration, a fraction of a frame after the
+    // film's last frame: that is the normal end pose, not a stranded keyframe.
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k1", .t_sec = 1.96, .camera = .{ .position = .{ 0.0, 0.0, 1.2 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    s.keyframes = &kfs;
+    // A tone that starts on frame 47 is silent (the audio ends with the frames); a noise bed that
+    // ends at the declared duration is fine.
+    const stems = try allocator.dupe(stage_mod.AudioStem, s.audio.?.stems.?);
+    defer allocator.free(stems);
+    var stems_out: std.ArrayList(stage_mod.AudioStem) = .empty;
+    defer stems_out.deinit(allocator);
+    for (stems) |st| {
+        var copy = st;
+        switch (copy.source) {
+            .tone => |*tn| {
+                tn.start_sec = t47;
+                tn.end_sec = null;
+            },
+            .noise => |*ns| ns.end_sec = 1.96,
+            else => continue, // drop hit stems so only the two envelopes are judged
+        }
+        try stems_out.append(allocator, copy);
+    }
+    s.audio.?.stems = stems_out.items;
+
+    // 1. The shared definition: one state, one cue and one stem past the end; the terminal
+    //    keyframe and the noise bed ending at 1.96 s are not.
+    {
+        const past = stage_mod.pastEnd(&s, 1.96, 24);
+        try std.testing.expectEqual(@as(usize, 0), past.keyframes);
+        try std.testing.expectEqual(@as(usize, 1), past.states);
+        try std.testing.expectEqual(@as(usize, 1), past.cues);
+        try std.testing.expectEqual(@as(usize, 1), past.stem_ends);
+        // One frame longer (48 frames) reaches frame 47: nothing is stranded.
+        try std.testing.expect(!stage_mod.pastEnd(&s, 2.0, 24).any());
+    }
+
+    // 2. MCP `set_meta` uses it: `duration_sec: 1.96` at 24 fps warns about the state and cue.
+    {
+        var plain = s;
+        plain.schema_version = "0.1";
+        plain.audio = null;
+        var proj = try TestProject.init(&plain);
+        defer proj.deinit();
+        var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
+        defer srv.deinit();
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_meta\",\"duration_sec\":1.96}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var body = try wsmParse(r.text);
+        defer body.deinit();
+        try std.testing.expectEqualStrings("timeline_past_duration", body.value.object.get("warning").?.string);
+        const warnings = body.value.object.get("warnings").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), warnings.len);
+        try std.testing.expectEqualStrings("states_past_end", warnings[0].string);
+        try std.testing.expectEqualStrings("cues_past_end", warnings[1].string);
+    }
+}
+
+test "WS-C follow-up: set_meta rejects wrong JSON types and fractional fps without writing" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("meta-types", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    const io = safe_fs.defaultIo();
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(original);
+
+    var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
+    defer srv.deinit();
+
+    const rejected = [_][]const u8{
+        "{\"action\":\"set_meta\",\"fps\":24.9}",
+        "{\"action\":\"set_meta\",\"fps\":\"24\"}",
+        "{\"action\":\"set_meta\",\"fps\":null}",
+        "{\"action\":\"set_meta\",\"duration_sec\":\"3\"}",
+        "{\"action\":\"set_meta\",\"duration_sec\":true}",
+        // A valid value never applies alongside a rejected one.
+        "{\"action\":\"set_meta\",\"duration_sec\":3.0,\"fps\":30.5}",
+        "{\"action\":\"set_meta\",\"duration_sec\":[3],\"fps\":24}",
+    };
+    for (rejected) |args| {
+        var r = try wsmCallTool(&srv, "act", args);
+        defer r.deinit();
+        if (!r.is_error) std.debug.print("set_meta accepted {s}: {s}\n", .{ args, r.text });
+        try std.testing.expect(r.is_error);
+        const now = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(original, now);
+    }
+
+    // An integer-valued float is the integer.
+    {
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_meta\",\"fps\":24.0}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var after = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer after.deinit();
+        try std.testing.expectEqual(@as(u32, 24), after.stage().meta.fps);
+        try std.testing.expectEqualStrings("0.1", after.stage().schema_version);
     }
 }

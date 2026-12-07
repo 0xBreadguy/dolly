@@ -102,6 +102,16 @@ pub fn discoverLiveSocket(
     return sock;
 }
 
+/// `capture.LiveStudioProbe` callback: whether a live Studio serves `project_dir`. `ctx` is null (default
+/// socket directory) or points to a `[]const u8` socket directory override. A discovery error counts
+/// as serving, so an uncertain probe never deletes files.
+pub fn liveStudioServing(ctx: ?*const anyopaque, allocator: std.mem.Allocator, project_dir: []const u8) bool {
+    const dir_override: ?[]const u8 = if (ctx) |c| @as(*const []const u8, @ptrCast(@alignCast(c))).* else null;
+    const sock = (discoverLiveSocket(allocator, project_dir, dir_override) catch return true) orelse return false;
+    allocator.free(sock);
+    return true;
+}
+
 /// Sends one NDJSON line to a live Dolly Studio Unix socket and returns the response line.
 pub fn sendSocketLine(
     allocator: std.mem.Allocator,

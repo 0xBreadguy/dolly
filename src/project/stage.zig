@@ -128,10 +128,17 @@ pub fn validateDuration(duration_sec: f64) !void {
     }
 }
 
-/// `validateDuration` plus the `dolly init` minimum (`MIN_INIT_DURATION_SEC`).
-pub fn validateInitDuration(duration_sec: f64) !void {
+/// Longest `dolly init --scored` starter. The mixer bounces the whole soundtrack in memory and
+/// refuses more than 1 GiB of stereo f32 buffers (`audio/mixer.zig`, `stems + 4` buffers), which
+/// the 3-stem scored starter reaches at about 399 s; 300 s leaves headroom for added stems.
+pub const MAX_SCORED_INIT_DURATION_SEC: f64 = 300.0;
+
+/// `validateDuration` plus the `dolly init` limits: at least `MIN_INIT_DURATION_SEC`, and at most
+/// `MAX_SCORED_INIT_DURATION_SEC` for a scored starter (`error.ScoredDurationTooLong`).
+pub fn validateInitDuration(duration_sec: f64, scored: bool) !void {
     try validateDuration(duration_sec);
     if (duration_sec < MIN_INIT_DURATION_SEC) return error.InvalidDuration;
+    if (scored and duration_sec > MAX_SCORED_INIT_DURATION_SEC) return error.ScoredDurationTooLong;
 }
 
 /// Strict decimal for CLI values such as `--duration`: ASCII digits with at most one `.`
@@ -1157,7 +1164,8 @@ pub const OwnedPresetStage = struct {
 /// Scaled state, keyframe and cue times are snapped to the `fps` frame grid. Equal source times
 /// (the palette state, `palette_rack`, `palette_open` and `palette_tick` all sit at 2.0 s) snap
 /// identically, so the tick and the crossfade stay together. The terminal keyframe stays exactly
-/// at `duration_sec`. `duration_sec` must be in `[MIN_INIT_DURATION_SEC, MAX_DURATION_SEC]`.
+/// at `duration_sec`. `duration_sec` must be in `[MIN_INIT_DURATION_SEC, MAX_DURATION_SEC]`
+/// (`MAX_SCORED_INIT_DURATION_SEC` when scored).
 /// Without an explicit duration nothing is rescaled, so the default starter is byte-identical to
 /// earlier releases.
 pub fn makePresetWithOptions(
@@ -1176,7 +1184,7 @@ pub fn makePresetWithOptions(
     if (fps) |f| s.meta.fps = try validateFps(f);
 
     if (duration_sec) |dur| {
-        try validateInitDuration(dur);
+        try validateInitDuration(dur, scored);
         const base_dur = s.meta.duration_sec;
         if (@abs(dur - base_dur) > 1e-9) {
             const scale = dur / base_dur;

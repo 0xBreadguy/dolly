@@ -4795,17 +4795,26 @@ test "WS-C: strict CLI numbers and the shared duration/fps validators" {
     for ([_]f64{ 0.0, -1.0, 600.0001, std.math.inf(f64), std.math.nan(f64) }) |d| {
         try std.testing.expectError(error.InvalidDuration, stage_mod.validateDuration(d));
     }
-    try stage_mod.validateInitDuration(stage_mod.MIN_INIT_DURATION_SEC);
-    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(1.99));
-    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(600.5));
+    try stage_mod.validateInitDuration(stage_mod.MIN_INIT_DURATION_SEC, false);
+    try stage_mod.validateInitDuration(stage_mod.MIN_INIT_DURATION_SEC, true);
+    try stage_mod.validateInitDuration(stage_mod.MAX_DURATION_SEC, false);
+    try stage_mod.validateInitDuration(stage_mod.MAX_SCORED_INIT_DURATION_SEC, true);
+    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(1.99, false));
+    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(1.99, true));
+    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(600.5, false));
+    try std.testing.expectError(error.ScoredDurationTooLong, stage_mod.validateInitDuration(300.5, true));
 }
 
 test "WS-C: init --duration snaps every preset to the frame grid with the tick on the crossfade" {
     const allocator = std.testing.allocator;
     const presets = [_]stage_mod.PresetKind{ .macro_reveal, .cinematic_orbit, .focus_rack, .hero_tilt };
-    const durations = [_]f64{ 2.0, 2.5, 3.0, 5.0, 7.0, 13.37, 600.0 };
+    const durations = [_]f64{ 2.0, 2.5, 3.0, 5.0, 7.0, 13.37, 300.0, 600.0 };
     const fpss = [_]u32{ 24, 30, 60 };
     for (presets) |p| for ([_]bool{ false, true }) |scored| for (durations) |dur| for (fpss) |fps| {
+        if (scored and dur > stage_mod.MAX_SCORED_INIT_DURATION_SEC) {
+            try std.testing.expectError(error.ScoredDurationTooLong, stage_mod.makePresetWithOptions(allocator, "long", p, true, dur, fps));
+            continue;
+        }
         const base = if (scored) stage_mod.makeScoredPreset("b", p) else stage_mod.makePreset("b", p);
         var built = try stage_mod.makePresetWithOptions(allocator, "snap", p, scored, dur, fps);
         defer built.deinit();
@@ -4860,6 +4869,12 @@ test "WS-C: init --duration snaps every preset to the frame grid with the tick o
 
     try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "short", .macro_reveal, true, 1.5, 30));
     try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "short", .hero_tilt, false, 1.0, null));
+
+    // Why scored starters stop at MAX_SCORED_INIT_DURATION_SEC: a 600 s scored starter (what init
+    // used to write) can't be bounced, so `render` and `bounce` refused the project.
+    var long_scored = stage_mod.makeScoredPreset("too-long", .macro_reveal);
+    long_scored.meta.duration_sec = 600.0;
+    try std.testing.expectError(error.AudioMemoryBudgetExceeded, audio_mixer.bounce(allocator, &long_scored, ".", null, null));
 }
 
 test "WS-C: default init stages stay byte-identical to v0.2.0" {

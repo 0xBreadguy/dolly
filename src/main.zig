@@ -21,7 +21,7 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
-    \\                   [--duration <sec, 2..600>] [--fps 24|30|60]
+    \\                   [--duration <sec, 2..600; scored 2..300>] [--fps 24|30|60]
     \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
@@ -350,17 +350,26 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
         } else if (std.mem.eql(u8, arg, "--duration")) {
             const v = flagValue(args, &i, "init", stderr);
             const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
-            stage_mod.validateInitDuration(d) catch failExit(stderr, "Invalid --duration '{s}': must be between {d} and {d} seconds.\n", .{
-                v,
-                stage_mod.MIN_INIT_DURATION_SEC,
-                stage_mod.MAX_DURATION_SEC,
-            });
             duration_sec = d;
         } else if (std.mem.eql(u8, arg, "--fps")) {
             fps = parseFpsArg(flagValue(args, &i, "init", stderr), stderr);
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{arg});
         }
+    }
+    // Checked after parsing because `--scored` may come after `--duration`.
+    if (duration_sec) |d| {
+        stage_mod.validateInitDuration(d, scored) catch |err| switch (err) {
+            error.ScoredDurationTooLong => failExit(stderr, "Invalid --duration '{d}': scored starters support up to {d} seconds (the soundtrack is bounced in memory). Use a shorter --duration or drop --scored.\n", .{
+                d,
+                stage_mod.MAX_SCORED_INIT_DURATION_SEC,
+            }),
+            else => failExit(stderr, "Invalid --duration '{d}': must be between {d} and {d} seconds.\n", .{
+                d,
+                stage_mod.MIN_INIT_DURATION_SEC,
+                stage_mod.MAX_DURATION_SEC,
+            }),
+        };
     }
 
     const frames_dir = try std.Io.Dir.path.join(allocator, &.{ dir, "frames" });

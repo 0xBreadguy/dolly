@@ -20,7 +20,7 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
-    \\                   [--duration <sec>] [--fps 24|30|60]
+    \\                   [--duration <sec, 2..600>] [--fps 24|30|60]
     \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
@@ -305,6 +305,19 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     }
 }
 
+/// Returns the value after a value-taking flag, or exits with "Missing value for --flag" instead of
+/// letting the flag fall through to "Unknown flag".
+fn flagValue(args: []const []const u8, i: *usize, cmd: []const u8, stderr: *std.Io.Writer) []const u8 {
+    if (i.* + 1 >= args.len) failExit(stderr, "Missing value for {s} in `dolly {s}`.\n", .{ args[i.*], cmd });
+    i.* += 1;
+    return args[i.*];
+}
+
+fn parseFpsArg(value: []const u8, stderr: *std.Io.Writer) u32 {
+    const f = stage_mod.parseStrictUnsigned(u32, value) orelse failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+    return stage_mod.validateFps(f) catch failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+}
+
 fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
         failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored] [--duration <sec>] [--fps 24|30|60]\n", .{});
@@ -317,27 +330,26 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--preset") and i + 1 < args.len) {
-            i += 1;
-            preset = try stage_mod.PresetKind.fromString(args[i]);
-        } else if (std.mem.eql(u8, args[i], "--scored")) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--preset")) {
+            const v = flagValue(args, &i, "init", stderr);
+            preset = stage_mod.PresetKind.fromString(v) catch
+                failExit(stderr, "Invalid --preset '{s}' (expected macro_reveal, cinematic_orbit, focus_rack, or hero_tilt).\n", .{v});
+        } else if (std.mem.eql(u8, arg, "--scored")) {
             scored = true;
-        } else if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
-            i += 1;
-            const d = std.fmt.parseFloat(f64, args[i]) catch failExit(stderr, "Invalid --duration '{s}'.\n", .{args[i]});
-            if (!std.math.isFinite(d) or d <= 0.0 or d > 600.0) {
-                failExit(stderr, "Invalid --duration '{s}': must be in (0, 600] seconds.\n", .{args[i]});
-            }
+        } else if (std.mem.eql(u8, arg, "--duration")) {
+            const v = flagValue(args, &i, "init", stderr);
+            const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
+            stage_mod.validateInitDuration(d) catch failExit(stderr, "Invalid --duration '{s}': must be between {d} and {d} seconds.\n", .{
+                v,
+                stage_mod.MIN_INIT_DURATION_SEC,
+                stage_mod.MAX_DURATION_SEC,
+            });
             duration_sec = d;
-        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
-            i += 1;
-            const f = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
-            if (f != 24 and f != 30 and f != 60) {
-                failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{args[i]});
-            }
-            fps = f;
+        } else if (std.mem.eql(u8, arg, "--fps")) {
+            fps = parseFpsArg(flagValue(args, &i, "init", stderr), stderr);
         } else {
-            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{args[i]});
+            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{arg});
         }
     }
 

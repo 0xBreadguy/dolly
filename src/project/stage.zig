@@ -102,6 +102,68 @@ pub const PresetKind = enum {
     }
 };
 
+/// Longest film a stage may describe (`meta.duration_sec`); `dolly meta` and MCP `set_meta` accept
+/// any duration in `(0, MAX_DURATION_SEC]`.
+pub const MAX_DURATION_SEC: f64 = 600.0;
+
+/// Shortest `dolly init --duration`. Shorter starters squeeze the palette crossfade into the
+/// fastest part of the camera pull-back, where `render`'s cue check can no longer measure it
+/// reliably (a 1.5 s macro_reveal measures ~31 ms early against a 34 ms tolerance; 2 s ~21 ms).
+pub const MIN_INIT_DURATION_SEC: f64 = 2.0;
+
+pub fn isValidFps(fps: i64) bool {
+    return fps == 24 or fps == 30 or fps == 60;
+}
+
+/// Shared `meta.fps` check for `init`, `meta`, MCP `set_meta` and stage validation.
+pub fn validateFps(fps: i64) !u32 {
+    if (!isValidFps(fps)) return error.InvalidFps;
+    return @intCast(fps);
+}
+
+/// Shared `meta.duration_sec` check for `meta`, MCP `set_meta` and stage validation.
+pub fn validateDuration(duration_sec: f64) !void {
+    if (!std.math.isFinite(duration_sec) or duration_sec <= 0.0 or duration_sec > MAX_DURATION_SEC) {
+        return error.InvalidDuration;
+    }
+}
+
+/// `validateDuration` plus the `dolly init` minimum (`MIN_INIT_DURATION_SEC`).
+pub fn validateInitDuration(duration_sec: f64) !void {
+    try validateDuration(duration_sec);
+    if (duration_sec < MIN_INIT_DURATION_SEC) return error.InvalidDuration;
+}
+
+/// Strict decimal for CLI values such as `--duration`: ASCII digits with at most one `.`
+/// ("12", "1.5", ".5", "5."). Rejects what `std.fmt.parseFloat` would also take: signs,
+/// exponents, hex (`0x10`), digit separators (`1_0`), `inf`/`nan` and whitespace.
+pub fn parseStrictDecimal(s: []const u8) ?f64 {
+    if (s.len == 0 or s.len > 32) return null;
+    var digits: usize = 0;
+    var dots: usize = 0;
+    for (s) |c| {
+        if (c >= '0' and c <= '9') {
+            digits += 1;
+        } else if (c == '.') {
+            dots += 1;
+        } else {
+            return null;
+        }
+    }
+    if (digits == 0 or dots > 1) return null;
+    return std.fmt.parseFloat(f64, s) catch null;
+}
+
+/// Strict unsigned integer for CLI values such as `--fps` and `--seed`: ASCII digits only, so
+/// `+5`, `0x10`, `1_0` and the like (all accepted by `std.fmt.parseInt`) are rejected.
+pub fn parseStrictUnsigned(comptime T: type, s: []const u8) ?T {
+    if (s.len == 0) return null;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return std.fmt.parseInt(T, s, 10) catch null;
+}
+
 pub const Meta = struct {
     name: []const u8 = "dolly-stage",
     fps: u32 = 60,
@@ -391,12 +453,8 @@ pub const Stage = struct {
         {
             return error.UnsupportedSchemaVersion;
         }
-        if (self.meta.fps != 24 and self.meta.fps != 30 and self.meta.fps != 60) {
-            return error.InvalidFps;
-        }
-        if (!std.math.isFinite(self.meta.duration_sec) or self.meta.duration_sec <= 0.0 or self.meta.duration_sec > 600.0) {
-            return error.InvalidDuration;
-        }
+        _ = try validateFps(self.meta.fps);
+        try validateDuration(self.meta.duration_sec);
         if (self.meta.resolution[0] < 320 or self.meta.resolution[1] < 240) {
             return error.InvalidResolution;
         }
@@ -972,6 +1030,12 @@ pub fn makeScoredPreset(name: []const u8, preset: PresetKind) Stage {
     return s;
 }
 
+/// Rounds `t_sec` to the nearest frame boundary (`@round(t * fps) / fps`), like the studio's
+/// keyframe snapping.
+pub fn snapToFrameGrid(t_sec: f64, fps: f64) f64 {
+    return @round(t_sec * fps) / fps;
+}
+
 pub const OwnedPresetStage = struct {
     arena: std.heap.ArenaAllocator,
     stage: Stage,
@@ -983,6 +1047,13 @@ pub const OwnedPresetStage = struct {
 
 /// Builds a preset (optionally scored) with an explicit `duration_sec` and/or `fps`, scaling
 /// keyframe, state, cue, and procedural stem envelope times proportionally from the 4.0s default.
+///
+/// Scaled state, keyframe and cue times are snapped to the `fps` frame grid. Equal source times
+/// (the palette state, `palette_rack`, `palette_open` and `palette_tick` all sit at 2.0 s) snap
+/// identically, so the tick and the crossfade stay together. The terminal keyframe stays exactly
+/// at `duration_sec`. `duration_sec` must be in `[MIN_INIT_DURATION_SEC, MAX_DURATION_SEC]`.
+/// Without an explicit duration nothing is rescaled, so the default starter is byte-identical to
+/// earlier releases.
 pub fn makePresetWithOptions(
     allocator: std.mem.Allocator,
     name: []const u8,
@@ -996,38 +1067,45 @@ pub fn makePresetWithOptions(
     const a = arena.allocator();
 
     var s = if (scored) makeScoredPreset(name, preset) else makePreset(name, preset);
-    if (fps) |f| {
-        if (f != 24 and f != 30 and f != 60) return error.InvalidFps;
-        s.meta.fps = f;
-    }
+    if (fps) |f| s.meta.fps = try validateFps(f);
 
     if (duration_sec) |dur| {
-        if (!std.math.isFinite(dur) or dur <= 0.0 or dur > 600.0) return error.InvalidDuration;
+        try validateInitDuration(dur);
         const base_dur = s.meta.duration_sec;
         if (@abs(dur - base_dur) > 1e-9) {
             const scale = dur / base_dur;
+            const fps_f: f64 = @floatFromInt(s.meta.fps);
+            const frame = 1.0 / fps_f;
             s.meta.duration_sec = dur;
 
             const states_copy = try a.dupe(UiState, s.states);
-            for (states_copy) |*st| {
-                if (st.t_sec > 0.0) st.t_sec = @min(dur, st.t_sec * scale);
+            for (states_copy, 0..) |*st, idx| {
+                if (st.t_sec > 0.0) st.t_sec = @min(dur, snapToFrameGrid(st.t_sec * scale, fps_f));
+                // Snapping must never stack two states on one frame.
+                if (idx > 0 and st.t_sec <= states_copy[idx - 1].t_sec) st.t_sec = states_copy[idx - 1].t_sec + frame;
+                if (st.t_sec >= dur) return error.InvalidDuration;
             }
             s.states = states_copy;
 
             const kfs_copy = try a.dupe(Keyframe, s.keyframes);
             for (kfs_copy, 0..) |*kf, idx| {
-                if (kf.t_sec > 0.0) {
-                    kf.t_sec = if (idx + 1 == kfs_copy.len and @abs(kf.t_sec - base_dur) < 1e-6)
-                        dur
-                    else
-                        @min(dur, kf.t_sec * scale);
+                const terminal = idx + 1 == kfs_copy.len and @abs(kf.t_sec - base_dur) < 1e-6;
+                if (terminal) {
+                    kf.t_sec = dur;
+                } else if (kf.t_sec > 0.0) {
+                    kf.t_sec = @min(dur, snapToFrameGrid(kf.t_sec * scale, fps_f));
                 }
+                if (idx > 0 and kf.t_sec <= kfs_copy[idx - 1].t_sec) {
+                    if (terminal) return error.InvalidDuration;
+                    kf.t_sec = kfs_copy[idx - 1].t_sec + frame;
+                }
+                if (kf.t_sec > dur) return error.InvalidDuration;
             }
             s.keyframes = kfs_copy;
 
             const cues_copy = try a.dupe(Cue, s.cues);
             for (cues_copy) |*c| {
-                if (c.t_sec > 0.0) c.t_sec = @min(dur, c.t_sec * scale);
+                if (c.t_sec > 0.0) c.t_sec = @min(dur, snapToFrameGrid(c.t_sec * scale, fps_f));
             }
             s.cues = cues_copy;
 

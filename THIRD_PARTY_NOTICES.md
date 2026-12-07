@@ -12,9 +12,9 @@ Dolly itself is [MIT licensed](LICENSE). It builds on the work below.
 | [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans) | SIL OFL 1.1, © 2020 The Plus Jakarta Sans Project Authors | Rasterized into the studio font atlas. [License text](licenses/OFL-PlusJakartaSans.txt) |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | SIL OFL 1.1, © 2020 The JetBrains Mono Project Authors | Rasterized into the studio font atlas. [License text](licenses/OFL-JetBrainsMono.txt) |
 
-## Linked from your system
+## Linked from your system (or bundled in release archives)
 
-These aren't included in this repository; Dolly links against whatever your system provides.
+These aren't vendored in this repository; source builds link against whatever your system provides. Prebuilt release archives bundle `libSDL3` (Linux and macOS) and `libpng16` (macOS) alongside `bin/dolly` under their licenses below.
 
 | Library | License |
 | :--- | :--- |

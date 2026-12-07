@@ -50,7 +50,7 @@ Quick end-to-end smoke after building:
 | `src/main.zig` | CLI parsing and dispatch for every subcommand |
 | `src/project/` | `stage.json` model and schema upgrades (`stage.zig`), timeline evaluation (`timeline.zig`), two-way file sync (`watcher.zig`) |
 | `src/renderer/` | The fixed 5-pass pipeline, shaders, lens math, gizmos, textures, video-as-state decoding |
-| `src/studio/` | `dolly open`: app state and input (`app.zig`), settings panel, timeline, floating panels, background export (`export_job.zig`), viewport bridge, `--verify-studio` |
+| `src/studio/` | `dolly open`: app state, input and the occlusion-aware window loop (`app.zig`), settings panel, timeline, floating panels, background export (`export_job.zig`), viewport bridge, `--verify-studio`, scripted offscreen recording (`recorder.zig`, `--record`), macOS App Nap guard (`macos_activity.zig`) |
 | `src/audio/` | Sources, DSP, camera-ride modulation, the offline mixer, BS.1770-4 loudness, SDL3 playback |
 | `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
 | `src/capture/` | Embedded Node CDP script for `dolly capture` |

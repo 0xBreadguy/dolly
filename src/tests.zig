@@ -7076,7 +7076,7 @@ fn wscMake(allocator: std.mem.Allocator, argv: []const []const u8) !void {
     }
 }
 
-/// A 2 s, 640x360 scored stage at `fps` with the given states and cues and no loudness gate.
+/// A 640x360 scored stage at `fps` with the given length, states and cues, and no loudness gate.
 fn wscStage(name: []const u8, fps: u32, duration_sec: f64, states: []const stage_mod.UiState, cues: []const stage_mod.Cue) stage_mod.Stage {
     var s = stage_mod.makeScoredPreset(name, .macro_reveal);
     s.meta.fps = fps;
@@ -7126,6 +7126,19 @@ test "WS-C review: a flash is not a transition" {
     var rep3 = try verify_cues.verifyMedia(allocator, &s, media);
     defer rep3.deinit(allocator);
     try std.testing.expectEqualStrings("ok", rep3.cues[0].reason);
+
+    // 4. A real fade between two inverse 5 px stripe patterns (smoothstep in linear light, then a
+    //    compressive tone curve). Every 10x10 block keeps its mean, so only per-pixel evidence can
+    //    tell it from a flash: the picture ends somewhere new.
+    s.states = &states;
+    const x = "clip((T-1)/0.4\\,0\\,1)";
+    const ss = "(" ++ x ++ "*" ++ x ++ "*(3-2*" ++ x ++ "))";
+    const light = "(0.01+2*if(lt(mod(X\\,10)\\,5)\\," ++ ss ++ "\\,1-" ++ ss ++ "))";
+    const pattern = "color=c=black:s=160x90:r=24:d=2,format=gray,geq=lum='255*pow(" ++ light ++ "/(1+" ++ light ++ ")\\,1/2.4)',format=yuv420p";
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", pattern, "-c:v", "mpeg4", "-q:v", "2", media });
+    var rep4 = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep4.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", rep4.cues[0].reason);
 }
 
 test "WS-C review: stream start offsets are part of the timing" {
@@ -7247,13 +7260,14 @@ test "WS-C review: a held last frame keeps the nominal frame grid" {
     defer allocator.free(held);
     try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(plain).?);
 
-    // The last packet's duration tripled (as a tail hold would): every frame start is unchanged,
-    // but the averaged rate drops to 1440/61 (about 23.6). The grid is the stage's 24 fps.
+    // The last packet held for five frames (as a tail hold would): every frame start is unchanged,
+    // but the averaged rate drops to 720/31 (about 23.2), more than half a frame per second off.
+    // The packets still sit on the stage's 24 fps cadence, so that is the grid.
     wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=24:d=5,drawbox=x=0:y=0:w=iw:h=ih:color=0xE0E0E0:t=fill:enable='gte(n\\,24)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", plain }) catch |err| return skipIfToolMissing(err);
-    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", plain, "-c", "copy", "-bsf:v", "setts=duration=if(eq(N\\,119)\\,DURATION*3\\,DURATION)", held });
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", plain, "-c", "copy", "-bsf:v", "setts=duration=if(eq(N\\,119)\\,DURATION*5\\,DURATION)", held });
     var rep = try verify_cues.verifyMedia(allocator, &s, held);
     defer rep.deinit(allocator);
-    try std.testing.expect(@abs(rep.stream.fps - 24.0) > 0.2);
+    try std.testing.expect(@abs(rep.stream.fps - 24.0) > 0.5);
     try std.testing.expect(!rep.stream.fps_mismatch);
     try std.testing.expect(!rep.stream.nonuniform_timing);
     try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
@@ -7281,6 +7295,315 @@ test "WS-C review: a transition too long to decode is refused, not attempted" {
     defer rep.deinit(allocator);
     try std.testing.expect(!rep.ok);
     try std.testing.expectEqualStrings("transition_too_long_to_verify", rep.cues[0].reason);
+}
+
+test "WS-C review: only neighbouring transitions the film shows are set aside" {
+    const allocator = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "m.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+
+    // 1. A cut at 1.0 s and a fade planned at 1.2 s. The film shows a small step on the cut and the
+    //    big change as a hard cut at 1.25 s (frame 30). That is not the planned fade, so its frames
+    //    are not set aside and the cut is timed on the big change.
+    {
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "cut", .t_sec = 1.0, .source = "frames/02.png" },
+            .{ .id = "next", .t_sec = 1.2, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.2 } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        };
+        var s = wscStage("wsc-masked", 24, 2.0, &states, &cues);
+        wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=24:d=2,format=gray,geq=lum='32+20*gte(N\\,24)+175*gte(N\\,30)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+        var rep = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep.deinit(allocator);
+        try std.testing.expectEqualStrings("timing_out_of_tolerance", rep.cues[0].reason);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.25), rep.cues[0].measured_t_sec.?, 1e-6);
+    }
+
+    // 2. Two fades one frame apart, and the film shows only the second. The first is still owed its
+    //    own change (the renderer would step to it before the second fade starts): the second fade
+    //    stands in for neither.
+    {
+        const t2 = 1.0 + 1.0 / 24.0;
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "missing", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+            .{ .id = "only", .t_sec = t2, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "missing", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "missing", .luma_delta_min = 0.01, .tol_ms = 55.0 } },
+            .{ .id = "only", .t_sec = t2, .kind = "state_cut", .expect = .{ .state_id = "only", .luma_delta_min = 0.01, .tol_ms = 55.0 } },
+        };
+        var s = wscStage("wsc-steal", 24, 2.0, &states, &cues);
+        const xx = "clip((T-25/24)/0.4\\,0\\,1)";
+        const vf = "color=c=black:s=160x90:r=24:d=2,format=gray,geq=lum='255*pow(0.02+0.6*" ++ xx ++ "*" ++ xx ++ "*(3-2*" ++ xx ++ ")\\,1/2.4)',format=yuv420p";
+        try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2", media });
+        var rep = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep.deinit(allocator);
+        try std.testing.expect(!rep.cues[0].passed);
+        try std.testing.expectEqualStrings("crossfade_not_found_near_cue", rep.cues[0].reason);
+        try std.testing.expectEqualStrings("ok", rep.cues[1].reason);
+    }
+
+    // 3. A fade on time, then a fade planned at 1.6 s that the film shows as a hard cut at 1.71 s
+    //    (frame 41). That neighbour didn't happen as drawn, so it isn't set aside, but it lies past
+    //    the cue's own window: the much stronger cut is decoded (to judge the neighbour) and still
+    //    never taken for the cue's fade.
+    {
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "fade", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 0.2 } },
+            .{ .id = "next", .t_sec = 1.6, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "fade", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "fade", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        };
+        var s = wscStage("wsc-window", 24, 2.5, &states, &cues);
+        const xx = "clip((T-1)/0.2\\,0\\,1)";
+        const vf = "color=c=black:s=160x90:r=24:d=2.5,format=gray,geq=lum='255*pow(0.02+0.1*" ++ xx ++ "*" ++ xx ++ "*(3-2*" ++ xx ++ ")+0.5*gte(N\\,41)\\,1/2.4)',format=yuv420p";
+        try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2", media });
+        var rep = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    }
+
+    // 4. A weak cut at 1.0 s, a fade at 1.2 s exactly as drawn, and a big unplanned step at 1.54 s
+    //    (frame 37, camera-like: no state). The fade is judged where it was drawn, so the step just
+    //    past it can't talk it out of having happened, and its frames stay set aside from the cut.
+    {
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "cut", .t_sec = 1.0, .source = "frames/02.png" },
+            .{ .id = "next", .t_sec = 1.2, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.2 } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        };
+        var s = wscStage("wsc-in-place", 24, 2.5, &states, &cues);
+        const xx = "clip((T-1.2)/0.2\\,0\\,1)";
+        const vf = "color=c=black:s=160x90:r=24:d=2.5,format=gray,geq=lum='255*pow(0.02+0.03*gte(N\\,24)+0.15*" ++ xx ++ "*" ++ xx ++ "*(3-2*" ++ xx ++ ")+0.4*gte(N\\,37)\\,1/2.4)',format=yuv420p";
+        try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2", media });
+        var rep = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    }
+
+    // 5. A neighbour with an absurd fade length (1e20 s) is clamped, not a panic.
+    {
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "cut", .t_sec = 1.0, .source = "frames/02.png" },
+            .{ .id = "huge", .t_sec = 2.0, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 1e20 } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        };
+        var s = wscStage("wsc-huge", 24, 3.0, &states, &cues);
+        try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=24:d=3,format=gray,geq=lum='32+175*gte(N\\,24)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media });
+        var rep = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", rep.cues[0].reason);
+    }
+}
+
+test "WS-C review: a fade cut short by the next state is checked as the renderer draws it" {
+    const allocator = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "i.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+
+    // 1. A 1.1 s fade from 0.5 s, cut off by a cut at 1.0 s (frame 24) about 40% of the way in.
+    //    The fade is judged on the part that was drawn and the cut on its own step.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "fade", .t_sec = 0.5, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 1.1 } },
+        .{ .id = "cut", .t_sec = 1.0, .source = "frames/01.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "fade", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "fade", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+    };
+    var s = wscStage("wsc-interrupted", 24, 2.0, &states, &cues);
+    const xx = "clip((T-0.5)/1.1\\,0\\,1)";
+    const vf = "color=c=black:s=160x90:r=24:d=2,format=gray,geq=lum='255*pow(if(lt(T\\,1)\\,0.02+0.3*" ++ xx ++ "*" ++ xx ++ "*(3-2*" ++ xx ++ ")\\,0.5)\\,1/2.4)',format=yuv420p";
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", vf, "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    for (rep.cues) |c| {
+        if (!c.passed) std.debug.print("cue {s}: {s} delta_ms={?d}\n", .{ c.id, c.reason, c.delta_ms });
+        try std.testing.expectEqualStrings("ok", c.reason);
+    }
+    //    The same film with a fade also planned at 1.0 s, before the cut: the cut hides it, and the
+    //    first fade still ends where the cut starts, not where the hidden fade would have.
+    const hm_states = [_]stage_mod.UiState{
+        states[0],
+        states[1],
+        .{ .id = "hidden", .t_sec = 1.0, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+        states[2],
+    };
+    s.states = &hm_states;
+    var rep_hm = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep_hm.deinit(allocator);
+    for (rep_hm.cues) |c| {
+        if (!c.passed) std.debug.print("hidden-middle cue {s}: {s} delta_ms={?d}\n", .{ c.id, c.reason, c.delta_ms });
+        try std.testing.expectEqualStrings("ok", c.reason);
+    }
+
+    // 2. The same fade cut short by a 0.4 s fade instead, on frame 24 and between frames 24 and 25.
+    //    The second fade starts from the first at full, so the first jumps the rest of the way into
+    //    the second's first frame: that step is part of the first fade as drawn, even when the
+    //    second fade's own first step shares the interval.
+    for ([_]f64{ 1.0, 1.02 }) |t_next| {
+        const ff_states = [_]stage_mod.UiState{
+            states[0],
+            states[1],
+            .{ .id = "next", .t_sec = t_next, .source = "frames/01.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+        };
+        const ff_cues = [_]stage_mod.Cue{
+            cues[0],
+            .{ .id = "next", .t_sec = t_next, .kind = "state_cut", .expect = .{ .state_id = "next", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+        };
+        s.states = &ff_states;
+        s.cues = &ff_cues;
+        const yy = try std.fmt.allocPrint(allocator, "clip((T-{d})/0.4\\,0\\,1)", .{t_next});
+        defer allocator.free(yy);
+        const ff_vf = try std.fmt.allocPrint(allocator, "color=c=black:s=160x90:r=24:d=2,format=gray,geq=lum='255*pow(if(lt(T\\,{d})\\,0.02+0.3*" ++ xx ++ "*" ++ xx ++ "*(3-2*" ++ xx ++ ")\\,0.32+0.4*{s}*{s}*(3-2*{s}))\\,1/2.4)',format=yuv420p", .{ t_next, yy, yy, yy });
+        defer allocator.free(ff_vf);
+        try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", ff_vf, "-c:v", "mpeg4", "-q:v", "2", media });
+        var rep_ff = try verify_cues.verifyMedia(allocator, &s, media);
+        defer rep_ff.deinit(allocator);
+        for (rep_ff.cues) |c| {
+            if (!c.passed) std.debug.print("fade-fade at {d}: cue {s}: {s} delta_ms={?d}\n", .{ t_next, c.id, c.reason, c.delta_ms });
+            try std.testing.expectEqualStrings("ok", c.reason);
+        }
+    }
+
+    // 3. Two cuts 20 ms apart land on the same frame: the first is never on screen, and the report
+    //    says so instead of timing the second cut against it.
+    const hidden_states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "blink", .t_sec = 1.01, .source = "frames/02.png" },
+        .{ .id = "after", .t_sec = 1.03, .source = "frames/01.png" },
+    };
+    const hidden_cues = [_]stage_mod.Cue{
+        .{ .id = "blink", .t_sec = 1.01, .kind = "state_cut", .expect = .{ .state_id = "blink", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+    };
+    s.states = &hidden_states;
+    s.cues = &hidden_cues;
+    var rep2 = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep2.deinit(allocator);
+    try std.testing.expect(!rep2.ok);
+    try std.testing.expectEqualStrings("state_hidden_by_next_state", rep2.cues[0].reason);
+}
+
+test "WS-C review: a rendered fade cut short by a cut passes verify-cues" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    if (!(try hasFfmpegEncoder(allocator, "libx264"))) {
+        if (strictIntegration()) return error.MissingLibx264Encoder;
+        return error.SkipZigTest;
+    }
+    // The renderer's own drawing of an interrupted fade: a fade to the light frame from 0.5 s for
+    // 1.1 s, and a cut back to the dark one at 1.0 s that ends it early.
+    var s = stage_mod.makeScoredPreset("wsc-render-interrupted", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0;
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "fade", .t_sec = 0.5, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 1.1 } },
+        .{ .id = "cut", .t_sec = 1.0, .source = "frames/01.png" },
+    };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k1", .t_sec = 2.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "fade", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "fade", .luma_delta_min = 0.01, .tol_ms = 34.0 } },
+        .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 34.0 } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &cues;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 256, 144, .{ 20, 26, 36, 255 });
+    try writeSolidTestPng(allocator, f2, 256, 144, .{ 232, 238, 248, 255 });
+    const out = try proj.path(&.{ "out", "interrupted.mp4" });
+    defer allocator.free(out);
+    _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 256, .height = 144, .dof_taps = 8, .codec = .h264 });
+    var rep = try verify_cues.verifyMedia(allocator, &s, out);
+    defer rep.deinit(allocator);
+    for (rep.cues) |c| {
+        if (!c.passed) std.debug.print("cue {s}: {s} delta_ms={?d}\n", .{ c.id, c.reason, c.delta_ms });
+        try std.testing.expectEqualStrings("ok", c.reason);
+    }
+}
+
+test "WS-C review: frame times come from the delivered timestamps" {
+    const allocator = std.testing.allocator;
+    // A 60 fps cut on frame 60 with a 1 ms tolerance, in a file whose video starts 3 ms late:
+    // the cut is shown at 1.003 s, not on frame 60's nominal 1.000 s.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "cut", .t_sec = 1.0, .source = "frames/02.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "cut", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "cut", .luma_delta_min = 0.01, .tol_ms = 1.0 } },
+    };
+    var s = wscStage("wsc-subframe", 60, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const video = try proj.path(&.{ "out", "v.mkv" });
+    defer allocator.free(video);
+    const late = try proj.path(&.{ "out", "late.mkv" });
+    defer allocator.free(late);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(video).?);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=60:d=2,format=gray,geq=lum='32+175*gte(N\\,60)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", video }) catch |err| return skipIfToolMissing(err);
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-itsoffset", "0.003", "-i", video, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=2", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", late });
+    var rep = try verify_cues.verifyMedia(allocator, &s, late);
+    defer rep.deinit(allocator);
+    try std.testing.expectEqualStrings("timing_out_of_tolerance", rep.cues[0].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.003), rep.cues[0].measured_t_sec.?, 1e-4);
+}
+
+test "WS-C review: a gap in the audio stream keeps later audio on its timestamps" {
+    const allocator = std.testing.allocator;
+    // A tick at 0.2 s after 64 ms of audio frames (0.043-0.107 s) are missing from the stream.
+    // Read back to back the samples would put the tick on the 0.136 s beat; on their timestamps it
+    // plays at 0.2 s.
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "beat", .t_sec = 0.136, .kind = "audio_beat", .expect = .{ .tol_ms = 20.0 } },
+    };
+    var s = wscStage("wsc-gap", 30, 2.0, &.{.{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" }}, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const video = try proj.path(&.{ "out", "v.mkv" });
+    defer allocator.free(video);
+    const gap = try proj.path(&.{ "out", "gap.mkv" });
+    defer allocator.free(gap);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(video).?);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x202020:s=160x90:r=30:d=2,format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", video }) catch |err| return skipIfToolMissing(err);
+    try wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-i", video, "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*2500*t)*exp(-(t-0.2)/0.008)*gte(t\\,0.2):s=48000:d=2", "-map", "0:v", "-map", "1:a", "-af", "aselect='not(between(t,0.042,0.09))'", "-c:v", "copy", "-c:a", "pcm_s16le", gap });
+    var rep = try verify_cues.verifyMedia(allocator, &s, gap);
+    defer rep.deinit(allocator);
+    try std.testing.expectEqualStrings("audio_sync_drift_exceeds_tol", rep.cues[0].reason);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), rep.cues[0].measured_t_sec.?, 0.005);
 }
 
 test "WS-C: strict CLI numbers and the shared duration/fps validators" {

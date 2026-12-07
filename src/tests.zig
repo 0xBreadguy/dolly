@@ -4654,3 +4654,487 @@ test "v0.3.0: GPU-backed headless MCP (--headless --gpu) and scripted Studio rec
         try std.testing.expectEqualStrings(stage_before, stage_after);
     }
 }
+
+// ---- v0.3.0 review fixes: WS-C ----
+
+test "WS-C: audio onset high-passes away sub-bass ripple and finds the tick on the cue" {
+    const allocator = std.testing.allocator;
+    const sr: f64 = 16000.0; // what `verifyAudioBeat` decodes at
+    const win_start: f64 = 1.65;
+    const cue_t: f64 = 2.0;
+    const n: usize = @intFromFloat(0.7 * sr);
+    const samples = try allocator.alloc(f32, n);
+    defer allocator.free(samples);
+
+    // 1. Starter-like bed: band-limited A0/A1 drones (36/18 ms periods, longer than the 16 ms RMS
+    //    window, so full-band RMS ripples) swelling with a camera ride, plus a 2.5 kHz tick on the cue.
+    for (samples, 0..) |*v, idx| {
+        const t = win_start + @as(f64, @floatFromInt(idx)) / sr;
+        const ride = 0.6 + 0.4 * @sin(2.0 * std.math.pi * 1.3 * t);
+        var bass: f64 = 0.0;
+        for (1..7) |k| {
+            const kf: f64 = @floatFromInt(k);
+            bass += 0.45 * @sin(2.0 * std.math.pi * 27.5 * kf * t) / kf;
+            if (k <= 3) bass += 0.3 * @sin(2.0 * std.math.pi * 55.0 * kf * t) / kf;
+        }
+        var x = ride * bass;
+        if (t >= cue_t) {
+            const dt = t - cue_t;
+            x += 0.12 * @exp(-dt / 0.008) * @sin(2.0 * std.math.pi * 2500.0 * dt);
+        }
+        v.* = @floatCast(x);
+    }
+    const onset = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t)).?;
+    try std.testing.expect(onset.found);
+    try std.testing.expect(onset.highpassed);
+    try std.testing.expectApproxEqAbs(cue_t, onset.t_sec, 0.005);
+
+    // 2. A pure sub kick has nothing above the corner, so the full-band fallback still finds it.
+    for (samples, 0..) |*v, idx| {
+        const t = win_start + @as(f64, @floatFromInt(idx)) / sr;
+        var x: f64 = 0.0;
+        if (t >= cue_t) {
+            const dt = t - cue_t;
+            const env = @min(1.0, dt / 0.010) * @exp(-dt / 0.25);
+            x = 0.5 * env * @sin(2.0 * std.math.pi * 45.0 * dt);
+        }
+        v.* = @floatCast(x);
+    }
+    const kick = (try verify_cues.pickAudioOnset(allocator, samples, sr, win_start, cue_t)).?;
+    try std.testing.expect(kick.found);
+    try std.testing.expect(!kick.highpassed);
+    try std.testing.expectApproxEqAbs(cue_t, kick.t_sec, 0.025);
+
+    // 3. Too short for one analysis window.
+    try std.testing.expect((try verify_cues.pickAudioOnset(allocator, samples[0..100], sr, win_start, cue_t)) == null);
+}
+
+/// Synthetic frame-difference series at 60 fps for frames `first..first+n`: camera motion from
+/// `motion` plus a linear 0.2 s crossfade starting at `xf_t` (constant per-interval change).
+fn wscDeltas(buf: []f64, first: u64, fps: f64, xf_t: f64, xf_dur: f64, motion: *const fn (f64) f64) void {
+    for (buf, 0..) |*d, j| {
+        const a = @as(f64, @floatFromInt(first + j)) / fps;
+        const b = @as(f64, @floatFromInt(first + j + 1)) / fps;
+        const mix_a = std.math.clamp((a - xf_t) / xf_dur, 0.0, 1.0);
+        const mix_b = std.math.clamp((b - xf_t) / xf_dur, 0.0, 1.0);
+        d.* = motion((a + b) * 0.5) + 0.12 * (mix_b - mix_a);
+    }
+}
+
+test "WS-C: crossfade centroid stays on the span through camera steps, peaks and smooth motion" {
+    const fps: f64 = 60.0;
+    const first: u64 = 100; // window starts at 1.667 s
+    var deltas: [60]f64 = undefined;
+    const expected_center: f64 = 2.1; // 0.2 s crossfade at 2.0 s
+
+    // 1. macro_reveal/cinematic_orbit shape: camera speed steps from slow to peak exactly at the cue
+    //    (a `cubic_out` segment starts at the palette keyframe), then decays.
+    const step = struct {
+        fn f(t: f64) f64 {
+            if (t < 2.0) return 0.002;
+            const u = @min(1.0, (t - 2.0) / 2.0);
+            return 0.02 * (1.0 - u) * (1.0 - u);
+        }
+    }.f;
+    wscDeltas(&deltas, first, fps, 2.0, 0.2, &step);
+    const kfs = [_]f64{ 0.0, 2.0, 4.0 };
+    const m1 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    try std.testing.expectApproxEqAbs(expected_center, m1.center_t_sec, 0.005);
+    try std.testing.expect(m1.baseline_post > m1.baseline_pre);
+
+    // 2. A camera peak after the span (what the old whole-window centroid locked onto) is ignored.
+    deltas[45] += 0.5;
+    const m2 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs).?;
+    try std.testing.expectEqual(m1.center_t_sec, m2.center_t_sec);
+
+    // 3. focus_rack/hero_tilt shape: smooth motion through the cue, no keyframe in the span.
+    const ramp = struct {
+        fn f(t: f64) f64 {
+            return 0.004 + 0.01 * (t - 1.6);
+        }
+    }.f;
+    wscDeltas(&deltas, first, fps, 2.0, 0.2, &ramp);
+    const no_kfs = [_]f64{ 0.0, 4.0 };
+    const m3 = verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(expected_center, m3.center_t_sec, 0.002);
+
+    // 4. Off-grid start (a 24 fps frame grid around 2.05 s) still centres on t + dur/2.
+    var d24: [24]f64 = undefined;
+    const flat = struct {
+        fn f(_: f64) f64 {
+            return 0.003;
+        }
+    }.f;
+    wscDeltas(&d24, 40, 24.0, 2.05, 0.2, &flat);
+    const m4 = verify_cues.measureCrossfadeCentroid(&d24, 40, 24.0, 2.05, 0.2, &no_kfs).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 2.15), m4.center_t_sec, 0.005);
+
+    // 5. No change in the span (missing crossfade) or no data: nothing to measure.
+    for (&deltas) |*d| d.* = 0.003;
+    try std.testing.expect(verify_cues.measureCrossfadeCentroid(&deltas, first, fps, 2.0, 0.2, &kfs) == null);
+    try std.testing.expect(verify_cues.measureCrossfadeCentroid(deltas[0..0], first, fps, 2.0, 0.2, &kfs) == null);
+}
+
+test "WS-C: strict CLI numbers and the shared duration/fps validators" {
+    const accept = [_]struct { []const u8, f64 }{ .{ "6", 6.0 }, .{ "7.5", 7.5 }, .{ ".5", 0.5 }, .{ "5.", 5.0 }, .{ "600", 600.0 }, .{ "007", 7.0 } };
+    for (accept) |c| try std.testing.expectEqual(c[1], stage_mod.parseStrictDecimal(c[0]).?);
+    const reject = [_][]const u8{ "", ".", "0x10", "1_0", "+5", "-1", "1e1", "1E1", "inf", "nan", " 6", "6 ", "1.2.3", "6s", "1,5", "0x1p3" };
+    for (reject) |r| try std.testing.expect(stage_mod.parseStrictDecimal(r) == null);
+
+    try std.testing.expectEqual(@as(u32, 30), stage_mod.parseStrictUnsigned(u32, "30").?);
+    try std.testing.expectEqual(@as(u32, 0), stage_mod.parseStrictUnsigned(u32, "0").?);
+    try std.testing.expectEqual(@as(u32, 4294967295), stage_mod.parseStrictUnsigned(u32, "4294967295").?);
+    const reject_int = [_][]const u8{ "", "+5", "-0", "0x10", "1_0", "1.0", "30fps", "4294967296", " 30" };
+    for (reject_int) |r| try std.testing.expect(stage_mod.parseStrictUnsigned(u32, r) == null);
+
+    for ([_]i64{ 24, 30, 60 }) |f| try std.testing.expectEqual(@as(u32, @intCast(f)), try stage_mod.validateFps(f));
+    for ([_]i64{ 0, 25, 59, -24, 120 }) |f| try std.testing.expectError(error.InvalidFps, stage_mod.validateFps(f));
+
+    try stage_mod.validateDuration(0.5);
+    try stage_mod.validateDuration(stage_mod.MAX_DURATION_SEC);
+    for ([_]f64{ 0.0, -1.0, 600.0001, std.math.inf(f64), std.math.nan(f64) }) |d| {
+        try std.testing.expectError(error.InvalidDuration, stage_mod.validateDuration(d));
+    }
+    try stage_mod.validateInitDuration(stage_mod.MIN_INIT_DURATION_SEC);
+    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(1.99));
+    try std.testing.expectError(error.InvalidDuration, stage_mod.validateInitDuration(600.5));
+}
+
+test "WS-C: init --duration snaps every preset to the frame grid with the tick on the crossfade" {
+    const allocator = std.testing.allocator;
+    const presets = [_]stage_mod.PresetKind{ .macro_reveal, .cinematic_orbit, .focus_rack, .hero_tilt };
+    const durations = [_]f64{ 2.0, 2.5, 3.0, 5.0, 7.0, 13.37, 600.0 };
+    const fpss = [_]u32{ 24, 30, 60 };
+    for (presets) |p| for ([_]bool{ false, true }) |scored| for (durations) |dur| for (fpss) |fps| {
+        const base = if (scored) stage_mod.makeScoredPreset("b", p) else stage_mod.makePreset("b", p);
+        var built = try stage_mod.makePresetWithOptions(allocator, "snap", p, scored, dur, fps);
+        defer built.deinit();
+        const s = &built.stage;
+        const f: f64 = @floatFromInt(fps);
+        try std.testing.expectEqual(dur, s.meta.duration_sec);
+        try std.testing.expectEqual(fps, s.meta.fps);
+
+        const onGrid = struct {
+            fn check(t: f64, fr: f64) !void {
+                try std.testing.expectApproxEqAbs(@round(t * fr), t * fr, 1e-6);
+            }
+        }.check;
+        for (s.states, 0..) |st, i| {
+            try onGrid(st.t_sec, f);
+            try std.testing.expect(st.t_sec < dur);
+            if (i > 0) try std.testing.expect(st.t_sec > s.states[i - 1].t_sec);
+            // The crossfade finishes inside the film.
+            try std.testing.expect(st.t_sec + st.transition.duration_sec <= dur + 1e-9);
+        }
+        for (s.keyframes, 0..) |kf, i| {
+            if (i + 1 == s.keyframes.len) {
+                try std.testing.expectEqual(dur, kf.t_sec); // terminal pose exactly at the end
+            } else {
+                try onGrid(kf.t_sec, f);
+            }
+            if (i > 0) try std.testing.expect(kf.t_sec > s.keyframes[i - 1].t_sec);
+        }
+        for (s.cues) |c| {
+            try onGrid(c.t_sec, f);
+            try std.testing.expect(c.t_sec < dur);
+        }
+        // Everything that sat on the palette change at 2.0 s still lands on the same frame:
+        // the state, its state_cut cue, the scored tick cue, and any keyframe there.
+        const palette_t = s.states[1].t_sec;
+        for (base.cues, s.cues) |bc, c| {
+            if (bc.t_sec == base.states[1].t_sec) try std.testing.expectEqual(palette_t, c.t_sec);
+        }
+        for (base.keyframes, s.keyframes) |bk, k| {
+            if (bk.t_sec == base.states[1].t_sec) try std.testing.expectEqual(palette_t, k.t_sec);
+        }
+        // Scored hits follow the cue, not a separately scaled time.
+        if (scored) try std.testing.expect(s.cues.len >= 2);
+
+        // Round-trips through stage.json.
+        const bytes = try stage_mod.serializeAlloc(allocator, s);
+        defer allocator.free(bytes);
+        var loaded = try stage_mod.loadFromSlice(allocator, bytes);
+        defer loaded.deinit();
+        try loaded.stage().validate();
+    };
+
+    try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "short", .macro_reveal, true, 1.5, 30));
+    try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "short", .hero_tilt, false, 1.0, null));
+}
+
+test "WS-C: default init stages stay byte-identical to v0.2.0" {
+    const allocator = std.testing.allocator;
+    // sha256 of `dolly init demo [--scored]` stage.json from the v0.2.0 release binary.
+    const pinned = [_]struct { stage_mod.PresetKind, bool, []const u8 }{
+        .{ .macro_reveal, false, "baa6dfe4f7f15722749452cda18ae4b30e03d4b24d1bd17ddadc88172d566cd4" },
+        .{ .macro_reveal, true, "fc4ddffe473ad229e0195830a9bc63ac9dc609bc3c46962b3ed61fc0dcf08f69" },
+        .{ .cinematic_orbit, false, "45d0a7f43abcdfe004309b60a0b6095af12346d826ef3faca91011daa81c11cf" },
+        .{ .cinematic_orbit, true, "f872995c2ab06072c8b3c13e6cf9a65f03f31da290f57dd9ab04737a53aa1dda" },
+        .{ .focus_rack, false, "4c0ee1a9172677c5adb108e9066dd06d3714fbd909523d3c8966d94f13d5b367" },
+        .{ .focus_rack, true, "be23227af90fe7d135bd502eff0074140042ff46b8a276f3550d3541fb08732b" },
+        .{ .hero_tilt, false, "cfeca469e803c182036a3afddfe39618e8840a99e30dee5a64cf9be09058a4cd" },
+        .{ .hero_tilt, true, "e7220ab5f1078681705064164ec4e469413517b987645dd18e9a4283827c9a37" },
+    };
+    for (pinned) |c| {
+        // No options, and options equal to the defaults, both leave the starter untouched.
+        const variants = [_]struct { ?f64, ?u32 }{ .{ null, null }, .{ 4.0, null }, .{ null, 60 }, .{ 4.0, 60 } };
+        for (variants) |v| {
+            var built = try stage_mod.makePresetWithOptions(allocator, "demo", c[0], c[1], v[0], v[1]);
+            defer built.deinit();
+            const bytes = try stage_mod.serializeAlloc(allocator, &built.stage);
+            defer allocator.free(bytes);
+            try std.testing.expectEqualStrings(c[2], &sample_assets.sha256Hex(bytes));
+        }
+    }
+}
+
+test "WS-C: meta edits write only on change, warn about items past the end, and keep schema 0.1" {
+    const allocator = std.testing.allocator;
+
+    // 1. pastEnd counts what a shorter duration strands; the default length strands nothing.
+    {
+        const scored = stage_mod.makeScoredPreset("past", .macro_reveal);
+        try std.testing.expect(!stage_mod.pastEnd(&scored, 4.0).any());
+        const short = stage_mod.pastEnd(&scored, 1.5);
+        try std.testing.expectEqual(@as(usize, 2), short.keyframes); // palette_rack + terminal
+        try std.testing.expectEqual(@as(usize, 1), short.states);
+        try std.testing.expectEqual(@as(usize, 2), short.cues); // palette_open + palette_tick
+        try std.testing.expectEqual(@as(usize, 2), short.stem_ends); // pad + noise envelopes
+        var buf: [4][]const u8 = undefined;
+        const codes = short.codes(&buf);
+        try std.testing.expectEqual(@as(usize, 4), codes.len);
+        try std.testing.expectEqualStrings("keyframes_past_end", codes[0]);
+        try std.testing.expectEqualStrings("stem_ends_past_end", codes[3]);
+    }
+
+    // 2. applyMetaEdit (used by `dolly meta`) reports a change only when a value differs.
+    {
+        var s = stage_mod.makePreset("meta", .macro_reveal);
+        try std.testing.expect(!stage_mod.applyMetaEdit(&s, .{}));
+        try std.testing.expect(!stage_mod.applyMetaEdit(&s, .{ .duration_sec = 4.0, .fps = 60, .seed = s.meta.seed, .name = "meta" }));
+        try std.testing.expect(stage_mod.applyMetaEdit(&s, .{ .seed = s.meta.seed +% 1 }));
+        try std.testing.expect(stage_mod.applyMetaEdit(&s, .{ .name = "renamed" }));
+        try std.testing.expectEqualStrings("renamed", s.meta.name);
+    }
+
+    // 3. MCP set_meta on a v0.1 project.
+    const preset = stage_mod.makePreset("meta-v01", .macro_reveal);
+    try std.testing.expectEqualStrings("0.1", preset.schema_version);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    const io = safe_fs.defaultIo();
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(original);
+
+    var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
+    defer srv.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const callAct = struct {
+        fn run(alloc: std.mem.Allocator, server: *mcp_server.McpServer, w: *std.Io.Writer.Allocating, args_json: []const u8) !std.json.Parsed(std.json.Value) {
+            w.clearRetainingCapacity();
+            const req = try std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"act\",\"arguments\":{s}}}}}", .{args_json});
+            defer alloc.free(req);
+            try server.handleJsonLine(req, &w.writer);
+            var p = try expectValidSingleLineRpc(alloc, w.written());
+            defer p.deinit();
+            const result = p.value.object.get("result").?.object;
+            if (result.get("isError").?.bool) return error.ActFailed;
+            const inner = result.get("content").?.array.items[0].object.get("text").?.string;
+            return std.json.parseFromSlice(std.json.Value, alloc, inner, .{});
+        }
+    }.run;
+
+    // 3a. Re-setting the current values is a no-op: no write, no warning.
+    {
+        var r = try callAct(allocator, &srv, &out, "{\"action\":\"set_meta\",\"duration_sec\":4.0,\"fps\":60}");
+        defer r.deinit();
+        try std.testing.expect(r.value.object.get("warnings") == null);
+        const now = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(original, now);
+    }
+
+    // 3b. A shorter duration applies, warns with an additive `warnings` array, and keeps schema 0.1
+    //     with every other field unchanged.
+    {
+        var r = try callAct(allocator, &srv, &out, "{\"action\":\"set_meta\",\"duration_sec\":1.5}");
+        defer r.deinit();
+        try std.testing.expectEqualStrings("timeline_past_duration", r.value.object.get("warning").?.string);
+        const warnings = r.value.object.get("warnings").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), warnings.len);
+        try std.testing.expectEqualStrings("keyframes_past_end", warnings[0].string);
+        try std.testing.expectEqualStrings("states_past_end", warnings[1].string);
+        try std.testing.expectEqualStrings("cues_past_end", warnings[2].string);
+
+        var after = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer after.deinit();
+        try std.testing.expectEqualStrings("0.1", after.stage().schema_version);
+        try std.testing.expectEqual(@as(f64, 1.5), after.stage().meta.duration_sec);
+        var restored = after.stage().*;
+        restored.meta.duration_sec = 4.0;
+        const bytes = try stage_mod.serializeAlloc(allocator, &restored);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings(original, bytes);
+    }
+
+    // 3c. Repeating it is a no-op that still reports the stranded items.
+    {
+        const before = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(before);
+        var r = try callAct(allocator, &srv, &out, "{\"action\":\"set_meta\",\"duration_sec\":1.5}");
+        defer r.deinit();
+        try std.testing.expect(r.value.object.get("warnings") != null);
+        const now = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(now);
+        try std.testing.expectEqualStrings(before, now);
+    }
+
+    // 3d. Out-of-range values are still rejected.
+    try std.testing.expectError(error.ActFailed, callAct(allocator, &srv, &out, "{\"action\":\"set_meta\",\"duration_sec\":700}"));
+    try std.testing.expectError(error.ActFailed, callAct(allocator, &srv, &out, "{\"action\":\"set_meta\",\"fps\":25}"));
+}
+
+test "WS-C: starter frame digests, live-Studio capture keeps starter frames, trailing capture flags" {
+    const allocator = std.testing.allocator;
+    const io = safe_fs.defaultIo();
+
+    // 1. The hard-coded digests still match the generator.
+    const digests = try sample_assets.computeSampleDigests(allocator);
+    try std.testing.expectEqualStrings(sample_assets.SAMPLE_STUDIO_RGBA_SHA256, &digests[0]);
+    try std.testing.expectEqualStrings(sample_assets.SAMPLE_PALETTE_RGBA_SHA256, &digests[1]);
+
+    // 2. With `keep_starter_frames` (set by `dolly capture` while a live Studio serves the project),
+    //    unmodified starter frames survive the sync.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer allocator.free(dir_path);
+        const frames_dir = try std.Io.Dir.path.join(allocator, &.{ dir_path, "frames" });
+        defer allocator.free(frames_dir);
+        const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "stage.json" });
+        defer allocator.free(stage_path);
+        try safe_fs.ensureDirPath(frames_dir);
+        const preset = stage_mod.makePreset("cap-keep", .macro_reveal);
+        try stage_mod.saveAtomic(allocator, stage_path, &preset);
+        try sample_assets.generateSampleFrames(allocator, frames_dir);
+
+        const p_cap = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "01-capture.png" });
+        defer allocator.free(p_cap);
+        const px: [64]u8 = @splat(80);
+        try png_io.savePng(allocator, p_cap, 4, 4, &px, false);
+        const captured = [_]capture_mod.CapturedState{
+            .{ .id = "home", .label = "Home", .rel_path = "frames/01-capture.png", .t_sec = 0.0 },
+        };
+        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured, true);
+
+        for ([_][]const u8{ sample_assets.SAMPLE_STUDIO_FILE, sample_assets.SAMPLE_PALETTE_FILE }) |name| {
+            const p = try std.Io.Dir.path.join(allocator, &.{ frames_dir, name });
+            defer allocator.free(p);
+            _ = try std.Io.Dir.cwd().statFile(io, p, .{});
+        }
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("frames/01-capture.png", loaded.stage().states[0].source);
+    }
+
+    // 3. A value flag at the end is a missing value, not an unknown flag.
+    for ([_][]const u8{ "--dir", "--out", "--scale", "--wait-ms", "--script", "--size" }) |flag| {
+        const args = [_][]const u8{ "https://example.com", flag };
+        try std.testing.expectError(error.MissingFlagValue, capture_mod.parseCliArgs(&args));
+    }
+}
+
+test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    if (!(try hasFfmpegEncoder(allocator, "libx264"))) {
+        if (strictIntegration()) return error.MissingLibx264Encoder;
+        return error.SkipZigTest;
+    }
+
+    // 1. A hard cut on frame 12 at 24 fps measures 0 ms. Before the CFR-duplicate fix, films with a
+    //    soundtrack decoded with a leading duplicate frame, so every visual cue read one frame late.
+    {
+        var s = stage_mod.makeScoredPreset("wsc-cut", .macro_reveal);
+        s.meta.fps = 24;
+        s.meta.duration_sec = 1.0;
+        s.meta.resolution = .{ 640, 360 };
+        const states = [_]stage_mod.UiState{
+            .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+            .{ .id = "palette", .label = "Palette", .t_sec = 0.5, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+        };
+        const kfs = [_]stage_mod.Keyframe{
+            .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+            .{ .id = "k1", .t_sec = 1.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        };
+        const cues = [_]stage_mod.Cue{
+            .{ .id = "palette_open", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 34.0 } },
+        };
+        s.states = &states;
+        s.keyframes = &kfs;
+        s.cues = &cues;
+
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        const frames_dir = try proj.path(&.{"frames"});
+        defer allocator.free(frames_dir);
+        try safe_fs.ensureDirPath(frames_dir);
+        const f1 = try proj.path(&.{ "frames", "01.png" });
+        defer allocator.free(f1);
+        const f2 = try proj.path(&.{ "frames", "02.png" });
+        defer allocator.free(f2);
+        try writeSolidTestPng(allocator, f1, 256, 144, .{ 20, 26, 36, 255 });
+        try writeSolidTestPng(allocator, f2, 256, 144, .{ 232, 238, 248, 255 });
+        const out = try proj.path(&.{ "out", "cut.mp4" });
+        defer allocator.free(out);
+        _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 256, .height = 144, .dof_taps = 8, .codec = .h264 });
+        var rep = try verify_cues.verifyMedia(allocator, &s, out);
+        defer rep.deinit(allocator);
+        for (rep.cues) |cr| {
+            if (!cr.passed) std.debug.print("WS-C cut: cue {s} delta={?d} reason={s}\n", .{ cr.id, cr.delta_ms, cr.reason });
+        }
+        if (rep.loudness) |l| {
+            if (!l.passed) std.debug.print("WS-C cut: loudness {s}\n", .{l.reason});
+        }
+        try std.testing.expect(rep.ok);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), rep.cues[0].delta_ms.?, 1.0);
+    }
+
+    // 2. Reduced sweep of the headline bug: scaled starters (6 s scored was 48-144 ms off and failed
+    //    `dolly render`), the 2 s minimum with a camera-speed step at the cue, and an unscored length.
+    {
+        var proj = try TestProject.init(null);
+        defer proj.deinit();
+        const frames_dir = try proj.path(&.{"frames"});
+        defer allocator.free(frames_dir);
+        try safe_fs.ensureDirPath(frames_dir);
+        try sample_assets.generateSampleFrames(allocator, frames_dir);
+
+        const combos = [_]struct { stage_mod.PresetKind, bool, f64, u32 }{
+            .{ .macro_reveal, true, 6.0, 24 },
+            .{ .cinematic_orbit, true, 2.0, 60 },
+            .{ .hero_tilt, false, 8.0, 30 },
+        };
+        for (combos) |c| {
+            var built = try stage_mod.makePresetWithOptions(allocator, "wsc-sweep", c[0], c[1], c[2], c[3]);
+            defer built.deinit();
+            try stage_mod.saveAtomic(allocator, proj.stage_path, &built.stage);
+            const out = try proj.path(&.{ "out", "sweep.mp4" });
+            defer allocator.free(out);
+            _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 320, .height = 180, .dof_taps = 8, .codec = .h264 });
+            var rep = try verify_cues.verifyMedia(allocator, &built.stage, out);
+            defer rep.deinit(allocator);
+            for (rep.cues) |cr| {
+                if (!cr.passed or rep.max_abs_delta_ms > 25.0) {
+                    std.debug.print("WS-C sweep {s} scored={} d={d} fps={d}: cue {s} delta={?d} reason={s}\n", .{ @tagName(c[0]), c[1], c[2], c[3], cr.id, cr.delta_ms, cr.reason });
+                }
+            }
+            try std.testing.expect(rep.ok);
+            try std.testing.expect(rep.max_abs_delta_ms <= 25.0);
+        }
+    }
+}

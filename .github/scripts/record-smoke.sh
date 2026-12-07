@@ -61,12 +61,12 @@ cat >"$WORK/bad.json" <<'JSON'
   "duration_sec": 0.5,
   "events": [
     { "at_frame": 2, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.6 } },
-    { "at_frame": 4, "type": "mcp", "tool": "no_such_tool", "args": {} }
+    { "at_frame": 4, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.not_a_param", "value": 1 } }
   ]
 }
 JSON
 
-echo "== failing script must exit non-zero and publish nothing"
+echo "== a failing MCP step must exit non-zero and publish nothing"
 if "$DOLLY" open "$PROJECT" --record "$WORK/bad.json" --out "$WORK/bad.mp4" --log "$WORK/bad.jsonl"; then
   echo "expected the failing script to exit non-zero" >&2
   exit 1

@@ -536,6 +536,17 @@ pub const LiveStudioHost = struct {
         return false;
     }
 
+    /// Returns true if any connected Unix-socket client still has unsent outbound bytes buffered
+    /// (for example while draining a large `kiln_snapshot` over macOS's 8 KiB `SO_SNDBUF`).
+    pub fn hasPendingWrites(self: *const LiveStudioHost) bool {
+        if (self.server) |*srv| {
+            for (srv.clients.items) |*slot| {
+                if (slot.out_offset < slot.out_buf.items.len) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn socketPath(self: *const LiveStudioHost) ?[]const u8 {
         if (self.server) |*srv| return srv.path();
         return null;
@@ -579,6 +590,34 @@ pub const LiveStudioHost = struct {
             return srv.pollOnceWithHandler(self, handleSocketLine);
         }
         return 0;
+    }
+
+    /// Pumps incoming commands and drains any buffered outbound response bytes within
+    /// `max_budget_ms` using bounded `poll()` waits (never busy-spinning). This allows large
+    /// responses (e.g. full semantic snapshots over macOS's 8 KiB AF_UNIX `SO_SNDBUF`) to finish
+    /// in a single Studio frame or occluded tick instead of stalling across multiple frames.
+    pub fn pollDrain(self: *LiveStudioHost, max_budget_ms: f64) usize {
+        var total = self.pollOnce();
+        if (max_budget_ms <= 0.0) return total;
+        var timer = safe_fs.Timer.start();
+        while (self.hasPendingWrites() and timer.readMs() < max_budget_ms) {
+            if (self.server) |*srv| {
+                var pfds: [kiln_agent.socket.MAX_CLIENTS]std.c.pollfd = undefined;
+                var n: usize = 0;
+                for (srv.clients.items) |*slot| {
+                    if (n >= pfds.len) break;
+                    if (slot.out_offset < slot.out_buf.items.len) {
+                        pfds[n] = .{ .fd = slot.fd, .events = std.posix.POLL.OUT, .revents = 0 };
+                        n += 1;
+                    }
+                }
+                if (n == 0) break;
+                const rem_ms: i32 = @max(1, @as(i32, @intFromFloat(@ceil(max_budget_ms - timer.readMs()))));
+                _ = std.c.poll(&pfds, @intCast(n), @min(rem_ms, 2));
+            }
+            total += self.pollOnce();
+        }
+        return total;
     }
 
     /// Directly handles one NDJSON line (also callable in tests without spinning threads).

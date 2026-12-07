@@ -2621,12 +2621,77 @@ pub const StudioApp = struct {
 };
 
 // ---------------------------------------------------------------------------
-// Desktop window (`dolly open <dir>`)
+// Desktop window (`dolly open <dir>`) + occlusion-resilient loop policy
 // ---------------------------------------------------------------------------
+
+pub const SDL_WINDOW_OCCLUDED: u64 = 0x0000000000000004;
+pub const SDL_WINDOW_HIDDEN: u64 = 0x0000000000000008;
+pub const SDL_WINDOW_MINIMIZED: u64 = 0x0000000000000040;
+
+/// Pure state machine governing `dolly open`'s frame pacing and swap suppression while the
+/// window is occluded, minimized, hidden, or behind a locked screen. Skipping `swapBuffers()`
+/// while occluded prevents macOS/Wayland vsync stalls from starving `LiveStudioHost.pollDrain()`.
+pub const WindowLoopPolicy = struct {
+    occluded: bool = false,
+    last_present_sec: f64 = -1.0,
+    /// When visible and idle, refresh at 4 Hz so exposed window regions never stay stale.
+    idle_heartbeat_sec: f64 = 0.25,
+
+    pub const OcclusionTransition = enum {
+        unchanged,
+        entered_occluded,
+        became_visible,
+    };
+
+    pub fn isFlagsOccluded(flags: u64) bool {
+        return (flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0;
+    }
+
+    pub fn updateOcclusion(self: *WindowLoopPolicy, next_occluded: bool) OcclusionTransition {
+        if (next_occluded == self.occluded) return .unchanged;
+        self.occluded = next_occluded;
+        return if (next_occluded) .entered_occluded else .became_visible;
+    }
+
+    pub fn waitTimeoutMs(
+        self: *const WindowLoopPolicy,
+        has_server: bool,
+        has_clients: bool,
+        has_pending_writes: bool,
+        raw_wait_ms: i32,
+    ) i32 {
+        if (has_pending_writes) return 1;
+        if (self.occluded) {
+            if (has_clients) return 4;
+            if (has_server) return 16;
+            return 50;
+        }
+        if (!has_server) return raw_wait_ms;
+        const socket_cap_ms: i32 = if (has_clients) 8 else 50;
+        return if (raw_wait_ms < 0) socket_cap_ms else @min(raw_wait_ms, socket_cap_ms);
+    }
+
+    pub fn shouldPresent(
+        self: *const WindowLoopPolicy,
+        has_rendered: bool,
+        ui_dirty: bool,
+        moving: bool,
+        saw_event: bool,
+        agent_cmds: usize,
+        elapsed_sec: f64,
+    ) bool {
+        if (self.occluded) return false;
+        if (!has_rendered or ui_dirty or moving or saw_event or agent_cmds > 0) return true;
+        return (elapsed_sec - self.last_present_sec) >= self.idle_heartbeat_sec;
+    }
+};
 
 const sdl = kiln.host.sdl3.sdl;
 
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
+    const SdlWindowExt = struct {
+        extern "c" fn SDL_GetWindowFlags(window: ?*sdl.SDL_Window) sdl.SDL_WindowFlags;
+    };
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
     // Interactive Studio runs audio bounces off-thread so dragging never drops frames.
@@ -2701,16 +2766,38 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var last_hover_hash: u64 = 0;
     var last_export_pct: u32 = 999;
     var has_rendered = false;
+    var loop_policy = WindowLoopPolicy{};
 
     while (running) {
+        // Check occlusion/minimized/hidden flags before waiting so entering occlusion drops
+        // vsync and uses a timer-driven socket cadence without blocking in `swapBuffers()`.
+        const pre_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
+        switch (loop_policy.updateOcclusion(pre_occluded)) {
+            .unchanged => {},
+            .entered_occluded => {
+                _ = sdl.SDL_GL_SetSwapInterval(0);
+            },
+            .became_visible => {
+                _ = sdl.SDL_GL_SetSwapInterval(1);
+                win.refreshSizes();
+                layout.setDimensions(win.logical_w, win.logical_h);
+                renderer.invalidateRetained();
+                app.ui_dirty = true;
+                pacer.invalidate();
+            },
+        }
+
         const raw_wait_ms = pacer.status.waitTimeoutMs();
-        const socket_cap_ms: i32 = if (live_host.hasClients()) 8 else 50;
-        const wait_ms: i32 = if (live_host.hasServer())
-            (if (raw_wait_ms < 0) socket_cap_ms else @min(raw_wait_ms, socket_cap_ms))
-        else
-            raw_wait_ms;
+        const wait_ms = loop_policy.waitTimeoutMs(
+            live_host.hasServer(),
+            live_host.hasClients(),
+            live_host.hasPendingWrites(),
+            raw_wait_ms,
+        );
         var pointer_moved = false;
+        var saw_event = false;
         if (win.nextEvent(wait_ms)) |first_ev| {
+            saw_event = true;
             var ev: ?host_types.Event = first_ev;
             while (ev) |cur| : (ev = win.pollEvent()) {
                 app.clock_sec = elapsed + @as(f64, @floatFromInt(timer.readNs())) / 1_000_000_000.0;
@@ -2817,6 +2904,24 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         }
         if (!running) break;
 
+        // Re-check occlusion flags right after draining SDL events so a just-arrived
+        // occlusion/minimize/screen-lock transition skips `swapBuffers()` on this very frame.
+        const post_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
+        switch (loop_policy.updateOcclusion(post_occluded)) {
+            .unchanged => {},
+            .entered_occluded => {
+                _ = sdl.SDL_GL_SetSwapInterval(0);
+            },
+            .became_visible => {
+                _ = sdl.SDL_GL_SetSwapInterval(1);
+                win.refreshSizes();
+                layout.setDimensions(win.logical_w, win.logical_h);
+                renderer.invalidateRetained();
+                app.ui_dirty = true;
+                pacer.invalidate();
+            },
+        }
+
         // Sync SDL3 IME / text input lifecycle with `kiln-behaviors.TextEdit`.
         const want_text = app.edit != null;
         if (want_text != text_input_active) {
@@ -2828,9 +2933,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
 
-        // Pump the live agent Unix socket once per frame between input and render.
+        // Pump the live agent Unix socket and drain buffered outbound bytes (e.g. large snapshots
+        // over macOS's 8 KiB `SO_SNDBUF`), running identically whether visible or occluded.
         live_host.syncFrame(win.fb_w, win.fb_h, win.logical_w, win.logical_h, win.dpr, elapsed, frame_idx);
-        const agent_cmds = live_host.pollOnce();
+        const agent_cmds = live_host.pollDrain(if (loop_policy.occluded) 16.0 else 8.0);
         if (agent_cmds > 0) {
             elapsed = @max(elapsed, live_host.sessionTimeSecs());
             pacer.invalidate();
@@ -2892,41 +2998,50 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             app.ui_dirty = true;
         }
 
-        // Retained fast paths: skip Clay layout & VBO rebuild when frame geometry is stable.
-        const can_replay = has_rendered and !app.ui_dirty and renderer.retainedFrameValid();
-        if (can_replay) {
-            if (app.export_job.isRunning() and app.patchLiveProgressMeters(renderer)) {
-                renderer.replayPatched(CLEAR_COLOR);
+        // Never call `swapBuffers()` while occluded/minimized/hidden (or on idle socket-poll wakeups
+        // with no visual change): live MCP commands continue executing via `LiveStudioHost`'s
+        // offscreen capture FBO without stalling on display vsync.
+        if (loop_policy.shouldPresent(has_rendered, app.ui_dirty, moving, saw_event, agent_cmds, elapsed)) {
+            // Retained fast paths: skip Clay layout & VBO rebuild when frame geometry is stable.
+            const can_replay = has_rendered and !app.ui_dirty and renderer.retainedFrameValid();
+            if (can_replay) {
+                if (app.export_job.isRunning() and app.patchLiveProgressMeters(renderer)) {
+                    renderer.replayPatched(CLEAR_COLOR);
+                } else {
+                    renderer.replayStable(CLEAR_COLOR);
+                }
             } else {
-                renderer.replayStable(CLEAR_COLOR);
+                layout.beginLayout();
+                sem.reset();
+                StudioApp.layoutCb(app, layout, &sem);
+                const cmds = layout.endLayout();
+                sem.resolve(layout);
+
+                renderer.render(cmds, .{
+                    .logical_w = win.logical_w,
+                    .logical_h = win.logical_h,
+                    .fb_w = win.fb_w,
+                    .fb_h = win.fb_h,
+                    .dpr = win.dpr,
+                    .clear_color = CLEAR_COLOR,
+                    .time_secs = elapsed,
+                    .dt_secs = dt,
+                    .frame_index = frame_idx,
+                    .headless = false,
+                    .semantics = &sem,
+                });
+                app.ui_dirty = false;
+                has_rendered = true;
             }
-        } else {
-            layout.beginLayout();
-            sem.reset();
-            StudioApp.layoutCb(app, layout, &sem);
-            const cmds = layout.endLayout();
-            sem.resolve(layout);
 
-            renderer.render(cmds, .{
-                .logical_w = win.logical_w,
-                .logical_h = win.logical_h,
-                .fb_w = win.fb_w,
-                .fb_h = win.fb_h,
-                .dpr = win.dpr,
-                .clear_color = CLEAR_COLOR,
-                .time_secs = elapsed,
-                .dt_secs = dt,
-                .frame_index = frame_idx,
-                .headless = false,
-                .semantics = &sem,
-            });
-            app.ui_dirty = false;
-            has_rendered = true;
+            win.swapBuffers();
+            loop_policy.last_present_sec = elapsed;
+            frame_idx += 1;
+            _ = pacer.finishFrame(false, null, moving, true, false, false);
+        } else if (loop_policy.occluded) {
+            // Keep frame pacing awake while occluded only when live simulation/audio is active.
+            _ = pacer.finishFrame(false, null, moving, false, false, false);
         }
-
-        win.swapBuffers();
-        frame_idx += 1;
-        _ = pacer.finishFrame(false, null, moving, true, false, false);
     }
 }
 

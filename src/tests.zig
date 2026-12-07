@@ -4314,3 +4314,116 @@ test "v0.3.0: init --duration scaling and capture starter-sample cleanup safety"
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p_palette, .{}));
     }
 }
+
+test "v0.3.0: occluded Studio loop policy suppresses swapBuffers while live socket keeps serving MCP" {
+    const allocator = std.testing.allocator;
+
+    // 1. Pure `WindowLoopPolicy` transition, wait-cadence, and swap-suppression checks.
+    {
+        var pol = studio_app.WindowLoopPolicy{};
+        try std.testing.expect(!studio_app.WindowLoopPolicy.isFlagsOccluded(0));
+        try std.testing.expect(studio_app.WindowLoopPolicy.isFlagsOccluded(studio_app.SDL_WINDOW_OCCLUDED));
+        try std.testing.expect(studio_app.WindowLoopPolicy.isFlagsOccluded(studio_app.SDL_WINDOW_MINIMIZED));
+        try std.testing.expect(studio_app.WindowLoopPolicy.isFlagsOccluded(studio_app.SDL_WINDOW_HIDDEN));
+
+        // Entering occlusion suppresses `shouldPresent` unconditionally, even when dirty or receiving agent cmds.
+        try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.entered_occluded, pol.updateOcclusion(true));
+        try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.unchanged, pol.updateOcclusion(true));
+        try std.testing.expect(!pol.shouldPresent(true, true, true, true, 3, 10.0));
+        try std.testing.expectEqual(@as(i32, 16), pol.waitTimeoutMs(true, false, false, -1));
+        try std.testing.expectEqual(@as(i32, 4), pol.waitTimeoutMs(true, true, false, -1));
+        try std.testing.expectEqual(@as(i32, 1), pol.waitTimeoutMs(true, true, true, -1));
+
+        // Returning to visible resumes presentation and honors idle heartbeat gating.
+        try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.became_visible, pol.updateOcclusion(false));
+        try std.testing.expect(pol.shouldPresent(true, true, false, false, 0, 10.0));
+        pol.last_present_sec = 10.0;
+        try std.testing.expect(!pol.shouldPresent(true, false, false, false, 0, 10.05));
+        try std.testing.expect(pol.shouldPresent(true, false, false, false, 1, 10.05));
+        try std.testing.expect(pol.shouldPresent(true, false, false, false, 0, 10.26));
+    }
+
+    // 2. Simulated occluded loop (pumping `pollDrain` with ZERO `swapBuffers`) serves real
+    //    `McpServer --attach` RPCs (`get_stage`, `kiln_snapshot`, `act`) over a real Unix socket.
+    {
+        const preset = stage_mod.makePreset("occluded-mcp-serve", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const MeasureStub = struct {
+            fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+                return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+            }
+        };
+        const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+            allocator,
+            .{ .width = 1600, .height = 960, .max_elements = 4096 },
+            MeasureStub.measure,
+            null,
+        );
+        defer layout_ctx.deinit();
+
+        const sock_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "sock-occluded" });
+        defer allocator.free(sock_dir);
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .renderer = null,
+            .fb_w = 1600,
+            .fb_h = 960,
+            .logical_w = 1600,
+            .logical_h = 960,
+        });
+        defer host.deinit();
+
+        var done = std.atomic.Value(bool).init(false);
+        var client_ok = std.atomic.Value(bool).init(false);
+        const Worker = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                dir: []const u8,
+                sdir: []const u8,
+                done_flag: *std.atomic.Value(bool),
+                ok_flag: *std.atomic.Value(bool),
+            ) void {
+                defer done_flag.store(true, .release);
+                var srv = mcp_server.McpServer.initWithOptions(alloc, dir, .{
+                    .attach_mode = .attach,
+                    .socket_dir_override = sdir,
+                    .socket_timeout_ms = 2000,
+                }) catch return;
+                defer srv.deinit();
+
+                var resp: std.Io.Writer.Allocating = .init(alloc);
+                defer resp.deinit();
+
+                const calls = [_][]const u8{
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"film.vignette\",\"value\":0.42}}}",
+                };
+                for (calls) |line| {
+                    resp.clearRetainingCapacity();
+                    srv.handleJsonLine(line, &resp.writer) catch return;
+                    if (std.mem.find(u8, resp.written(), "studio_unresponsive") != null) return;
+                    if (std.mem.find(u8, resp.written(), "\\\"ok\\\":true") == null) return;
+                }
+                ok_flag.store(true, .release);
+            }
+        };
+
+        const thr = try std.Thread.spawn(.{}, Worker.run, .{ allocator, proj.dir_path, sock_dir, &done, &client_ok });
+        var pump_timer = safe_fs.Timer.start();
+        while (!done.load(.acquire) and pump_timer.readMs() < 4000.0) {
+            _ = host.pollDrain(8.0);
+            var pfd = [1]std.c.pollfd{.{ .fd = host.listenFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+            _ = std.c.poll(&pfd, 1, 2);
+        }
+        thr.join();
+
+        try std.testing.expect(client_ok.load(.acquire));
+        try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.session.current.film.vignette, 1e-3);
+    }
+}

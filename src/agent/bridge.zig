@@ -1,6 +1,6 @@
 //! Single adapter boundary isolating experimental `kiln-agent` imports from the rest of Dolly.
 //!
-//! Stability contract (Kiln v1.0.0-rc.1):
+//! Stability contract (Kiln v1.0.0):
 //! - `kiln-agent` is experimental; `AgentSession` and the NDJSON wire contract are stable.
 //! - ONLY this file imports `@import("kiln-agent")`.
 //! - Exposes:
@@ -113,6 +113,40 @@ pub fn sendSocketLine(
         .timeout_ms = timeout_ms,
         .max_line_bytes = MAX_LINE_BYTES,
     });
+}
+
+/// Returns true if a `kiln_act` / `AgentSession` JSON response reports failure
+/// (top-level `"ok": false`, non-null `"error"`, or any failed entry inside `"results"`).
+pub fn responseIsError(allocator: std.mem.Allocator, json_line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, json_line, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return false,
+    };
+    if (obj.get("ok")) |ok_v| {
+        if (ok_v == .bool and !ok_v.bool) return true;
+    }
+    if (obj.get("error")) |err_v| {
+        if (err_v != .null) return true;
+    }
+    if (obj.get("results")) |res_v| {
+        if (res_v == .array) {
+            for (res_v.array.items) |item| {
+                if (item == .object) {
+                    if (item.object.get("ok")) |item_ok| {
+                        if (item_ok == .bool and !item_ok.bool) return true;
+                    }
+                    if (item.object.get("error")) |item_err| {
+                        if (item_err != .null) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +720,10 @@ pub const LiveStudioHost = struct {
             }
             self.app.beginAgentBatch("Studio action");
         }
-        defer if (is_act) self.app.endAgentBatch();
+        var batch_closed = !is_act;
+        defer if (!batch_closed) {
+            _ = self.app.rollbackAgentBatch();
+        };
 
         // Always rebuild live layout & SemanticTree before `act` or `snapshot` so user edits
         // (e.g. selecting a keyframe or opening a panel) never leave a stale hit-test tree.
@@ -701,7 +738,20 @@ pub const LiveStudioHost = struct {
         const prev_seek = self.in_live_seek;
         if (is_seek) self.in_live_seek = true;
         defer self.in_live_seek = prev_seek;
-        try self.agent_session.handleCommandJson(self.backendHooks(), line, writer);
+        if (is_act) {
+            var act_buf: std.Io.Writer.Allocating = .init(self.allocator);
+            defer act_buf.deinit();
+            try self.agent_session.handleCommandJson(self.backendHooks(), line, &act_buf.writer);
+            if (responseIsError(self.allocator, act_buf.written())) {
+                _ = self.app.rollbackAgentBatch();
+            } else {
+                self.app.endAgentBatch();
+            }
+            batch_closed = true;
+            try writer.writeAll(act_buf.written());
+        } else {
+            try self.agent_session.handleCommandJson(self.backendHooks(), line, writer);
+        }
 
         // Playhead authority sync: agent `kiln_seek` with `time_ms` pauses audio and seeks `vp.playhead_sec`.
         if (is_seek) {
@@ -819,7 +869,10 @@ pub const LiveStudioHost = struct {
             var lbl_buf: [64]u8 = undefined;
             const batch_lbl = domain.formatActUndoLabel(&lbl_buf, args);
             self.app.beginAgentBatch(batch_lbl);
-            defer self.app.endAgentBatch();
+            var act_committed = false;
+            defer if (!act_committed) {
+                _ = self.app.rollbackAgentBatch();
+            };
 
             const res = domain.executeAct(
                 self.allocator,
@@ -833,6 +886,8 @@ pub const LiveStudioHost = struct {
                 try writeDollyErr(writer, @errorName(err), null);
                 return;
             };
+            self.app.endAgentBatch();
+            act_committed = true;
 
             if (res.focus_uv) |uv| {
                 if (res.focus_distance_m) |dist| {
@@ -844,12 +899,13 @@ pub const LiveStudioHost = struct {
                 self.app.vp.triggerGhostReticle(uv);
             }
             self.app.ui_dirty = true;
-            try domain.writeTelemetryJson(
+            try domain.writeTelemetryJsonWithWarning(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
                 null,
                 0.0,
+                res.warning,
                 writer,
             );
             return;

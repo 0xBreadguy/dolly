@@ -316,6 +316,15 @@ pub const StudioApp = struct {
         }
     }
 
+    pub fn rollbackAgentBatch(self: *StudioApp) bool {
+        if (self.session.rollbackAgentBatch()) {
+            self.afterHistory();
+            self.ui_dirty = true;
+            return true;
+        }
+        return false;
+    }
+
     pub fn isAnyExportRunning(self: *const StudioApp) bool {
         return self.export_job.isRunning() or self.external_export_active;
     }

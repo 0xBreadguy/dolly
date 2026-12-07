@@ -3930,3 +3930,108 @@ test "Studio narrow tile layout (621x999) keeps viewport aligned with overlays a
     const ap = drv.session.semantics.find("lens.aperture") orelse return error.MissingInspector;
     try std.testing.expect(ap.bounds.x + ap.bounds.w <= 621.0 + 0.5);
 }
+
+test "v0.2.0 MCP hardening: atomic kiln_act batch rollback, overridden_by_keyframes warning, and studio_unresponsive" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("mcp-v02-hardening", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // 1. `act set_param` warns with `overridden_by_keyframes` when keyframes override the param,
+    //    and stops warning once `apply_to_keyframes: true` clears the overrides.
+    {
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.aperture_fstop\",\"value\":4.0}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "overridden_by_keyframes") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "overridden_by_keyframe") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"lens.aperture_fstop\",\"value\":4.0,\"apply_to_keyframes\":true}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "overridden_by_keyframes") == null);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), srv.session.current.lens.aperture_fstop, 0.01);
+    }
+
+    // 2. Atomic `kiln_act` batch rollback on partial failure (live Studio host):
+    //    step 1 mutates `lens.aperture`, step 2 fails on an invalid target -> step 1 is rolled back
+    //    and undo history stays completely clean.
+    {
+        const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+        defer app.deinit();
+        const MeasureStub = struct {
+            fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+                return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+            }
+        };
+        const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+            allocator,
+            .{ .width = 1440, .height = 810, .max_elements = 4096 },
+            MeasureStub.measure,
+            null,
+        );
+        defer layout_ctx.deinit();
+
+        const sock_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "sock-v02" });
+        defer allocator.free(sock_dir);
+        const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+            .dir_override = sock_dir,
+            .resilient = false,
+            .renderer = null,
+            .fb_w = 1440,
+            .fb_h = 810,
+            .logical_w = 1440,
+            .logical_h = 810,
+        });
+        defer host.deinit();
+
+        const ap_before = app.session.current.lens.aperture_fstop;
+        try std.testing.expect(@abs(ap_before - 5.6) > 0.1);
+        const undo_before = app.session.undo_stack.items.len;
+        const redo_before = app.session.redo_stack.items.len;
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try host.handleCommandJson(
+            "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.aperture\",\"value\":\"5.6\"},{\"action\":\"adjust\",\"target\":\"does.not.exist\",\"value\":\"1.0\"}]}",
+            &out.writer,
+        );
+        try std.testing.expect(agent_bridge.responseIsError(allocator, out.written()));
+        try std.testing.expectApproxEqAbs(ap_before, app.session.current.lens.aperture_fstop, 0.001);
+        try std.testing.expectEqual(undo_before, app.session.undo_stack.items.len);
+        try std.testing.expectEqual(redo_before, app.session.redo_stack.items.len);
+
+        // 3. Stalled live Studio (listening socket exists, pollOnce not running — e.g. macOS locked display)
+        //    returns `studio_unresponsive` with actionable hint for both Dolly tools and `kiln_*` tools.
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+            .attach_mode = .attach,
+            .socket_dir_override = sock_dir,
+            .socket_timeout_ms = 60,
+        });
+        defer srv.deinit();
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "studio_unresponsive") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "--headless") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "studio_unresponsive") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "--headless") != null);
+    }
+}

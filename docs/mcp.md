@@ -64,11 +64,11 @@ Dolly exposes its 6 domain tools alongside Kiln's 5 built-in semantic UI tools (
 | `seek` | Move the playhead (pauses live playback cleanly when attached) | one of `t_sec`, `frame`, `state_id`, `keyframe_id`, `cue_id` |
 | `render` | Still, sound sheet, audio bounce or full video | `out_path` (required), `mode` (`film`/`stage`/`passes`/`sound`/`bounce`), `still_sec` or `frame`, `width`, `height`, `dof_taps`, `codec` (`h264`/`hevc10`/`prores4444`), `transparent`, `stems`, `verify_cues` |
 | `verify_cues` | Check a delivered MP4/MOV against the stage's cues and loudness targets | `media_path` (required), `report_path` |
-| `kiln_snapshot` | Inspect the live Studio semantic tree (including `stage.camera_focus` and `stage.loupe` `meta` JSON) and optional jailed PNG | `include_hidden`, `png`, `probe` |
-| `kiln_act` | Click/adjust/type/key or batch `steps` against Studio semantic controls | `action`, `target`, `value`, `delta`, `key`, `steps`, `include_snapshot` |
+| `kiln_snapshot` | Inspect the Studio semantic tree (including `stage.camera_focus` and `stage.loupe` `meta` JSON) and optional jailed PNG (live Studio only; headless is semantics-only) | `include_hidden`, `png`, `probe` |
+| `kiln_act` | Click/adjust/type/key or atomic batch `steps` against Studio semantic controls (partially failed batches roll back cleanly) | `action`, `target`, `value`, `delta`, `key`, `steps`, `include_snapshot` |
 | `kiln_seek` | Step or settle Studio simulation/springs or seek by `time_ms` | `frames`, `time_ms`, `settle`, `max_frames` |
 | `kiln_resize` | Resize headless viewport dimensions (safely refused in live windowed Studio) | `width`, `height`, `dpr` |
-| `kiln_export_frame` | Capture an offscreen-FBO PNG of Studio relative to `<dir>/out` | `png` |
+| `kiln_export_frame` | Capture an offscreen-FBO PNG of live Studio relative to `<dir>/out` (returns `capture_unsupported` in `--headless` mode) | `png` |
 
 ## Live Co-Director Controls in Studio
 
@@ -114,8 +114,11 @@ These are real requests and work as-is against a project made with `dolly init m
 
 ## Things that trip agents up
 
-- **Paths are relative to the server's working directory**, not the project folder. Pass absolute paths for `png_path`, `out_path` and `report_path`.
-- **Keyframes win over base values.** If the shot has lens keyframes, `set_param` on `lens.aperture_fstop` or `lens.focus_distance_m` changes the base value but the keyframes keep overriding it. Pass `"apply_to_keyframes": true` to clear the conflicting overrides. `click_to_focus` does this by default.
+- **Path rules differ between Dolly and `kiln_*` tools.** Dolly's `snapshot`, `render`, and `verify_cues` resolve `png_path`, `out_path`, and `report_path` against the MCP server's working directory (pass absolute paths). Kiln's `kiln_snapshot` (`png`) and `kiln_export_frame` (`png`) are jailed to relative paths under `<dir>/out`.
+- **Headless MCP is semantics-only for `kiln_*` UI capture.** In `--headless` mode, Studio runs on Kiln's CPU driver (`draws: 0`), so `kiln_export_frame` and PNG `kiln_snapshot` return `capture_unsupported`. Use Dolly's `snapshot` (`png_path`) or `render` to produce rendered frames headlessly.
+- **Live attach on macOS needs an unlocked, awake display.** When macOS locks the screen, sleeps the display, or fully occludes the `dolly open` window, vsync stalls Studio's frame loop and attached MCP calls return `studio_unresponsive` with a hint. Unlock/focus Studio or run `dolly mcp --headless`.
+- **Scrolled-out controls return `target_clipped` (batches roll back atomically).** `kiln_act` rejects controls scrolled outside the inspector's visible clip rect with `target_clipped`. If any step in a multi-step `kiln_act` batch fails, Dolly rolls back the entire batch's stage changes and undo checkpoint so you never hold a half-applied edit.
+- **Keyframes win over base values.** If the shot has lens keyframes, `set_param` on `lens.aperture_fstop`, `lens.focus_distance_m`, or `lens.focal_length_mm` updates the base value and returns `"warning": "overridden_by_keyframes"` while the keyframes keep overriding it. Pass `"apply_to_keyframes": true` to clear the conflicting overrides (`click_to_focus` does this by default).
 - **Calibrate camera rides from data.** The audio report (`render` with `mode: "bounce"` or `"sound"`) includes percentiles for `camera.speed`, `camera.distance_m` and the other telemetry signals. Use them to set a ride's input range instead of guessing.
 - **Look at what you render.** Telemetry tells you the focus distance and coverage, but only the PNG tells you whether the shot reads. Open the stills and sound sheets.
 

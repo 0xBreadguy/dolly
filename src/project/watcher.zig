@@ -150,6 +150,31 @@ pub const StageSession = struct {
         return self.agent_batch_label_buf[0..self.agent_batch_label_len];
     }
 
+    /// Aborts the outermost agent batch and rolls back any stage mutations recorded since it began,
+    /// leaving the undo and redo stacks clean so partially-failed batches stay atomic.
+    pub fn rollbackAgentBatch(self: *StageSession) bool {
+        if (self.agent_batch_depth == 0) return false;
+        self.agent_batch_depth -= 1;
+        if (self.agent_batch_depth > 0) return false;
+
+        const had_checkpoint = self.agent_batch_checkpointed;
+        const had_mutation = self.agent_batch_mutated;
+        self.agent_batch_checkpointed = false;
+        self.agent_batch_mutated = false;
+
+        if (!had_checkpoint or self.lastUndoSource() != .agent) return false;
+        if (!had_mutation) {
+            self.discardCheckpoint();
+            return false;
+        }
+        if (self.undo() != null) {
+            if (self.redo_stack.pop()) |e| self.allocator.free(e.bytes);
+            self.flushSave() catch {};
+            return true;
+        }
+        return false;
+    }
+
     /// Records the stage as it is now, before one user action changes it. Call once per action
     /// (once per drag, not once per pointer move). A new action discards anything left to redo.
     pub fn checkpoint(self: *StageSession, label: []const u8) void {

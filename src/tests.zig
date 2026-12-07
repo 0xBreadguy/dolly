@@ -4331,7 +4331,11 @@ test "v0.3.0: occluded Studio loop policy suppresses swapBuffers while live sock
         try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.entered_occluded, pol.updateOcclusion(true));
         try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.unchanged, pol.updateOcclusion(true));
         try std.testing.expect(!pol.shouldPresent(true, true, true, true, 3, 10.0));
-        try std.testing.expectEqual(@as(i32, 16), pol.waitTimeoutMs(true, false, false, -1));
+        // Settled + server + no clients: no more wakeups than a visible idle Studio (50 ms);
+        // 16 ms only while the pacer still reports motion (`raw_wait_ms == 0`).
+        try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(true, false, false, -1));
+        try std.testing.expectEqual(@as(i32, 16), pol.waitTimeoutMs(true, false, false, 0));
+        try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(false, false, false, 0));
         try std.testing.expectEqual(@as(i32, 4), pol.waitTimeoutMs(true, true, false, -1));
         try std.testing.expectEqual(@as(i32, 1), pol.waitTimeoutMs(true, true, true, -1));
 
@@ -4653,4 +4657,51 @@ test "v0.3.0: GPU-backed headless MCP (--headless --gpu) and scripted Studio rec
         defer allocator.free(stage_after);
         try std.testing.expectEqualStrings(stage_before, stage_after);
     }
+}
+
+// ---- v0.3.0 review fixes: WS-L ----
+
+const macos_activity = @import("studio/macos_activity.zig");
+
+test "v0.3.0 review: Studio loop settles the frame pacer on idle-skipped frames (no busy-poll after motion stops)" {
+    // Visible Studio, live socket up, no clients: the last animated frame presented with `moving`.
+    var pol = studio_app.WindowLoopPolicy{};
+    var pacer = kiln.loop.FramePacer{};
+    _ = pol.finishIteration(&pacer, true);
+    try std.testing.expectEqual(@as(i32, 0), pacer.status.waitTimeoutMs());
+    try std.testing.expectEqual(@as(i32, 0), pol.waitTimeoutMs(true, false, false, pacer.status.waitTimeoutMs()));
+
+    // Motion stops; nothing is dirty, so the idle heartbeat gate skips presenting this frame.
+    pol.last_present_sec = 10.0;
+    try std.testing.expect(!pol.shouldPresent(true, false, false, false, 0, 10.016));
+    _ = pol.finishIteration(&pacer, false);
+    // The next wait must block (4 Hz idle cadence, capped at 50 ms by the socket) instead of
+    // returning 0 and spinning until the 250 ms heartbeat presents.
+    try std.testing.expectEqual(@as(i32, 250), pacer.status.waitTimeoutMs());
+    try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(true, false, false, pacer.status.waitTimeoutMs()));
+    try std.testing.expectEqual(@as(i32, 250), pol.waitTimeoutMs(false, false, false, pacer.status.waitTimeoutMs()));
+
+    // Occluded + settled: the policy cadence governs (no low-rate request from the pacer).
+    _ = pol.updateOcclusion(true);
+    _ = pol.finishIteration(&pacer, false);
+    try std.testing.expectEqual(@as(i32, -1), pacer.status.waitTimeoutMs());
+    try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(true, false, false, pacer.status.waitTimeoutMs()));
+    // Occluded + moving (hidden playback): 16 ms with a server, never 0.
+    _ = pol.finishIteration(&pacer, true);
+    try std.testing.expectEqual(@as(i32, 16), pol.waitTimeoutMs(true, false, false, pacer.status.waitTimeoutMs()));
+    try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(false, false, false, pacer.status.waitTimeoutMs()));
+}
+
+test "v0.3.0 review: macOS App Nap activity assertion begins and ends (no-op elsewhere)" {
+    try std.testing.expectEqual(@as(u64, 0x00EF3FFF), macos_activity.activity_options);
+    var act = macos_activity.Activity.begin("Dolly test activity");
+    defer act.end();
+    if (@import("builtin").os.tag == .macos) {
+        try std.testing.expect(act.isActive());
+    } else {
+        try std.testing.expect(!act.isActive());
+    }
+    act.end();
+    try std.testing.expect(!act.isActive());
+    act.end(); // idempotent
 }

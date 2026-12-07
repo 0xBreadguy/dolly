@@ -35,6 +35,7 @@ const wav_mod = @import("../audio/wav.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
 const export_job_mod = @import("export_job.zig");
+const macos_activity = @import("macos_activity.zig");
 const params = @import("params.zig");
 const passes_mod = @import("passes.zig");
 const ui_mod = @import("ui.zig");
@@ -2750,7 +2751,10 @@ pub const WindowLoopPolicy = struct {
         if (has_pending_writes) return 1;
         if (self.occluded) {
             if (has_clients) return 4;
-            if (has_server) return 16;
+            // While the pacer still reports motion (`raw_wait_ms == 0`: playback, springs,
+            // scroll momentum) keep a 16 ms cadence; once settled, wake no more often than a
+            // visible idle Studio does.
+            if (has_server) return if (raw_wait_ms == 0) 16 else 50;
             return 50;
         }
         if (!has_server) return raw_wait_ms;
@@ -2770,6 +2774,15 @@ pub const WindowLoopPolicy = struct {
         if (self.occluded) return false;
         if (!has_rendered or ui_dirty or moving or saw_event or agent_cmds > 0) return true;
         return (elapsed_sec - self.last_present_sec) >= self.idle_heartbeat_sec;
+    }
+
+    /// Settles the frame pacer at the end of EVERY loop iteration, presented or not. Skipping
+    /// this on a visible, non-presented iteration leaves `pacer.status.moving` latched from the
+    /// last animated frame, so `waitTimeoutMs()` keeps returning 0 and the loop busy-polls a
+    /// core until the idle heartbeat presents. Visible frames ask for the low-rate (4 Hz) idle
+    /// cadence; occluded frames don't (their wait is governed by `waitTimeoutMs`).
+    pub fn finishIteration(self: *const WindowLoopPolicy, pacer: *kiln.loop.FramePacer, moving: bool) kiln.loop.FrameStatus {
+        return pacer.finishFrame(false, null, moving, !self.occluded, false, false);
     }
 };
 
@@ -2841,6 +2854,13 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer live_host.deinit();
     // Release offscreen capture FBO before SDL3 destroys the GL context.
     defer live_host.releaseGl(true);
+    // macOS: keep App Nap from stretching socket wakeups while the window is hidden, occluded, or
+    // behind a locked screen. Held from listener bind to teardown; a no-op elsewhere.
+    var app_nap_guard = if (live_host.hasServer())
+        macos_activity.Activity.begin("Dolly Studio live co-director socket")
+    else
+        macos_activity.Activity{};
+    defer app_nap_guard.end();
 
     var running = true;
     var timer = safe_fs.Timer.start();
@@ -2857,20 +2877,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         // Check occlusion/minimized/hidden flags before waiting so entering occlusion drops
         // vsync and uses a timer-driven socket cadence without blocking in `swapBuffers()`.
         const pre_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
-        switch (loop_policy.updateOcclusion(pre_occluded)) {
-            .unchanged => {},
-            .entered_occluded => {
-                _ = sdl.SDL_GL_SetSwapInterval(0);
-            },
-            .became_visible => {
-                _ = sdl.SDL_GL_SetSwapInterval(1);
-                win.refreshSizes();
-                layout.setDimensions(win.logical_w, win.logical_h);
-                renderer.invalidateRetained();
-                app.ui_dirty = true;
-                pacer.invalidate();
-            },
-        }
+        applyOcclusionTransition(loop_policy.updateOcclusion(pre_occluded), &win, layout, renderer, app, &pacer);
 
         const raw_wait_ms = pacer.status.waitTimeoutMs();
         const wait_ms = loop_policy.waitTimeoutMs(
@@ -2936,20 +2943,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         // Re-check occlusion flags right after draining SDL events so a just-arrived
         // occlusion/minimize/screen-lock transition skips `swapBuffers()` on this very frame.
         const post_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
-        switch (loop_policy.updateOcclusion(post_occluded)) {
-            .unchanged => {},
-            .entered_occluded => {
-                _ = sdl.SDL_GL_SetSwapInterval(0);
-            },
-            .became_visible => {
-                _ = sdl.SDL_GL_SetSwapInterval(1);
-                win.refreshSizes();
-                layout.setDimensions(win.logical_w, win.logical_h);
-                renderer.invalidateRetained();
-                app.ui_dirty = true;
-                pacer.invalidate();
-            },
-        }
+        applyOcclusionTransition(loop_policy.updateOcclusion(post_occluded), &win, layout, renderer, app, &pacer);
 
         // Sync SDL3 IME / text input lifecycle with `kiln-behaviors.TextEdit`.
         const want_text = app.edit != null;
@@ -3066,11 +3060,36 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             win.swapBuffers();
             loop_policy.last_present_sec = elapsed;
             frame_idx += 1;
-            _ = pacer.finishFrame(false, null, moving, true, false, false);
-        } else if (loop_policy.occluded) {
-            // Keep frame pacing awake while occluded only when live simulation/audio is active.
-            _ = pacer.finishFrame(false, null, moving, false, false, false);
         }
+        // Settle pacing on every iteration (presented, idle-skipped, or occluded).
+        _ = loop_policy.finishIteration(&pacer, moving);
+    }
+}
+
+/// Side effects of an occlusion transition: drop vsync while hidden so `swapBuffers()` can never
+/// block the socket-pumping thread, and on becoming visible restore vsync, pick up any resize or
+/// DPI change that happened while hidden, and force a full redraw.
+fn applyOcclusionTransition(
+    transition: WindowLoopPolicy.OcclusionTransition,
+    win: *kiln.host.sdl3.DesktopWindow,
+    layout: anytype,
+    renderer: anytype,
+    app: *StudioApp,
+    pacer: *kiln.loop.FramePacer,
+) void {
+    switch (transition) {
+        .unchanged => {},
+        .entered_occluded => {
+            _ = sdl.SDL_GL_SetSwapInterval(0);
+        },
+        .became_visible => {
+            _ = sdl.SDL_GL_SetSwapInterval(1);
+            win.refreshSizes();
+            layout.setDimensions(win.logical_w, win.logical_h);
+            renderer.invalidateRetained();
+            app.ui_dirty = true;
+            pacer.invalidate();
+        },
     }
 }
 

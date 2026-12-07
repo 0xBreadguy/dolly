@@ -129,6 +129,23 @@ Run `dolly` with no arguments for the full flag list.
 
 Numbers can be dragged sideways or clicked and typed. Hold `Shift` while dragging for fine steps, and double-click a setting's name to put it back to its default.
 
+### Scripted recordings
+
+`dolly open <dir> --record <script.json> --out <film.mp4>` films the real Studio offscreen on a virtual clock. A JSON script drives it with human input (clicks, drags, keys, typing, wheel on named controls) and live MCP calls, and every frame goes straight from the GPU into `ffmpeg`.
+
+```bash
+dolly open my-project --record demo.json --out renders/demo.mp4 --log renders/demo.jsonl --audio
+```
+
+| Flag | Does |
+| :--- | :--- |
+| `--size WxH`, `--dpr F`, `--fps 24\|30\|60` | Window size, pixel ratio and frame rate (override the script) |
+| `--codec h264\|hevc10\|prores4444` | Encoder, `h264` by default |
+| `--audio` / `--no-audio` | Mux the project's soundtrack, trimmed or padded to the film's exact length |
+| `--log <file.jsonl>` | One line per MCP call, with the raw response |
+
+The recording runs on a private copy, so your `stage.json` is never written. It writes only `--out` and `--log` (log first, then the film is renamed into place), and refuses tools that would write other files. A failed MCP call fails the run unless the event says `"expect_error": true`, and a missing, ambiguous or covered target always does. Ctrl-C stops cleanly with exit status 130 and leaves an existing `--out` untouched. These flags are errors without `--record`. [docs/recording.md](docs/recording.md) has the script format.
+
 ## Using Dolly from an agent
 
 `dolly mcp <dir> [--attach | --headless] [--gpu]` gives an agent the whole loop: inspect the shot, change it live inside an open Studio window (or headlessly with no display — add `--gpu` for offscreen GPU Studio PNG captures), render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.

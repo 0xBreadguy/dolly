@@ -47,6 +47,9 @@ pub const InitOptions = struct {
     socket_timeout_ms: i32 = agent_bridge.DEFAULT_SOCKET_TIMEOUT_MS,
     /// Test hook: make the `--gpu` headless driver's init fail as if EGL/CGL were unavailable.
     test_fail_gpu_init: bool = false,
+    /// Optional private `stage.json` path (`dolly open --record`) so this server never opens the
+    /// project's real stage file; assets still resolve against `project_dir`.
+    stage_path: ?[]const u8 = null,
 };
 
 pub const McpServer = struct {
@@ -108,7 +111,10 @@ pub const McpServer = struct {
             }
         }
 
-        const sess = try watcher_mod.StageSession.init(allocator, project_dir);
+        const sess = if (opts.stage_path) |sp|
+            try watcher_mod.StageSession.initWithStagePath(allocator, project_dir, sp)
+        else
+            try watcher_mod.StageSession.init(allocator, project_dir);
         return .{
             .allocator = allocator,
             .session = sess,

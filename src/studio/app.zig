@@ -59,7 +59,7 @@ pub const GUT: f32 = 224;
 pub const INSET: f32 = 14;
 pub const EXPORT_FILE = "film-4k.mp4";
 
-const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
+pub const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
 
 pub const Menu = enum { none, presets, easing };
 
@@ -2259,7 +2259,7 @@ pub const StudioApp = struct {
     // Per-frame update
     // -----------------------------------------------------------------------
 
-    fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
+    pub fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.clock_sec = time_secs;
         const reloaded = if (self.deterministic_headless) false else self.session.tick(false);
@@ -2520,7 +2520,7 @@ pub const StudioApp = struct {
         ui_mod.close();
     }
 
-    fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+    pub fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.layout_ptr = layout;
         self.sem_ptr = sem;
@@ -2617,6 +2617,93 @@ pub const StudioApp = struct {
             }
         }
         return patched;
+    }
+};
+
+/// Shared human/scripted input router bridging `kiln.host.types.Event` into Clay pointer state,
+/// `Renderer.routeViewportInputCheckedWithSource`, Glass Witness loupe tracking, and `StudioApp`.
+/// Used identically by interactive `dolly open` and headless scripted `dolly open --record`.
+pub const StudioInputRouter = struct {
+    picture_drag: bool = false,
+    last_mouse_x: f32 = 0.0,
+    last_mouse_y: f32 = 0.0,
+
+    pub fn dispatch(
+        self: *StudioInputRouter,
+        app: *StudioApp,
+        layout: *clay_mod.LayoutContext,
+        sem: *const semantics_mod.SemanticTree,
+        renderer: *kiln.gfx.renderer.Renderer,
+        ev: host_types.Event,
+    ) void {
+        switch (ev) {
+            .quit => {},
+            .resize => |r| {
+                layout.setDimensions(r.logical_w, r.logical_h);
+                app.ui_dirty = true;
+            },
+            .window_focus => |wf| {
+                if (!wf.focused) {
+                    self.picture_drag = false;
+                    app.picture_drag = false;
+                }
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+            .pointer_move => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, app.isDragging() or self.picture_drag);
+                if (app.isDragging()) {
+                    StudioApp.onEventCb(app, ev);
+                    app.ui_dirty = true;
+                } else if (renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0, p.source)) {
+                    app.ui_dirty = true;
+                } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
+                    if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
+                        app.vp.loupe_uv = uv;
+                        app.ui_dirty = true;
+                    }
+                }
+            },
+            .pointer_down => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, true);
+                if (app.wantsPointer(p.x, p.y)) {
+                    StudioApp.onEventCb(app, ev);
+                } else {
+                    StudioApp.onEventCb(app, ev);
+                    if (renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods), p.source)) {
+                        self.picture_drag = true;
+                        app.picture_drag = true;
+                    }
+                }
+                app.ui_dirty = true;
+            },
+            .pointer_up => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, false);
+                if (self.picture_drag) {
+                    _ = renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods), p.source);
+                    self.picture_drag = false;
+                    app.picture_drag = false;
+                }
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+            .wheel => |w| {
+                if (!app.wheel(w.x, w.y, w.dy)) {
+                    _ = renderer.routeViewportInputCheckedWithSource(layout, sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods), w.source);
+                }
+                app.ui_dirty = true;
+            },
+            .key_down, .key_up, .text_input, .paste, .file_drop => {
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+        }
     }
 };
 
@@ -2759,10 +2846,8 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     var timer = safe_fs.Timer.start();
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
-    var picture_drag = false;
+    var input_router = StudioInputRouter{};
     var text_input_active = false;
-    var last_mouse_x: f32 = 0.0;
-    var last_mouse_y: f32 = 0.0;
     var last_hover_hash: u64 = 0;
     var last_export_pct: u32 = 999;
     var has_rendered = false;
@@ -2804,71 +2889,19 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                 pacer.invalidate();
                 switch (cur) {
                     .quit => running = false,
-                    .resize => |r| {
-                        layout.setDimensions(r.logical_w, r.logical_h);
-                        app.ui_dirty = true;
-                    },
-                    .window_focus => |wf| {
-                        if (!wf.focused) {
-                            picture_drag = false;
-                            app.picture_drag = false;
-                        }
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
-                    },
                     .pointer_move => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
                         pointer_moved = true;
                         app.shift_down = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
-                        layout.setPointerState(p.x, p.y, app.isDragging() or picture_drag);
-                        if (app.isDragging()) {
-                            StudioApp.onEventCb(app, cur);
-                            app.ui_dirty = true;
-                        } else if (renderer.routeViewportInputChecked(layout, &sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
-                            app.ui_dirty = true;
-                        } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
-                            if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
-                                app.vp.loupe_uv = uv;
-                                app.ui_dirty = true;
-                            }
-                        }
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_down => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
-                        layout.setPointerState(p.x, p.y, true);
-                        if (app.wantsPointer(p.x, p.y)) {
-                            StudioApp.onEventCb(app, cur);
-                        } else {
-                            StudioApp.onEventCb(app, cur);
-                            if (renderer.routeViewportInputChecked(layout, &sem, .pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
-                                picture_drag = true;
-                                app.picture_drag = true;
-                            }
-                        }
-                        app.ui_dirty = true;
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_up => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
-                        layout.setPointerState(p.x, p.y, false);
-                        if (picture_drag) {
-                            _ = renderer.routeViewportInputChecked(layout, &sem, .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
-                            picture_drag = false;
-                            app.picture_drag = false;
-                        }
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
-                    },
-                    .wheel => |w| {
-                        if (!app.wheel(w.x, w.y, w.dy)) {
-                            _ = renderer.routeViewportInputChecked(layout, &sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
-                        }
-                        app.ui_dirty = true;
                     },
                     .key_down => |k| {
                         if (k.key == .q and (k.mods.ctrl or k.mods.super)) {
@@ -2881,24 +2914,20 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                                 defer allocator.free(json);
                                 _ = win.setClipboardText(allocator, json) catch {};
                             }
+                            app.ui_dirty = true;
                         } else if ((k.mods.ctrl or k.mods.super) and k.key == .v) {
                             if (win.getClipboardText(allocator) catch null) |clip| {
                                 defer allocator.free(clip);
-                                StudioApp.onEventCb(app, .{ .paste = .{ .text = clip, .source = .user } });
+                                input_router.dispatch(app, layout, &sem, renderer, .{ .paste = .{ .text = clip, .source = .user } });
                             } else {
-                                StudioApp.onEventCb(app, cur);
+                                input_router.dispatch(app, layout, &sem, renderer, cur);
                             }
                         } else {
-                            StudioApp.onEventCb(app, cur);
+                            input_router.dispatch(app, layout, &sem, renderer, cur);
                         }
-                        app.ui_dirty = true;
-                        win.setCursor(app.desiredCursor(last_mouse_x, last_mouse_y));
+                        win.setCursor(app.desiredCursor(input_router.last_mouse_x, input_router.last_mouse_y));
                     },
-                    .key_up => StudioApp.onEventCb(app, cur),
-                    .text_input, .paste, .file_drop => {
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
-                    },
+                    else => input_router.dispatch(app, layout, &sem, renderer, cur),
                 }
             }
         }
@@ -2972,7 +3001,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 
         // Check whether hover target or integer export percentage changed since the last full frame.
         if (pointer_moved) {
-            const cur_hover_hash: u64 = if (app.hitInteractiveNode(last_mouse_x, last_mouse_y)) |n|
+            const cur_hover_hash: u64 = if (app.hitInteractiveNode(input_router.last_mouse_x, input_router.last_mouse_y)) |n|
                 std.hash.Wyhash.hash(0, n.id)
             else
                 0;

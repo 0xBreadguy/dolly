@@ -9,6 +9,7 @@ const verify_cues = @import("export/verify_cues.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const gl_mod = @import("renderer/gl.zig");
 const studio_app = @import("studio/app.zig");
+const studio_recorder = @import("studio/recorder.zig");
 const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
 const audio_mixer = @import("audio/mixer.zig");
@@ -23,6 +24,8 @@ const USAGE =
     \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
+    \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
+    \\                    [--codec h264|hevc10|prores4444] [--audio] [--log <mcp-log.jsonl>]]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
@@ -33,7 +36,7 @@ const USAGE =
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
-    \\  dolly mcp <dir> [--attach | --headless]
+    \\  dolly mcp <dir> [--attach | --headless] [--gpu]
     \\  dolly inspect <dir>
     \\  dolly --version
     \\
@@ -79,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "capture")) {
         try cmdCapture(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "open")) {
-        try cmdOpen(allocator, args[2..], stderr);
+        try cmdOpen(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "bounce")) {
@@ -106,9 +109,10 @@ fn failExit(stderr: *std.Io.Writer, comptime fmt: []const u8, args: anytype) nor
 }
 
 fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) !void {
-    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir> [--attach | --headless]\n", .{});
+    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir> [--attach | --headless] [--gpu]\n", .{});
     const dir = args[0];
     var attach_mode: mcp_server.AttachMode = .auto;
+    var headless_gpu = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -118,13 +122,19 @@ fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.I
         } else if (std.mem.eql(u8, args[i], "--headless")) {
             if (attach_mode == .attach) failExit(stderr, "Cannot combine --attach and --headless.\n", .{});
             attach_mode = .headless;
+        } else if (std.mem.eql(u8, args[i], "--gpu")) {
+            headless_gpu = true;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly mcp`.\n", .{args[i]});
         }
     }
+    if (attach_mode == .attach and headless_gpu) {
+        failExit(stderr, "Cannot combine --attach and --gpu (live Studio already uses its GPU).\n", .{});
+    }
 
     var srv = mcp_server.McpServer.initWithOptions(allocator, dir, .{
         .attach_mode = attach_mode,
+        .headless_gpu = headless_gpu,
     }) catch |err| {
         if (err == error.NoLiveStudioSocket) {
             failExit(stderr, "No live `dolly open` Studio window found for '{s}' (--attach requires a running Studio).\n", .{dir});
@@ -193,21 +203,99 @@ fn cmdVerifyCues(allocator: std.mem.Allocator, args: []const []const u8, stdout:
     if (!report.ok) std.process.exit(1);
 }
 
-fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) !void {
+fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly open <dir> [--verify-studio <out_dir>]\n", .{});
+        failExit(stderr, "Usage: dolly open <dir> [--verify-studio <out_dir>] [--record <script.json> --out <film.mp4> ...]\n", .{});
     }
     const dir = args[0];
     var verify_out: ?[]const u8 = null;
+    var record_script: ?[]const u8 = null;
+    var record_out: ?[]const u8 = null;
+    var record_log: ?[]const u8 = null;
+    var record_w: ?u32 = null;
+    var record_h: ?u32 = null;
+    var record_dpr: ?f32 = null;
+    var record_fps: ?u32 = null;
+    var record_codec: render_4k.VideoCodec = .h264;
+    var record_audio: ?bool = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--verify-studio") and i + 1 < args.len) {
             i += 1;
             verify_out = args[i];
+        } else if (std.mem.eql(u8, args[i], "--record") and i + 1 < args.len) {
+            i += 1;
+            record_script = args[i];
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            record_out = args[i];
+        } else if (std.mem.eql(u8, args[i], "--log") and i + 1 < args.len) {
+            i += 1;
+            record_log = args[i];
+        } else if (std.mem.eql(u8, args[i], "--size") and i + 1 < args.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], 'x');
+            const ws = it.next() orelse failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            const hs = it.next() orelse failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            record_w = std.fmt.parseInt(u32, ws, 10) catch failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            record_h = std.fmt.parseInt(u32, hs, 10) catch failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--dpr") and i + 1 < args.len) {
+            i += 1;
+            record_dpr = std.fmt.parseFloat(f32, args[i]) catch failExit(stderr, "Invalid --dpr '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
+            i += 1;
+            record_fps = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--codec") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "h264")) {
+                record_codec = .h264;
+            } else if (std.mem.eql(u8, args[i], "hevc10")) {
+                record_codec = .hevc10;
+            } else if (std.mem.eql(u8, args[i], "prores4444")) {
+                record_codec = .prores4444;
+            } else {
+                failExit(stderr, "Invalid --codec '{s}' for `dolly open --record` (expected h264, hevc10, or prores4444).\n", .{args[i]});
+            }
+        } else if (std.mem.eql(u8, args[i], "--audio")) {
+            record_audio = true;
+        } else if (std.mem.eql(u8, args[i], "--no-audio")) {
+            record_audio = false;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly open`.\n", .{args[i]});
         }
+    }
+
+    if (verify_out != null and record_script != null) {
+        failExit(stderr, "Cannot combine --verify-studio and --record.\n", .{});
+    }
+
+    if (record_script) |script_path| {
+        const out_path = record_out orelse failExit(stderr, "`dolly open --record` requires --out <film.mp4>.\n", .{});
+        const summary = try studio_recorder.run(allocator, .{
+            .project_dir = dir,
+            .script_path = script_path,
+            .out_path = out_path,
+            .width = record_w,
+            .height = record_h,
+            .dpr = record_dpr,
+            .fps = record_fps,
+            .codec = record_codec,
+            .audio = record_audio,
+            .log_path = record_log,
+        });
+        try stdout.print("Recorded Studio session -> {s} ({d}x{d} @ {d}fps, {d} frames, {d} MCP call(s), {d} human event(s), {s}, {d:.1} ms)\n", .{
+            out_path,
+            summary.width,
+            summary.height,
+            summary.fps,
+            summary.frames_recorded,
+            summary.mcp_calls,
+            summary.human_events,
+            @tagName(summary.readback_path),
+            summary.elapsed_ms,
+        });
+        return;
     }
 
     if (verify_out) |out_dir| {

@@ -38,6 +38,9 @@ pub const AttachMode = enum {
 
 pub const InitOptions = struct {
     attach_mode: AttachMode = .auto,
+    /// When true, headless `kiln_*` tools run on Kiln's GPU-backed `HeadlessDriver` (offscreen
+    /// EGL/CGL) so `kiln_export_frame` and PNG `kiln_snapshot` work without an interactive window.
+    headless_gpu: bool = false,
     /// Optional socket directory override (used by isolated tests).
     socket_dir_override: ?[]const u8 = null,
     /// Timeout (ms) for live socket round-trips.
@@ -55,6 +58,7 @@ pub const McpServer = struct {
     /// Non-null when attached to a live `dolly open` Studio Unix-domain socket.
     live_socket_path: ?[]u8 = null,
     attach_mode: AttachMode = .auto,
+    headless_gpu: bool = false,
     socket_dir_override: ?[]u8 = null,
     socket_timeout_ms: i32 = agent_bridge.DEFAULT_SOCKET_TIMEOUT_MS,
 
@@ -68,9 +72,15 @@ pub const McpServer = struct {
     media: ?video_source.StateMediaSet = null,
     tex_sources_hash: u64 = 0,
 
-    // Lazy pure-CPU StudioApp + CpuDriver for headless `kiln_*` built-in semantic tools (zero EGL).
+    // Lazy headless StudioApp + driver for headless `kiln_*` built-in semantic tools:
+    // - default (`headless_gpu == false`): pure-CPU `CpuDriver` (zero EGL, semantics-only).
+    // - `--gpu` (`headless_gpu == true`): GPU-backed `HeadlessDriver` (offscreen EGL/CGL PNGs).
     cpu_app: ?*studio_app.StudioApp = null,
     cpu_driver: ?kiln.headless.cpu_driver.CpuDriver = null,
+    gpu_driver: ?kiln.headless.driver.HeadlessDriver = null,
+    gpu_driver_w: i32 = 1600,
+    gpu_driver_h: i32 = 960,
+    gpu_driver_dpr: f32 = 1.0,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !McpServer {
         return initWithOptions(allocator, project_dir, .{});
@@ -98,15 +108,16 @@ pub const McpServer = struct {
             .session = sess,
             .live_socket_path = live_sock,
             .attach_mode = opts.attach_mode,
+            .headless_gpu = opts.headless_gpu,
             .socket_dir_override = dir_ovr,
             .socket_timeout_ms = opts.socket_timeout_ms,
         };
     }
 
     pub fn deinit(self: *McpServer) void {
+        self.releaseGpu();
         if (self.cpu_driver) |*drv| drv.deinit();
         if (self.cpu_app) |app| app.deinit();
-        self.releaseGpu();
         if (self.live_socket_path) |p| self.allocator.free(p);
         if (self.socket_dir_override) |d| self.allocator.free(d);
         self.session.deinit();
@@ -146,9 +157,7 @@ pub const McpServer = struct {
         return false;
     }
 
-    /// Cleanly tears down lazy EGL/GL resources so `render_4k.run()` (which calls `eglTerminate`
-    /// on the shared default surfaceless EGLDisplay) never invalidates live server handles.
-    fn releaseGpu(self: *McpServer) void {
+    fn releaseStandaloneGpu(self: *McpServer) void {
         if (self.pipeline_ready) {
             self.pipeline.deinit();
             self.pipeline_ready = false;
@@ -162,6 +171,23 @@ pub const McpServer = struct {
             self.egl.deinit();
             self.egl_ready = false;
             self.tex_sources_hash = 0;
+        }
+    }
+
+    /// Cleanly tears down lazy EGL/GL resources (including GPU `HeadlessDriver`) so `render_4k.run()`
+    /// (which calls `eglTerminate` on the shared default surfaceless EGLDisplay) never invalidates
+    /// live server handles. Preserves `cpu_app` and desired GPU driver dimensions for lazy re-init.
+    fn releaseGpu(self: *McpServer) void {
+        self.releaseStandaloneGpu();
+        if (self.gpu_driver) |*drv| {
+            self.gpu_driver_w = drv.egl.width;
+            self.gpu_driver_h = drv.egl.height;
+            self.gpu_driver_dpr = drv.dpr;
+            if (self.cpu_app) |app| {
+                app.passes.releaseGl(true);
+            }
+            drv.deinit();
+            self.gpu_driver = null;
         }
     }
 
@@ -292,13 +318,20 @@ pub const McpServer = struct {
     // Headless `in_process` handler for Kiln's built-in `kiln_*` tools
     // -----------------------------------------------------------------------
 
-    fn ensureCpuDriver(self: *McpServer) !*kiln.headless.cpu_driver.CpuDriver {
-        if (self.cpu_driver == null) {
+    fn ensureHeadlessApp(self: *McpServer) !*studio_app.StudioApp {
+        if (self.cpu_app == null) {
             try self.session.flushSave();
             const app = try studio_app.StudioApp.init(self.allocator, self.session.project_dir);
-            errdefer app.deinit();
             app.deterministic_headless = true;
             app.live_mix.async_enabled = false;
+            self.cpu_app = app;
+        }
+        return self.cpu_app.?;
+    }
+
+    fn ensureCpuDriver(self: *McpServer) !*kiln.headless.cpu_driver.CpuDriver {
+        if (self.cpu_driver == null) {
+            const app = try self.ensureHeadlessApp();
             // Construct `cpu_driver` in its final field storage BEFORE `stepOne()` so
             // `app.sem_ptr` (captured in `layoutCb`) never dangles into a returned stack frame!
             self.cpu_driver = try kiln.headless.cpu_driver.CpuDriver.init(self.allocator, .{
@@ -310,11 +343,39 @@ pub const McpServer = struct {
                 self.cpu_driver.?.deinit();
                 self.cpu_driver = null;
             }
-            self.cpu_app = app;
             self.cpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
             self.cpu_driver.?.stepOne();
         }
         return &self.cpu_driver.?;
+    }
+
+    fn ensureGpuDriver(self: *McpServer) !*kiln.headless.driver.HeadlessDriver {
+        if (self.gpu_driver == null) {
+            // Release any standalone EGL context before HeadlessDriver creates its own EGL/CGL context.
+            if (self.egl_ready) self.releaseStandaloneGpu();
+            const app = try self.ensureHeadlessApp();
+            const out_dir = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, "out" });
+            defer self.allocator.free(out_dir);
+            try safe_fs.ensureDirPath(out_dir);
+
+            gl_mod.preferSyncSoftwareJit();
+            // Construct `gpu_driver` in its final field storage BEFORE `stepOne()`.
+            self.gpu_driver = try kiln.headless.driver.HeadlessDriver.init(self.allocator, .{
+                .width = self.gpu_driver_w,
+                .height = self.gpu_driver_h,
+                .dpr = self.gpu_driver_dpr,
+                .max_elements = 4096,
+                .output_dir = out_dir,
+            }, STUDIO_ATLAS, app.callbacks());
+            errdefer {
+                app.passes.releaseGl(true);
+                self.gpu_driver.?.deinit();
+                self.gpu_driver = null;
+            }
+            self.gpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
+            self.gpu_driver.?.stepOne();
+        }
+        return &self.gpu_driver.?;
     }
 
     fn handleKilnOp(raw: *anyopaque, line: []const u8, writer: *std.Io.Writer) anyerror!void {
@@ -353,6 +414,56 @@ pub const McpServer = struct {
         }
 
         try self.session.flushSave();
+        if (self.headless_gpu) {
+            const drv = try self.ensureGpuDriver();
+            const app = self.cpu_app.?;
+            _ = app.session.pollExternalReload();
+            app.vp.seekTo(self.playhead_sec);
+            app.vp.mode = self.mode;
+            app.vp.loupe_enabled = self.loupe.enabled;
+            app.vp.loupe_uv = self.loupe.uv;
+            drv.renderCurrent();
+
+            if (is_act) app.beginAgentBatch("Studio action");
+            var batch_closed = !is_act;
+            defer if (!batch_closed) {
+                _ = app.rollbackAgentBatch();
+            };
+
+            if (is_act) {
+                const ok = try agent_bridge.executeKilnActWithAutoScroll(
+                    self.allocator,
+                    app,
+                    drv,
+                    line,
+                    writer,
+                );
+                if (!ok) {
+                    _ = app.rollbackAgentBatch();
+                } else {
+                    app.endAgentBatch();
+                }
+                batch_closed = true;
+            } else {
+                try drv.handleCommandJson(line, writer);
+            }
+
+            self.gpu_driver_w = drv.egl.width;
+            self.gpu_driver_h = drv.egl.height;
+            self.gpu_driver_dpr = drv.dpr;
+            if (app.session.dirty) {
+                app.session.flushSave() catch {};
+                _ = self.session.pollExternalReload();
+            }
+            self.playhead_sec = app.vp.playhead_sec;
+            self.mode = app.vp.mode;
+            self.loupe = .{
+                .enabled = app.vp.loupe_enabled,
+                .uv = app.vp.loupe_uv,
+            };
+            return;
+        }
+
         const drv = try self.ensureCpuDriver();
         const app = self.cpu_app.?;
         _ = app.session.pollExternalReload();
@@ -730,21 +841,56 @@ pub const McpServer = struct {
                 const w = try domain.getClampedU32(args, "width", 1280, 160, 3840);
                 const h = try domain.getClampedU32(args, "height", 720, 90, 2160);
                 const taps = try domain.getClampedU32(args, "dof_taps", 64, 1, 256);
-                try self.ensureGpu(w, h);
-                const eval = domain.evalAt(&self.session, self.playhead_sec);
-                if (self.media) |*m| {
-                    try m.updateForEval(self.session.current.states, &eval);
+                if (self.gpu_driver) |*drv| {
+                    // Reuse `HeadlessDriver`'s already-current EGL/CGL context rather than creating
+                    // a competing second EGL display.
+                    const app = self.cpu_app.?;
+                    _ = app.session.pollExternalReload();
+                    app.vp.seekTo(self.playhead_sec);
+                    drv.renderCurrent();
+                    if (!app.vp.pipeline_ready or app.vp.media == null) return error.HeadlessGpuNotReady;
+                    const prev_w = app.vp.pipeline.width;
+                    const prev_h = app.vp.pipeline.height;
+                    const resized = prev_w != w or prev_h != h;
+                    if (resized) try app.vp.pipeline.resize(w, h);
+                    defer {
+                        if (resized and prev_w > 0 and prev_h > 0) {
+                            app.vp.pipeline.resize(prev_w, prev_h) catch {};
+                        }
+                        app.vp.content_epoch +%= 1;
+                        kiln.gfx.gl.c.glBindFramebuffer(kiln.gfx.gl.c.GL_FRAMEBUFFER, drv.egl.fbo);
+                    }
+                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    if (app.vp.media) |*m| {
+                        try m.updateForEval(self.session.current.states, &eval);
+                    }
+                    const out = app.vp.pipeline.renderFrameWithStageCam(
+                        &self.session.current,
+                        &eval,
+                        app.vp.media.?.textures,
+                        req_mode,
+                        .{ .dof_taps = taps },
+                        false,
+                        self.stage_cam,
+                    );
+                    try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
+                } else {
+                    try self.ensureGpu(w, h);
+                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    if (self.media) |*m| {
+                        try m.updateForEval(self.session.current.states, &eval);
+                    }
+                    const out = self.pipeline.renderFrameWithStageCam(
+                        &self.session.current,
+                        &eval,
+                        self.media.?.textures,
+                        req_mode,
+                        .{ .dof_taps = taps },
+                        false,
+                        self.stage_cam,
+                    );
+                    try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
                 }
-                const out = self.pipeline.renderFrameWithStageCam(
-                    &self.session.current,
-                    &eval,
-                    self.media.?.textures,
-                    req_mode,
-                    .{ .dof_taps = taps },
-                    false,
-                    self.stage_cam,
-                );
-                try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
             }
             render_ms = timer.readMs();
             rendered_png = png_path;

@@ -19,6 +19,7 @@ const agent_bridge = @import("agent/bridge.zig");
 const capture_mod = @import("capture/capture.zig");
 const render_4k = @import("export/render_4k.zig");
 const studio_app = @import("studio/app.zig");
+const studio_recorder = @import("studio/recorder.zig");
 const export_job = @import("studio/export_job.zig");
 const edit_mod = @import("project/edit.zig");
 const verify_cues = @import("export/verify_cues.zig");
@@ -4425,5 +4426,231 @@ test "v0.3.0: occluded Studio loop policy suppresses swapBuffers while live sock
 
         try std.testing.expect(client_ok.load(.acquire));
         try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.session.current.film.vignette, 1e-3);
+    }
+}
+
+test "v0.3.0: GPU-backed headless MCP (--headless --gpu) and scripted Studio recording (--record)" {
+    const allocator = std.testing.allocator;
+    const io = safe_fs.defaultIo();
+
+    // Probe headless EGL availability cleanly (skip unless DOLLY_TEST_STRICT=1).
+    {
+        gl_mod.preferSyncSoftwareJit();
+        var probe = kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 }) catch |err| {
+            if (strictIntegration()) return err;
+            return error.SkipZigTest;
+        };
+        probe.deinit();
+    }
+
+    const writeTestFrames = struct {
+        fn run(alloc: std.mem.Allocator, proj_dir: []const u8) !void {
+            const fdir = try std.Io.Dir.path.join(alloc, &.{ proj_dir, "frames" });
+            defer alloc.free(fdir);
+            try safe_fs.ensureDirPath(fdir);
+            var px1: [64 * 36 * 4]u8 = undefined;
+            var px2: [64 * 36 * 4]u8 = undefined;
+            for (0..64 * 36) |idx| {
+                px1[idx * 4 + 0] = 36;
+                px1[idx * 4 + 1] = 88;
+                px1[idx * 4 + 2] = 180;
+                px1[idx * 4 + 3] = 255;
+                px2[idx * 4 + 0] = 190;
+                px2[idx * 4 + 1] = 120;
+                px2[idx * 4 + 2] = 48;
+                px2[idx * 4 + 3] = 255;
+            }
+            const p1 = try std.Io.Dir.path.join(alloc, &.{ fdir, "01-studio.png" });
+            defer alloc.free(p1);
+            const p2 = try std.Io.Dir.path.join(alloc, &.{ fdir, "02-command-palette.png" });
+            defer alloc.free(p2);
+            try png_io.savePng(alloc, p1, 64, 36, &px1, false);
+            try png_io.savePng(alloc, p2, 64, 36, &px2, false);
+        }
+    }.run;
+
+    // 1. `dolly mcp --headless --gpu`: real GPU `kiln_snapshot` PNG, `kiln_export_frame`,
+    //    `kiln_resize`, auto-scroll `kiln_act`, Dolly `snapshot` PNG reuse, and post-`render` recovery.
+    {
+        const preset = stage_mod.makePreset("mcp-headless-gpu", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        try writeTestFrames(allocator, proj.dir_path);
+
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+            .attach_mode = .headless,
+            .headless_gpu = true,
+        });
+        defer srv.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+
+        // Enable Glass Witness loupe, then capture GPU `kiln_snapshot` PNG.
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_loupe\",\"uv\":[0.5,0.5]}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"gpu-snap.png\"}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "capture_unsupported") == null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "stage.loupe") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"draws\\\":0") == null);
+
+        const snap_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "gpu-snap.png" });
+        defer allocator.free(snap_path);
+        var snap_img = try png_io.loadPng(allocator, snap_path);
+        defer snap_img.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 1600), snap_img.width);
+        try std.testing.expectEqual(@as(u32, 960), snap_img.height);
+
+        // `kiln_resize` + `kiln_export_frame` produce a real PNG at the new dimensions.
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_resize\",\"arguments\":{\"width\":1280,\"height\":720}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_export_frame\",\"arguments\":{\"png\":\"gpu-export.png\"}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+        const exp_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "gpu-export.png" });
+        defer allocator.free(exp_path);
+        var exp_img = try png_io.loadPng(allocator, exp_path);
+        defer exp_img.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 1280), exp_img.width);
+        try std.testing.expectEqual(@as(u32, 720), exp_img.height);
+
+        // Dolly `snapshot` PNG reuses `HeadlessDriver`'s active GL context cleanly.
+        const dolly_still = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "dolly-still.png" });
+        defer allocator.free(dolly_still);
+        var req_w: std.Io.Writer.Allocating = .init(allocator);
+        defer req_w.deinit();
+        try req_w.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{\"png_path\":");
+        try std.json.Stringify.encodeJsonString(dolly_still, .{}, &req_w.writer);
+        try req_w.writer.writeAll(",\"width\":320,\"height\":180,\"dof_taps\":16}}}");
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(req_w.written(), &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+        var still_img = try png_io.loadPng(allocator, dolly_still);
+        defer still_img.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 320), still_img.width);
+        try std.testing.expectEqual(@as(u32, 180), still_img.height);
+
+        // Dolly `render` still tears down & cleanly re-initializes `gpu_driver` on subsequent `kiln_export_frame`.
+        const render_still = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "render-still.png" });
+        defer allocator.free(render_still);
+        req_w.clearRetainingCapacity();
+        try req_w.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"out_path\":");
+        try std.json.Stringify.encodeJsonString(render_still, .{}, &req_w.writer);
+        try req_w.writer.writeAll(",\"still_sec\":0.0,\"width\":320,\"height\":180,\"dof_taps\":16}}}");
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(req_w.written(), &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+
+        out.clearRetainingCapacity();
+        try srv.handleJsonLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_export_frame\",\"arguments\":{\"png\":\"gpu-after-render.png\"}}}",
+            &out.writer,
+        );
+        try std.testing.expect(std.mem.find(u8, out.written(), "\\\"ok\\\":true") != null);
+        const after_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "gpu-after-render.png" });
+        defer allocator.free(after_path);
+        var after_img = try png_io.loadPng(allocator, after_path);
+        defer after_img.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 1280), after_img.width);
+        try std.testing.expectEqual(@as(u32, 720), after_img.height);
+    }
+
+    // 2. Scripted offscreen Studio recording (`dolly open --record`): real `StudioApp` + `LiveStudioHost`
+    //    + real `McpServer` over Unix socket + scripted human input (Ctrl+Z, mid-drag refusal, policy click).
+    {
+        const preset = stage_mod.makePreset("studio-record-test", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        try writeTestFrames(allocator, proj.dir_path);
+
+        const stage_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage.json" });
+        defer allocator.free(stage_path);
+        const stage_before = try std.Io.Dir.cwd().readFileAlloc(io, stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(stage_before);
+
+        const out_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out" });
+        defer allocator.free(out_dir);
+        try safe_fs.ensureDirPath(out_dir);
+        const script_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, "record-script.json" });
+        defer allocator.free(script_path);
+        const script_json =
+            \\{
+            \\  "width": 960,
+            \\  "height": 540,
+            \\  "dpr": 1.0,
+            \\  "fps": 24,
+            \\  "duration_sec": 0.5,
+            \\  "events": [
+            \\    { "at_frame": 1, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.55 } },
+            \\    { "at_frame": 2, "type": "mcp", "tool": "act", "args": { "action": "set_loupe", "uv": [0.5, 0.5] } },
+            \\    { "at_frame": 3, "type": "human_key", "key": "z", "mods": ["ctrl"] },
+            \\    { "at_frame": 4, "type": "mcp", "tool": "act", "args": { "action": "set_mode", "mode": "stage" } },
+            \\    { "at_frame": 5, "type": "human_drag", "target": "stage.viewport", "from": [0.4, 0.5], "to": [0.6, 0.45], "duration_frames": 3 },
+            \\    { "at_frame": 6, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } },
+            \\    { "at_frame": 9, "type": "human_click", "target": "agent.policy" },
+            \\    { "at_frame": 10, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } }
+            \\  ]
+            \\}
+        ;
+        try safe_fs.writeFileAtomicNoSymlink(script_path, script_json);
+
+        const out_mp4 = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "studio-rec.mp4" });
+        defer allocator.free(out_mp4);
+        const log_jsonl = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "studio-rec.jsonl" });
+        defer allocator.free(log_jsonl);
+
+        const summary = try studio_recorder.run(allocator, .{
+            .project_dir = proj.dir_path,
+            .script_path = script_path,
+            .out_path = out_mp4,
+            .log_path = log_jsonl,
+        });
+        try std.testing.expectEqual(@as(u32, 960), summary.width);
+        try std.testing.expectEqual(@as(u32, 540), summary.height);
+        try std.testing.expectEqual(@as(u32, 24), summary.fps);
+        try std.testing.expectEqual(@as(u64, 12), summary.frames_recorded);
+        try std.testing.expectEqual(@as(u64, 5), summary.mcp_calls);
+        try std.testing.expectEqual(@as(u64, 3), summary.human_events);
+
+        // Verify the delivered MP4 has non-zero size and real video stream via ffprobe.
+        const st = try std.Io.Dir.cwd().statFile(io, out_mp4, .{});
+        try std.testing.expect(st.size > 1024);
+
+        const probe = try std.process.run(allocator, io, .{
+            .argv = &.{ "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames", "-of", "csv=p=0", out_mp4 },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        defer allocator.free(probe.stdout);
+        defer allocator.free(probe.stderr);
+        try std.testing.expect(probe.term == .exited and probe.term.exited == 0);
+        try std.testing.expect(std.mem.find(u8, probe.stdout, "960,540,12") != null);
+
+        // Verify real MCP log captured both mid-drag (`user_dragging`) and Inspect (`inspect_mode`) refusals.
+        const log_raw = try std.Io.Dir.cwd().readFileAlloc(io, log_jsonl, allocator, .limited(256 * 1024));
+        defer allocator.free(log_raw);
+        try std.testing.expect(std.mem.find(u8, log_raw, "user_dragging") != null);
+        try std.testing.expect(std.mem.find(u8, log_raw, "inspect_mode") != null);
+
+        // Verify non-destructive recording restored original `stage.json` byte-for-byte.
+        const stage_after = try std.Io.Dir.cwd().readFileAlloc(io, stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(stage_after);
+        try std.testing.expectEqualStrings(stage_before, stage_after);
     }
 }

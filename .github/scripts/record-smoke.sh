@@ -72,8 +72,9 @@ if "$DOLLY" open "$PROJECT" --record "$WORK/bad.json" --out "$WORK/bad.mp4" --lo
   exit 1
 fi
 test ! -e "$WORK/bad.mp4"
-# The log is still written on failure, with every MCP call made so far.
-test -s "$WORK/bad.jsonl"
+# A failed run leaves --log alone and puts the calls it made in the .failed sibling.
+test -s "$WORK/bad.failed.jsonl"
+test ! -e "$WORK/bad.jsonl"
 test "$(sha "$STAGE")" = "$BEFORE"
 
 echo "record smoke OK"

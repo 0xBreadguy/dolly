@@ -294,10 +294,14 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
             const reason = if (failure.len > 0) failure.message() else @errorName(err);
             if (err == error.Interrupted) {
                 stderr.print("Recording interrupted; {s} was left untouched.\n", .{out_path}) catch {};
-                stderr.flush() catch {};
-                std.process.exit(studio_recorder.interruptExitCode());
+            } else {
+                stderr.print("Recording failed ({s}): {s}\n", .{ @errorName(err), reason }) catch {};
             }
-            failExit(stderr, "Recording failed ({s}): {s}\n", .{ @errorName(err), reason });
+            if (failure.partialLog().len > 0) {
+                stderr.print("The MCP calls made before it stopped are in {s}\n", .{failure.partialLog()}) catch {};
+            }
+            stderr.flush() catch {};
+            std.process.exit(if (err == error.Interrupted) studio_recorder.interruptExitCode() else 1);
         };
         try stdout.print("Recorded Studio session -> {s} ({d}x{d} @ {d}fps, {d} frames, {d} MCP call(s), {d} human event(s), {s}, {d:.1} ms)\n", .{
             out_path,

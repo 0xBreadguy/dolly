@@ -142,9 +142,9 @@ dolly open my-project --record demo.json --out renders/demo.mp4 --log renders/de
 | `--size WxH`, `--dpr F`, `--fps 24\|30\|60` | Window size, pixel ratio and frame rate (override the script) |
 | `--codec h264\|hevc10\|prores4444` | Encoder, `h264` by default |
 | `--audio` / `--no-audio` | Mux the project's soundtrack, trimmed or padded to the film's exact length |
-| `--log <file.jsonl>` | One line per MCP call, with the raw response |
+| `--log <file.jsonl>` | One line per MCP call, with the raw response. A failed run writes `<file>.failed.jsonl` instead and leaves `--log` alone |
 
-The recording runs on a private copy, so your `stage.json` is never written. It writes only `--out` and `--log` (log first, then the film is renamed into place), and refuses tools that would write other files. A failed MCP call fails the run unless the event says `"expect_error": true`, and a missing, ambiguous or covered target always does. Ctrl-C stops cleanly with exit status 130 and leaves an existing `--out` untouched. These flags are errors without `--record`. [docs/recording.md](docs/recording.md) has the script format.
+The recording runs on a private copy, so your `stage.json` is never written. It writes only `--out` and `--log` (log first, then the film is renamed into place), and refuses tools that would write other files. A failed MCP call fails the run unless the event says `"expect_error": true`, and a missing, ambiguous or covered target always does. Ctrl-C stops cleanly with exit status 130 and leaves an existing `--out` (and its `--log`) untouched. These flags are errors without `--record`. [docs/recording.md](docs/recording.md) has the script format.
 
 ## Using Dolly from an agent
 

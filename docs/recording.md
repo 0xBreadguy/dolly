@@ -11,9 +11,9 @@ dolly open my-project --record demo.json --out renders/demo.mp4 --log renders/de
 ## What it writes (and what it never touches)
 
 - **The project's `stage.json` is never written.** Studio and the MCP server run on a private copy in a fresh `0700` temp directory (`/tmp/dolly-rec-<random>/`), which also holds the agent socket and the soundtrack WAV. That directory is deleted on every exit path: success, failure, or Ctrl-C. You can keep editing the project in another Studio window while a recording runs; the recorder never reads your edits back and never writes over them.
-- **Output goes only to `--out` and `--log`.** Nothing is written into the project folder (no `out/`, no reports, no frames). Tools that would write files are refused (see [Refused tools](#refused-tools)).
-- **The film appears atomically.** ffmpeg writes `<out>.recording-<random>.mp4` next to `--out`, and Dolly renames it into place only after ffmpeg exits cleanly. If anything fails, the temp file is deleted and an existing file at `--out` is left exactly as it was.
-- **Order of publication:** `--log` is written first, then the film is renamed into place. A published film always has its log next to it. If the recording fails (including Ctrl-C), the log is still written with every MCP call made so far, so you can see where it stopped; the film is not.
+- **Output goes only to `--out` and `--log`** (plus the log's `.failed` sibling after a failed run, below). Nothing is written into the project folder (no `out/`, no reports, no frames). Tools that would write files are refused (see [Refused tools](#refused-tools)).
+- **The film appears atomically.** ffmpeg writes `<out>.recording-<random>.mp4` (`.mov` for `--codec prores4444`) next to `--out`, and Dolly renames it into place only after ffmpeg exits cleanly. If anything fails, the temp file is deleted and an existing file at `--out` is left exactly as it was. `--out` and `--log` must be regular files or not exist yet; a directory there fails the run before it starts. Missing parent folders are created up front and stay if the run fails.
+- **Order of publication:** `--log` is written first, then the film is renamed into place, so a published film always has its log next to it. A failed run never touches `--log`: if it fails after ffmpeg started (including Ctrl-C), the MCP calls it made go to a sibling with `.failed` before the extension (`--log film.jsonl` gives `film.failed.jsonl`), and Dolly prints that path. A run that fails earlier, for example while bouncing the soundtrack, writes no log.
 
 ## Flags
 
@@ -76,7 +76,7 @@ Without `duration_sec`, the film lasts as long as the stage (`meta.duration_sec`
 | `at_sec` or `at_frame` | When the event starts (default `0`). Use one, not both. `at_sec` is 0–600 and rounds to the nearest frame; `at_frame` is a whole number. |
 | `duration_sec` or `duration_frames` | Only for `human_drag` and `human_move`. Same limits. |
 
-Every event has to fit inside the film, including the last frame of a drag (where the pointer is released). An event past `duration_sec` is an error, not a silently dropped event. A `human_drag` always lasts at least one frame (default 0.4 s), so its pointer-up never lands on the same frame as its pointer-down. A pointer gesture that lasts more than one frame (a drag, or a move with a duration) can't overlap another pointer event (`human_click`, `human_move`, `human_drag`, `human_wheel`).
+Every event has to fit inside the film, including the last frame of a drag (where the pointer is released): the film has `round(duration_sec × fps)` frames, numbered from 0, so an event must start (and a drag end) before frame `round(duration_sec × fps)`. With `duration_sec: 1.0` at 24 fps, `at_sec: 0.98` rounds to frame 24 and is rejected. An event past the end is an error, not a silently dropped event. A `human_drag` always lasts at least one frame (default 0.4 s), so its pointer-up never lands on the same frame as its pointer-down. A pointer gesture that lasts more than one frame (a drag, or a move with a duration) can't overlap another pointer event (`human_click`, `human_move`, `human_drag`, `human_wheel`).
 
 ### Events
 
@@ -94,7 +94,8 @@ Positions:
 
 - `target` is a Studio semantic id or label (the same names `kiln_snapshot` lists, like `stage.viewport`, `agent.policy`, `export.render`). It is resolved against the UI as it is on that frame, after earlier events on the same frame. It must exist, match exactly one control, and be visible, not covered by a dialog, and enabled. Otherwise the run fails before anything is dispatched (`UnknownTarget`, `AmbiguousTarget`, `TargetNotUsable`). There is no silent fallback to the window center.
 - `uv` (with `target`) is a point inside the target, `[0, 0]` top-left to `[1, 1]` bottom-right; default `[0.5, 0.5]`. For `human_drag` with a `target`, `from` and `to` are `uv` points too.
-- `pos` (and `from`/`to` without a target) are window coordinates in logical pixels. `pos` and `target` can't be combined.
+- `pos` (and `from`/`to` without a target) are window coordinates in logical pixels, hit-tested against the UI as it is on that frame, after earlier events on the same frame. `pos` and `target` can't be combined.
+- `human_wheel` `dx`/`dy` are scroll amounts between -1e6 and 1e6.
 - `human_key` and `human_text` don't take a `target`: click the control first.
 - `mods` is a list of `ctrl`, `shift`, `alt` (or `option`), `super` (or `cmd`, `meta`).
 
@@ -130,6 +131,6 @@ Recording failed (McpCallFailed): frame 24: events[3] MCP 'act' returned an erro
 
 Ctrl-C (SIGINT) or SIGTERM stops the recording cleanly and exits with status 130 (143 for SIGTERM). Dolly stops dispatching, closes its socket, asks ffmpeg to stop (SIGTERM to ffmpeg's process group, then SIGKILL after 2 s), reaps it, and deletes the temp film and the private directory. ffmpeg runs in its own process group, so a terminal Ctrl-C reaches only Dolly, which shuts ffmpeg down in order. If ffmpeg stops reading input for 120 s, the recording fails instead of hanging.
 
-The signal is checked between frames, between MCP pump iterations, and while writing to or waiting on ffmpeg. It can't interrupt a frame that is already rendering or an MCP handler that is already running, so on a very slow software renderer the stop can take one frame's worth of time. Pressing Ctrl-C a second time quits immediately; ffmpeg is killed, but temp files may be left behind. The project's `stage.json` is safe either way, because it is never opened for writing.
+The signal is checked between frames, between MCP pump iterations, and while writing to or waiting on ffmpeg. It can't interrupt a frame that is already rendering or an MCP handler that is already running, so on a very slow software renderer the stop can take one frame's worth of time. A repeat signal within 1 s of the first counts as the same request, because tools like `timeout`, systemd and CI cancels often deliver it twice (to Dolly and to its process group), so the clean shutdown carries on. Pressing Ctrl-C again after that quits immediately: ffmpeg is killed, and Dolly deletes the temp film and the private directory's known files on the way out, though an unexpected leftover is possible. The project's `stage.json` is safe either way, because it is never opened for writing.
 
 Determinism: the same script, project, and flags give the same frames. The recorder reads no wall clock for output: time comes from the frame index, and wall-clock time is used only for the timeouts above.

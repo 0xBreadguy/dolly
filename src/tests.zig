@@ -5979,6 +5979,17 @@ test "WS-R: record scripts parse strictly (types, fractions, pos+target, keys, t
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_key\", \"key\": \"z\", \"target\": \"agent.policy\" } ] }", "`target` isn't supported here");
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_text\", \"text\": \"hi\", \"target\": \"agent.policy\" } ] }", "`target` isn't supported here");
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_frame\": 2.5, \"pos\": [1, 1] } ] }", "`at_frame` must be a whole number");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_wheel\", \"pos\": [1, 1], \"dy\": 1e300 } ] }", "`dy` must be between -1e6 and 1e6");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_wheel\", \"pos\": [1, 1], \"dx\": -2e6 } ] }", "`dx` must be between -1e6 and 1e6");
+    {
+        const a = std.testing.allocator;
+        const cases = [_][2][]const u8{ .{ "renders/film.jsonl", "renders/film.failed.jsonl" }, .{ "dir.v2/log", "dir.v2/log.failed" }, .{ "run.log", "run.failed.log" } };
+        for (cases) |c| {
+            const got = try studio_recorder.failedLogPath(a, c[0]);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(c[1], got);
+        }
+    }
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": \"1\", \"pos\": [1, 1] } ] }", "`at_sec` must be a number");
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": 1e20, \"pos\": [1, 1] } ] }", "between 0 and 600 seconds");
     try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": -0.5, \"pos\": [1, 1] } ] }", "between 0 and 600 seconds");
@@ -6109,6 +6120,28 @@ test "WS-R: --out/--log can't alias stage.json, the script, or each other (nothi
     var o2 = rec.opts(script, film);
     o2.log_path = rec.proj.stage_path;
     try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, o2));
+
+    // A failed run's log sibling (`x.jsonl` -> `x.failed.jsonl`) can't be --out either.
+    const sib_out = try rec.file("x.failed.jsonl");
+    defer allocator.free(sib_out);
+    const sib_log = try rec.file("x.jsonl");
+    defer allocator.free(sib_log);
+    var o3 = rec.opts(script, sib_out);
+    o3.log_path = sib_log;
+    try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, o3));
+    try rec.expectFailureContains("failed run's log");
+
+    // An --out or --log that's an existing directory fails here, not after the whole film renders.
+    const dir_path = try rec.file("isdir.mp4");
+    defer allocator.free(dir_path);
+    try safe_fs.ensureDirPath(dir_path);
+    try std.testing.expectError(error.OutputNotAFile, studio_recorder.run(allocator, rec.opts(script, dir_path)));
+    try rec.expectFailureContains("--out");
+    try rec.expectFailureContains("isn't a regular file");
+    var o4 = rec.opts(script, film);
+    o4.log_path = dir_path;
+    try std.testing.expectError(error.OutputNotAFile, studio_recorder.run(allocator, o4));
+    try rec.expectFailureContains("--log");
 
     // A malformed script also fails before anything exists.
     const bad = try rec.writeScript("bad.json", "{ \"events\": [ { \"type\": \"human_click\", \"pos\": [1, 1], \"target\": \"x\" } ] }");
@@ -6272,8 +6305,11 @@ test "WS-R: failed MCP steps and expect_error both fail loudly, write the log, a
     const log = try rec.file("film.jsonl");
     defer allocator.free(log);
 
-    // An existing film at --out must survive a failed recording byte-for-byte.
+    // An existing film at --out, and the log next to it, must survive a failed recording byte-for-byte.
     try safe_fs.writeFileAtomicNoSymlink(film, "OLD FILM");
+    try safe_fs.writeFileAtomicNoSymlink(log, "OLD LOG");
+    const failed_log = try rec.file("film.failed.jsonl");
+    defer allocator.free(failed_log);
 
     // 1. An edit, then an unknown param: the second call fails the recording at frame 2.
     const failing = try rec.writeScript("failing.json",
@@ -6288,10 +6324,15 @@ test "WS-R: failed MCP steps and expect_error both fail loudly, write the log, a
     try std.testing.expectError(error.McpCallFailed, studio_recorder.run(allocator, o));
     try rec.expectFailureContains("frame 2: events[1] MCP 'act' returned an error");
     {
-        const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, allocator, .limited(1024 * 1024));
+        // The calls made so far went to the `.failed` sibling; `--log` still pairs with the old film.
+        try std.testing.expectEqualStrings(failed_log, rec.failure.partialLog());
+        const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, failed_log, allocator, .limited(1024 * 1024));
         defer allocator.free(log_raw);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_raw, "\n"));
         try std.testing.expect(std.mem.find(u8, log_raw, "\"ok\":false") != null);
+        const old_log = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, allocator, .limited(1024));
+        defer allocator.free(old_log);
+        try std.testing.expectEqualStrings("OLD LOG", old_log);
     }
     const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, film, allocator, .limited(1024));
     defer allocator.free(kept);
@@ -6418,7 +6459,7 @@ test "WS-R: record mode refuses file-writing tools and exports; --audio matches 
     try rec.expectNoLeftovers();
 }
 
-test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reaped, nothing published or clobbered" {
+test "WS-R: SIGINT/SIGTERM (and a doubled SIGTERM) while a stub encoder blocks: bounded exit, child reaped, nothing published or clobbered" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var egl_probe = try initEglOrSkip();
@@ -6427,7 +6468,7 @@ test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reap
     const Helper = struct {
         /// Waits for the stub encoder to start, edits the REAL stage.json (a concurrent Studio edit),
         /// then signals this process. Never signals if the stub never started (no handler installed).
-        fn run(pidfile: []const u8, stage_path: []const u8, edited: []const u8, sig: std.posix.SIG, sent_at: *?safe_fs.Timer) void {
+        fn run(pidfile: []const u8, stage_path: []const u8, edited: []const u8, sig: std.posix.SIG, twice: bool, sent_at: *?safe_fs.Timer) void {
             var waited = safe_fs.Timer.start();
             while (waited.readMs() < 60_000.0) {
                 if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, pidfile, std.testing.allocator, .limited(64))) |b| {
@@ -6443,6 +6484,12 @@ test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reap
             _ = std.c.poll(&none, 0, 400);
             sent_at.* = safe_fs.Timer.start();
             _ = std.c.kill(std.c.getpid(), sig);
+            if (twice) {
+                // The same stop request delivered again shortly after (as `timeout` or a CI
+                // cancel does): it must not take the force-quit path.
+                _ = std.c.poll(&none, 0, 50);
+                _ = std.c.kill(std.c.getpid(), sig);
+            }
         }
     };
 
@@ -6477,10 +6524,17 @@ test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reap
         var before: std.posix.Sigaction = undefined;
         std.posix.sigaction(sig, null, &before);
 
+        // SIGTERM arrives twice and runs with `--log` next to an existing film's log.
+        const twice = sig == .TERM;
+        const log = try rec.file("film.jsonl");
+        defer allocator.free(log);
+        if (twice) try safe_fs.writeFileAtomicNoSymlink(log, "OLD LOG");
+
         var sent_at: ?safe_fs.Timer = null;
-        const thr = try std.Thread.spawn(.{}, Helper.run, .{ pidfile, rec.proj.stage_path, edited, sig, &sent_at });
+        const thr = try std.Thread.spawn(.{}, Helper.run, .{ pidfile, rec.proj.stage_path, edited, sig, twice, &sent_at });
         var o = rec.opts(script, film);
         o.ffmpeg_path = stub;
+        if (twice) o.log_path = log;
         const result = studio_recorder.run(allocator, o);
         thr.join();
         try std.testing.expect(sent_at != null);
@@ -6512,6 +6566,15 @@ test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reap
         const stage_now = try std.Io.Dir.cwd().readFileAlloc(io, rec.proj.stage_path, allocator, .limited(1024 * 1024));
         defer allocator.free(stage_now);
         try std.testing.expectEqualStrings(edited, stage_now);
+        if (twice) {
+            const old_log = try std.Io.Dir.cwd().readFileAlloc(io, log, allocator, .limited(1024));
+            defer allocator.free(old_log);
+            try std.testing.expectEqualStrings("OLD LOG", old_log);
+            const failed_log = try rec.file("film.failed.jsonl");
+            defer allocator.free(failed_log);
+            try std.testing.expectEqualStrings(failed_log, rec.failure.partialLog());
+            _ = try std.Io.Dir.cwd().statFile(io, failed_log, .{});
+        }
         try rec.expectNoLeftovers();
     }
 }

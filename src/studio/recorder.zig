@@ -84,6 +84,8 @@ pub const RecordSummary = struct {
 pub const RecordFailure = struct {
     buf: [2048]u8 = undefined,
     len: usize = 0,
+    partial_log_buf: [4096]u8 = undefined,
+    partial_log_len: usize = 0,
 
     pub fn message(self: *const RecordFailure) []const u8 {
         return self.buf[0..self.len];
@@ -95,7 +97,25 @@ pub const RecordFailure = struct {
         w.print(fmt, args) catch {};
         self.len = w.end;
     }
+
+    /// Where a failed run wrote the MCP calls it made (`<log stem>.failed<ext>`); "" when none.
+    pub fn partialLog(self: *const RecordFailure) []const u8 {
+        return self.partial_log_buf[0..self.partial_log_len];
+    }
+
+    fn setPartialLog(self: *RecordFailure, path: []const u8) void {
+        const n = @min(path.len, self.partial_log_buf.len);
+        @memcpy(self.partial_log_buf[0..n], path[0..n]);
+        self.partial_log_len = n;
+    }
 };
+
+/// The sibling a failed run writes its partial log to: `film.jsonl` -> `film.failed.jsonl`.
+/// `--log` itself is only written next to a published film, so an existing film keeps its log.
+pub fn failedLogPath(allocator: std.mem.Allocator, log_path: []const u8) ![]u8 {
+    const ext = std.Io.Dir.path.extension(log_path);
+    return std.fmt.allocPrint(allocator, "{s}.failed{s}", .{ log_path[0 .. log_path.len - ext.len], ext });
+}
 
 fn noteFailure(failure: ?*RecordFailure, comptime fmt: []const u8, args: anytype) void {
     if (failure) |f| f.set(fmt, args);
@@ -110,6 +130,54 @@ var g_interrupted = std.atomic.Value(bool).init(false);
 var g_encoder_pid = std.atomic.Value(std.posix.pid_t).init(0);
 /// `128 + signo` of the first signal (130 for SIGINT, 143 for SIGTERM); 0 when none arrived.
 var g_exit_code = std.atomic.Value(u8).init(0);
+/// CLOCK_MONOTONIC time of the first signal (0 when none arrived).
+var g_first_signal_ns = std.atomic.Value(i64).init(0);
+
+/// A repeat signal sooner than this after the first is the same stop request delivered twice
+/// (`timeout` and other wrappers signal both the child and its process group; so do systemd and
+/// CI cancels), so the clean shutdown continues. Only a later, deliberate repeat force-quits.
+pub const FORCE_QUIT_AFTER_NS: i64 = std.time.ns_per_s;
+
+/// Files the force-quit path removes with `unlink`/`rmdir` (async-signal-safe), in order: the
+/// temp film, the private dir's files, then the private dir itself. NUL-terminated copies,
+/// registered as each path becomes known and cleared when the recording returns.
+const CleanupSlot = enum(u8) { temp_film, priv_stage, priv_wav, priv_socket, priv_dir };
+const CLEANUP_PATH_MAX = 4096;
+const CLEANUP_SLOTS = @backingInt(CleanupSlot.priv_dir) + 1;
+var g_cleanup_paths: [CLEANUP_SLOTS][CLEANUP_PATH_MAX]u8 = undefined;
+var g_cleanup_set: [CLEANUP_SLOTS]std.atomic.Value(bool) = @splat(.init(false));
+
+fn registerCleanup(slot: CleanupSlot, path: []const u8) void {
+    const i = @backingInt(slot);
+    g_cleanup_set[i].store(false, .seq_cst);
+    if (path.len == 0 or path.len >= CLEANUP_PATH_MAX) return;
+    @memcpy(g_cleanup_paths[i][0..path.len], path);
+    g_cleanup_paths[i][path.len] = 0;
+    g_cleanup_set[i].store(true, .seq_cst);
+}
+
+fn clearCleanupPaths() void {
+    for (&g_cleanup_set) |*f| f.store(false, .seq_cst);
+}
+
+/// Force-quit cleanup. Async-signal-safe: `unlink`/`rmdir` on preformatted paths only.
+fn forceQuitCleanup() void {
+    for (&g_cleanup_set, 0..) |*f, i| {
+        if (!f.load(.seq_cst)) continue;
+        const p: [*:0]const u8 = @ptrCast(&g_cleanup_paths[i]);
+        if (i == @backingInt(CleanupSlot.priv_dir)) {
+            _ = std.c.rmdir(p);
+        } else {
+            _ = std.c.unlink(p);
+        }
+    }
+}
+
+fn monotonicNs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
 
 fn interrupted() bool {
     return g_interrupted.load(.seq_cst);
@@ -123,17 +191,22 @@ pub fn interruptExitCode() u8 {
 
 fn onRecordSignal(sig: std.posix.SIG) callconv(.c) void {
     const code: u8 = 128 +| @as(u8, @truncate(@backingInt(sig)));
-    // Record the first signal before raising the flag, so a reader that sees the flag sees the code.
+    const now = @max(1, monotonicNs());
+    // Record the first signal's code and time before raising the flag, so a reader (or a nested
+    // handler) that sees the flag also sees them.
     _ = g_exit_code.cmpxchgStrong(0, code, .seq_cst, .seq_cst);
-    if (g_interrupted.swap(true, .seq_cst)) {
-        // Second signal: force quit. Only async-signal-safe calls here.
-        const pid = g_encoder_pid.load(.seq_cst);
-        if (pid > 0) {
-            _ = std.c.kill(-pid, .KILL);
-            _ = std.c.kill(pid, .KILL);
-        }
-        std.c._exit(interruptExitCode());
+    _ = g_first_signal_ns.cmpxchgStrong(0, now, .seq_cst, .seq_cst);
+    if (!g_interrupted.swap(true, .seq_cst)) return;
+    // A repeat this soon is the same stop request delivered twice: keep shutting down cleanly.
+    if (now - g_first_signal_ns.load(.seq_cst) < FORCE_QUIT_AFTER_NS) return;
+    // A deliberate second signal: force quit. Only async-signal-safe calls here.
+    const pid = g_encoder_pid.load(.seq_cst);
+    if (pid > 0) {
+        _ = std.c.kill(-pid, .KILL);
+        _ = std.c.kill(pid, .KILL);
     }
+    forceQuitCleanup();
+    std.c._exit(interruptExitCode());
 }
 
 const SignalGuard = struct {
@@ -143,6 +216,8 @@ const SignalGuard = struct {
     fn install() SignalGuard {
         g_interrupted.store(false, .seq_cst);
         g_exit_code.store(0, .seq_cst);
+        g_first_signal_ns.store(0, .seq_cst);
+        clearCleanupPaths();
         // No SA_RESTART: our own poll()/waitpid() calls return EINTR and re-check the flag.
         const act: std.posix.Sigaction = .{
             .handler = .{ .handler = onRecordSignal },
@@ -156,6 +231,7 @@ const SignalGuard = struct {
     }
 
     fn restore(self: *SignalGuard) void {
+        clearCleanupPaths();
         std.posix.sigaction(.INT, &self.old_int, null);
         std.posix.sigaction(.TERM, &self.old_term, null);
     }
@@ -532,8 +608,14 @@ fn parseScriptSlice(allocator: std.mem.Allocator, raw: []const u8, fps_override:
             ev.from = try ctx.optVec2(obj, "from");
             ev.to = try ctx.optVec2(obj, "to");
         }
-        if (try ctx.optNumber(obj, "dx")) |v| ev.dx = @floatCast(v);
-        if (try ctx.optNumber(obj, "dy")) |v| ev.dy = @floatCast(v);
+        if (try ctx.optNumber(obj, "dx")) |v| {
+            if (@abs(v) > 1.0e6) return ctx.err("`dx` must be between -1e6 and 1e6", .{});
+            ev.dx = @floatCast(v);
+        }
+        if (try ctx.optNumber(obj, "dy")) |v| {
+            if (@abs(v) > 1.0e6) return ctx.err("`dy` must be between -1e6 and 1e6", .{});
+            ev.dy = @floatCast(v);
+        }
 
         if (ev.pos != null and ev.target != null) return ctx.err("use `pos` or `target`, not both", .{});
         if (ev.uv != null and ev.target == null) return ctx.err("`uv` needs a `target`", .{});
@@ -671,7 +753,33 @@ const PathId = struct {
     }
 };
 
+/// `--out` / `--log` must be a regular file or not exist yet. A directory (or other special
+/// file) would otherwise only fail at publish time, after the whole film rendered.
+fn checkOutputTarget(failure: ?*RecordFailure, flag: []const u8, path: []const u8) !void {
+    const st = std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            noteFailure(failure, "{s} '{s}': {s}", .{ flag, path, @errorName(err) });
+            return err;
+        },
+    };
+    switch (st.kind) {
+        .file => {},
+        .sym_link => {
+            noteFailure(failure, "{s} '{s}' is a symlink; give the real path", .{ flag, path });
+            return error.SymlinkNotAllowed;
+        },
+        else => {
+            noteFailure(failure, "{s} '{s}' exists and isn't a regular file", .{ flag, path });
+            return error.OutputNotAFile;
+        },
+    }
+}
+
 fn checkOutputAliases(allocator: std.mem.Allocator, opts: *const RecordOptions) !void {
+    try checkOutputTarget(opts.failure, "--out", opts.out_path);
+    if (opts.log_path) |lp| try checkOutputTarget(opts.failure, "--log", lp);
+
     const stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "stage.json" });
     defer allocator.free(stage_path);
     var stage_id = try PathId.init(allocator, stage_path);
@@ -702,6 +810,16 @@ fn checkOutputAliases(allocator: std.mem.Allocator, opts: *const RecordOptions) 
         }
         if (log_id.same(&out_id)) {
             noteFailure(opts.failure, "--log and --out are the same file ('{s}')", .{lp});
+            return error.OutputAliasesInput;
+        }
+        // A failed run writes `<log stem>.failed<ext>`; it must not land on an input or the film.
+        const failed_log = try failedLogPath(allocator, lp);
+        defer allocator.free(failed_log);
+        try checkOutputTarget(opts.failure, "--log's failure sibling", failed_log);
+        var failed_id = try PathId.init(allocator, failed_log);
+        defer failed_id.deinit(allocator);
+        if (failed_id.same(&stage_id) or failed_id.same(&script_id) or failed_id.same(&out_id)) {
+            noteFailure(opts.failure, "--log '{s}' would put a failed run's log at '{s}', which is an input or --out", .{ lp, failed_log });
             return error.OutputAliasesInput;
         }
     }
@@ -1019,6 +1137,9 @@ fn runAttachedMcpCall(
         return e;
     }
     thr.join();
+    // A signal can land on the worker thread and fail its socket read; report the interrupt
+    // (exit 130/143), not a transport failure.
+    if (interrupted()) return error.Interrupted;
 
     if (call_err) |err| return .{ .worker_error = err };
     return .{ .response = try resp_w.toOwnedSlice() };
@@ -1228,8 +1349,9 @@ fn dispatchHumanAt(s: *InputCtx, ev: *ScheduledEvent, frame_idx: u64, dispatched
             if (frame_idx == ev.start_frame) {
                 var p0: [2]f32 = .{ s.router.last_mouse_x, s.router.last_mouse_y };
                 var p1: [2]f32 = undefined;
+                // Targets and raw `pos` both see the UI after earlier events on this frame.
+                if (dispatched.*) s.relayout();
                 if (ev.target) |tid| {
-                    if (dispatched.*) s.relayout();
                     const node = try s.resolveTarget(ev, frame_idx, tid);
                     if (ev.kind == .human_drag) {
                         p0 = pointIn(node, ev.from orelse CENTER_UV);
@@ -1281,8 +1403,8 @@ fn dispatchHumanAt(s: *InputCtx, ev: *ScheduledEvent, frame_idx: u64, dispatched
         .human_click => {
             if (frame_idx != ev.start_frame) return;
             var pt: [2]f32 = undefined;
+            if (dispatched.*) s.relayout();
             if (ev.target) |tid| {
-                if (dispatched.*) s.relayout();
                 if (s.app.scrollInspectorTargetIntoView(s.sem, tid)) s.relayout();
                 pt = pointIn(try s.resolveTarget(ev, frame_idx, tid), ev.uv orelse CENTER_UV);
             } else {
@@ -1297,8 +1419,8 @@ fn dispatchHumanAt(s: *InputCtx, ev: *ScheduledEvent, frame_idx: u64, dispatched
         .human_wheel => {
             if (frame_idx != ev.start_frame) return;
             var pt: [2]f32 = undefined;
+            if (dispatched.*) s.relayout();
             if (ev.target) |tid| {
-                if (dispatched.*) s.relayout();
                 pt = pointIn(try s.resolveTarget(ev, frame_idx, tid), ev.uv orelse CENTER_UV);
             } else {
                 pt = ev.pos.?;
@@ -1360,14 +1482,27 @@ fn initStudioReadbackRing(
     return .{ .ring = fallback, .readback_path = .rgba8_cpu };
 }
 
-fn writeLogBestEffort(path: []const u8, bytes: []const u8) void {
-    safe_fs.writeFileAtomicNoSymlink(path, bytes) catch {};
+/// Writes a failed run's partial log to its `.failed` sibling and records where it went.
+fn writeFailedLog(failure: ?*RecordFailure, path: []const u8, bytes: []const u8) void {
+    safe_fs.writeFileAtomicNoSymlink(path, bytes) catch return;
+    if (failure) |f| f.setPartialLog(path);
 }
 
 fn ensureParentDir(path: []const u8) !void {
     if (std.Io.Dir.path.dirname(path)) |parent| {
         if (parent.len > 0) try safe_fs.ensureDirPath(parent);
     }
+}
+
+fn prepareOutputPath(failure: ?*RecordFailure, flag: []const u8, path: []const u8) !void {
+    safe_fs.rejectSymlinkPath(path) catch |err| {
+        noteFailure(failure, "{s} '{s}': {s}", .{ flag, path, @errorName(err) });
+        return err;
+    };
+    ensureParentDir(path) catch |err| {
+        noteFailure(failure, "could not create the folder for {s} '{s}': {s}", .{ flag, path, @errorName(err) });
+        return err;
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,8 +1558,10 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
         std.Io.Dir.cwd().deleteTree(io, priv_dir) catch {};
         allocator.free(priv_dir);
     }
+    registerCleanup(.priv_dir, priv_dir);
     const priv_stage = try std.Io.Dir.path.join(allocator, &.{ priv_dir, "stage.json" });
     defer allocator.free(priv_stage);
+    registerCleanup(.priv_stage, priv_stage);
     try copyStageIntoPrivateDir(allocator, opts.project_dir, priv_stage, opts.failure);
 
     const app = studio_app.StudioApp.initWithStagePath(allocator, opts.project_dir, priv_stage) catch |err| {
@@ -1445,17 +1582,15 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
     defer if (audio_wav) |p| allocator.free(p);
     if (use_audio and app.session.current.audio != null) {
         audio_wav = try std.Io.Dir.path.join(allocator, &.{ priv_dir, "soundtrack.wav" });
+        registerCleanup(.priv_wav, audio_wav.?);
         try writeExactLengthAudio(allocator, app, opts.project_dir, audio_wav.?, total_frames, fps);
     }
     if (interrupted()) return error.Interrupted;
 
-    // 5. Output locations (the only places a recording writes).
-    try safe_fs.rejectSymlinkPath(opts.out_path);
-    try ensureParentDir(opts.out_path);
-    if (opts.log_path) |lp| {
-        try safe_fs.rejectSymlinkPath(lp);
-        try ensureParentDir(lp);
-    }
+    // 5. Output locations (the only places a recording writes). Missing parent directories are
+    //    created here and left in place if the run later fails.
+    try prepareOutputPath(opts.failure, "--out", opts.out_path);
+    if (opts.log_path) |lp| try prepareOutputPath(opts.failure, "--log", lp);
 
     const fb_w: i32 = @intCast(width);
     const fb_h: i32 = @intCast(height);
@@ -1506,6 +1641,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
     });
     defer live_host.deinit();
     defer live_host.releaseGl(true);
+    if (live_host.server) |srv| registerCleanup(.priv_socket, srv.socket_path);
 
     var mcp = try mcp_server.McpServer.initWithOptions(allocator, opts.project_dir, .{
         .attach_mode = .attach,
@@ -1523,7 +1659,11 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
     const ext: []const u8 = if (opts.codec == .prores4444) "mov" else "mp4";
     const tmp_out = try std.fmt.allocPrint(allocator, "{s}.recording-{s}.{s}", .{ opts.out_path, safe_fs.randomHex16(), ext });
     defer allocator.free(tmp_out);
-    try safe_fs.rejectSymlinkPath(tmp_out);
+    safe_fs.rejectSymlinkPath(tmp_out) catch |err| {
+        noteFailure(opts.failure, "temp film '{s}': {s}", .{ tmp_out, @errorName(err) });
+        return err;
+    };
+    registerCleanup(.temp_film, tmp_out);
     var published = false;
     defer if (!published) std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
 
@@ -1556,9 +1696,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
     var log_buf: std.Io.Writer.Allocating = .init(allocator);
     defer log_buf.deinit();
     var log_written = false;
-    // On any failure (including Ctrl-C) the log still records every call made so far.
-    errdefer if (opts.log_path) |lp| {
-        if (!log_written) writeLogBestEffort(lp, log_buf.written());
+    // On any failure from here on (including Ctrl-C), the calls made so far go to the log's
+    // `.failed` sibling. `--log` itself is only replaced next to a published film.
+    const failed_log: ?[]u8 = if (opts.log_path) |lp| try failedLogPath(allocator, lp) else null;
+    defer if (failed_log) |fl| allocator.free(fl);
+    errdefer if (failed_log) |fl| {
+        if (!log_written) writeFailedLog(opts.failure, fl, log_buf.written());
     };
 
     var input_router = studio_app.StudioInputRouter{};
@@ -1729,6 +1872,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
         return error.FfmpegRecordFailed;
     }
 
+    // Last chance to stop: past this point the log and film are published together.
+    if (interrupted()) return error.Interrupted;
+    safe_fs.rejectSymlinkPath(opts.out_path) catch |err| {
+        noteFailure(opts.failure, "--out '{s}': {s}", .{ opts.out_path, @errorName(err) });
+        return err;
+    };
     // Publication order: the log first, then the film, so a published film always has its log.
     if (opts.log_path) |lp| {
         safe_fs.writeFileAtomicNoSymlink(lp, log_buf.written()) catch |err| {
@@ -1737,8 +1886,6 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
         };
         log_written = true;
     }
-    if (interrupted()) return error.Interrupted;
-    try safe_fs.rejectSymlinkPath(opts.out_path);
     std.Io.Dir.cwd().rename(tmp_out, std.Io.Dir.cwd(), opts.out_path, io) catch |err| {
         noteFailure(opts.failure, "could not publish '{s}': {s}", .{ opts.out_path, @errorName(err) });
         return err;

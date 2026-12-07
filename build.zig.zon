@@ -2,11 +2,11 @@
     .name = .dolly,
     .version = "0.1.0",
     .fingerprint = 0x68891eb23eab943d,
-    .minimum_zig_version = "0.14.1",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .kiln = .{
-            .url = "git+https://github.com/0xBreadguy/kiln?ref=v0.4.0#fb36cf0a2adf77afbab5f78d1917ad1e7dd86c8a",
-            .hash = "kiln-0.4.0-9beOTk3EFwCf2ZIrQvXHxz83amPEQFjujganQvX2yTyh",
+            .url = "git+https://github.com/0xBreadguy/kiln#c17e5d56ff7929ec46424d168ccba0177e118231",
+            .hash = "kiln-1.0.0-rc.1-9beOTrGpIgAG9emV9BotQtFVoCHQP-eUDq-vv_XzOa9q",
         },
     },
     .paths = .{

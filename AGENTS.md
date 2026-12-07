@@ -6,16 +6,16 @@ If you want to *use* Dolly to make a film from an agent rather than change its c
 
 ## What this is
 
-Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln), a separate repo pinned in `build.zig.zon`.
+Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln) (`v1.0.0-rc.1`), a separate repo pinned in `build.zig.zon`.
 
 Supports **Linux** (EGL + GLES 3.x) and **macOS** (CGL + OpenGL 4.1 Core; tested on Apple Silicon arm64 in CI).
 
 ## Toolchain
 
-- **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first. On Apple Silicon, Zig 0.14.1 requires a macOS 15 SDK (Xcode 16.x, e.g. `DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), since macOS 26+ SDK `.tbd` stubs omit `arm64-macos`.
+- **Zig 0.17.1.** `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a different Zig version by rewriting build code; check `zig version` first.
 - System libraries:
   - **Linux:** EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
-  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools / Xcode 16), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
+  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
 - Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium/Chrome only for `dolly capture`.
 
 ## Commands
@@ -54,7 +54,8 @@ Quick end-to-end smoke after building:
 | `src/audio/` | Sources, DSP, camera-ride modulation, the offline mixer, BS.1770-4 loudness, SDL3 playback |
 | `src/export/` | Headless render loop, GPU readback into `ffmpeg`, audio mux, post-export cue verifier |
 | `src/capture/` | Embedded Node CDP script for `dolly capture` |
-| `src/mcp/server.zig` | The stdio MCP server; tool schemas are the JSON strings at the top of the file |
+| `src/agent/` | Isolated `kiln-agent` adapter (`bridge.zig`, live Unix-socket Studio bridge) and shared domain commands (`domain.zig`) |
+| `src/mcp/server.zig` | Unified stdio MCP server on `kiln-agent.McpServer` (6 Dolly `CustomTool`s + 5 built-in `kiln_*` tools, live auto-attach + headless fallback) |
 | `src/tests.zig` | Every test, plus the `TestProject` temp-dir helper. There are no separate test files or golden-image directories |
 | `schemas/` | JSON Schemas for `stage.json` v0.1 and v0.2 |
 
@@ -75,7 +76,7 @@ These are the project's invariants. Breaking one usually passes the compiler and
 
 Dolly is built so agents can verify output without eyes or ears. Use the artifacts, not just the exit code:
 
-- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots nine studio states (film, a selected keyframe, the presets menu, stage, passes, sound rows, the export panel idle and mid-export, and a film with no soundtrack) and fails if undo, a preset or save-back misbehaves. Open the PNGs.
+- **Look at the images.** `--mode passes` renders a 6-up breakdown (Scene, Depth, CoC, DoF, Bloom, Final), `--mode stage` shows the 3D gizmos, and `--verify-studio` screenshots ten studio states (film, the Glass Witness subpixel loupe, a selected keyframe, the presets menu, stage, passes, sound rows, the export panel idle and mid-export, and a film with no soundtrack) and fails if undo, a preset or save-back misbehaves. Open the PNGs.
 - **Read the audio report.** `dolly bounce` writes `out/audio/report.json` with LUFS, true peak, per-stem energy, ride utilisation, hit salience and lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`...). `--sound-sheet` / `--mode sound` draws the waveforms and ride curves.
 - **Verify the delivered file.** `dolly verify-cues <dir> <media>` checks the actual MP4/MOV with ffmpeg and writes `verify-cues.json`.
 - **Prove determinism when you touch audio or rendering.** Two bounces of the same stage must produce the same `master_sha256`; the existing tests cover this, so keep them green rather than loosening them.
@@ -93,7 +94,6 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 
 - GPU and ffmpeg tests **skip** when a headless EGL/CGL context or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
 - On macOS, OpenGL 4.1 Core shaders use `#version 410 core` (via `shaders.GLSL_HEADER`), and `textures.zig` allocates mip chains with `glTexImage2D` instead of `glTexStorage2D` (OpenGL 4.2). Keep every fullscreen draw bound to a VAO, and avoid duplicate `LC_RPATH` entries in `build.zig` (macOS `dyld` aborts on duplicates).
-- The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
-- Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
+- The first build fetches Kiln (`v1.0.0-rc.1`) and bakes the studio font atlas. The `[kiln-bake-atlas]` summary line on stdout (from Kiln `v0.5.0+`) is normal output, not an error.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.
 - `dolly capture` adds `--no-sandbox` only when running as root or when `DOLLY_NO_SANDBOX=1` is set; set `DOLLY_BROWSER` if Chromium isn't on `PATH`.

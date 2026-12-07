@@ -5,26 +5,37 @@ const safe_fs = @import("../project/safe_fs.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
+const png_io = @import("../renderer/png_io.zig");
 const video_source = @import("../renderer/video_source.zig");
 const audio_mixer = @import("../audio/mixer.zig");
+const audio_loud = @import("../audio/loudness.zig");
 
 pub const VideoCodec = enum {
     h264,
+    hevc10,
     prores4444,
+    png_seq,
 };
 
 pub const ReadbackPath = enum {
     still_png,
+    png_seq,
     nv12_gpu,
+    p010_gpu,
     rgba16_gpu,
     rgba16_cpu,
     rgba8_cpu,
 };
 
+pub const DEFAULT_X265_PARAMS: []const u8 =
+    "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited";
+
 pub fn desiredReadbackFormat(codec: VideoCodec, width: u32, height: u32) kiln.headless.readback.PixelFormat {
     return switch (codec) {
         .h264 => if ((width & 3) == 0 and (height & 1) == 0) .nv12 else .rgba8,
+        .hevc10 => if ((width & 1) == 0 and (height & 1) == 0) .p010 else .rgba16_from_half_float,
         .prores4444 => .rgba16_from_half_float,
+        .png_seq => .rgba8,
     };
 }
 
@@ -36,10 +47,20 @@ pub const FfmpegArgsConfig = struct {
     fps_str: []const u8,
     audio_master_wav: ?[]const u8 = null,
     out_path: []const u8,
+    /// When true (odd-dimension `hevc10` fallback), pads output by 1px to even dimensions for `yuv420p10le`.
+    pad_even: bool = false,
+    /// Optional closed-GOP keyframe interval string (e.g. `"60"` for 1s segments at 60fps).
+    closed_gop_str: ?[]const u8 = null,
+    /// Optional `-x265-params` string for `hevc10` (defaults to `DEFAULT_X265_PARAMS`).
+    x265_params_str: ?[]const u8 = null,
+    /// Optional `-video_track_timescale` string (e.g. `"60000"`) for exact concat timing.
+    track_timescale_str: ?[]const u8 = null,
 };
 
-pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig) !void {
-    try argv.appendSlice(&.{
+pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig) !void {
+    if (cfg.codec == .png_seq) return error.FfmpegUnsupportedForPngSequence;
+
+    try argv.appendSlice(allocator, &.{
         "ffmpeg",
         "-y",
         "-loglevel",
@@ -50,7 +71,7 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
 
     switch (cfg.readback_path) {
         .nv12_gpu => {
-            try argv.appendSlice(&.{
+            try argv.appendSlice(allocator, &.{
                 "-pix_fmt",         "nv12",
                 "-color_range",     "tv",
                 "-colorspace",      "bt709",
@@ -58,35 +79,50 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
                 "-color_trc",       "bt709",
             });
         },
-        .rgba16_gpu, .rgba16_cpu => {
-            try argv.appendSlice(&.{ "-pix_fmt", "rgba64le" });
+        .p010_gpu => {
+            try argv.appendSlice(allocator, &.{
+                "-pix_fmt",         "p010le",
+                "-color_range",     "tv",
+                "-colorspace",      "bt709",
+                "-color_primaries", "bt709",
+                "-color_trc",       "bt709",
+            });
         },
-        .rgba8_cpu, .still_png => {
-            try argv.appendSlice(&.{ "-pix_fmt", "rgba" });
+        .rgba16_gpu, .rgba16_cpu => {
+            try argv.appendSlice(allocator, &.{ "-pix_fmt", "rgba64le" });
+        },
+        .rgba8_cpu, .still_png, .png_seq => {
+            try argv.appendSlice(allocator, &.{ "-pix_fmt", "rgba" });
         },
     }
 
-    try argv.appendSlice(&.{
+    try argv.appendSlice(allocator, &.{
         "-s", cfg.size_str,
         "-r", cfg.fps_str,
         "-i", "pipe:0",
     });
 
     if (cfg.audio_master_wav) |aud_p| {
-        try argv.appendSlice(&.{ "-i", aud_p });
+        try argv.appendSlice(allocator, &.{ "-i", aud_p });
     }
 
     // Explicit BT.709 color/VUI tags so UI brand colors never shift.
-    // - nv12_gpu: already top-down BT.709 studio-range from GPU shader -> zero vflip, zero swscale RGB->YUV!
+    // - nv12_gpu / p010_gpu: already top-down BT.709 studio-range from GPU shader -> zero vflip, zero swscale RGB->YUV!
     // - rgba16_gpu / rgba16_cpu: already top-down rgba64le from Kiln ReadbackRing -> zero vflip!
     // - rgba8_cpu fallback: bottom-up OpenGL RGBA8 -> vflip + BT.709 RGB->YUV.
     const vf_str: []const u8 = switch (cfg.readback_path) {
-        .nv12_gpu => "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        .rgba16_gpu, .rgba16_cpu => "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        .rgba8_cpu, .still_png => "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        .nv12_gpu, .p010_gpu => "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        .rgba16_gpu, .rgba16_cpu => if (cfg.pad_even)
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        else
+            "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        .rgba8_cpu, .still_png, .png_seq => if (cfg.pad_even)
+            "vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        else
+            "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
     };
 
-    try argv.appendSlice(&.{
+    try argv.appendSlice(allocator, &.{
         "-vf",              vf_str,
         "-colorspace",      "bt709",
         "-color_primaries", "bt709",
@@ -96,35 +132,77 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
 
     switch (cfg.codec) {
         .h264 => {
-            try argv.appendSlice(&.{
-                "-c:v",      "libx264",
-                "-preset",   "medium",
-                "-crf",      "16",
-                "-pix_fmt",  "yuv420p",
-                "-movflags", "+faststart",
+            try argv.appendSlice(allocator, &.{
+                "-c:v",     "libx264",
+                "-preset",  "medium",
+                "-crf",     "16",
+                "-pix_fmt", "yuv420p",
             });
+            if (cfg.closed_gop_str) |gop| {
+                try argv.appendSlice(allocator, &.{
+                    "-g",            gop,
+                    "-keyint_min",   gop,
+                    "-sc_threshold", "0",
+                    "-bf",           "0",
+                    "-flags",        "+cgop",
+                });
+            }
+            if (cfg.track_timescale_str) |ts| {
+                try argv.appendSlice(allocator, &.{ "-video_track_timescale", ts });
+            }
+            try argv.appendSlice(allocator, &.{ "-movflags", "+faststart" });
+        },
+        .hevc10 => {
+            try argv.appendSlice(allocator, &.{
+                "-c:v",     "libx265",
+                "-preset",  "medium",
+                "-crf",     "16",
+                "-pix_fmt", "yuv420p10le",
+                "-tag:v",   "hvc1",
+            });
+            if (cfg.closed_gop_str) |gop| {
+                try argv.appendSlice(allocator, &.{
+                    "-g",            gop,
+                    "-keyint_min",   gop,
+                    "-sc_threshold", "0",
+                    "-bf",           "0",
+                });
+            }
+            try argv.appendSlice(allocator, &.{
+                "-x265-params",
+                cfg.x265_params_str orelse DEFAULT_X265_PARAMS,
+            });
+            if (cfg.track_timescale_str) |ts| {
+                try argv.appendSlice(allocator, &.{ "-video_track_timescale", ts });
+            }
+            try argv.appendSlice(allocator, &.{ "-movflags", "+faststart" });
         },
         .prores4444 => {
-            try argv.appendSlice(&.{
+            try argv.appendSlice(allocator, &.{
                 "-c:v",       "prores_ks",
                 "-profile:v", "4",
                 "-vendor",    "apl0",
                 "-pix_fmt",   if (cfg.transparent) "yuva444p10le" else "yuv444p10le",
             });
+            if (cfg.track_timescale_str) |ts| {
+                try argv.appendSlice(allocator, &.{ "-video_track_timescale", ts });
+            }
         },
+        .png_seq => unreachable,
     }
 
     if (cfg.audio_master_wav != null) {
-        try argv.appendSlice(&.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
+        try argv.appendSlice(allocator, &.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
         switch (cfg.codec) {
-            .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k" }),
-            .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+            .h264, .hevc10 => try argv.appendSlice(allocator, &.{ "-c:a", "aac", "-b:a", "256k" }),
+            .prores4444 => try argv.appendSlice(allocator, &.{ "-c:a", "pcm_s24le" }),
+            .png_seq => unreachable,
         }
     } else {
-        try argv.append("-an");
+        try argv.append(allocator, "-an");
     }
 
-    try argv.append(cfg.out_path);
+    try argv.append(allocator, cfg.out_path);
 }
 
 pub const RenderOptions = struct {
@@ -139,6 +217,13 @@ pub const RenderOptions = struct {
     codec: VideoCodec = .h264,
     transparent: bool = false,
     write_stems: bool = false,
+    /// Enable Held-Time 4K optimization (skip Passes 1–3 when optical inputs are identical,
+    /// and reuse readback frame bytes when `grain_amount == 0` and Pass 4 is also identical).
+    held_time_opt: bool = true,
+    /// Enable 1-second closed-GOP content-addressed segment cache for video exports.
+    use_cache: bool = false,
+    /// Optional segment cache directory (default: `<project_dir>/out/.seg-cache`).
+    cache_dir: ?[]const u8 = null,
     /// Stage file to render instead of `<project_dir>/stage.json`. The studio passes a snapshot
     /// here so an export keeps rendering the project as it was when Export was pressed.
     stage_path: ?[]const u8 = null,
@@ -173,14 +258,25 @@ pub const RenderSummary = struct {
     frames_rendered: u64,
     elapsed_ms: f64,
     readback_path: ReadbackPath = .still_png,
-    gpu_renderer_buf: [160]u8 = .{0} ** 160,
+    held_passes_skipped: u64 = 0,
+    held_full_reused: u64 = 0,
+    segments_rendered: u64 = 0,
+    segments_cached: u64 = 0,
+    gpu_renderer_buf: [160]u8 = @splat(0),
     gpu_renderer_len: usize = 0,
 
     pub fn gpuRenderer(self: *const RenderSummary) []const u8 {
         return self.gpu_renderer_buf[0..self.gpu_renderer_len];
     }
 
-    fn init(width: u32, height: u32, frames: u64, elapsed_ms: f64, readback_path: ReadbackPath, gpu_name: []const u8) RenderSummary {
+    fn init(
+        width: u32,
+        height: u32,
+        frames: u64,
+        elapsed_ms: f64,
+        readback_path: ReadbackPath,
+        gpu_name: []const u8,
+    ) RenderSummary {
         var s = RenderSummary{
             .width = width,
             .height = height,
@@ -195,8 +291,111 @@ pub const RenderSummary = struct {
     }
 };
 
+const RingSetup = struct {
+    ring: kiln.headless.readback.ReadbackRing,
+    readback_path: ReadbackPath,
+};
+
+fn initVideoReadbackRing(
+    allocator: std.mem.Allocator,
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+) !RingSetup {
+    const desired_fmt = desiredReadbackFormat(codec, width, height);
+    switch (desired_fmt) {
+        .nv12 => {
+            if (kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .nv12)) |ring_val| {
+                var ring = ring_val;
+                ring.setFlipY(true);
+                if (ring.enableGpuQuantPack()) {
+                    return .{ .ring = ring, .readback_path = .nv12_gpu };
+                }
+                ring.deinit();
+            } else |_| {}
+            var fallback = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+            fallback.setFlipY(false);
+            return .{ .ring = fallback, .readback_path = .rgba8_cpu };
+        },
+        .p010 => {
+            if (kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .p010)) |ring_val| {
+                var ring = ring_val;
+                ring.setFlipY(true);
+                if (ring.enableGpuQuantPack()) {
+                    return .{ .ring = ring, .readback_path = .p010_gpu };
+                }
+                ring.deinit();
+            } else |_| {}
+            // Graceful fallback to 16-bit RGBA64LE when GPU p010 pack init/self-test fails.
+            var fallback = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba16_from_half_float);
+            fallback.setFlipY(true);
+            const path: ReadbackPath = if (fallback.enableGpuQuantPack()) .rgba16_gpu else .rgba16_cpu;
+            return .{ .ring = fallback, .readback_path = path };
+        },
+        .rgba16_from_half_float => {
+            var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba16_from_half_float);
+            ring.setFlipY(true);
+            const path: ReadbackPath = if (ring.enableGpuQuantPack()) .rgba16_gpu else .rgba16_cpu;
+            return .{ .ring = ring, .readback_path = path };
+        },
+        .rgba8 => {
+            var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+            ring.setFlipY(false);
+            return .{ .ring = ring, .readback_path = if (codec == .png_seq) .png_seq else .rgba8_cpu };
+        },
+    }
+}
+
+fn videoFrameForState(media: *const video_source.StateMediaSet, idx: usize) ?u64 {
+    if (idx >= media.videos.len) return null;
+    const slot = media.videos[idx] orelse return null;
+    if (slot.streaming) {
+        if (slot.stream) |st| {
+            if (st.has_frame) return st.current_frame_idx;
+        }
+    }
+    return slot.last_uploaded_frame;
+}
+
+fn videoFrameKeysForEval(
+    media: *const video_source.StateMediaSet,
+    eval: *const timeline_mod.EvaluatedFrame,
+) pipe_mod.VideoFrameKeys {
+    return .{
+        .curr_frame = videoFrameForState(media, eval.curr_state_idx),
+        .next_frame = if (eval.transition_mix > 0.001) videoFrameForState(media, eval.next_state_idx) else null,
+    };
+}
+
+/// Lexically resolves relative target paths against the current working directory so
+/// `safe_fs` project-prefix symlink checks work consistently even when `project_dir == "."`
+/// and `target_path == "out/..."`.
+fn resolveTargetForSymlinkCheck(allocator: std.mem.Allocator, io: std.Io, target_path: []const u8) ![]u8 {
+    if (std.Io.Dir.path.isAbsolute(target_path)) {
+        return allocator.dupe(u8, target_path);
+    }
+    const cwd_real = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cwd_real);
+    return std.Io.Dir.path.resolve(allocator, &.{ cwd_real, target_path });
+}
+
+fn ensureSafeProjectOutputPath(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, target_path: []const u8) !void {
+    const resolved = try resolveTargetForSymlinkCheck(allocator, io, target_path);
+    defer allocator.free(resolved);
+    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, resolved);
+}
+
+fn ensureSafeProjectDir(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, dir_path: []const u8) !void {
+    const resolved = try resolveTargetForSymlinkCheck(allocator, io, dir_path);
+    defer allocator.free(resolved);
+    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, resolved);
+    try safe_fs.assertNoSymlinkUnderProject(allocator, project_dir, resolved);
+    try safe_fs.ensureDirPath(resolved);
+}
+
 pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
-    const default_stage_path = try std.fs.path.join(allocator, &.{ opts.project_dir, "stage.json" });
+    const io = safe_fs.defaultIo();
+    const default_stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "stage.json" });
     defer allocator.free(default_stage_path);
     const stage_path = opts.stage_path orelse default_stage_path;
 
@@ -214,8 +413,12 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         std.log.err("H.264 yuv420p requires even output dimensions (got {d}x{d}).", .{ width, height });
         return error.OddVideoDimensions;
     }
+    const pad_even = !is_still and opts.codec == .hevc10 and ((width & 1) != 0 or (height & 1) != 0);
 
-    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, opts.project_dir, opts.out_path);
+    try ensureSafeProjectOutputPath(allocator, io, opts.project_dir, opts.out_path);
+    if (!is_still and opts.codec == .png_seq) {
+        try ensureSafeProjectDir(allocator, io, opts.project_dir, opts.out_path);
+    }
 
     // Use Kiln's cross-platform headless EGL/CGL host (16x16 dummy surface; Dolly owns 4K FBOs)
     gl_mod.preferSyncSoftwareJit();
@@ -226,22 +429,46 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var prog_cache = kiln.gfx.shaders.ProgramCache.init(allocator, kiln.gfx.gl.GlCaps.probe());
     defer prog_cache.deinit(true);
 
-    const high_precision_output = !is_still and opts.codec == .prores4444;
+    const high_precision_output = !is_still and (opts.codec == .prores4444 or opts.codec == .hevc10);
     var pipeline = try pipe_mod.Pipeline.initWithCacheAndPrecision(caps, &prog_cache, width, height, high_precision_output);
     defer pipeline.deinit();
+
+    // When segment caching is active, hash all state media files immediately around `StateMediaSet.init`
+    // so the cache keys are guaranteed to match the exact decoded texture snapshot.
+    const want_cache_hashes = !is_still and opts.use_cache and opts.codec != .png_seq;
+    var state_file_hashes: ?[][32]u8 = null;
+    defer if (state_file_hashes) |h| allocator.free(h);
+    if (want_cache_hashes) {
+        const hashes = try allocator.alloc([32]u8, s.states.len);
+        errdefer allocator.free(hashes);
+        for (s.states, 0..) |st, idx| {
+            const full_media_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, st.source });
+            defer allocator.free(full_media_path);
+            hashes[idx] = try hashFileSha256(io, full_media_path);
+        }
+        state_file_hashes = hashes;
+    }
 
     var media = try video_source.StateMediaSet.init(allocator, opts.project_dir, s.states, caps, s.meta.fps, !is_still);
     defer media.deinit(true);
 
+    if (state_file_hashes) |hashes| {
+        for (s.states, 0..) |st, idx| {
+            const full_media_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, st.source });
+            defer allocator.free(full_media_path);
+            const after = try hashFileSha256(io, full_media_path);
+            if (!std.mem.eql(u8, &hashes[idx], &after)) {
+                return error.MediaModifiedDuringExport;
+            }
+        }
+    }
+
     const plane_aspect = media.planeAspect();
 
-    const quality = pipe_mod.RenderQuality{
-        .dof_taps = opts.dof_taps,
-    };
+    var timer = safe_fs.Timer.start();
 
-    var timer = try std.time.Timer.start();
-
-    // Still PNG export path using Kiln's parallel pure-Zig PNG encoder (13.2ms @ 4K!)
+    // Still PNG export path via PBO ReadbackRing + Kiln parallel pure-Zig PNG encoder (`encodePngBottomUp`)
+    // written atomically and symlink-safely via `png_io.savePng`.
     if (is_still) {
         const frame_idx: u64 = if (opts.still_frame) |f|
             f
@@ -251,67 +478,43 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
 
         const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
         try media.updateForEval(s.states, &eval);
-        const out = pipeline.renderFrame(s, &eval, media.textures, opts.mode, quality, opts.transparent);
-        try kiln.headless.png.captureFramebufferPng(allocator, out.fbo, @intCast(width), @intCast(height), opts.out_path);
+        const out = pipeline.renderFrame(
+            s,
+            &eval,
+            media.textures,
+            opts.mode,
+            .{ .dof_taps = opts.dof_taps },
+            opts.transparent,
+        );
+
+        var still_ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+        defer still_ring.deinit();
+        still_ring.setFlipY(false);
+        _ = try still_ring.pushAndPop(out.fbo);
+        const raw_bottom_up = (try still_ring.flushLast()) orelse return error.PboReadbackEmpty;
+        try png_io.savePng(allocator, opts.out_path, width, height, raw_bottom_up, true);
 
         return RenderSummary.init(
             width,
             height,
             1,
-            @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
+            timer.readMs(),
             .still_png,
             caps.renderer,
         );
     }
 
-    // Full deterministic video export via Kiln v0.3.0 async double-PBO ReadbackRing -> native ffmpeg.
-    // - H.264: GPU-native BT.709 NV12 (1.5 B/px, -81% BW, zero CPU RGB->YUV, GPU Y-flip) with RGBA8 fallback.
-    // - ProRes 4444: GPU 16-bit RGBA16 quant pack from RGBA16F target (rgba64le -> yuva444p10le / yuv444p10le)
-    //   with persistent-pool CPU half-float fallback.
-    const desired_fmt = desiredReadbackFormat(opts.codec, width, height);
-    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), desired_fmt);
-    var readback_path: ReadbackPath = .rgba8_cpu;
-    var fallback_to_rgba8 = false;
-    switch (desired_fmt) {
-        .nv12 => {
-            ring.setFlipY(true);
-            if (ring.enableGpuQuantPack()) {
-                readback_path = .nv12_gpu;
-            } else {
-                fallback_to_rgba8 = true;
-            }
-        },
-        .rgba16_from_half_float => {
-            ring.setFlipY(true);
-            readback_path = if (ring.enableGpuQuantPack()) .rgba16_gpu else .rgba16_cpu;
-        },
-        .rgba8, .p010 => {
-            ring.setFlipY(false);
-            readback_path = .rgba8_cpu;
-        },
-    }
-    if (fallback_to_rgba8) {
-        ring.deinit();
-        ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
-        ring.setFlipY(false);
-        readback_path = .rgba8_cpu;
-    }
-    defer ring.deinit();
-
     const total_frames = s.totalFrames();
-    const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
-    defer allocator.free(size_str);
-    const fps_str = try std.fmt.allocPrint(allocator, "{d}", .{s.meta.fps});
-    defer allocator.free(fps_str);
 
+    // Deterministic audio bounce (48 kHz f32) shared across single-pass, cached-segment, and png-seq exports.
     var audio_master_wav: ?[]u8 = null;
     defer if (audio_master_wav) |p| allocator.free(p);
     if (s.audio != null) {
         if (opts.progress) |p| p.emit(.audio, 0, total_frames);
-        const out_dir = std.fs.path.dirname(opts.out_path) orelse ".";
-        const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+        const out_dir = std.Io.Dir.path.dirname(opts.out_path) orelse ".";
+        const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
-        const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+        const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
         defer allocator.free(prev_rep);
 
         var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, plane_aspect, prev_rep);
@@ -320,72 +523,1074 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
     }
 
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
-    try appendFfmpegArgs(&argv, .{
+    // PNG sequence export using Kiln's stateful `PngStreamEncoder` (16-row damage band reuse).
+    if (opts.codec == .png_seq) {
+        var held_passes_skipped: u64 = 0;
+        var held_full_reused: u64 = 0;
+        try renderPngSequence(
+            allocator,
+            s,
+            &pipeline,
+            &media,
+            opts,
+            width,
+            height,
+            total_frames,
+            plane_aspect,
+            &held_passes_skipped,
+            &held_full_reused,
+        );
+        var summary = RenderSummary.init(
+            width,
+            height,
+            total_frames,
+            timer.readMs(),
+            .png_seq,
+            caps.renderer,
+        );
+        summary.held_passes_skipped = held_passes_skipped;
+        summary.held_full_reused = held_full_reused;
+        return summary;
+    }
+
+    // Full deterministic video export via Kiln async double-PBO ReadbackRing -> native ffmpeg.
+    // - H.264:      GPU-native BT.709 NV12 (1.5 B/px, -81% BW) with RGBA8 fallback.
+    // - HEVC10:     GPU-native BT.709 P010 (3 B/px, -62.5% BW) with RGBA16 (`rgba64le`) fallback.
+    // - ProRes4444: GPU 16-bit RGBA16 quant pack from RGBA16F (`rgba64le`) with CPU half-float fallback.
+    var ring_setup = try initVideoReadbackRing(allocator, opts.codec, width, height);
+    defer ring_setup.ring.deinit();
+    const readback_path = ring_setup.readback_path;
+
+    const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
+    defer allocator.free(size_str);
+    const fps_str = try std.fmt.allocPrint(allocator, "{d}", .{s.meta.fps});
+    defer allocator.free(fps_str);
+
+    var held_passes_skipped: u64 = 0;
+    var held_full_reused: u64 = 0;
+    var segments_rendered: u64 = 0;
+    var segments_cached: u64 = 0;
+
+    if (opts.use_cache) {
+        try runCachedSegments(
+            allocator,
+            io,
+            s,
+            caps,
+            &pipeline,
+            &media,
+            state_file_hashes.?,
+            &ring_setup.ring,
+            readback_path,
+            opts,
+            width,
+            height,
+            pad_even,
+            total_frames,
+            plane_aspect,
+            size_str,
+            fps_str,
+            audio_master_wav,
+            &held_passes_skipped,
+            &held_full_reused,
+            &segments_rendered,
+            &segments_cached,
+        );
+    } else {
+        try renderSingleVideoStream(
+            allocator,
+            io,
+            s,
+            &pipeline,
+            &media,
+            &ring_setup.ring,
+            readback_path,
+            opts,
+            pad_even,
+            0,
+            total_frames,
+            total_frames,
+            plane_aspect,
+            size_str,
+            fps_str,
+            audio_master_wav,
+            opts.out_path,
+            null,
+            null,
+            null,
+            &held_passes_skipped,
+            &held_full_reused,
+            true,
+        );
+    }
+
+    var summary = RenderSummary.init(
+        width,
+        height,
+        total_frames,
+        timer.readMs(),
+        readback_path,
+        caps.renderer,
+    );
+    summary.held_passes_skipped = held_passes_skipped;
+    summary.held_full_reused = held_full_reused;
+    summary.segments_rendered = segments_rendered;
+    summary.segments_cached = segments_cached;
+    return summary;
+}
+
+fn renderSingleVideoStream(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    s: *const stage_mod.Stage,
+    pipeline: *pipe_mod.Pipeline,
+    media: *video_source.StateMediaSet,
+    ring: *kiln.headless.readback.ReadbackRing,
+    readback_path: ReadbackPath,
+    opts: RenderOptions,
+    pad_even: bool,
+    start_frame: u64,
+    end_frame: u64,
+    total_frames: u64,
+    plane_aspect: f32,
+    size_str: []const u8,
+    fps_str: []const u8,
+    audio_master_wav: ?[]const u8,
+    out_path: []const u8,
+    closed_gop_str: ?[]const u8,
+    x265_params_str: ?[]const u8,
+    track_timescale_str: ?[]const u8,
+    held_passes_skipped: *u64,
+    held_full_reused: *u64,
+    emit_encode_stage: bool,
+) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try appendFfmpegArgs(allocator, &argv, .{
         .readback_path = readback_path,
         .codec = opts.codec,
         .transparent = opts.transparent,
         .size_str = size_str,
         .fps_str = fps_str,
         .audio_master_wav = audio_master_wav,
-        .out_path = opts.out_path,
+        .out_path = out_path,
+        .pad_even = pad_even,
+        .closed_gop_str = closed_gop_str,
+        .x265_params_str = x265_params_str,
+        .track_timescale_str = track_timescale_str,
     });
 
-    var child = std.process.Child.init(argv.items, allocator);
-    child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Inherit;
-
-    try child.spawn();
-    errdefer _ = child.kill() catch {};
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    var reaped = false;
+    errdefer if (!reaped) {
+        if (child.stdin) |in| {
+            in.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+    };
 
     const stdin_file = child.stdin.?;
+    try renderFrameRangeToPipe(
+        io,
+        s,
+        pipeline,
+        media,
+        ring,
+        readback_path,
+        opts.mode,
+        opts.dof_taps,
+        opts.transparent,
+        opts.held_time_opt,
+        plane_aspect,
+        start_frame,
+        end_frame,
+        total_frames,
+        opts.progress,
+        stdin_file,
+        held_passes_skipped,
+        held_full_reused,
+    );
+
+    stdin_file.close(io);
+    child.stdin = null;
+    if (emit_encode_stage) {
+        if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
+    }
+
+    const term = try child.wait(io);
+    reaped = true;
+    switch (term) {
+        .exited => |code| {
+            if (code != 0) return error.FfmpegFailed;
+        },
+        else => return error.FfmpegTerminated,
+    }
+}
+
+fn renderFrameRangeToPipe(
+    io: std.Io,
+    s: *const stage_mod.Stage,
+    pipeline: *pipe_mod.Pipeline,
+    media: *video_source.StateMediaSet,
+    ring: *kiln.headless.readback.ReadbackRing,
+    readback_path: ReadbackPath,
+    mode: pipe_mod.RenderMode,
+    dof_taps: u32,
+    transparent: bool,
+    held_time_opt: bool,
+    plane_aspect: f32,
+    start_frame: u64,
+    end_frame: u64,
+    total_frames: u64,
+    progress: ?ProgressSink,
+    stdin_file: std.Io.File,
+    held_passes_skipped: *u64,
+    held_full_reused: *u64,
+) !void {
+    var last_pass4_hash: ?[32]u8 = null;
+    var held_frame_bytes: ?[]const u8 = null;
+
+    var frame_idx: u64 = start_frame;
+    while (frame_idx < end_frame) : (frame_idx += 1) {
+        if (progress) |p| p.emit(.frames, frame_idx, total_frames);
+        const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
+        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        try media.updateForEval(s.states, &eval);
+
+        const vkeys = videoFrameKeysForEval(media, &eval);
+        const quality = pipe_mod.RenderQuality{
+            .dof_taps = dof_taps,
+            .enable_held_skip = held_time_opt,
+            .video_keys = vkeys,
+        };
+
+        if (held_time_opt and mode == .film) {
+            const hashes = pipeline.computeFrameOpticalHashes(s, &eval, media.textures, mode, quality, transparent);
+            if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
+                // Full-frame reuse (grain == 0 & Passes 1-4 identical): ZERO GPU work!
+                if (held_frame_bytes == null) {
+                    if (try ring.flushLast()) |flushed| {
+                        try stdin_file.writeStreamingAll(io, flushed);
+                        held_frame_bytes = flushed;
+                    }
+                }
+                if (held_frame_bytes) |reused| {
+                    try stdin_file.writeStreamingAll(io, reused);
+                    held_full_reused.* += 1;
+                    continue;
+                }
+            }
+            last_pass4_hash = hashes.pass4;
+        } else {
+            last_pass4_hash = null;
+        }
+
+        // Non-reused frame: invalidate any slice into `ring.flipped_buf` before pushing.
+        held_frame_bytes = null;
+        const out = pipeline.renderFrame(s, &eval, media.textures, mode, quality, transparent);
+        if (out.passes13_skipped) {
+            held_passes_skipped.* += 1;
+        }
+        switch (readback_path) {
+            .nv12_gpu, .p010_gpu, .rgba16_gpu => {
+                if (try ring.pushTextureAndMap(out.tex)) |mapped| {
+                    defer mapped.release();
+                    try stdin_file.writeStreamingAll(io, mapped.bytes);
+                }
+            },
+            .rgba16_cpu, .rgba8_cpu, .still_png, .png_seq => {
+                if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
+                    try stdin_file.writeStreamingAll(io, ready_bytes);
+                }
+            },
+        }
+    }
+
+    if (try ring.flushLast()) |last_bytes| {
+        try stdin_file.writeStreamingAll(io, last_bytes);
+    }
+}
+
+fn renderPngSequence(
+    allocator: std.mem.Allocator,
+    s: *const stage_mod.Stage,
+    pipeline: *pipe_mod.Pipeline,
+    media: *video_source.StateMediaSet,
+    opts: RenderOptions,
+    width: u32,
+    height: u32,
+    total_frames: u64,
+    plane_aspect: f32,
+    held_passes_skipped: *u64,
+    held_full_reused: *u64,
+) !void {
+    const io = safe_fs.defaultIo();
+    var out_dir = try std.Io.Dir.cwd().openDir(io, opts.out_path, .{ .iterate = true, .follow_symlinks = false });
+    defer out_dir.close(io);
+
+    // Stage all sequence frames into an isolated sibling temp directory under `out_dir` so
+    // an interrupted export never leaves mixed old+new frames and shorter re-renders prune stale tail frames.
+    const stage_dir_name = try std.fmt.allocPrint(allocator, ".staging-{s}", .{safe_fs.randomHex16()});
+    defer allocator.free(stage_dir_name);
+    try out_dir.createDir(io, stage_dir_name, .default_dir);
+    var stage_dir = try out_dir.openDir(io, stage_dir_name, .{ .iterate = true, .follow_symlinks = false });
+    var stage_open = true;
+    defer {
+        if (stage_open) stage_dir.close(io);
+        out_dir.deleteTree(io, stage_dir_name) catch {};
+    }
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.out_path, stage_dir_name });
+    defer allocator.free(stage_path);
+
+    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
+    defer ring.deinit();
+    ring.setFlipY(false);
+
+    var png_stream = kiln.headless.png.PngStreamEncoder.init(allocator);
+    defer png_stream.deinit();
+
+    var last_pass4_hash: ?[32]u8 = null;
+    var pending_frame_idx: ?u64 = null;
+    var held_png: ?[]u8 = null;
+    defer if (held_png) |b| allocator.free(b);
+
     var frame_idx: u64 = 0;
     while (frame_idx < total_frames) : (frame_idx += 1) {
         if (opts.progress) |p| p.emit(.frames, frame_idx, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
         try media.updateForEval(s.states, &eval);
+
+        const vkeys = videoFrameKeysForEval(media, &eval);
+        const quality = pipe_mod.RenderQuality{
+            .dof_taps = opts.dof_taps,
+            .enable_held_skip = opts.held_time_opt,
+            .video_keys = vkeys,
+        };
+
+        if (opts.held_time_opt and opts.mode == .film) {
+            const hashes = pipeline.computeFrameOpticalHashes(s, &eval, media.textures, opts.mode, quality, opts.transparent);
+            if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
+                if (held_png == null) {
+                    if (try ring.flushLast()) |flushed| {
+                        const prev_idx = pending_frame_idx.?;
+                        const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), flushed);
+                        errdefer allocator.free(png_bytes);
+                        try writeSequenceFramePng(allocator, stage_path, prev_idx, png_bytes);
+                        pending_frame_idx = null;
+                        held_png = png_bytes;
+                    }
+                }
+                if (held_png) |cached_png| {
+                    try writeSequenceFramePng(allocator, stage_path, frame_idx, cached_png);
+                    held_full_reused.* += 1;
+                    continue;
+                }
+            }
+            last_pass4_hash = hashes.pass4;
+        } else {
+            last_pass4_hash = null;
+        }
+
+        if (held_png) |b| {
+            allocator.free(b);
+            held_png = null;
+        }
+
         const out = pipeline.renderFrame(s, &eval, media.textures, opts.mode, quality, opts.transparent);
-        switch (readback_path) {
-            .nv12_gpu, .rgba16_gpu => {
-                if (try ring.pushTextureAndMap(out.tex)) |mapped| {
-                    defer mapped.release();
-                    try stdin_file.writeAll(mapped.bytes);
-                }
-            },
-            .rgba16_cpu, .rgba8_cpu, .still_png => {
-                if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
-                    try stdin_file.writeAll(ready_bytes);
-                }
-            },
+        if (out.passes13_skipped) {
+            held_passes_skipped.* += 1;
+        }
+        if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
+            const prev_idx = pending_frame_idx.?;
+            const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), ready_bytes);
+            defer allocator.free(png_bytes);
+            try writeSequenceFramePng(allocator, stage_path, prev_idx, png_bytes);
+        }
+        pending_frame_idx = frame_idx;
+    }
+
+    if (try ring.flushLast()) |last_bytes| {
+        const last_idx = pending_frame_idx.?;
+        const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), last_bytes);
+        defer allocator.free(png_bytes);
+        try writeSequenceFramePng(allocator, stage_path, last_idx, png_bytes);
+    }
+
+    // Pre-validate ALL destination paths BEFORE modifying `out_dir` so a symlink or directory
+    // collision at a later frame can never leave a half-replaced previous delivery.
+    var check_idx: u64 = 0;
+    while (check_idx < total_frames) : (check_idx += 1) {
+        var name_buf: [32]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{check_idx});
+        if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+            if (st.kind == .directory) return error.IsDir;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
     }
-    if (try ring.flushLast()) |last_bytes| {
-        try stdin_file.writeAll(last_bytes);
+
+    // Back up any existing `frame_DDDDDD.png` files into a temporary sibling backup dir so if any
+    // rename fails mid-publish, we roll back the previous delivery cleanly instead of mixing runs.
+    var backup_name_buf: [64]u8 = undefined;
+    const backup_dir_name = try std.fmt.bufPrint(&backup_name_buf, ".dolly-png-backup-{d}", .{safe_fs.nowNs()});
+    try out_dir.createDir(io, backup_dir_name, .default_dir);
+    var backup_dir = try out_dir.openDir(io, backup_dir_name, .{ .iterate = true });
+    var backup_open = true;
+    var backed_up: std.ArrayList([]u8) = .empty;
+    defer {
+        for (backed_up.items) |n| allocator.free(n);
+        backed_up.deinit(allocator);
+        if (backup_open) backup_dir.close(io);
+        out_dir.deleteTree(io, backup_dir_name) catch {};
     }
 
-    stdin_file.close();
-    child.stdin = null;
+    var pub_idx: u64 = 0;
+    var published_count: u64 = 0;
+    errdefer {
+        // Best-effort rollback: remove any newly published frames and restore all backed-up frames.
+        var ri: u64 = 0;
+        while (ri < published_count) : (ri += 1) {
+            var rb_buf: [32]u8 = undefined;
+            if (std.fmt.bufPrint(&rb_buf, "frame_{d:0>6}.png", .{ri})) |rfname| {
+                out_dir.deleteFile(io, rfname) catch {};
+            } else |_| {}
+        }
+        for (backed_up.items) |bname| {
+            backup_dir.rename(bname, out_dir, bname, io) catch {};
+        }
+    }
+
+    while (pub_idx < total_frames) : (pub_idx += 1) {
+        var name_buf: [32]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{pub_idx});
+        if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |_| {
+            try out_dir.rename(fname, backup_dir, fname, io);
+            try backed_up.append(allocator, try allocator.dupe(u8, fname));
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try stage_dir.rename(fname, out_dir, fname, io);
+        published_count = pub_idx + 1;
+    }
+
+    // Prune stale `frame_DDDDDD.png` files with index >= total_frames (preserve all unrelated files).
+    var stale_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stale_names.items) |n| allocator.free(n);
+        stale_names.deinit(allocator);
+    }
+    var it = out_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (parseSequenceFrameIndex(entry.name)) |idx| {
+            if (idx >= total_frames) {
+                try stale_names.append(allocator, try allocator.dupe(u8, entry.name));
+            }
+        }
+    }
+    for (stale_names.items) |stale| {
+        out_dir.deleteFile(io, stale) catch {};
+    }
+
+    backup_dir.close(io);
+    backup_open = false;
+    out_dir.deleteTree(io, backup_dir_name) catch {};
+    stage_dir.close(io);
+    stage_open = false;
+    out_dir.deleteTree(io, stage_dir_name) catch {};
+    if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
+}
+
+fn parseSequenceFrameIndex(name: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, name, "frame_") or !std.mem.endsWith(u8, name, ".png")) return null;
+    const digits = name["frame_".len .. name.len - ".png".len];
+    if (digits.len < 6) return null;
+    for (digits) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    return std.fmt.parseInt(u64, digits, 10) catch null;
+}
+
+fn writeSequenceFramePng(
+    allocator: std.mem.Allocator,
+    out_dir: []const u8,
+    frame_idx: u64,
+    png_bytes: []const u8,
+) !void {
+    var name_buf: [32]u8 = undefined;
+    const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{frame_idx});
+    const full_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, fname });
+    defer allocator.free(full_path);
+    try safe_fs.writeFileAtomicNoSymlink(full_path, png_bytes);
+}
+
+fn runCachedSegments(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    s: *const stage_mod.Stage,
+    caps: gl_mod.GlCaps,
+    pipeline: *pipe_mod.Pipeline,
+    media: *video_source.StateMediaSet,
+    state_file_hashes: []const [32]u8,
+    ring: *kiln.headless.readback.ReadbackRing,
+    readback_path: ReadbackPath,
+    opts: RenderOptions,
+    width: u32,
+    height: u32,
+    pad_even: bool,
+    total_frames: u64,
+    plane_aspect: f32,
+    size_str: []const u8,
+    fps_str: []const u8,
+    audio_master_wav: ?[]const u8,
+    held_passes_skipped: *u64,
+    held_full_reused: *u64,
+    segments_rendered: *u64,
+    segments_cached: *u64,
+) !void {
+    const default_cache_dir = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "out", ".seg-cache" });
+    defer allocator.free(default_cache_dir);
+    const cache_dir = opts.cache_dir orelse default_cache_dir;
+
+    try ensureSafeProjectDir(allocator, io, opts.project_dir, cache_dir);
+
+    const cache_dir_real = try std.Io.Dir.cwd().realPathFileAlloc(io, cache_dir, allocator);
+    defer allocator.free(cache_dir_real);
+
+    const seg_len: u64 = @max(@as(u64, 1), @as(u64, s.meta.fps));
+    const num_segments: u64 = @max(@as(u64, 1), (total_frames + seg_len - 1) / seg_len);
+    const seg_ext: []const u8 = if (opts.codec == .prores4444) "mov" else "mp4";
+    const expected_w: u32 = if (pad_even and (width & 1) != 0) width + 1 else width;
+    const expected_h: u32 = if (pad_even and (height & 1) != 0) height + 1 else height;
+
+    var timescale_buf: [24]u8 = undefined;
+    const timescale_val: u64 = @as(u64, @max(@as(u32, 1), s.meta.fps)) * 1000;
+    const timescale_str = try std.fmt.bufPrint(&timescale_buf, "{d}", .{timescale_val});
+
+    var seg_fnames: std.ArrayList([]u8) = .empty;
+    defer {
+        for (seg_fnames.items) |p| allocator.free(p);
+        seg_fnames.deinit(allocator);
+    }
+
+    var seg_idx: u64 = 0;
+    while (seg_idx < num_segments) : (seg_idx += 1) {
+        const seg_start = seg_idx * seg_len;
+        const seg_end = @min(total_frames, seg_start + seg_len);
+        const seg_count = seg_end - seg_start;
+        if (seg_count == 0) break;
+
+        const key_digest = try computeSegmentCacheKey(
+            allocator,
+            s,
+            caps,
+            state_file_hashes,
+            media.textures[0].width,
+            media.textures[0].height,
+            plane_aspect,
+            width,
+            height,
+            pad_even,
+            opts.dof_taps,
+            opts.codec,
+            opts.transparent,
+            opts.mode,
+            readback_path,
+            seg_start,
+            seg_end,
+        );
+        const key_hex = std.fmt.bytesToHex(key_digest, .lower);
+        const seg_fname = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ key_hex, seg_ext });
+        errdefer allocator.free(seg_fname);
+        const seg_path = try std.Io.Dir.path.join(allocator, &.{ cache_dir_real, seg_fname });
+        defer allocator.free(seg_path);
+
+        if (probeSegmentValid(allocator, io, seg_path, opts.codec, expected_w, expected_h, seg_count)) {
+            segments_cached.* += 1;
+            if (opts.progress) |p| p.emit(.frames, seg_end, total_frames);
+            try seg_fnames.append(allocator, seg_fname);
+            continue;
+        } else {
+            // Remove any corrupt or truncated cache entry before regenerating.
+            if (std.Io.Dir.cwd().statFile(io, seg_path, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .file) {
+                    std.log.warn("Regenerating invalid cached segment {s}", .{seg_fname});
+                    std.Io.Dir.cwd().deleteFile(io, seg_path) catch {};
+                }
+            } else |_| {}
+        }
+
+        segments_rendered.* += 1;
+        // Render each segment independently so cached segments never leak GPU FBO state.
+        pipeline.invalidateHeldCache();
+
+        const tmp_fname = try std.fmt.allocPrint(allocator, ".seg-{s}.{s}", .{ safe_fs.randomHex16(), seg_ext });
+        defer allocator.free(tmp_fname);
+        const tmp_path = try std.Io.Dir.path.join(allocator, &.{ cache_dir_real, tmp_fname });
+        defer allocator.free(tmp_path);
+        try safe_fs.rejectSymlinkPath(tmp_path);
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+        var gop_buf: [24]u8 = undefined;
+        const gop_str = try std.fmt.bufPrint(&gop_buf, "{d}", .{seg_count});
+
+        var x265_buf: [256]u8 = undefined;
+        const x265_str: ?[]const u8 = if (opts.codec == .hevc10)
+            try std.fmt.bufPrint(
+                &x265_buf,
+                "{s}:open-gop=0:bframes=0:keyint={d}:min-keyint={d}:scenecut=0",
+                .{ DEFAULT_X265_PARAMS, seg_count, seg_count },
+            )
+        else
+            null;
+
+        try renderSingleVideoStream(
+            allocator,
+            io,
+            s,
+            pipeline,
+            media,
+            ring,
+            readback_path,
+            opts,
+            pad_even,
+            seg_start,
+            seg_end,
+            total_frames,
+            plane_aspect,
+            size_str,
+            fps_str,
+            null,
+            tmp_path,
+            gop_str,
+            x265_str,
+            timescale_str,
+            held_passes_skipped,
+            held_full_reused,
+            false,
+        );
+
+        try safe_fs.rejectSymlinkPath(seg_path);
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), seg_path, io);
+        try seg_fnames.append(allocator, seg_fname);
+    }
+
+    // Write ffmpeg concat demuxer list using pure relative hex basenames (`<64-hex>.<ext>`)
+    // located beside the manifest inside `cache_dir_real` (immune to path newlines/quoting; `-safe 1` safe).
+    const concat_fname = try std.fmt.allocPrint(allocator, ".concat-{s}.txt", .{safe_fs.randomHex16()});
+    defer allocator.free(concat_fname);
+    const concat_path = try std.Io.Dir.path.join(allocator, &.{ cache_dir_real, concat_fname });
+    defer allocator.free(concat_path);
+    defer std.Io.Dir.cwd().deleteFile(io, concat_path) catch {};
+
+    var list_buf: std.ArrayList(u8) = .empty;
+    defer list_buf.deinit(allocator);
+    for (seg_fnames.items) |fname| {
+        try list_buf.appendSlice(allocator, "file '");
+        try list_buf.appendSlice(allocator, fname);
+        try list_buf.appendSlice(allocator, "'\n");
+    }
+    try safe_fs.writeFileAtomicNoSymlink(concat_path, list_buf.items);
+
     if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
 
-    const term = try child.wait();
-    switch (term) {
-        .Exited => |code| {
-            if (code != 0) return error.FfmpegFailed;
-        },
-        else => return error.FfmpegTerminated,
+    // Stitch into an atomic temp sibling beside `opts.out_path`, verify frame count, then rename into place.
+    const tmp_out_path = try std.fmt.allocPrint(allocator, "{s}.concat-{s}.{s}", .{
+        opts.out_path,
+        safe_fs.randomHex16(),
+        seg_ext,
+    });
+    defer allocator.free(tmp_out_path);
+    try safe_fs.rejectSymlinkPath(tmp_out_path);
+    var published = false;
+    errdefer if (!published) std.Io.Dir.cwd().deleteFile(io, tmp_out_path) catch {};
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        "ffmpeg", "-y",        "-loglevel", "error",
+        "-f",     "concat",    "-safe",     "1",
+        "-i",     concat_path,
+    });
+    if (audio_master_wav) |aud_p| {
+        try argv.appendSlice(allocator, &.{ "-i", aud_p });
+    }
+    if (audio_master_wav != null) {
+        try argv.appendSlice(allocator, &.{ "-map", "0:v:0", "-map", "1:a:0" });
+    } else {
+        try argv.appendSlice(allocator, &.{ "-map", "0:v:0" });
+    }
+    try argv.appendSlice(allocator, &.{ "-c:v", "copy", "-video_track_timescale", timescale_str });
+    if (opts.codec == .hevc10) {
+        try argv.appendSlice(allocator, &.{ "-tag:v", "hvc1" });
+    }
+    if (audio_master_wav != null) {
+        try argv.appendSlice(allocator, &.{ "-ar", "48000" });
+        switch (opts.codec) {
+            .h264, .hevc10 => try argv.appendSlice(allocator, &.{ "-c:a", "aac", "-b:a", "256k" }),
+            .prores4444 => try argv.appendSlice(allocator, &.{ "-c:a", "pcm_s24le" }),
+            .png_seq => unreachable,
+        }
+    } else {
+        try argv.append(allocator, "-an");
+    }
+    if (opts.codec == .h264 or opts.codec == .hevc10) {
+        try argv.appendSlice(allocator, &.{ "-movflags", "+faststart" });
+    }
+    try argv.append(allocator, tmp_out_path);
+
+    const res = try std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) {
+        if (res.stderr.len > 0) std.log.err("ffmpeg concat failed: {s}", .{res.stderr});
+        return error.FfmpegConcatFailed;
     }
 
-    return RenderSummary.init(
-        width,
-        height,
-        total_frames,
-        @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
-        readback_path,
-        caps.renderer,
-    );
+    if (!probeSegmentValid(allocator, io, tmp_out_path, opts.codec, expected_w, expected_h, total_frames)) {
+        std.log.err("Stitched output failed integrity probe (expected {d} frames @ {d}x{d}).", .{
+            total_frames,
+            expected_w,
+            expected_h,
+        });
+        return error.FfmpegConcatTruncated;
+    }
+
+    try ensureSafeProjectOutputPath(allocator, io, opts.project_dir, opts.out_path);
+    try safe_fs.rejectSymlinkPath(opts.out_path);
+    try std.Io.Dir.cwd().rename(tmp_out_path, std.Io.Dir.cwd(), opts.out_path, io);
+    published = true;
+}
+
+const ProbeStreamJson = struct {
+    codec_name: ?[]const u8 = null,
+    width: ?u32 = null,
+    height: ?u32 = null,
+    nb_frames: ?[]const u8 = null,
+};
+
+const ProbeOutputJson = struct {
+    streams: []const ProbeStreamJson = &.{},
+};
+
+fn expectedCodecName(codec: VideoCodec) []const u8 {
+    return switch (codec) {
+        .h264 => "h264",
+        .hevc10 => "hevc",
+        .prores4444 => "prores",
+        .png_seq => "png",
+    };
+}
+
+fn probeSegmentValid(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    codec: VideoCodec,
+    expected_w: u32,
+    expected_h: u32,
+    expected_frames: u64,
+) bool {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file or st.size == 0) return false;
+
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_frames",
+            "-of",
+            "json",
+            path,
+        },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return false;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return false;
+
+    var parsed = std.json.parseFromSlice(ProbeOutputJson, allocator, res.stdout, .{
+        .ignore_unknown_fields = true,
+    }) catch return false;
+    defer parsed.deinit();
+
+    if (parsed.value.streams.len == 0) return false;
+    const vs = parsed.value.streams[0];
+    const cname = vs.codec_name orelse return false;
+    if (!std.mem.eql(u8, cname, expectedCodecName(codec))) return false;
+    if ((vs.width orelse 0) != expected_w or (vs.height orelse 0) != expected_h) return false;
+    const nf_str = vs.nb_frames orelse return false;
+    const nf = std.fmt.parseInt(u64, nf_str, 10) catch return false;
+    return nf == expected_frames;
+}
+
+fn hashFileSha256(io: std.Io, path: []const u8) ![32]u8 {
+    var f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const n = try f.readPositional(io, &.{&buf}, offset);
+        if (n == 0) break;
+        h.update(buf[0..n]);
+        offset += n;
+    }
+    return h.finalResult();
+}
+
+const CacheHasher = struct {
+    h: std.crypto.hash.sha2.Sha256,
+
+    fn init() CacheHasher {
+        return .{ .h = std.crypto.hash.sha2.Sha256.init(.{}) };
+    }
+
+    fn putStr(self: *CacheHasher, s: []const u8) void {
+        self.putU64(s.len);
+        self.h.update(s);
+    }
+
+    fn putBytes(self: *CacheHasher, b: []const u8) void {
+        self.h.update(b);
+    }
+
+    fn putBool(self: *CacheHasher, v: bool) void {
+        const b = [1]u8{@intFromBool(v)};
+        self.h.update(&b);
+    }
+
+    fn putU32(self: *CacheHasher, v: u32) void {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, v, .little);
+        self.h.update(&buf);
+    }
+
+    fn putU64(self: *CacheHasher, v: u64) void {
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, v, .little);
+        self.h.update(&buf);
+    }
+
+    fn putF32(self: *CacheHasher, v: f32) void {
+        const bits: u32 = if (v == 0.0) 0 else @bitCast(v);
+        self.putU32(bits);
+    }
+
+    fn putF64(self: *CacheHasher, v: f64) void {
+        const bits: u64 = if (v == 0.0) 0 else @bitCast(v);
+        self.putU64(bits);
+    }
+
+    fn putVec2(self: *CacheHasher, v: [2]f32) void {
+        self.putF32(v[0]);
+        self.putF32(v[1]);
+    }
+
+    fn putVec3(self: *CacheHasher, v: [3]f32) void {
+        self.putF32(v[0]);
+        self.putF32(v[1]);
+        self.putF32(v[2]);
+    }
+
+    fn final(self: *CacheHasher) [32]u8 {
+        return self.h.finalResult();
+    }
+};
+
+fn computeSegmentCacheKey(
+    allocator: std.mem.Allocator,
+    s: *const stage_mod.Stage,
+    caps: gl_mod.GlCaps,
+    state_file_hashes: []const [32]u8,
+    state0_w: u32,
+    state0_h: u32,
+    plane_aspect: f32,
+    width: u32,
+    height: u32,
+    pad_even: bool,
+    dof_taps: u32,
+    codec: VideoCodec,
+    transparent: bool,
+    mode: pipe_mod.RenderMode,
+    readback_path: ReadbackPath,
+    seg_start: u64,
+    seg_end: u64,
+) ![32]u8 {
+    var h = CacheHasher.init();
+    h.putStr("dolly-seg-cache-v2");
+    h.putStr(audio_loud.DETERMINISM_EPOCH);
+
+    // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
+    h.putStr(caps.vendor);
+    h.putStr(caps.renderer);
+    h.putStr(caps.version);
+    h.putBool(caps.has_anisotropy);
+    h.putF32(caps.max_anisotropy);
+    h.putU32(@intCast(@max(0, caps.max_texture_size)));
+
+    // Output encoding & pipeline configuration
+    h.putU32(width);
+    h.putU32(height);
+    h.putBool(pad_even);
+    h.putU32(s.meta.fps);
+    h.putU32(dof_taps);
+    h.putStr(@tagName(codec));
+    h.putBool(transparent);
+    h.putStr(@tagName(mode));
+    h.putStr(@tagName(readback_path));
+    h.putU32(s.meta.seed);
+    h.putU64(seg_start);
+    h.putU64(seg_end - seg_start);
+    h.putU32(state0_w);
+    h.putU32(state0_h);
+
+    // Static stage, lens, surface, and film settings
+    h.putStr(s.stage.background_mode);
+    h.putVec3(s.stage.background_color);
+    h.putVec3(s.stage.cyclorama_inner);
+    h.putVec3(s.stage.cyclorama_outer);
+    h.putF32(s.stage.plane_width_m);
+    h.putF32(s.stage.corner_radius_px);
+    h.putF32(s.stage.bezel_mm);
+
+    h.putF32(s.lens.max_coc_px);
+
+    h.putU32(s.surface.virtual_resolution[0]);
+    h.putU32(s.surface.virtual_resolution[1]);
+    h.putStr(s.surface.subpixel_layout);
+    h.putF32(s.surface.subpixel_strength);
+    h.putF32(s.surface.subpixel_peak);
+    h.putF32(s.surface.pixel_gap);
+    h.putF32(s.surface.glass_reflectivity);
+    h.putF32(s.surface.glass_roughness);
+    h.putVec2(s.surface.light_pool_spread);
+    h.putVec3(s.surface.light_pool_color);
+
+    h.putF32(s.film.bloom_intensity);
+    h.putF32(s.film.bloom_threshold);
+    h.putF32(s.film.bloom_radius);
+    h.putF32(s.film.highlight_shoulder);
+    h.putF32(s.film.vignette);
+    h.putF32(s.film.grain_amount);
+    h.putF32(s.film.grain_size);
+    h.putF32(s.film.chromatic_aberration);
+    h.putF32(s.film.axial_ca);
+
+    // Track which state indices are referenced by any frame in this segment.
+    const used_states = try allocator.alloc(bool, s.states.len);
+    defer allocator.free(used_states);
+    @memset(used_states, false);
+
+    // Hash canonical EvaluatedFrame bytes for every frame in `[seg_start, seg_end)`.
+    var frame_idx = seg_start;
+    while (frame_idx < seg_end) : (frame_idx += 1) {
+        const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
+        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        h.putU64(eval.frame_index);
+        h.putF64(eval.time_sec);
+        h.putVec3(eval.camera_pos);
+        h.putVec3(eval.camera_target);
+        h.putF32(eval.roll_deg);
+        h.putF32(eval.focal_length_mm);
+        h.putF32(eval.aperture_fstop);
+        h.putF32(eval.focus_distance_m);
+        h.putF32(eval.exposure_ev);
+        h.putF32(eval.light_pool_intensity);
+        h.putVec3(eval.light_pool_pos);
+        h.putU64(eval.curr_state_idx);
+        h.putU64(eval.next_state_idx);
+        h.putF32(eval.transition_mix);
+
+        if (eval.curr_state_idx < used_states.len) used_states[eval.curr_state_idx] = true;
+        if (eval.transition_mix > 0.001 and eval.next_state_idx < used_states.len) {
+            used_states[eval.next_state_idx] = true;
+        }
+    }
+
+    // Hash active state media content hashes + video start times (`t_sec`) in deterministic order.
+    for (used_states, 0..) |used, idx| {
+        if (!used) continue;
+        h.putU64(idx);
+        h.putBool(video_source.isVideoPath(s.states[idx].source));
+        h.putF64(s.states[idx].t_sec);
+        h.putBytes(&state_file_hashes[idx]);
+    }
+
+    // In Stage mode, 3D gizmos sample the camera spline across the entire film duration.
+    if (mode == .stage) {
+        h.putF64(s.meta.duration_sec);
+        h.putU32(s.meta.resolution[0]);
+        h.putU32(s.meta.resolution[1]);
+        h.putF32(s.lens.focal_length_mm);
+        h.putF32(s.lens.aperture_fstop);
+        h.putF32(s.lens.focus_distance_m);
+        if (s.lens.focus_point_uv) |uv| {
+            h.putBool(true);
+            h.putVec2(uv);
+        } else {
+            h.putBool(false);
+        }
+        h.putU64(s.keyframes.len);
+        for (s.keyframes) |kf| {
+            h.putF64(kf.t_sec);
+            h.putStr(kf.easing);
+            if (kf.bezier) |b| {
+                h.putBool(true);
+                for (b) |v| h.putF32(v);
+            } else {
+                h.putBool(false);
+            }
+            h.putVec3(kf.camera.position);
+            h.putVec3(kf.camera.target);
+            h.putF32(kf.camera.roll_deg);
+            if (kf.camera.fov_deg) |fov| {
+                h.putBool(true);
+                h.putF32(fov);
+            } else {
+                h.putBool(false);
+            }
+            if (kf.overrides) |ov| {
+                h.putBool(true);
+                h.putBool(ov.focus_distance_m != null);
+                if (ov.focus_distance_m) |v| h.putF32(v);
+                h.putBool(ov.focus_point_uv != null);
+                if (ov.focus_point_uv) |v| h.putVec2(v);
+                h.putBool(ov.aperture_fstop != null);
+                if (ov.aperture_fstop) |v| h.putF32(v);
+                h.putBool(ov.exposure_ev != null);
+                if (ov.exposure_ev) |v| h.putF32(v);
+                h.putBool(ov.light_pool_intensity != null);
+                if (ov.light_pool_intensity) |v| h.putF32(v);
+                h.putBool(ov.light_pool_pos != null);
+                if (ov.light_pool_pos) |v| h.putVec3(v);
+            } else {
+                h.putBool(false);
+            }
+        }
+    }
+
+    return h.final();
 }
 
 /// Fast audio-only re-bounce and stream-copy remux (`-c:v copy`) onto an existing rendered video
@@ -398,9 +1603,12 @@ pub fn remuxAudio(
     codec: VideoCodec,
     write_stems: bool,
 ) !f64 {
-    var timer = try std.time.Timer.start();
+    if (codec == .png_seq) return error.RemuxUnsupportedForPngSequence;
 
-    const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+    const io = safe_fs.defaultIo();
+    var timer = safe_fs.Timer.start();
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
     defer allocator.free(stage_path);
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
@@ -408,10 +1616,10 @@ pub fn remuxAudio(
     if (s.audio == null) return error.NoAudioConfigured;
 
     try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, out_path);
-    const out_dir = std.fs.path.dirname(out_path) orelse ".";
-    const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+    const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
+    const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
     defer allocator.free(audio_out_dir);
-    const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+    const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
     defer allocator.free(prev_rep);
 
     var bounced = try audio_mixer.bounce(allocator, s, project_dir, null, prev_rep);
@@ -428,32 +1636,36 @@ pub fn remuxAudio(
     defer allocator.free(target_path);
     try safe_fs.rejectSymlinkPath(target_path);
 
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
-    try argv.appendSlice(&.{
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
         "ffmpeg", "-y",       "-loglevel", "error",
         "-i",     video_path, "-i",        master_wav,
         "-map",   "0:v:0",    "-map",      "1:a:0",
         "-c:v",   "copy",     "-ar",       "48000",
     });
     switch (codec) {
-        .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),
-        .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+        .h264, .hevc10 => try argv.appendSlice(allocator, &.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),
+        .prores4444 => try argv.appendSlice(allocator, &.{ "-c:a", "pcm_s24le" }),
+        .png_seq => unreachable,
     }
-    try argv.append(target_path);
+    if (codec == .hevc10) {
+        try argv.appendSlice(allocator, &.{ "-tag:v", "hvc1" });
+    }
+    try argv.append(allocator, target_path);
 
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, io, .{
         .argv = argv.items,
-        .max_output_bytes = 256 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
-    if (res.term != .Exited or res.term.Exited != 0) return error.FfmpegRemuxFailed;
+    if (res.term != .exited or res.term.exited != 0) return error.FfmpegRemuxFailed;
 
     if (same_path) {
-        try std.fs.cwd().rename(target_path, out_path);
+        try std.Io.Dir.cwd().rename(target_path, std.Io.Dir.cwd(), out_path, io);
     }
 
-    return @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+    return timer.readMs();
 }

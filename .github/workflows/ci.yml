@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  ZIG_VERSION: 0.14.1
+  ZIG_VERSION: 0.17.1
   # Pinned SDL3 release commit (release-3.4.18). Ubuntu 24.04 has no SDL3 package
   # yet, so the build job compiles it once and caches the install prefix.
   SDL3_TAG: release-3.4.18
@@ -79,9 +79,8 @@ jobs:
             libpng-dev zlib1g-dev ffmpeg pkg-config
 
       # SDL3 is configured for /usr/local but installed into a staging dir that
-      # gets cached. It has to end up in /usr/local, not a custom prefix:
-      # pkg-config's -I only reaches Dolly's root module, while Kiln's
-      # @cImport("SDL3/SDL.h") relies on Zig's native include dirs.
+      # gets cached. Keeping `/usr/local` ensures pkg-config and Zig's native
+      # library/include search paths find it consistently.
       - name: Set SDL3 staging dir
         run: echo "SDL3_STAGE=$HOME/sdl3-stage" >> "$GITHUB_ENV"
 
@@ -147,6 +146,7 @@ jobs:
 
       - name: Upload smoke output
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: smoke-output
@@ -160,18 +160,6 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      # Zig 0.14.1's Mach-O linker expects arm64-macos targets in SDK .tbd stubs
-      # (Xcode 16 / macOS 15 SDK). Pin Xcode 16 if present so a future runner default
-      # bump to Xcode 26+ doesn't break linking.
-      - name: Select Xcode 16 (macOS 15 SDK)
-        run: |
-          XCODE16=$(ls -d /Applications/Xcode_16*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE16" ]; then
-            sudo xcode-select -s "$XCODE16"
-          fi
-          xcode-select -p
-          xcrun --sdk macosx --show-sdk-path
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
@@ -200,6 +188,7 @@ jobs:
 
       - name: Upload macOS smoke output
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: smoke-output-macos

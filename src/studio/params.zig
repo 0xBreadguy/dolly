@@ -115,8 +115,8 @@ const KEY_FOCUS_V = Spec{ .label = "Focus point down", .sem_id = "key.focus.v", 
 
 pub fn spec(p: Param) Spec {
     return switch (p) {
-        .look => |id| LOOK_SPECS[@intFromEnum(id)],
-        .stem => |id| STEM_SPECS[@intFromEnum(id)],
+        .look => |id| LOOK_SPECS[@backingInt(id)],
+        .stem => |id| STEM_SPECS[@backingInt(id)],
         .key_time => KEY_TIME,
         .key_pos => |axis| KEY_POS[@min(axis, 2)],
         .key_target => |axis| KEY_TARGET[@min(axis, 2)],
@@ -124,6 +124,27 @@ pub fn spec(p: Param) Spec {
         .key_focus_u => KEY_FOCUS_U,
         .key_focus_v => KEY_FOCUS_V,
     };
+}
+
+/// Resolves a semantic node ID (`spec(p).sem_id`) back to its `Param`, if any.
+pub fn fromSemId(sem_id: []const u8) ?Param {
+    for (LOOK_SPECS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .look = @fromBackingInt(@as(@typeInfo(LookId).@"enum".tag_type, @intCast(i))) };
+    }
+    for (STEM_SPECS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .stem = @fromBackingInt(@as(@typeInfo(StemParam).@"enum".tag_type, @intCast(i))) };
+    }
+    if (std.mem.eql(u8, KEY_TIME.sem_id, sem_id)) return .key_time;
+    for (KEY_POS, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .key_pos = @intCast(i) };
+    }
+    for (KEY_TARGET, 0..) |sp, i| {
+        if (std.mem.eql(u8, sp.sem_id, sem_id)) return .{ .key_target = @intCast(i) };
+    }
+    if (std.mem.eql(u8, KEY_ROLL.sem_id, sem_id)) return .key_roll;
+    if (std.mem.eql(u8, KEY_FOCUS_U.sem_id, sem_id)) return .key_focus_u;
+    if (std.mem.eql(u8, KEY_FOCUS_V.sem_id, sem_id)) return .key_focus_v;
+    return null;
 }
 
 pub fn toFrac(s: Spec, val: f32) f32 {
@@ -214,7 +235,7 @@ pub fn parseTyped(s: Spec, typed: []const u8) ?f32 {
 // ---------------------------------------------------------------------------
 
 pub fn stemValue(s: *const stage_mod.Stage, stem_idx: usize, id: StemParam) f32 {
-    const aud = s.audio orelse return STEM_SPECS[@intFromEnum(id)].default;
+    const aud = s.audio orelse return STEM_SPECS[@backingInt(id)].default;
     const m = aud.master orelse stage_mod.AudioMaster{};
     switch (id) {
         .master_lufs => return m.target_lufs,

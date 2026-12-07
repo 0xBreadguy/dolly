@@ -1,4 +1,5 @@
 const std = @import("std");
+const safe_fs = @import("../project/safe_fs.zig");
 const stage_mod = @import("../project/stage.zig");
 const wav_mod = @import("wav.zig");
 const dsp_mod = @import("dsp.zig");
@@ -110,11 +111,14 @@ pub const BounceDelta = struct {
     true_peak_dbtp_delta: f32,
 };
 
+pub const DETERMINISM_EPOCH: []const u8 = "zig-0.17.1-kiln-1.0";
+
 pub const AudioReport = struct {
+    determinism_epoch: []const u8 = DETERMINISM_EPOCH,
     sample_rate: u32 = wav_mod.SAMPLE_RATE,
     total_samples: usize = 0,
     duration_sec: f64 = 0.0,
-    master_sha256: [64]u8 = .{'0'} ** 64,
+    master_sha256: [64]u8 = @splat('0'),
     master: LoudnessMetrics = .{},
     reverb_return_lufs: f32 = -70.0,
     short_term_10hz_lufs: []f32 = &.{},
@@ -132,14 +136,14 @@ pub const AudioReport = struct {
     }
 
     pub fn saveAtomic(self: *const AudioReport, allocator: std.mem.Allocator, out_path: []const u8) !void {
-        if (std.fs.path.dirname(out_path)) |dir| {
-            if (dir.len > 0) try std.fs.cwd().makePath(dir);
+        if (std.Io.Dir.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) try safe_fs.ensureDirPath(dir);
         }
-        var buf = std.ArrayList(u8).init(allocator);
-        defer buf.deinit();
-        try std.json.stringify(self.*, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, buf.writer());
-        try buf.append('\n');
-        try stage_mod.writeBytesAtomic(out_path, buf.items);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try std.json.Stringify.value(self.*, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &out.writer);
+        try out.writer.writeByte('\n');
+        try stage_mod.writeBytesAtomic(out_path, out.written());
     }
 };
 
@@ -206,21 +210,21 @@ pub fn measureBuffer(
     // 2. Momentary blocks (400 ms = 19200 samples, 100 ms = 4800 hop) -> Integrated LUFS
     const m_win: usize = 19_200;
     const hop: usize = 4_800;
-    var m_energies = std.ArrayList(f64).init(allocator);
-    defer m_energies.deinit();
+    var m_energies: std.ArrayList(f64) = .empty;
+    defer m_energies.deinit(allocator);
 
     var mom_max: f64 = -70.0;
     if (n >= m_win) {
         var start: usize = 0;
         while (start + m_win <= n) : (start += hop) {
             const z = (kw_prefix[start + m_win] - kw_prefix[start]) / @as(f64, @floatFromInt(m_win));
-            try m_energies.append(z);
+            try m_energies.append(allocator, z);
             const lk = if (z > 1e-12) -0.691 + 10.0 * @log10(z) else -70.0;
             if (lk > mom_max) mom_max = lk;
         }
     } else {
         const z = kw_prefix[n] / @as(f64, @floatFromInt(n));
-        try m_energies.append(z);
+        try m_energies.append(allocator, z);
         mom_max = if (z > 1e-12) -0.691 + 10.0 * @log10(z) else -70.0;
     }
 
@@ -228,10 +232,10 @@ pub fn measureBuffer(
 
     // 3. Short-term blocks (3.0 s = 144000 samples trailing window ending at `pos`, 100 ms hop)
     const st_win: usize = 144_000;
-    var st_list = std.ArrayList(f32).init(allocator);
-    errdefer st_list.deinit();
-    var st_energies = std.ArrayList(f64).init(allocator);
-    defer st_energies.deinit();
+    var st_list: std.ArrayList(f32) = .empty;
+    errdefer st_list.deinit(allocator);
+    var st_energies: std.ArrayList(f64) = .empty;
+    defer st_energies.deinit(allocator);
 
     var st_max: f64 = -70.0;
     var pos: usize = hop;
@@ -241,10 +245,10 @@ pub fn measureBuffer(
         const z = (kw_prefix[pos] - kw_prefix[start]) / @as(f64, @floatFromInt(win_len));
         const lk = if (z > 1e-12) -0.691 + 10.0 * @log10(z) else -70.0;
         if (win_len >= st_win or n < st_win) {
-            try st_energies.append(z);
+            try st_energies.append(allocator, z);
             if (lk > st_max) st_max = lk;
         }
-        if (include_series) try st_list.append(@floatCast(lk));
+        if (include_series) try st_list.append(allocator, @floatCast(lk));
     }
 
     const lra = try computeLra(allocator, st_energies.items);
@@ -264,8 +268,8 @@ pub fn measureBuffer(
             .tail_last_100ms_dbfs = @floatCast(tail_db),
             .bands = bands,
         },
-        .short_term_10hz = if (include_series) try st_list.toOwnedSlice() else blk: {
-            st_list.deinit();
+        .short_term_10hz = if (include_series) try st_list.toOwnedSlice(allocator) else blk: {
+            st_list.deinit(allocator);
             break :blk try allocator.alloc(f32, 0);
         },
     };
@@ -285,15 +289,15 @@ pub fn measureIntegratedLufsFast(allocator: std.mem.Allocator, buf: *const wav_m
     }
     const m_win: usize = 19_200;
     const hop: usize = 4_800;
-    var m_energies = std.ArrayList(f64).init(allocator);
-    defer m_energies.deinit();
+    var m_energies: std.ArrayList(f64) = .empty;
+    defer m_energies.deinit(allocator);
     if (n >= m_win) {
         var start: usize = 0;
         while (start + m_win <= n) : (start += hop) {
-            try m_energies.append((kw_prefix[start + m_win] - kw_prefix[start]) / @as(f64, @floatFromInt(m_win)));
+            try m_energies.append(allocator, (kw_prefix[start + m_win] - kw_prefix[start]) / @as(f64, @floatFromInt(m_win)));
         }
     } else {
-        try m_energies.append(kw_prefix[n] / @as(f64, @floatFromInt(n)));
+        try m_energies.append(allocator, kw_prefix[n] / @as(f64, @floatFromInt(n)));
     }
     return computeIntegratedLufs(m_energies.items);
 }
@@ -343,11 +347,11 @@ fn computeLra(allocator: std.mem.Allocator, energies: []const f64) !f64 {
     // EBU Tech 3342 LRA relative gate is -20 LU (factor 0.01)
     const rel_thresh = (abs_sum / @as(f64, @floatFromInt(abs_cnt))) * 0.01;
 
-    var gated = std.ArrayList(f64).init(allocator);
-    defer gated.deinit();
+    var gated: std.ArrayList(f64) = .empty;
+    defer gated.deinit(allocator);
     for (energies) |z| {
         if (z > abs_thresh and z > rel_thresh) {
-            try gated.append(-0.691 + 10.0 * @log10(z));
+            try gated.append(allocator, -0.691 + 10.0 * @log10(z));
         }
     }
     if (gated.items.len < 2) return 0.0;
@@ -366,7 +370,7 @@ fn compute5BandEnergy(allocator: std.mem.Allocator, buf: *const wav_mod.StereoBu
     const fft_buf = try allocator.alloc(dsp_mod.Complex, N);
     defer allocator.free(fft_buf);
 
-    var sums: [5]f64 = .{0.0} ** 5;
+    var sums: [5]f64 = @splat(0.0);
     var blocks: usize = 0;
     var pos: usize = 0;
     while (pos < buf.frames) : (pos += hop) {
@@ -411,7 +415,8 @@ pub fn readPrevBounceDelta(
     cur_lufs: f32,
     cur_tp: f32,
 ) ?BounceDelta {
-    const raw = std.fs.cwd().readFileAlloc(allocator, prev_report_path, 4 * 1024 * 1024) catch return null;
+    const io = safe_fs.defaultIo();
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, prev_report_path, allocator, .limited(4 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
     defer parsed.deinit();
@@ -465,8 +470,8 @@ pub fn renderSoundSheetPng(
     report: *const AudioReport,
     out_path: []const u8,
 ) !void {
-    if (std.fs.path.dirname(out_path)) |dir| {
-        if (dir.len > 0) try std.fs.cwd().makePath(dir);
+    if (std.Io.Dir.path.dirname(out_path)) |dir| {
+        if (dir.len > 0) try safe_fs.ensureDirPath(dir);
     }
 
     const W: u32 = 1600;

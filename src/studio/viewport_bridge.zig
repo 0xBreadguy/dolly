@@ -10,6 +10,151 @@ const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
 
+pub const OpticalProbe = struct {
+    uv: [2]f32,
+    virtual_px: [2]f32,
+    subpixel_vis: f32,
+    coc_px: f32,
+    depth_m: f32,
+    hit_plane: bool,
+};
+
+pub const FramingStats = struct {
+    plane_min_x: f32,
+    plane_max_x: f32,
+    plane_min_y: f32,
+    plane_max_y: f32,
+    screen_coverage: f32,
+    fully_in_frame: bool,
+    center_coc_px: f32,
+    subpixel_visibility: f32,
+};
+
+/// Evaluates exact raycasted UI plane depth, signed CoC (px), subpixel visibility (0..1),
+/// and virtual pixel coordinates at a normalized viewport UV `[u, v]` in `[0..1]^2`.
+pub fn probeAtUv(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    plane_aspect: f32,
+    viewport_aspect: f32,
+    uv: [2]f32,
+) OpticalProbe {
+    const plane_w = s.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, plane_aspect);
+    const clamped_uv = [2]f32{
+        std.math.clamp(uv[0], 0.0, 1.0),
+        std.math.clamp(uv[1], 0.0, 1.0),
+    };
+    const hit = cam_mod.raycastUiPlane(
+        eval.camera_pos,
+        eval.camera_target,
+        eval.roll_deg,
+        eval.focal_length_mm,
+        @max(0.1, viewport_aspect),
+        clamped_uv,
+        plane_w,
+        plane_h,
+    ) orelse return .{
+        .uv = clamped_uv,
+        .virtual_px = .{ 0.0, 0.0 },
+        .subpixel_vis = 0.0,
+        .coc_px = 0.0,
+        .depth_m = eval.focus_distance_m,
+        .hit_plane = false,
+    };
+
+    const f_m = eval.focal_length_mm * 0.001;
+    const denom = @max(0.01, eval.aperture_fstop * @max(0.02, eval.focus_distance_m - f_m));
+    const coc_diam = (f_m * f_m / denom) * ((hit.distance_m - eval.focus_distance_m) / hit.distance_m);
+    const coc_px = std.math.clamp(0.5 * coc_diam * (1080.0 / 0.024), -s.lens.max_coc_px, s.lens.max_coc_px);
+    const world_h_at_d = 2.0 * hit.distance_m * @tan(cam_mod.verticalFovRad(eval.focal_length_mm) * 0.5);
+    const vpx_per_screen_px = (@as(f32, @floatFromInt(s.surface.virtual_resolution[1])) / plane_h) *
+        (world_h_at_d / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1]))));
+    const t = std.math.clamp((vpx_per_screen_px - 0.10) / 0.20, 0.0, 1.0);
+    const sub_vis = if (hit.inside_plane) 1.0 - (t * t * (3.0 - 2.0 * t)) else 0.0;
+    const vx = std.math.clamp(hit.plane_uv[0], 0.0, 1.0) * @as(f32, @floatFromInt(s.surface.virtual_resolution[0]));
+    const vy = std.math.clamp(hit.plane_uv[1], 0.0, 1.0) * @as(f32, @floatFromInt(s.surface.virtual_resolution[1]));
+
+    return .{
+        .uv = clamped_uv,
+        .virtual_px = .{ vx, vy },
+        .subpixel_vis = sub_vis,
+        .coc_px = coc_px,
+        .depth_m = hit.distance_m,
+        .hit_plane = hit.inside_plane,
+    };
+}
+
+/// Raycasts a 32x18 grid across the camera frustum so framing coverage and bounds remain exact
+/// even on oblique macro shots where UI plane corners sit behind the camera.
+pub fn computeFraming(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    plane_aspect: f32,
+) FramingStats {
+    const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+    const plane_w = s.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, plane_aspect);
+
+    const gx: usize = 32;
+    const gy: usize = 18;
+    var hits: usize = 0;
+    var min_x: f32 = 1.0;
+    var max_x: f32 = -1.0;
+    var min_y: f32 = 1.0;
+    var max_y: f32 = -1.0;
+    var edge_hit = false;
+
+    for (0..gy) |iy| {
+        const v = (@as(f32, @floatFromInt(iy)) + 0.5) / @as(f32, @floatFromInt(gy));
+        const ndc_y = 1.0 - 2.0 * v;
+        for (0..gx) |ix| {
+            const u = (@as(f32, @floatFromInt(ix)) + 0.5) / @as(f32, @floatFromInt(gx));
+            const ndc_x = 2.0 * u - 1.0;
+            if (cam_mod.raycastUiPlane(
+                eval.camera_pos,
+                eval.camera_target,
+                eval.roll_deg,
+                eval.focal_length_mm,
+                aspect,
+                .{ u, v },
+                plane_w,
+                plane_h,
+            )) |hit| {
+                if (hit.inside_plane) {
+                    hits += 1;
+                    min_x = @min(min_x, ndc_x);
+                    max_x = @max(max_x, ndc_x);
+                    min_y = @min(min_y, ndc_y);
+                    max_y = @max(max_y, ndc_y);
+                    if (ix == 0 or ix == gx - 1 or iy == 0 or iy == gy - 1) edge_hit = true;
+                }
+            }
+        }
+    }
+
+    if (hits == 0) {
+        min_x = 0.0;
+        max_x = 0.0;
+        min_y = 0.0;
+        max_y = 0.0;
+    }
+    const coverage = @as(f32, @floatFromInt(hits)) / @as(f32, @floatFromInt(gx * gy));
+    const in_frame = hits > 0 and !edge_hit;
+    const center = probeAtUv(s, eval, plane_aspect, aspect, .{ 0.5, 0.5 });
+
+    return .{
+        .plane_min_x = min_x,
+        .plane_max_x = max_x,
+        .plane_min_y = min_y,
+        .plane_max_y = max_y,
+        .screen_coverage = coverage,
+        .fully_in_frame = in_frame,
+        .center_coc_px = center.coc_px,
+        .subpixel_visibility = center.subpixel_vis,
+    };
+}
+
 /// Bridges Dolly's 5-pass HDR `Pipeline` into Kiln's two-phase `kiln.gfx.viewport.GpuViewport` hook:
 /// - Shares Kiln's `ProgramCache` (`glProgramBinary` disk cache + macOS GL 4.1 Core translation).
 /// - Renders Film (56-tap interactive DoF), Stage (orbitable 3D director view + gizmos), or Passes (6-up).
@@ -36,11 +181,26 @@ pub const DollyViewport = struct {
     last_click_uv: ?[2]f32 = null,
     focus_ping_alpha: f32 = 0.0,
 
+    // Phase 4 Ghost Reticle (`InputSource.agent` focus-rack / viewport indicator)
+    ghost_reticle_x: kiln.motion.Spring = kiln.motion.Spring.init(0.5),
+    ghost_reticle_y: kiln.motion.Spring = kiln.motion.Spring.init(0.5),
+    ghost_reticle_alpha: f32 = 0.0,
+    ghost_reticle_active: bool = false,
+
+    // Phase 4 Glass Witness live optical subpixel loupe
+    loupe_enabled: bool = false,
+    loupe_uv: [2]f32 = .{ 0.5, 0.5 },
+    loupe_zoom: f32 = 6.0,
+
     // Drag state for Stage orbit
     dragging_orbit: bool = false,
+    orbit_source: kiln.host.types.InputSource = .user,
 
     // GL state owned across `gl_generation`
     gl_generation: u32 = 0,
+    /// Bumped whenever offscreen still captures touch `pipeline` so keyed `GpuViewport`
+    /// retention re-renders the live interactive preview cleanly.
+    content_epoch: u64 = 0,
     pipeline: pipe_mod.Pipeline = .{},
     pipeline_ready: bool = false,
     media: ?video_source.StateMediaSet = null,
@@ -50,6 +210,9 @@ pub const DollyViewport = struct {
     last_eval: timeline_mod.EvaluatedFrame = undefined,
     has_eval: bool = false,
     last_vp_aspect: f32 = 16.0 / 9.0,
+    last_logical: kiln.gfx.viewport.LogicalRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    pointer_blocked_ctx: ?*anyopaque = null,
+    pointer_blocked_fn: ?*const fn (ctx: *anyopaque, x: f32, y: f32) bool = null,
     prepare_calls: u64 = 0,
     focus_clicks: u64 = 0,
     /// Set when a click on the picture changed a focus that moves over time, so the studio
@@ -99,6 +262,13 @@ pub const DollyViewport = struct {
             self.frame_counter += 1;
             moving = true;
         }
+        return self.stepSpringsOnly(dt) or moving;
+    }
+
+    /// Steps focus-pull, ping, and Ghost Reticle springs without advancing film playback.
+    /// Used by live `kiln_seek` (`frames` / `settle`) so springs settle without drifting `playhead_sec`.
+    pub fn stepSpringsOnly(self: *DollyViewport, dt: f32) bool {
+        var moving = false;
         if (self.focus_override_active) {
             self.focus_spring.step(dt, false);
             if (self.focus_spring.isSettled()) {
@@ -111,7 +281,38 @@ pub const DollyViewport = struct {
             self.focus_ping_alpha = @max(0.0, self.focus_ping_alpha - dt * 1.4);
             moving = true;
         }
+        if (self.ghost_reticle_active) {
+            self.ghost_reticle_x.step(dt, false);
+            self.ghost_reticle_y.step(dt, false);
+            self.ghost_reticle_alpha = @max(0.0, self.ghost_reticle_alpha - dt * 0.72);
+            if (self.ghost_reticle_alpha <= 0.005 and self.ghost_reticle_x.isSettled() and self.ghost_reticle_y.isSettled()) {
+                self.ghost_reticle_active = false;
+                self.ghost_reticle_alpha = 0.0;
+            } else {
+                moving = true;
+            }
+        }
         return moving;
+    }
+
+    /// Animates the translucent Ghost Reticle gliding smoothly to an agent-targeted viewport UV.
+    pub fn triggerGhostReticle(self: *DollyViewport, uv: [2]f32) void {
+        const tx = std.math.clamp(uv[0], 0.02, 0.98);
+        const ty = std.math.clamp(uv[1], 0.02, 0.98);
+        if (!self.ghost_reticle_active) {
+            const start = self.last_click_uv orelse [2]f32{ 0.5, 0.5 };
+            self.ghost_reticle_x = kiln.motion.Spring.init(start[0]);
+            self.ghost_reticle_y = kiln.motion.Spring.init(start[1]);
+        }
+        self.ghost_reticle_x.setTarget(tx, false);
+        self.ghost_reticle_y.setTarget(ty, false);
+        self.ghost_reticle_alpha = 1.0;
+        self.ghost_reticle_active = true;
+    }
+
+    pub fn currentLoupeProbe(self: *DollyViewport) OpticalProbe {
+        const eval = if (self.has_eval) self.last_eval else self.currentEval();
+        return probeAtUv(&self.session.current, &eval, self.plane_aspect, self.last_vp_aspect, self.loupe_uv);
     }
 
     pub fn seekTo(self: *DollyViewport, t_sec: f64) void {
@@ -124,6 +325,7 @@ pub const DollyViewport = struct {
     pub fn contentKey(self: *const DollyViewport) u64 {
         var h = std.hash.Wyhash.init(0xD011_9E57);
         h.update(std.mem.asBytes(&self.session.revision));
+        h.update(std.mem.asBytes(&self.content_epoch));
         h.update(std.mem.asBytes(&self.mode));
         h.update(std.mem.asBytes(&self.playhead_sec));
         h.update(std.mem.asBytes(&self.stage_cam));
@@ -223,6 +425,7 @@ pub const DollyViewport = struct {
 
     fn prepareCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        self.last_logical = vp.logical;
         if (!self.ensureGl(vp)) return .skip;
         self.prepare_calls += 1;
 
@@ -254,11 +457,20 @@ pub const DollyViewport = struct {
 
     fn onInputCb(raw: *anyopaque, input: kiln.gfx.viewport.ViewportInput) bool {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        // Defense-in-depth guard: decline viewport input if Studio chrome owns this logical point.
+        if (input.kind == .pointer_down or input.kind == .wheel or !self.dragging_orbit) {
+            if (self.pointer_blocked_fn) |blocked| {
+                const lx = self.last_logical.x + input.uv[0] * self.last_logical.w;
+                const ly = self.last_logical.y + input.uv[1] * self.last_logical.h;
+                if (blocked(self.pointer_blocked_ctx.?, lx, ly)) return false;
+            }
+        }
         switch (self.mode) {
             .stage => {
                 switch (input.kind) {
                     .pointer_down => {
                         self.dragging_orbit = true;
+                        self.orbit_source = input.source;
                         return true;
                     },
                     .pointer_up => {
@@ -279,7 +491,15 @@ pub const DollyViewport = struct {
                 }
             },
             .film => {
+                if (input.kind == .pointer_move) {
+                    self.loupe_uv = input.uv;
+                    return false;
+                }
                 if (input.kind == .pointer_down) {
+                    self.loupe_uv = input.uv;
+                    if (input.source == .agent) {
+                        self.triggerGhostReticle(input.uv);
+                    }
                     const eval = self.currentEval();
                     const plane_w = self.session.current.stage.plane_width_m;
                     const plane_h = plane_w / @max(0.1, self.plane_aspect);
@@ -300,7 +520,7 @@ pub const DollyViewport = struct {
                         self.focus_clicks += 1;
 
                         // Save the new focus. One undo step takes the whole click back.
-                        self.session.checkpoint("Set focus");
+                        self.session.checkpointWithSource("Set focus", input.source);
                         const uv: ?[2]f32 = if (hit.inside_plane) hit.plane_uv else null;
                         if (edit_mod.isAnimated(&self.session.current, .focus)) {
                             // Focus changes over time here, so the click belongs to the
@@ -327,13 +547,30 @@ pub const DollyViewport = struct {
 
     fn describeCb(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
         const self: *DollyViewport = @ptrCast(@alignCast(raw));
+        self.last_logical = vp.logical;
         const eval = if (self.has_eval) self.last_eval else self.currentEval();
+        const framing = computeFraming(&self.session.current, &eval, self.plane_aspect);
         var val_buf: [128]u8 = undefined;
         const val = std.fmt.bufPrint(
             &val_buf,
             "mode={s} t={d:.2}s focus={d:.2}m f/{d:.1} state={d}",
             .{ @tagName(self.mode), eval.time_sec, eval.focus_distance_m, eval.aperture_fstop, eval.curr_state_idx },
         ) catch "";
+        var meta_buf: [320]u8 = undefined;
+        const meta = std.fmt.bufPrint(
+            &meta_buf,
+            "{{\"mode\":\"{s}\",\"focus_distance_m\":{d:.4},\"aperture_fstop\":{d:.2},\"focal_length_mm\":{d:.1},\"screen_coverage\":{d:.4},\"center_coc_px\":{d:.3},\"subpixel_vis\":{d:.4},\"playhead_sec\":{d:.4}}}",
+            .{
+                @tagName(self.mode),
+                eval.focus_distance_m,
+                eval.aperture_fstop,
+                eval.focal_length_mm,
+                framing.screen_coverage,
+                framing.center_coc_px,
+                framing.subpixel_visibility,
+                eval.time_sec,
+            },
+        ) catch null;
 
         const focus_uv = self.last_click_uv orelse .{ 0.5, 0.5 };
         const fx = vp.logical.x + vp.logical.w * focus_uv[0];
@@ -344,7 +581,33 @@ pub const DollyViewport = struct {
             .label = "Active Cinema Camera & Focus Plane",
             .value = val,
             .actions = .{ .click = true, .drag = true },
+            .meta_json = meta,
         }, .{ .x = fx - 20, .y = fy - 20, .w = 40, .h = 40 });
+
+        if (self.loupe_enabled and self.mode == .film) {
+            const pr = probeAtUv(&self.session.current, &eval, self.plane_aspect, self.last_vp_aspect, self.loupe_uv);
+            var lval_buf: [128]u8 = undefined;
+            const lval = std.fmt.bufPrint(
+                &lval_buf,
+                "depth={d:.2}m coc={d:.2}px subpx={d:.0}%",
+                .{ pr.depth_m, pr.coc_px, pr.subpixel_vis * 100.0 },
+            ) catch "";
+            var lmeta_buf: [256]u8 = undefined;
+            const lmeta = std.fmt.bufPrint(
+                &lmeta_buf,
+                "{{\"uv\":[{d:.4},{d:.4}],\"virtual_px\":[{d:.1},{d:.1}],\"subpixel_vis\":{d:.4},\"coc_px\":{d:.3},\"depth_m\":{d:.4}}}",
+                .{ pr.uv[0], pr.uv[1], pr.virtual_px[0], pr.virtual_px[1], pr.subpixel_vis, pr.coc_px, pr.depth_m },
+            ) catch null;
+            const lx = vp.logical.x + vp.logical.w * pr.uv[0];
+            const ly = vp.logical.y + vp.logical.h * pr.uv[1];
+            out.emit(.{
+                .id = "stage.loupe",
+                .role = .viewport_object,
+                .label = "Glass Witness Optical Subpixel Loupe",
+                .value = lval,
+                .meta_json = lmeta,
+            }, .{ .x = lx - 24, .y = ly - 24, .w = 48, .h = 48 });
+        }
     }
 
     fn teardownCb(raw: *anyopaque, gl_valid: bool) void {

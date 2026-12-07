@@ -10,7 +10,7 @@ Thanks for wanting to help. Bug reports, fixes, new shots and presets, docs, and
 
 ## Setup
 
-Dolly runs natively on Linux and macOS and needs **Zig 0.14.1 exactly**. If you use [mise](https://mise.jdx.dev), run `mise install` in the repo (it'll ask you to `mise trust` the config the first time). Otherwise download 0.14.1 from [ziglang.org](https://ziglang.org/download/).
+Dolly runs natively on Linux and macOS and targets **Zig 0.17.1**. If you use [mise](https://mise.jdx.dev), run `mise install` in the repo (it'll ask you to `mise trust` the config the first time). Otherwise download 0.17.1 from [ziglang.org](https://ziglang.org/download/).
 
 System packages:
 
@@ -25,7 +25,7 @@ sudo pacman -S mesa libpng zlib ffmpeg sdl3
 sudo apt install libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libpng-dev zlib1g-dev ffmpeg pkg-config
 ```
 
-SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubuntu 25.04+ package it as `libsdl3-dev`; on Ubuntu 24.04, build it from source the way [CI does](.github/workflows/ci.yml). On macOS, Xcode Command Line Tools provide `OpenGL.framework` (OpenGL 4.1 Core + CGL); note that Zig 0.14.1's Mach-O linker expects `arm64-macos` entries in SDK `.tbd` stubs (present in macOS 13–15 SDKs / Xcode 16). For `dolly capture` you'll also want Node 26 and Chromium or Chrome.
+SDL3 is only needed for the desktop binary and `dolly open`. Debian 13 and Ubuntu 25.04+ package it as `libsdl3-dev`; on Ubuntu 24.04, build it from source the way [CI does](.github/workflows/ci.yml). On macOS, Xcode Command Line Tools provide `OpenGL.framework` (OpenGL 4.1 Core + CGL). For `dolly capture` you'll also want Node 26 and Chromium or Chrome.
 
 ## Build, test, format
 

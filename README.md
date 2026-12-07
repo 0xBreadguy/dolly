@@ -3,8 +3,8 @@
 # Dolly
 
 [![CI](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml/badge.svg)](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml)
-![Zig 0.14.1](https://img.shields.io/badge/zig-0.14.1-f7a41d?style=flat-square)
-[![Kiln v0.4.0](https://img.shields.io/badge/kiln-v0.4.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v0.4.0)
+![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat-square)
+[![Kiln v1.0.0-rc.1](https://img.shields.io/badge/kiln-v1.0.0--rc.1-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v1.0.0-rc.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 **Turn flat screenshots of your app into close-up 3D product films.**
@@ -53,9 +53,9 @@ Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (OpenGL 4.1 Core
 
 You'll need:
 
-- Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
+- Zig `0.17.1` from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
 - **Linux:** Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, zlib, and SDL3 (for the desktop binary and `dolly open`)
-- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`. On Apple Silicon, Zig `0.14.1` requires a macOS 15 SDK (Xcode 16.x, e.g. `export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), because macOS 26+ SDK `.tbd` stubs dropped the `arm64-macos` slice in favor of `arm64e-macos`.
+- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`.
 - `ffmpeg` and `ffprobe` on your `PATH`
 - Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't in standard system paths or on `PATH`)
 
@@ -88,11 +88,11 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 | `dolly init <dir>` | Scaffolds `stage.json` and sample `@4x` frames. `--preset` picks a starting shot (`macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`); `--scored` adds a procedural soundtrack. |
 | `dolly capture <url> --dir <dir>` | Captures a live URL at `@3x`/`@4x` through headless Chromium, optionally running a multi-state `--script`, and writes the frames and states into the project. `--gpu` turns on GPU rasterization for WebGL-heavy pages. |
 | `dolly open <dir>` | The 60fps studio: the picture (Film, Stage or Passes), a settings panel, and one timeline for screens, camera keyframes and sound. Click the picture to focus, drag keyframes, undo anything, and export in the background. Edits sync both ways with `stage.json`. `--verify-studio <out>` screenshots each studio state headlessly. See [The studio](#the-studio). |
-| `dolly render <dir>` | Deterministic virtual-clock render. Stills (`--still`, `--frame`) or film, `--4k`/`--1080p`/`--size`, `--mode film\|stage\|passes\|sound`, H.264 or ProRes 4444 (`--transparent` for alpha), `--stems`, `--remux`. When the stage has cues, sync is checked after export (`--verify-cues`/`--no-verify-cues` override that). `--stage-file <path>` renders a stage file other than `<dir>/stage.json` against the project's assets, and `--progress` prints one machine-readable progress line per step; the studio's Export uses both. |
+| `dolly render <dir>` | Deterministic virtual-clock render. Stills (`--still`, `--frame`) or film, `--4k`/`--1080p`/`--size`, `--mode film\|stage\|passes\|sound`, `--codec h264\|hevc10\|prores4444\|png-seq` (`hevc10` uses 10-bit GPU `P010` readback into `libx265` `hvc1`; `png-seq` writes `frame_%06d.png` via Kiln's damage-reusing `PngStreamEncoder`; `--transparent` preserves alpha on `prores4444` and `png-seq`), `--cache` / `--cache-dir <path>` for 1-second closed-GOP content-addressed segment caching, `--stems`, `--remux`. Held-Time 4K automatically skips Passes 1–3 on held frames (still running Pass 4 when film grain is enabled) and reuses readback bytes when grain is zero. When the stage has cues, sync is checked after export (`--verify-cues`/`--no-verify-cues` override that). `--stage-file <path>` renders a stage file other than `<dir>/stage.json` against the project's assets, and `--progress` prints one machine-readable progress line per step; the studio's Export uses both. |
 | `dolly bounce <dir>` | Bounces the score to a 48 kHz `master.wav` with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet` for a PNG you can read without listening. |
 | `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` and records its SHA-256 and provenance (`--prompt`, `--tool`). |
 | `dolly verify-cues <dir> <media>` | Checks a delivered video independently with FFmpeg: visual cuts, audio onsets and loudness against the stage's cues. Writes `verify-cues.json` and exits non-zero on a miss. |
-| `dolly mcp <dir>` | Stdio MCP server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues`), so an agent can frame, render and verify shots in a loop. |
+| `dolly mcp <dir> [--attach \| --headless]` | Stdio MCP server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues` plus Kiln's `kiln_*` UI tools). Auto-attaches live to an open `dolly open <dir>` Studio window (with Policy Pill, drag protection, Ghost Reticle, and coalesced Undo) or falls back cleanly to headless mode. |
 | `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |
 
 Run `dolly` with no arguments for the full flag list.
@@ -101,7 +101,8 @@ Run `dolly` with no arguments for the full flag list.
 
 `dolly open <dir>` is one window: the picture, a settings panel on the right, and a timeline along the bottom.
 
-- **The picture** shows Film (the finished frame), Stage (where the camera is, in 3D) or Passes (the six steps that build a frame). In Film, click anywhere to focus there.
+- **The picture** shows Film (the finished frame), Stage (where the camera is, in 3D) or Passes (the six steps that build a frame). In Film, click anywhere to focus there, or press `L` to open **The Glass Witness** (a live 6× circular optical subpixel loupe showing RGB subpixels and focus sharpness).
+- **Live Co-Director:** When `dolly mcp <dir>` attaches to your open studio window, the topbar **Policy Pill** (`Agent: Co-Direct` / `Agent: Inspect`) controls whether connected agents can edit alongside you. Agent batches coalesce into one labeled `Undo` step, focus pulls animate a translucent **Ghost Reticle**, and edits are automatically paused while you are dragging.
 - **The settings panel** shows whatever is selected. Nothing selected: the look of the whole film. A keyframe: its time, camera position and how the camera arrives. A sound: its level, filters and camera ride.
 - **The timeline** has one playhead for everything: time and sync cues, the screens the film shows, the camera's keyframes, and the sound. Open the Camera row for curves, and the Audio row for one row per sound with levels beside the picture.
 - **Amber means "this changes over time".** A setting with an amber diamond is stored on keyframes. Changing it records the new value at the playhead, on the keyframe there or on a new one. Click a grey diamond to start storing a setting on keyframes.
@@ -118,7 +119,8 @@ Run `dolly` with no arguments for the full flag list.
 | `Home` `End` | Start or end of the film |
 | `K` | Add a keyframe at the playhead |
 | `Delete` | Delete the selected keyframe |
-| `L` `M` | Loop on or off, speakers on or off |
+| `L` / `Shift+L` | Glass Witness optical loupe on or off / Loop on or off |
+| `M` | Speakers on or off |
 | `Ctrl+Z` / `Cmd+Z`, `Shift` to redo | Undo, redo |
 | `Ctrl+E` / `Cmd+E` | Open the export panel |
 | `Esc` | Close a menu or panel, or clear the selection |
@@ -128,7 +130,7 @@ Numbers can be dragged sideways or clicked and typed. Hold `Shift` while draggin
 
 ## Using Dolly from an agent
 
-`dolly mcp <dir>` gives an agent the whole loop: inspect the shot, change it, render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
+`dolly mcp <dir> [--attach | --headless]` gives an agent the whole loop: inspect the shot, change it live inside an open Studio window (or headlessly with no display), render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
 
 ## Contributing
 

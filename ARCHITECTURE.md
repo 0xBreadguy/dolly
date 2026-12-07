@@ -2,7 +2,7 @@
 
 **Dolly** is a local **3D UI Cinema Stage & Deterministic 4K Renderer** that turns crisp `@2x`/`@4x` UI screenshots (or scripted `@4x` URL captures) into macro 3D product films—with realistic RGB LCD/OLED subpixel structure, physical depth of field, overhead glass reflections, separable bloom, filmic grading, camera-coupled stem audio, and agent-verifiable timelines.
 
-- **Stack:** Zig `0.14.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v0.4.0` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL on Linux, OpenGL 4.1 Core + CGL on macOS) + native `ffmpeg` (`MP4` / `ProRes 4444`).
+- **Stack:** Zig `0.17.1` + **[Kiln](https://github.com/0xBreadguy/kiln)** (pinned `v1.0.0-rc.1` git dependency; Zig + Clay + instanced GLES 3.1/3.2 + EGL on Linux, OpenGL 4.1 Core + CGL on macOS) + native `ffmpeg` (`MP4` / `ProRes 4444`).
 - **Flagship Role:** External desktop consumer #2 of Kiln (co-designed in parallel alongside Kiln v0.1, no hosted SaaS required).
 - **Project Format:** Git-native folder (`stage.json` + `frames/*.png` + optional audio), two-way synced between the live Kiln UI and disk.
 
@@ -35,7 +35,7 @@ dolly/
     │   ├── textures.zig           # Lossless RGBA UI textures + CPU linear-light mip pyramid (no ETC2/BCn)
     │   ├── video_source.zig       # Video files as UI states (ffprobe metadata, deterministic frame decode)
     │   ├── gl.zig                 # Live GL capability queries
-    │   └── png_io.zig             # PNG read/write helpers
+    │   └── png_io.zig             # PNG decoding (libpng16) + pure-Zig parallel SIMD PNG writes (`kiln.headless.png`)
     ├── studio/
     │   ├── app.zig                # `dolly open`: state, input, actions, undo, the window loop, --verify-studio
     │   ├── ui.zig                 # Palette, drawing helpers, and the per-frame list of clickable regions
@@ -295,10 +295,10 @@ The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.
 
 ## 4. Kiln GPU Viewport & Headless Contract
 
-Dolly depends on [Kiln](https://github.com/0xBreadguy/kiln) as a pinned git dependency in `build.zig.zon` (currently `v0.4.0`). This section is **aligned directly with Kiln's contract** in [kiln/ARCHITECTURE.md](https://github.com/0xBreadguy/kiln/blob/v0.4.0/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
+Dolly depends on [Kiln](https://github.com/0xBreadguy/kiln) as a pinned git dependency in `build.zig.zon` (currently `v1.0.0-rc.1`). This section is **aligned directly with Kiln's contract** in [kiln/ARCHITECTURE.md](https://github.com/0xBreadguy/kiln/blob/v1.0.0-rc.1/ARCHITECTURE.md) (`kiln.gfx.viewport` + `kiln.headless`), plus the small additions Dolly requests for 4K rendering and interactive click-to-focus.
 
 ### 4.1 Locked Two-Phase Custom GPU Viewport (`kiln.gfx.viewport`)
-Aligned with Kiln's tagged `CustomElement.payload` pattern (preserving the Zig 0.14.1 `ReleaseFast` tagged-union guardrail):
+Aligned with Kiln's tagged `CustomElement.payload` pattern (preserving the `ReleaseFast` tagged-union guardrail):
 
 ```zig
 pub const GpuViewport = struct {
@@ -349,18 +349,26 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
 - `dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]`
   - Zero-dependency Node CDP `@3x`/`@4x` state capturer for live/localhost URLs; writes lossless PNGs into `<project_dir>/frames/` and appends/updates `states[]` in `stage.json`.
 - `dolly open <dir>`
-  - Launches the native 60fps Kiln Studio UI: the picture (**Film / Stage / Passes**), a settings panel that shows what is selected (the film's look, a keyframe, or a sound), and one timeline (cues, screens, camera keyframes with optional curves, sound rows). Click-to-focus, keyframe add / drag / retime / duplicate / delete / easing, 4 shot presets, whole-session undo, background export with progress, cancel and the cue report, and live two-way `stage.json` sync.
+  - Launches the native 60fps Kiln Studio UI: the picture (**Film / Stage / Passes** plus **The Glass Witness** live 6× optical subpixel loupe toggled via `L` / `view.loupe`), a settings panel that shows what is selected (the film's look, a keyframe, or a sound), and one timeline (cues, screens, camera keyframes with optional curves, sound rows). Click-to-focus, keyframe add / drag / retime / duplicate / delete / easing, 4 shot presets, whole-session provenance-tagged undo, background export with progress, cancel and the cue report, and live two-way `stage.json` sync.
+  - **Live Co-Director Socket (`src/agent/bridge.zig`):** Starts a resilient, project-hash-scoped per-user Unix-domain socket (`dolly-<8hex>` via `kiln-agent`'s `LiveSocketServer`, pumped once per frame with a 50 ms write timeout) backed by an `AgentSession` with offscreen-FBO PNG capture, a topbar **Policy Pill** (`Agent: Co-Direct` / `Agent: Inspect` wired to `AllowFn`), active user-drag refusal (`action_refused`), coalesced `Agent:` undo batches with one-click Undo notices, a translucent spring-driven **Ghost Reticle** `CustomPass` on agent viewport focus-racks, and structured optical `meta_json` on `stage.camera_focus` and `stage.loupe`. All experimental `kiln-agent` imports stay isolated behind `src/agent/bridge.zig`, and Dolly embeds zero LLMs.
   - Undo is a stack of whole-stage JSON snapshots held by `StageSession` (`checkpoint` once per action or drag). Edits that build new slices re-home the stage through `StageSession.rebuild()` (serialize, parse, swap) so nothing outlives a temporary buffer.
   - Export never renders in the UI process. The studio writes the current stage to `out/.export-stage.json` and runs `dolly render <dir> --4k --stage-file <snapshot> --progress --out out/<name>.rendering.mp4`, renaming the result over the previous export only on success. This keeps one render graph (rule 1) and leaves the studio editable while it runs.
-- `dolly render <dir> [--4k | --1080p] [--codec h264|prores4444] [--transparent] [--out out/film.mp4] [--remux <existing_video>] [--stems] [--verify-cues] [--stage-file <path>] [--progress]`
-  - Deterministic headless EGL/CGL virtual-clock render (`256` golden-angle DoF taps) piped via raw RGBA8 (`-pix_fmt rgba`, `h264`/`yuv420p` high-bitrate) or RGBA16 (`-pix_fmt rgba64le`, `prores_ks -profile:v 4444 -pix_fmt yuva444p10le` for alpha) directly into native `ffmpeg`, muxing the deterministic 48 kHz bounce (`aac 256k` for MP4, `pcm_s24le` for ProRes MOV, never `-shortest`). `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
-  - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present) and writes `verify-cues.json`.
+- `dolly render <dir> [--4k | --1080p] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--cache] [--cache-dir <path>] [--out out/film.mp4] [--remux <existing_video>] [--stems] [--verify-cues] [--stage-file <path>] [--progress]`
+  - Deterministic headless EGL/CGL virtual-clock render (`256` golden-angle DoF taps) using Kiln's async double-PBO `ReadbackRing` straight into native `ffmpeg`:
+    - `h264`: GPU-packed BT.709 `nv12` (1.5 B/px, −81% bandwidth vs `rgba64le`) into `libx264` (`yuv420p`, `-crf 16`, `+faststart`, AAC 256k), falling back to `rgba` when dimensions aren't mod-4 or GPU pack is unavailable.
+    - `hevc10`: GPU-packed 10-bit BT.709 `p010le` (3 B/px, −62.5% bandwidth vs `rgba64le`, `GL_RGBA16F` final target) into `libx265` (`yuv420p10le`, `-crf 16`, `-tag:v hvc1`, `+faststart`, AAC 256k), falling back cleanly to `rgba16_from_half_float` (`rgba64le`) when dimensions are odd or GPU `p010` init fails.
+    - `prores4444`: GPU 16-bit `rgba64le` from `GL_RGBA16F` into `prores_ks -profile:v 4` (`yuva444p10le` when `--transparent`, else `yuv444p10le`, `pcm_s24le` audio).
+    - `png-seq`: writes lossless `frame_%06d.png` into the output directory via Kiln's stateful `PngStreamEncoder` (16-row damage band reuse across consecutive frames). Still PNGs, `dolly init` sample frames, and `--sound-sheet` use `kiln.headless.png.encodePng`/`encodePngBottomUp` with atomic symlink-safe writes.
+  - **Held-Time 4K:** In `.film` mode, `pipeline.zig` hashes every optical input to Passes 1–3 (camera pose/FOV, lens/DoF/`axial_ca`, surface/light pool, bloom threshold/radius, background/transparency, active/next state textures and video frame index). Consecutive held frames skip Passes 1–3 and reuse the HDR DoF + Bloom FBOs; Pass 4 still runs whenever `grain_amount > 0` (so `uFrameIndex`-seeded grain never freezes) or Pass 4 grade inputs change. When `grain_amount == 0` and Pass 4 inputs also match, `render_4k.zig` reuses the previous readback frame bytes directly with zero GPU work, producing bit-identical output.
+  - **1-Second Closed-GOP Segment Cache (`--cache` / `--cache-dir`):** Splits video exports into deterministic 1-second closed-GOP segments (`fps` frames each, `-g <N> -keyint_min <N> -sc_threshold 0 -bf 0`, `open-gop=0` for HEVC10, locked `-video_track_timescale`), keyed by SHA-256 of per-frame `EvaluatedFrame` values, active state media file content hashes, output settings, `meta.seed`, and `determinism_epoch`. Cache hits stitch via `ffmpeg -f concat -safe 0 -c:v copy` plus deterministic 48 kHz audio mux.
+  - `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
+  - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present on video container exports) and writes `verify-cues.json`.
 - `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
 - `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` *(M4)*
   - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
-- `dolly mcp <dir>`
-  - Lightweight native stdio JSON-RPC MCP server (<10ms cold start) exposing 6 tools (extended in M4 without adding a second server):
+- `dolly mcp <dir> [--attach | --headless]`
+  - Native stdio JSON-RPC 2.0 MCP server unified on `kiln-agent`'s `McpServer` (isolated behind `src/agent/bridge.zig`). Auto-attaches to a running `dolly open <dir>` Studio window via its project-hash-scoped Unix socket (`dolly-<8hex>`) — routing Dolly domain edits directly into Studio's authoritative `StageSession` — or falls back cleanly to headless `in_process` mode with lazy GPU init (`--attach` requires live Studio; `--headless` forces headless). Exposes Dolly's 6 `CustomTool`s plus Kiln's 5 built-in semantic tools (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `kiln_export_frame`):
     - `get_stage` — full current `stage.json` document plus the catalog of settable parameters with ranges and current values.
     - `snapshot` — full semantic stage state + 3D framing & camera telemetry metrics (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `state.transition_mix`, UI plane screen coverage %, focus-plane UV intersection, CoC, active cues, plus playhead audio levels & ride values in M4) + optional PNG render (`film`, `stage`, `passes`, or M4 `sound` sheet).
     - `act` — mutate sliders, apply shot presets, click-to-focus at normalized UV, add/update/delete keyframes/states/markers, switch viewport mode, and in M4 edit stem gain/pan/send/filter/mute/active take/rides/master targets (writes through to `stage.json`; `solo` is never persisted).

@@ -56,7 +56,7 @@ pub const Result = struct {
     /// True when a cue report was produced (the project has cues).
     has_report: bool = false,
     all_passed: bool = true,
-    cues: [MAX_CUES]CueLine = [_]CueLine{.{}} ** MAX_CUES,
+    cues: [MAX_CUES]CueLine = @splat(.{}),
     cue_count: usize = 0,
     has_loudness: bool = false,
     integrated_lufs: f64 = 0.0,
@@ -89,7 +89,7 @@ pub fn parseProgressLine(line: []const u8) ?struct { phase: Phase, frame: u64, t
     var total: u64 = 0;
     var it = std.mem.tokenizeScalar(u8, line[PROGRESS_PREFIX.len..], ' ');
     while (it.next()) |tok| {
-        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse continue;
+        const eq = std.mem.findScalar(u8, tok, '=') orelse continue;
         const key = tok[0..eq];
         const val = std.mem.trim(u8, tok[eq + 1 ..], "\r\n");
         if (std.mem.eql(u8, key, "stage")) {
@@ -133,7 +133,7 @@ pub fn parseReport(allocator: std.mem.Allocator, json_text: []const u8, out: *Re
 pub const ExportJob = struct {
     allocator: std.mem.Allocator,
 
-    phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Phase.idle)),
+    phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(Phase.idle)),
     frame: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     child_pid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
@@ -156,7 +156,7 @@ pub const ExportJob = struct {
     frames_started_ns: i128 = 0,
     first_frame_seen: u64 = 0,
 
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     /// Last lines the child wrote to stderr, shown when an export fails.
     err_buf: [512]u8 = undefined,
     err_len: usize = 0,
@@ -186,11 +186,11 @@ pub const ExportJob = struct {
     }
 
     pub fn getPhase(self: *const ExportJob) Phase {
-        return @enumFromInt(self.phase.load(.acquire));
+        return @fromBackingInt(@intCast(self.phase.load(.acquire)));
     }
 
     fn setPhase(self: *ExportJob, p: Phase) void {
-        self.phase.store(@intFromEnum(p), .release);
+        self.phase.store(@backingInt(p), .release);
     }
 
     pub fn isRunning(self: *const ExportJob) bool {
@@ -231,7 +231,7 @@ pub const ExportJob = struct {
         const f = self.frame.load(.acquire);
         const t = self.total.load(.acquire);
         if (f <= self.first_frame_seen + 4 or t == 0 or self.frames_started_ns == 0) return null;
-        const elapsed = @as(f64, @floatFromInt(std.time.nanoTimestamp() - self.frames_started_ns)) / 1e9;
+        const elapsed = @as(f64, @floatFromInt(safe_fs.nowNs() - self.frames_started_ns)) / 1e9;
         const done_frames: f64 = @floatFromInt(f - self.first_frame_seen);
         if (done_frames < 1.0 or elapsed <= 0.0) return null;
         const per_frame = elapsed / done_frames;
@@ -239,8 +239,9 @@ pub const ExportJob = struct {
     }
 
     pub fn errorText(self: *ExportJob, buf: []u8) []const u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = safe_fs.defaultIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const n = @min(buf.len, self.err_len);
         @memcpy(buf[0..n], self.err_buf[0..n]);
         return buf[0..n];
@@ -255,25 +256,26 @@ pub const ExportJob = struct {
         }
         self.freePaths();
 
+        const io = safe_fs.defaultIo();
         const a = self.allocator;
         if (!safe_fs.isSafePathSegment(file_name)) return error.UnsafePathSegment;
         var out_dir_handle = try safe_fs.ensureSubdirNoSymlink(project_dir, &.{"out"});
-        out_dir_handle.close();
-        const out_dir = try std.fs.path.join(a, &.{ project_dir, "out" });
+        out_dir_handle.close(io);
+        const out_dir = try std.Io.Dir.path.join(a, &.{ project_dir, "out" });
         defer a.free(out_dir);
 
         self.project_dir = try a.dupe(u8, project_dir);
-        self.out_path = try std.fs.path.join(a, &.{ out_dir, file_name });
-        const ext = std.fs.path.extension(file_name);
+        self.out_path = try std.Io.Dir.path.join(a, &.{ out_dir, file_name });
+        const ext = std.Io.Dir.path.extension(file_name);
         const stem = file_name[0 .. file_name.len - ext.len];
         const rand_hex = safe_fs.randomHex16();
         const tmp_name = try std.fmt.allocPrint(a, "{s}.rendering-{s}{s}", .{ stem, rand_hex, ext });
         defer a.free(tmp_name);
-        self.tmp_path = try std.fs.path.join(a, &.{ out_dir, tmp_name });
+        self.tmp_path = try std.Io.Dir.path.join(a, &.{ out_dir, tmp_name });
         const snap_name = try std.fmt.allocPrint(a, ".export-stage-{s}.json", .{rand_hex});
         defer a.free(snap_name);
-        self.snapshot_path = try std.fs.path.join(a, &.{ out_dir, snap_name });
-        self.report_path = try std.fs.path.join(a, &.{ out_dir, "verify-cues.json" });
+        self.snapshot_path = try std.Io.Dir.path.join(a, &.{ out_dir, snap_name });
+        self.report_path = try std.Io.Dir.path.join(a, &.{ out_dir, "verify-cues.json" });
 
         try safe_fs.rejectSymlinkPath(self.out_path.?);
         try safe_fs.rejectSymlinkPath(self.report_path.?);
@@ -281,8 +283,8 @@ pub const ExportJob = struct {
         try safe_fs.rejectSymlinkPath(self.snapshot_path.?);
 
         // A stale report from an earlier export must not be read back as this one's result.
-        std.fs.cwd().deleteFile(self.report_path.?) catch {};
-        std.fs.cwd().deleteFile(self.tmp_path.?) catch {};
+        std.Io.Dir.cwd().deleteFile(io, self.report_path.?) catch {};
+        std.Io.Dir.cwd().deleteFile(io, self.tmp_path.?) catch {};
         try safe_fs.writeFileAtomicNoSymlink(self.snapshot_path.?, stage_json);
 
         self.result = .{};
@@ -295,7 +297,7 @@ pub const ExportJob = struct {
         self.worker_finished.store(false, .release);
         self.frames_started_ns = 0;
         self.first_frame_seen = 0;
-        self.started_epoch_sec = std.time.timestamp();
+        self.started_epoch_sec = safe_fs.epochSec();
         self.setPhase(.starting);
 
         self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
@@ -315,7 +317,7 @@ pub const ExportJob = struct {
         if (!self.isRunning()) return;
         self.cancel_requested.store(true, .release);
         const pid = self.child_pid.load(.acquire);
-        if (pid > 0) std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+        if (pid > 0) std.posix.kill(@intCast(pid), .TERM) catch {};
     }
 
     /// Call once per UI frame. Joins the worker when it has finished and loads the cue report.
@@ -339,14 +341,15 @@ pub const ExportJob = struct {
 
     fn loadReport(self: *ExportJob) void {
         const path = self.report_path orelse return;
-        const text = std.fs.cwd().readFileAlloc(self.allocator, path, 4 * 1024 * 1024) catch return;
+        const text = std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), path, self.allocator, .limited(4 * 1024 * 1024)) catch return;
         defer self.allocator.free(text);
         parseReport(self.allocator, text, &self.result) catch {};
     }
 
     fn setError(self: *ExportJob, msg: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = safe_fs.defaultIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const n = @min(msg.len, self.err_buf.len);
         @memcpy(self.err_buf[0..n], msg[0..n]);
         self.err_len = n;
@@ -354,8 +357,9 @@ pub const ExportJob = struct {
 
     /// Keeps the tail of the child's stderr: the last complete line is the useful one.
     fn appendStderr(self: *ExportJob, chunk: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = safe_fs.defaultIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (chunk.len >= self.err_buf.len) {
             @memcpy(self.err_buf[0..], chunk[chunk.len - self.err_buf.len ..]);
             self.err_len = self.err_buf.len;
@@ -375,7 +379,7 @@ pub const ExportJob = struct {
         switch (p.phase) {
             .frames => {
                 if (self.frames_started_ns == 0) {
-                    self.frames_started_ns = std.time.nanoTimestamp();
+                    self.frames_started_ns = safe_fs.nowNs();
                     self.first_frame_seen = p.frame;
                 }
                 self.total.store(p.total, .release);
@@ -392,6 +396,7 @@ pub const ExportJob = struct {
     }
 
     fn workerMain(self: *ExportJob) void {
+        const io = safe_fs.defaultIo();
         defer self.worker_finished.store(true, .release);
         self.runChild() catch |err| {
             if (self.cancel_requested.load(.acquire)) {
@@ -403,28 +408,29 @@ pub const ExportJob = struct {
                 self.failed_frame = self.frame.load(.acquire);
                 self.setPhase(.failed);
             }
-            if (self.tmp_path) |p| std.fs.cwd().deleteFile(p) catch {};
+            if (self.tmp_path) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
         };
-        if (self.snapshot_path) |p| std.fs.cwd().deleteFile(p) catch {};
+        if (self.snapshot_path) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
     }
 
     /// The checks ran on the temporary file, so the saved report names it. Now that the film
     /// has its real name, make the report name that instead.
     fn pointReportAtFinalFile(self: *ExportJob, a: std.mem.Allocator) void {
         const path = self.report_path orelse return;
-        const text = std.fs.cwd().readFileAlloc(a, path, 4 * 1024 * 1024) catch return;
+        const text = std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), path, a, .limited(4 * 1024 * 1024)) catch return;
         const fixed = std.mem.replaceOwned(u8, a, text, self.tmp_path.?, self.out_path.?) catch return;
         if (std.mem.eql(u8, text, fixed)) return;
         safe_fs.writeFileAtomicNoSymlink(path, fixed) catch {};
     }
 
     fn runChild(self: *ExportJob) !void {
+        const io = safe_fs.defaultIo();
         // The worker allocates from its own arena so it never shares the UI thread's allocator.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
 
-        const exe = try std.fs.selfExePathAlloc(a);
+        const exe = try std.process.executablePathAlloc(io, a);
         const argv = [_][]const u8{
             exe,                "render",
             self.project_dir.?, "--4k",
@@ -433,14 +439,17 @@ pub const ExportJob = struct {
             "--progress",
         };
 
-        var child = std.process.Child.init(&argv, a);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Pipe;
-        try child.spawn();
-        self.child_pid.store(@intCast(child.id), .release);
-        // Cancel may have been pressed before the child existed.
-        if (self.cancel_requested.load(.acquire)) std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
+        var child = try std.process.spawn(io, .{
+            .argv = &argv,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        if (child.id) |pid| {
+            self.child_pid.store(@intCast(pid), .release);
+            // Cancel may have been pressed before the child existed.
+            if (self.cancel_requested.load(.acquire)) std.posix.kill(pid, .TERM) catch {};
+        }
 
         var fds = [_]std.posix.pollfd{
             .{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 },
@@ -482,24 +491,24 @@ pub const ExportJob = struct {
             }
         }
 
-        const term = try child.wait();
+        const term = try child.wait(io);
         self.child_pid.store(0, .release);
 
         if (self.cancel_requested.load(.acquire)) {
-            std.fs.cwd().deleteFile(self.tmp_path.?) catch {};
+            std.Io.Dir.cwd().deleteFile(io, self.tmp_path.?) catch {};
             self.setPhase(.cancelled);
             return;
         }
 
         const code: u32 = switch (term) {
-            .Exited => |c| c,
+            .exited => |c| c,
             else => 255,
         };
         // Exit code 1 with a cue report means the film was written but a cue missed its mark.
-        const report_exists = if (std.fs.cwd().access(self.report_path.?, .{})) |_| true else |_| false;
-        const film_exists = if (std.fs.cwd().access(self.tmp_path.?, .{})) |_| true else |_| false;
+        const report_exists = if (std.Io.Dir.cwd().access(io, self.report_path.?, .{})) |_| true else |_| false;
+        const film_exists = if (std.Io.Dir.cwd().access(io, self.tmp_path.?, .{})) |_| true else |_| false;
         if (film_exists and (code == 0 or (code == 1 and report_exists))) {
-            try std.fs.cwd().rename(self.tmp_path.?, self.out_path.?);
+            try std.Io.Dir.cwd().rename(self.tmp_path.?, std.Io.Dir.cwd(), self.out_path.?, io);
             if (report_exists) self.pointReportAtFinalFile(a);
             self.setPhase(.done);
             return;
@@ -507,7 +516,7 @@ pub const ExportJob = struct {
 
         self.failed_frame = self.frame.load(.acquire);
         if (self.err_len == 0) self.setError("The renderer stopped without saying why.");
-        std.fs.cwd().deleteFile(self.tmp_path.?) catch {};
+        std.Io.Dir.cwd().deleteFile(io, self.tmp_path.?) catch {};
         self.setPhase(.failed);
     }
 };

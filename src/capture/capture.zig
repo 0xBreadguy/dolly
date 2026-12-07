@@ -64,10 +64,10 @@ pub fn serializeConfigJson(allocator: std.mem.Allocator, opts: CaptureOptions, f
         .stateIntervalSec = opts.state_interval_sec,
         .useGpu = opts.use_gpu,
     };
-    var cfg_buf = std.ArrayList(u8).init(allocator);
+    var cfg_buf: std.Io.Writer.Allocating = .init(allocator);
     errdefer cfg_buf.deinit();
-    try std.json.stringify(cfg, .{}, cfg_buf.writer());
-    return cfg_buf.toOwnedSlice();
+    try std.json.Stringify.value(cfg, .{}, &cfg_buf.writer);
+    return try cfg_buf.toOwnedSlice();
 }
 
 pub const CapturedState = struct {
@@ -384,9 +384,10 @@ const CaptureOutput = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
+    const io = safe_fs.defaultIo();
     var frames_handle = try safe_fs.ensureSubdirNoSymlink(opts.project_dir, &.{"frames"});
-    frames_handle.close();
-    const frames_dir = try std.fs.path.join(allocator, &.{ opts.project_dir, "frames" });
+    frames_handle.close(io);
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "frames" });
     defer allocator.free(frames_dir);
 
     const cfg_json = try serializeConfigJson(allocator, opts, frames_dir);
@@ -394,34 +395,63 @@ pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
 
     // Pipe embedded ESM driver directly via stdin (`node --input-type=module - <cfg>`) so
     // concurrent captures never collide on a shared temporary driver file.
-    var child = std.process.Child.init(&.{ "node", "--input-type=module", "-", cfg_json }, allocator);
-    child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "node", "--input-type=module", "-", cfg_json },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    var reaped = false;
+    errdefer if (!reaped) {
+        if (child.stdin) |in| {
+            in.close(io);
+            child.stdin = null;
+        }
+        if (child.stdout) |out| {
+            out.close(io);
+            child.stdout = null;
+        }
+        if (child.stderr) |err_f| {
+            err_f.close(io);
+            child.stderr = null;
+        }
+        child.kill(io);
+    };
 
-    try child.spawn();
-    errdefer _ = child.kill() catch {};
-
-    {
-        const stdin_file = child.stdin.?;
-        try stdin_file.writeAll(CDP_CAPTURE_MJS);
-        stdin_file.close();
+    if (child.stdin) |stdin_file| {
+        try stdin_file.writeStreamingAll(io, CDP_CAPTURE_MJS);
+        stdin_file.close(io);
         child.stdin = null;
     }
 
-    var stdout_list: std.ArrayListUnmanaged(u8) = .{};
-    defer stdout_list.deinit(allocator);
-    var stderr_list: std.ArrayListUnmanaged(u8) = .{};
-    defer stderr_list.deinit(allocator);
-    try child.collectOutput(allocator, &stdout_list, &stderr_list, 4 * 1024 * 1024);
+    var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: std.Io.File.MultiReader = undefined;
+    mr.init(allocator, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
 
-    const term = try child.wait();
-    if (term != .Exited or term.Exited != 0) {
-        std.log.err("{s}", .{stderr_list.items});
+    while (mr.fill(64, .none)) |_| {
+        if (mr.reader(0).bufferedLen() > 4 * 1024 * 1024 or mr.reader(1).bufferedLen() > 4 * 1024 * 1024) {
+            return error.StreamTooLong;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return err,
+    }
+    try mr.checkAnyError();
+
+    const stdout_bytes = try mr.toOwnedSlice(0);
+    defer allocator.free(stdout_bytes);
+    const stderr_bytes = try mr.toOwnedSlice(1);
+    defer allocator.free(stderr_bytes);
+
+    const term = try child.wait(io);
+    reaped = true;
+    if (term != .exited or term.exited != 0) {
+        std.log.err("{s}", .{stderr_bytes});
         return error.CaptureFailed;
     }
 
-    var parsed = try std.json.parseFromSlice(CaptureOutput, allocator, std.mem.trim(u8, stdout_list.items, " \r\n\t"), .{});
+    var parsed = try std.json.parseFromSlice(CaptureOutput, allocator, std.mem.trim(u8, stdout_bytes, " \r\n\t"), .{});
     defer parsed.deinit();
 
     const captured = parsed.value.captured;
@@ -449,7 +479,7 @@ fn syncCapturedStatesIntoStage(
     logical_h: u32,
     captured: []const CapturedState,
 ) !void {
-    const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
     defer allocator.free(stage_path);
 
     // Only scaffold a fresh preset if stage.json does not exist; never silently wipe a broken stage.json!
@@ -462,17 +492,17 @@ fn syncCapturedStatesIntoStage(
     var s: stage_mod.Stage = if (loaded_opt) |*l|
         l.stage().*
     else
-        stage_mod.makePreset(std.fs.path.basename(project_dir), .macro_reveal);
+        stage_mod.makePreset(std.Io.Dir.path.basename(project_dir), .macro_reveal);
 
     var new_states = try allocator.alloc(stage_mod.UiState, captured.len);
     defer allocator.free(new_states);
-    var new_cues = std.ArrayList(stage_mod.Cue).init(allocator);
-    defer new_cues.deinit();
+    var new_cues: std.ArrayList(stage_mod.Cue) = .empty;
+    defer new_cues.deinit(allocator);
 
     // Preserve existing non-state_cut cues (e.g., audio_beat, camera_hit, custom)
     for (s.cues) |existing| {
         if (!std.mem.eql(u8, existing.kind, "state_cut")) {
-            try new_cues.append(existing);
+            try new_cues.append(allocator, existing);
         }
     }
 
@@ -490,7 +520,7 @@ fn syncCapturedStatesIntoStage(
                 .{ .type = "crossfade", .duration_sec = 0.16 },
         };
         if (i > 0) {
-            try new_cues.append(.{
+            try new_cues.append(allocator, .{
                 .id = cap.id,
                 .t_sec = cap.t_sec,
                 .kind = "state_cut",

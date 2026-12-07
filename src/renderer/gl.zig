@@ -3,9 +3,8 @@ const kiln = @import("kiln");
 
 pub const c = kiln.gfx.gl.c;
 pub const is_macos = kiln.gfx.gl.is_macos;
-/// OpenGL 4.1 Core on macOS does not guarantee `glTexStorage2D` (OpenGL 4.2 / ARB_texture_storage),
-/// even though Apple's `OpenGL/gl3ext.h` declares the prototype. Use mutable `glTexImage2D` mip
-/// allocation on macOS and keep immutable `glTexStorage2D` on GLES 3.x.
+/// OpenGL 4.1 Core on macOS does not guarantee `glTexStorage2D` (OpenGL 4.2 / ARB_texture_storage);
+/// Kiln gates `glTexStorage2D` off macOS so `has_tex_storage` is true on GLES 3.x only.
 pub const has_tex_storage = !is_macos and @hasDecl(c, "glTexStorage2D");
 pub const GL_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_TEXTURE_MAX_ANISOTROPY_EXT;
 pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = kiln.gfx.gl.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT;
@@ -47,8 +46,6 @@ pub const GlCaps = struct {
     max_texture_size: i32 = 4096,
 
     pub fn fromKiln(k: kiln.gfx.gl.GlCaps) GlCaps {
-        // Inside `zig test`, Kiln's `GlCaps.probe()` returns a stub; query the live GL/EGL/CGL context instead.
-        if (@import("builtin").is_test) return queryLive();
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);
@@ -72,7 +69,7 @@ pub const GlCaps = struct {
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);
-        const is_gles = std.mem.indexOf(u8, version, "OpenGL ES") != null;
+        const is_gles = std.mem.find(u8, version, "OpenGL ES") != null;
 
         var major: c.GLint = 3;
         var minor: c.GLint = 0;

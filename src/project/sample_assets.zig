@@ -217,13 +217,13 @@ pub fn generateSampleFrames(allocator: std.mem.Allocator, frames_dir: []const u8
 
     // Frame 1: Base dark cinema/dev studio UI
     drawStudioBase(&canvas);
-    const p1 = try std.fs.path.join(allocator, &.{ frames_dir, "01-studio.png" });
+    const p1 = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "01-studio.png" });
     defer allocator.free(p1);
     try png_io.savePng(allocator, p1, w, h, pixels, false);
 
     // Frame 2: Command Palette state overlay
     drawCommandPaletteOverlay(&canvas);
-    const p2 = try std.fs.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
+    const p2 = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
     defer allocator.free(p2);
     try png_io.savePng(allocator, p2, w, h, pixels, false);
 }

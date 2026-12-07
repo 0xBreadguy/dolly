@@ -2149,49 +2149,37 @@ pub const StudioApp = struct {
                     return .ok;
                 }
             }
+            // Validate the whole request before committing anything: agent-batch rollback restores
+            // the stage, not `vp.loupe_enabled` / `vp.mode`, so a refused aim must change nothing.
+            var next_uv: ?[2]f32 = null;
             if (act_in.args.len >= 3 and std.mem.eql(u8, act_in.args[0], "virtual_px")) {
                 const vx = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_virtual_px" };
                 const vy = std.fmt.parseFloat(f32, act_in.args[2]) catch return .{ .err = "invalid_virtual_px" };
-                if (!std.math.isFinite(vx) or !std.math.isFinite(vy)) return .{ .err = "invalid_virtual_px" };
-                const s = &self.session.current;
-                const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-                const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-                if (vx < 0.0 or vx > vw or vy < 0.0 or vy > vh) return .{ .err = "virtual_px_out_of_bounds" };
                 const eval = self.vp.currentEval();
-                const plane_w = s.stage.plane_width_m;
-                const plane_h = plane_w / @max(0.1, self.vp.plane_aspect);
-                const proj = cam_mod.projectPlaneUvToViewport(
-                    eval.camera_pos,
-                    eval.camera_target,
-                    eval.roll_deg,
-                    eval.focal_length_mm,
+                const proj = vp_bridge.projectVirtualPx(
+                    &self.session.current,
+                    &eval,
+                    self.vp.plane_aspect,
                     self.vp.last_vp_aspect,
-                    .{ vx / vw, vy / vh },
-                    plane_w,
-                    plane_h,
-                ) orelse return .{ .err = "target_behind_camera" };
+                    .{ vx, vy },
+                ) catch |err| return .{ .err = switch (err) {
+                    error.InvalidVirtualPx => "invalid_virtual_px",
+                    error.VirtualPxOutOfBounds => "virtual_px_out_of_bounds",
+                    error.TargetBehindCamera => "target_behind_camera",
+                } };
                 if (!proj.in_viewport) return .{ .err = "target_out_of_frame" };
-                self.vp.loupe_enabled = true;
-                self.vp.mode = .film;
-                self.vp.loupe_uv = proj.viewport_uv;
-                return .ok;
+                next_uv = proj.viewport_uv;
+            } else if (act_in.args.len >= 2) {
+                next_uv = parseLoupeUv(act_in.args[0], act_in.args[1]) catch |err| return .{ .err = loupeUvErrCode(err) };
+            } else if (act_in.value) |txt| {
+                var it = std.mem.splitScalar(u8, txt, ',');
+                const us = it.next() orelse return .{ .err = "invalid_uv" };
+                const vs = it.next() orelse return .{ .err = "invalid_uv" };
+                next_uv = parseLoupeUv(us, vs) catch |err| return .{ .err = loupeUvErrCode(err) };
             }
             self.vp.loupe_enabled = true;
             self.vp.mode = .film;
-            if (act_in.args.len >= 2) {
-                const u = std.fmt.parseFloat(f32, act_in.args[0]) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
-            } else if (act_in.value) |txt| {
-                var it = std.mem.splitScalar(u8, txt, ',');
-                const us = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const vs = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const u = std.fmt.parseFloat(f32, us) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, vs) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
-            }
+            if (next_uv) |uv| self.vp.loupe_uv = uv;
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
@@ -2205,6 +2193,22 @@ pub const StudioApp = struct {
         }
 
         return .{ .err = "action_not_handled" };
+    }
+
+    /// Parses a `set_loupe` viewport UV. Out-of-range values are an error, never clamped.
+    fn parseLoupeUv(us: []const u8, vs: []const u8) error{ InvalidUv, UvOutOfBounds }![2]f32 {
+        const u = std.fmt.parseFloat(f32, std.mem.trim(u8, us, " ")) catch return error.InvalidUv;
+        const v = std.fmt.parseFloat(f32, std.mem.trim(u8, vs, " ")) catch return error.InvalidUv;
+        if (!std.math.isFinite(u) or !std.math.isFinite(v)) return error.InvalidUv;
+        if (u < 0.0 or u > 1.0 or v < 0.0 or v > 1.0) return error.UvOutOfBounds;
+        return .{ u, v };
+    }
+
+    fn loupeUvErrCode(err: error{ InvalidUv, UvOutOfBounds }) []const u8 {
+        return switch (err) {
+            error.InvalidUv => "invalid_uv",
+            error.UvOutOfBounds => "uv_out_of_bounds",
+        };
     }
 
     fn eventSource(ev: host_types.Event) host_types.InputSource {

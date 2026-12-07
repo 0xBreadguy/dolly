@@ -123,6 +123,15 @@ pub const PARAM_SPECS = [_]ParamSpec{
 pub const LoupeState = struct {
     enabled: bool = false,
     uv: [2]f32 = .{ 0.5, 0.5 },
+    /// Aspect (w/h) of the viewport `uv` is measured in. Live Studio passes its picture aspect
+    /// (`vp.last_vp_aspect`) so loupe aim, the `virtual_px` reticle and `loupe` telemetry agree
+    /// with Studio's `stage.loupe` node; null (headless) means the film aspect (`meta.resolution`).
+    /// Session-only, never persisted.
+    view_aspect: ?f32 = null,
+
+    fn viewAspect(self: LoupeState, s: *const stage_mod.Stage) f32 {
+        return self.view_aspect orelse vp_bridge.filmAspect(s);
+    }
 };
 
 pub const LoupeTelemetry = struct {
@@ -231,9 +240,8 @@ pub fn writeTelemetryJsonFull(
     const eval = evalAt(session, playhead_sec);
     const tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
     const fr = vp_bridge.computeFraming(s, &eval, session.plane_aspect);
-    const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
     const loupe_tel: ?LoupeTelemetry = if (loupe.enabled) blk: {
-        const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, aspect, loupe.uv);
+        const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, loupe.viewAspect(s), loupe.uv);
         break :blk .{
             .enabled = true,
             .uv = pr.uv,
@@ -463,24 +471,11 @@ pub fn executeAct(
 
         if (has_vpx) {
             const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
-            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
-                return error.VirtualPxOutOfBounds;
-            }
-            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
-            const proj = cam_mod.projectPlaneUvToViewport(
-                eval.camera_pos,
-                eval.camera_target,
-                eval.roll_deg,
-                eval.focal_length_mm,
-                aspect,
-                plane_uv,
-                plane_w,
-                plane_h,
-            ) orelse return error.TargetBehindCamera;
+            // What gets saved (distance, plane UV) is aspect-independent; only the reticle UV is
+            // projected into the viewport the agent sees (Studio's picture when live).
+            const proj = try vp_bridge.projectVirtualPx(s, &eval, session.plane_aspect, loupe.viewAspect(s), vpx);
             focus_dist = proj.distance_m;
-            focus_plane_uv = plane_uv;
+            focus_plane_uv = proj.plane_uv;
             if (proj.in_viewport) reticle_uv = proj.viewport_uv;
         } else {
             const uv = getVec2(args, "uv") orelse return error.MissingUv;
@@ -522,32 +517,16 @@ pub fn executeAct(
         else
             null;
 
+        // Validate everything before touching `loupe` / `mode`: a refused aim changes nothing.
         var next_uv = loupe.uv;
         if (has_uv) {
             const uv = getVec2(args, "uv") orelse return error.InvalidUv;
-            next_uv = .{ std.math.clamp(uv[0], 0.0, 1.0), std.math.clamp(uv[1], 0.0, 1.0) };
+            if (uv[0] < 0.0 or uv[0] > 1.0 or uv[1] < 0.0 or uv[1] > 1.0) return error.UvOutOfBounds;
+            next_uv = uv;
         } else if (has_vpx) {
             const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
-            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
-                return error.VirtualPxOutOfBounds;
-            }
             const eval = evalAt(session, playhead_sec);
-            const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
-            const plane_w = s.stage.plane_width_m;
-            const plane_h = plane_w / @max(0.1, session.plane_aspect);
-            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
-            const proj = cam_mod.projectPlaneUvToViewport(
-                eval.camera_pos,
-                eval.camera_target,
-                eval.roll_deg,
-                eval.focal_length_mm,
-                aspect,
-                plane_uv,
-                plane_w,
-                plane_h,
-            ) orelse return error.TargetBehindCamera;
+            const proj = try vp_bridge.projectVirtualPx(s, &eval, session.plane_aspect, loupe.viewAspect(s), vpx);
             if (!proj.in_viewport) return error.TargetOutOfFrame;
             next_uv = proj.viewport_uv;
         }

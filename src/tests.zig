@@ -4705,3 +4705,874 @@ test "v0.3.0 review: macOS App Nap activity assertion begins and ends (no-op els
     try std.testing.expect(!act.isActive());
     act.end(); // idempotent
 }
+
+// ---- v0.3.0 review fixes: WS-M ----
+
+/// Pure-CPU Studio rig: a `StudioApp` on Kiln's `CpuDriver`, driven through Dolly's
+/// `CpuStudioDriver` adapter exactly like `dolly mcp --headless`. Heap-allocated so the driver's
+/// semantic tree never moves after `app.sem_ptr` captures it.
+const WsmCpuRig = struct {
+    proj: TestProject,
+    app: *studio_app.StudioApp,
+    drv: kiln.headless.cpu_driver.CpuDriver,
+
+    fn create(name: []const u8, w: i32, h: i32) !*WsmCpuRig {
+        const allocator = std.testing.allocator;
+        const rig = try allocator.create(WsmCpuRig);
+        errdefer allocator.destroy(rig);
+        const preset = stage_mod.makePreset(name, .macro_reveal);
+        rig.proj = try TestProject.init(&preset);
+        errdefer rig.proj.deinit();
+        rig.app = try studio_app.StudioApp.init(allocator, rig.proj.dir_path);
+        errdefer rig.app.deinit();
+        rig.app.deterministic_headless = true;
+        rig.app.live_mix.async_enabled = false;
+        rig.drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+            .width = w,
+            .height = h,
+            .dpr = 1.0,
+            .max_elements = 4096,
+        }, @embedFile("studio_atlas"), rig.app.callbacks());
+        errdefer rig.drv.deinit();
+        rig.drv.setPolicyGate(studio_app.StudioApp.policyAllowCb, rig.app);
+        var a = rig.adapter();
+        a.stepOne();
+        return rig;
+    }
+
+    fn destroy(self: *WsmCpuRig) void {
+        self.drv.deinit();
+        self.app.deinit();
+        self.proj.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    fn adapter(self: *WsmCpuRig) agent_bridge.CpuStudioDriver {
+        return agent_bridge.CpuStudioDriver.init(&self.drv, self.app);
+    }
+
+    /// `act` straight into Kiln, inside the agent batch Dolly's callers open around it.
+    fn actKilnDirect(self: *WsmCpuRig, line: []const u8, out: *std.Io.Writer.Allocating) !void {
+        self.app.beginAgentBatch("Studio action");
+        var closed = false;
+        defer if (!closed) {
+            _ = self.app.rollbackAgentBatch();
+        };
+        var a = self.adapter();
+        try a.handleCommandJson(line, &out.writer);
+        if (agent_bridge.responseIsError(std.testing.allocator, out.written())) {
+            _ = self.app.rollbackAgentBatch();
+        } else {
+            self.app.endAgentBatch();
+        }
+        closed = true;
+    }
+
+    /// The same `act` through Dolly's auto-scroll bridge, forced onto the per-step split path.
+    fn actForcedSplit(self: *WsmCpuRig, line: []const u8, out: *std.Io.Writer.Allocating) !void {
+        self.app.beginAgentBatch("Studio action");
+        var closed = false;
+        defer if (!closed) {
+            _ = self.app.rollbackAgentBatch();
+        };
+        var a = self.adapter();
+        const ok = try agent_bridge.executeKilnActWithAutoScrollOpts(std.testing.allocator, self.app, &a, line, &out.writer, .{ .force_split = true });
+        if (ok) {
+            self.app.endAgentBatch();
+        } else {
+            _ = self.app.rollbackAgentBatch();
+        }
+        closed = true;
+    }
+};
+
+/// Live Studio rig without a renderer (`LiveStudioHost` + Clay layout), like `dolly open` minus GL.
+const WsmLiveRig = struct {
+    proj: TestProject,
+    app: *studio_app.StudioApp,
+    layout_ctx: *kiln.layout.clay.LayoutContext,
+    host: *agent_bridge.LiveStudioHost,
+    sock_dir: []u8,
+
+    fn measure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) kiln.layout.clay.c.Clay_Dimensions {
+        return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
+    }
+
+    fn create(preset: *const stage_mod.Stage, comptime w: comptime_int, comptime h: comptime_int) !*WsmLiveRig {
+        const allocator = std.testing.allocator;
+        const rig = try allocator.create(WsmLiveRig);
+        errdefer allocator.destroy(rig);
+        rig.proj = try TestProject.init(preset);
+        errdefer rig.proj.deinit();
+        rig.app = try studio_app.StudioApp.init(allocator, rig.proj.dir_path);
+        errdefer rig.app.deinit();
+        rig.layout_ctx = try kiln.layout.clay.LayoutContext.init(allocator, .{ .width = w, .height = h, .max_elements = 4096 }, measure, null);
+        errdefer rig.layout_ctx.deinit();
+        rig.sock_dir = try std.Io.Dir.path.join(allocator, &.{ rig.proj.dir_path, "out", "sock-wsm" });
+        errdefer allocator.free(rig.sock_dir);
+        rig.host = try agent_bridge.LiveStudioHost.init(allocator, rig.app, rig.layout_ctx, .{
+            .dir_override = rig.sock_dir,
+            .resilient = false,
+            .renderer = null,
+            .fb_w = w,
+            .fb_h = h,
+            .logical_w = w,
+            .logical_h = h,
+        });
+        rig.host.agent_session.renderCurrent(rig.host.backendHooks());
+        return rig;
+    }
+
+    fn destroy(self: *WsmLiveRig) void {
+        const allocator = std.testing.allocator;
+        self.host.deinit();
+        allocator.free(self.sock_dir);
+        self.layout_ctx.deinit();
+        self.app.deinit();
+        self.proj.deinit();
+        allocator.destroy(self);
+    }
+
+    fn send(self: *WsmLiveRig, line: []const u8, out: *std.Io.Writer.Allocating) !void {
+        out.clearRetainingCapacity();
+        try self.host.handleCommandJson(line, &out.writer);
+    }
+};
+
+fn wsmParse(text: []const u8) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trim(u8, text, " \r\n"), .{ .allocate = .alloc_always });
+}
+
+const WsmToolResult = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    text: []const u8,
+    is_error: bool,
+
+    fn deinit(self: *WsmToolResult) void {
+        self.parsed.deinit();
+    }
+};
+
+/// One MCP `tools/call` round-trip; returns the tool's text content and `isError`.
+fn wsmCallTool(srv: *mcp_server.McpServer, name: []const u8, args_json: []const u8) !WsmToolResult {
+    const allocator = std.testing.allocator;
+    const line = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ name, args_json });
+    defer allocator.free(line);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try srv.handleJsonLine(line, &out.writer);
+    var parsed = try wsmParse(out.written());
+    errdefer parsed.deinit();
+    const result = parsed.value.object.get("result") orelse return error.MissingRpcResult;
+    const text = result.object.get("content").?.array.items[0].object.get("text").?.string;
+    const is_error = if (result.object.get("isError")) |v| v == .bool and v.bool else false;
+    return .{ .parsed = parsed, .text = text, .is_error = is_error };
+}
+
+fn wsmFindNode(snapshot: std.json.Value, id: []const u8) ?std.json.ObjectMap {
+    for (snapshot.object.get("nodes").?.array.items) |n| {
+        if (std.mem.eql(u8, n.object.get("id").?.string, id)) return n.object;
+    }
+    return null;
+}
+
+fn wsmCountNodes(snapshot: std.json.Value, id: []const u8) usize {
+    var count: usize = 0;
+    for (snapshot.object.get("nodes").?.array.items) |n| {
+        if (std.mem.eql(u8, n.object.get("id").?.string, id)) count += 1;
+    }
+    return count;
+}
+
+fn wsmFindChange(resp: std.json.ObjectMap, id: []const u8) ?std.json.ObjectMap {
+    for (resp.get("changes").?.array.items) |c| {
+        if (std.mem.eql(u8, c.object.get("id").?.string, id)) return c.object;
+    }
+    return null;
+}
+
+fn wsmExpectVec2(v: std.json.Value, x: f64, y: f64, tol: f64) !void {
+    try std.testing.expectEqual(@as(usize, 2), v.array.items.len);
+    try std.testing.expectApproxEqAbs(x, try jsonFloat(v.array.items[0]), tol);
+    try std.testing.expectApproxEqAbs(y, try jsonFloat(v.array.items[1]), tol);
+}
+
+test "WS-M M1: forced split batch answers byte-for-byte what Kiln answers" {
+    const allocator = std.testing.allocator;
+    const a = try WsmCpuRig.create("wsm-parity", 1600, 960);
+    defer a.destroy();
+    const b = try WsmCpuRig.create("wsm-parity", 1600, 960);
+    defer b.destroy();
+
+    var out_a: std.Io.Writer.Allocating = .init(allocator);
+    defer out_a.deinit();
+    var out_b: std.Io.Writer.Allocating = .init(allocator);
+    defer out_b.deinit();
+
+    const Case = struct {
+        line: []const u8,
+        ok: bool,
+        err: ?[]const u8 = null,
+        failed_step: ?i64 = null,
+        steps_executed: i64,
+        hit_pos: bool,
+        focal_delta: f32,
+    };
+    const cases = [_]Case{
+        // Success; `hit_pos` comes from the last step that produced one, and the embedded snapshot
+        // honours `include_hidden`.
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.stage\"},{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":4}],\"include_snapshot\":true,\"include_hidden\":true}",
+            .ok = true,
+            .steps_executed = 3,
+            .hit_pos = true,
+            .focal_delta = 4.0,
+        },
+        // Missing target after a mutating step: raw Kiln error, `failed_step`, no `hit_pos`, rolled back.
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":3},{\"action\":\"click\",\"target\":\"does.not.exist\"}],\"include_snapshot\":true}",
+            .ok = false,
+            .err = "target_not_found",
+            .failed_step = 2,
+            .steps_executed = 2,
+            .hit_pos = false,
+            .focal_delta = 0.0,
+        },
+        // A Studio-specific error string passes through untouched (no whitelist).
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"set_loupe\",\"args\":[\"1.5\",\"0.5\"]}]}",
+            .ok = false,
+            .err = "uv_out_of_bounds",
+            .failed_step = 1,
+            .steps_executed = 1,
+            .hit_pos = false,
+            .focal_delta = 0.0,
+        },
+        // A nested `steps` array and an unknown `dpr` key inside a step: Kiln ignores both, so only
+        // the outer +2 applies.
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":2,\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":30}],\"dpr\":2}]}",
+            .ok = true,
+            .steps_executed = 1,
+            .hit_pos = false,
+            .focal_delta = 2.0,
+        },
+        // Request-level keys inside a step (`op`, `png`, `include_snapshot`, `time_ms`) are not step
+        // fields; forwarding them would turn the single-step request into something else.
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":1,\"op\":\"export_frame\",\"png\":\"evil.png\",\"include_snapshot\":true,\"time_ms\":5}]}",
+            .ok = true,
+            .steps_executed = 1,
+            .hit_pos = false,
+            .focal_delta = 1.0,
+        },
+    };
+
+    for (cases) |c| {
+        const focal_before = b.app.session.current.lens.focal_length_mm;
+        out_a.clearRetainingCapacity();
+        out_b.clearRetainingCapacity();
+        try a.actKilnDirect(c.line, &out_a);
+        try b.actForcedSplit(c.line, &out_b);
+        try std.testing.expectEqualStrings(out_a.written(), out_b.written());
+
+        try std.testing.expectEqual(a.app.session.current.lens.focal_length_mm, b.app.session.current.lens.focal_length_mm);
+        try std.testing.expectApproxEqAbs(focal_before + c.focal_delta, b.app.session.current.lens.focal_length_mm, 0.01);
+        try std.testing.expectEqual(a.app.session.undo_stack.items.len, b.app.session.undo_stack.items.len);
+        try std.testing.expectEqual(a.drv.session.clock.frame_index, b.drv.session.clock.frame_index);
+        try std.testing.expectEqual(a.app.vp.mode, b.app.vp.mode);
+        try std.testing.expectEqual(@as(u32, 0), b.app.session.agent_batch_depth);
+
+        // The shapes the parity covers, so "both wrong the same way" can't pass.
+        var p = try wsmParse(out_b.written());
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expectEqual(c.ok, o.get("ok").?.bool);
+        try std.testing.expectEqual(c.steps_executed, o.get("steps_executed").?.integer);
+        try std.testing.expectEqual(c.hit_pos, o.get("hit_pos") != null);
+        try std.testing.expect(o.get("changes").? == .array);
+        if (c.err) |code| {
+            try std.testing.expectEqualStrings(code, o.get("error").?.string);
+            try std.testing.expectEqual(c.failed_step.?, o.get("failed_step").?.integer);
+        }
+        if (c.focal_delta != 0.0) try std.testing.expect(wsmFindChange(o, "lens.focal_length") != null);
+    }
+}
+
+test "WS-M M1: split-path validation runs Kiln's own parser and fails closed before any step runs" {
+    const allocator = std.testing.allocator;
+    const rig = try WsmCpuRig.create("wsm-validate", 1600, 960);
+    defer rig.destroy();
+    var a = rig.adapter();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const focal0 = rig.app.session.current.lens.focal_length_mm;
+    const undo0 = rig.app.session.undo_stack.items.len;
+    const frame0 = rig.drv.session.clock.frame_index;
+
+    // Contract guard: Kiln parses the whole request, then refuses the validate op as unknown with
+    // no side effects. A Kiln bump that dispatches before parsing (or knows this op) fails here.
+    try a.handleCommandJson(
+        "{\"op\":\"" ++ agent_bridge.KILN_VALIDATE_OP ++ "\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":5}],\"include_snapshot\":true}",
+        &out.writer,
+    );
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_op\"}\n", out.written());
+    try std.testing.expectEqual(focal0, rig.app.session.current.lens.focal_length_mm);
+    try std.testing.expectEqual(undo0, rig.app.session.undo_stack.items.len);
+    try std.testing.expectEqual(frame0, rig.drv.session.clock.frame_index);
+
+    // Malformed fields still throw under the validate op, exactly as a real `act` would.
+    try std.testing.expectError(error.InvalidActionParam, a.handleCommandJson(
+        "{\"op\":\"" ++ agent_bridge.KILN_VALIDATE_OP ++ "\",\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":null}",
+        &out.writer,
+    ));
+    var big: std.Io.Writer.Allocating = .init(allocator);
+    defer big.deinit();
+    try big.writer.writeAll("{\"op\":\"" ++ agent_bridge.KILN_VALIDATE_OP ++ "\",\"steps\":[");
+    for (0..65) |i| {
+        if (i > 0) try big.writer.writeByte(',');
+        try big.writer.writeAll("{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":1}");
+    }
+    try big.writer.writeAll("]}");
+    try std.testing.expectError(error.TooManySteps, a.handleCommandJson(big.written(), &out.writer));
+
+    // A split batch whose step 2 is malformed throws before step 1 runs: no edit, no undo, no frames.
+    out.clearRetainingCapacity();
+    rig.app.beginAgentBatch("Studio action");
+    try std.testing.expectError(error.InvalidActionParam, agent_bridge.executeKilnActWithAutoScrollOpts(
+        allocator,
+        rig.app,
+        &a,
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":5},{\"action\":\"adjust\",\"target\":\"lens.aperture\",\"delta\":null}]}",
+        &out.writer,
+        .{ .force_split = true },
+    ));
+    _ = rig.app.rollbackAgentBatch();
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expectEqual(focal0, rig.app.session.current.lens.focal_length_mm);
+    try std.testing.expectEqual(undo0, rig.app.session.undo_stack.items.len);
+    try std.testing.expectEqual(frame0, rig.drv.session.clock.frame_index);
+    try std.testing.expectEqual(@as(u32, 0), rig.app.session.agent_batch_depth);
+}
+
+test "WS-M M1: live auto-scroll split batch returns changes, hit_pos, include_hidden and raw errors" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-live-split", .macro_reveal);
+    const rig = try WsmLiveRig.create(&preset, 1440, 810);
+    defer rig.destroy();
+    const app = rig.app;
+    {
+        const bloom = rig.host.agent_session.semantics.find("film.bloom_intensity") orelse return error.MissingBloomNode;
+        try std.testing.expect(!bloom.visible);
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // 1. Success with `include_hidden`: the scrolled-in control reports its value and visibility
+    //    change, `hit_pos` survives a later step without one, and clipped nodes are listed.
+    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.1}],\"include_snapshot\":true,\"include_hidden\":true}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expect(o.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 2), o.get("steps_executed").?.integer);
+        try std.testing.expectEqual(@as(usize, 2), (o.get("hit_pos") orelse return error.MissingHitPos).array.items.len);
+        const ch = wsmFindChange(o, "film.bloom_intensity") orelse return error.MissingBloomChange;
+        try std.testing.expect(ch.get("value") != null);
+        try std.testing.expect(ch.get("visible").?.bool);
+        var clipped: usize = 0;
+        for (o.get("snapshot").?.object.get("nodes").?.array.items) |n| {
+            if (!n.object.get("visible").?.bool) clipped += 1;
+        }
+        try std.testing.expect(clipped > 0);
+    }
+    // The scroll that made the step possible persists after success.
+    try std.testing.expect(app.inspector_scroll.offset[1] > 0.0);
+
+    // 2. Without `include_hidden`, the embedded snapshot lists visible nodes only; adjusts have no `hit_pos`.
+    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":1},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.05}],\"include_snapshot\":true}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expect(o.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 2), o.get("steps_executed").?.integer);
+        try std.testing.expect(o.get("hit_pos") == null);
+        for (o.get("snapshot").?.object.get("nodes").?.array.items) |n| {
+            try std.testing.expect(n.object.get("visible").?.bool);
+        }
+    }
+
+    // 3. Failure: raw Studio error string and `failed_step`, no `hit_pos` even though a click
+    //    produced one; stage, scroll, undo, loupe and mode all end where they started.
+    _ = app.inspector_scroll.scrollTo(0.0, 0.0);
+    rig.host.agent_session.renderCurrent(rig.host.backendHooks());
+    const bloom0 = app.session.current.film.bloom_intensity;
+    const undo0 = app.session.undo_stack.items.len;
+    const mode0 = app.vp.mode;
+    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.1},{\"action\":\"set_loupe\",\"args\":[\"1.5\",\"0.5\"]}]}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expect(!o.get("ok").?.bool);
+        try std.testing.expectEqualStrings("uv_out_of_bounds", o.get("error").?.string);
+        try std.testing.expectEqual(@as(i64, 2), o.get("failed_step").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), o.get("steps_executed").?.integer);
+        try std.testing.expect(o.get("hit_pos") == null);
+        try std.testing.expect(wsmFindChange(o, "film.bloom_intensity") != null);
+    }
+    try std.testing.expectApproxEqAbs(bloom0, app.session.current.film.bloom_intensity, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.inspector_scroll.offset[1], 1e-3);
+    try std.testing.expectEqual(undo0, app.session.undo_stack.items.len);
+    try std.testing.expect(!app.vp.loupe_enabled);
+    try std.testing.expectEqual(mode0, app.vp.mode);
+    try std.testing.expectEqual(@as(u32, 0), app.session.agent_batch_depth);
+}
+
+test "WS-M M2: thrown errors restore the inspector scroll; callers roll back stage and undo" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-throw", .macro_reveal);
+    const rig = try WsmLiveRig.create(&preset, 1440, 810);
+    defer rig.destroy();
+    const app = rig.app;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const undo0 = app.session.undo_stack.items.len;
+    const bloom0 = app.session.current.film.bloom_intensity;
+    const focal0 = app.session.current.lens.focal_length_mm;
+
+    // 1. Live single step that Kiln rejects while parsing, after Dolly scrolled the clipped target in.
+    try std.testing.expectError(error.InvalidActionParam, rig.send("{\"op\":\"act\",\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":null}", &out));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.inspector_scroll.offset[1], 1e-3);
+    try std.testing.expectEqual(undo0, app.session.undo_stack.items.len);
+    try std.testing.expectEqual(@as(u32, 0), app.session.agent_batch_depth);
+
+    // 2. A driver that throws mid-batch, after step 0 scrolled and edited the stage.
+    const ThrowingDriver = struct {
+        host: *agent_bridge.LiveStudioHost,
+        session: *kiln.headless.session.AgentSession,
+        calls: usize = 0,
+        throw_on_call: usize,
+
+        pub fn stepOne(self: *@This()) void {
+            self.session.stepOne(self.host.backendHooks());
+        }
+
+        pub fn renderCurrent(self: *@This()) void {
+            self.session.renderCurrent(self.host.backendHooks());
+        }
+
+        pub fn handleCommandJson(self: *@This(), line: []const u8, w: *std.Io.Writer) !void {
+            self.calls += 1;
+            if (self.calls == self.throw_on_call) return error.InjectedDriverFailure;
+            try self.session.handleCommandJson(self.host.backendHooks(), line, w);
+        }
+    };
+    // Driver calls: 1 = validate, 2 = step 0 (bloom, scrolled into view), 3 = step 1.
+    var td = ThrowingDriver{ .host = rig.host, .session = &rig.host.agent_session, .throw_on_call = 3 };
+    app.beginAgentBatch("Studio action");
+    out.clearRetainingCapacity();
+    try std.testing.expectError(error.InjectedDriverFailure, agent_bridge.executeKilnActWithAutoScroll(
+        allocator,
+        app,
+        &td,
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.2},{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":3}]}",
+        &out.writer,
+    ));
+    try std.testing.expectEqual(@as(usize, 3), td.calls);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expect(@abs(app.session.current.film.bloom_intensity - bloom0) > 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.inspector_scroll.offset[1], 1e-3);
+    // Kiln's batch hooks closed their nested batch; the caller's batch is still open for it to roll back.
+    try std.testing.expectEqual(@as(u32, 1), app.session.agent_batch_depth);
+    _ = app.rollbackAgentBatch();
+    try std.testing.expectApproxEqAbs(bloom0, app.session.current.film.bloom_intensity, 1e-6);
+    try std.testing.expectApproxEqAbs(focal0, app.session.current.lens.focal_length_mm, 1e-6);
+    try std.testing.expectEqual(undo0, app.session.undo_stack.items.len);
+    try std.testing.expectEqual(@as(u32, 0), app.session.agent_batch_depth);
+}
+
+test "WS-M M3: live kiln_act / kiln_seek budgets count floats, huge numbers and Kiln's settle default" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-budget", .macro_reveal);
+    const rig = try WsmLiveRig.create(&preset, 1600, 960);
+    defer rig.destroy();
+    const app = rig.app;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const focal0 = app.session.current.lens.focal_length_mm;
+    const undo0 = app.session.undo_stack.items.len;
+    const frame0 = rig.host.agent_session.clock.frame_index;
+
+    const Refusal = struct { line: []const u8, code: []const u8 };
+    const refusals = [_]Refusal{
+        .{ .line = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"lens.focal_length\",\"dx\":10,\"steps\":1000.0}", .code = "drag_budget_exceeded" },
+        .{ .line = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"lens.focal_length\",\"dx\":10,\"steps\":1e30}", .code = "drag_budget_exceeded" },
+        .{ .line = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"lens.focal_length\",\"dx\":10,\"steps\":123456789012345678901234567890}", .code = "drag_budget_exceeded" },
+        .{ .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"drag\",\"target\":\"lens.focal_length\",\"dx\":10,\"steps\":16.5}]}", .code = "drag_budget_exceeded" },
+        .{ .line = "{\"op\":\"act\",\"steps\":[{\"action\":\"drag\",\"target\":\"lens.focal_length\",\"dx\":10,\"steps\":1e400}]}", .code = "drag_budget_exceeded" },
+        .{ .line = "{\"op\":\"seek\",\"frames\":1e30}", .code = "seek_budget_exceeded" },
+        .{ .line = "{\"op\":\"seek\",\"frames\":17.0}", .code = "seek_budget_exceeded" },
+        .{ .line = "{\"op\":\"seek\",\"settle\":true,\"max_frames\":-1}", .code = "seek_budget_exceeded" },
+        .{ .line = "{\"op\":\"seek\",\"settle\":true,\"max_frames\":99999999999999999999999}", .code = "seek_budget_exceeded" },
+        .{ .line = "{\"op\":\"seek\",\"settle\":true}", .code = "seek_budget_exceeded" },
+    };
+    for (refusals) |r| {
+        try rig.send(r.line, &out);
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        try std.testing.expect(!p.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings(r.code, p.value.object.get("error").?.string);
+    }
+    try std.testing.expectEqual(focal0, app.session.current.lens.focal_length_mm);
+    try std.testing.expectEqual(undo0, app.session.undo_stack.items.len);
+    try std.testing.expectEqual(frame0, rig.host.agent_session.clock.frame_index);
+    try std.testing.expectEqual(@as(u32, 0), app.session.agent_batch_depth);
+
+    // Within budget still runs.
+    try rig.send("{\"op\":\"seek\",\"settle\":true,\"max_frames\":8}", &out);
+    try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":2,\"steps\":16}]}", &out);
+    try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+    try std.testing.expectApproxEqAbs(focal0 + 2.0, app.session.current.lens.focal_length_mm, 0.01);
+}
+
+test "WS-M M4: headless CPU kiln_* keeps stage.camera_focus / stage.loupe across auto-scroll renders" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-m4", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+
+    {
+        var r = try wsmCallTool(&srv, "kiln_resize", "{\"width\":1440,\"height\":810}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    const bloom0 = srv.session.current.film.bloom_intensity;
+    {
+        // `film.bloom_intensity` is clipped at 1440x810, so the batch auto-scrolls (re-rendering the
+        // tree) before the click on the viewport node.
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"steps\":[{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.1},{\"action\":\"click\",\"target\":\"stage.camera_focus\"}],\"include_snapshot\":true}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var p = try wsmParse(r.text);
+        defer p.deinit();
+        const o = p.value.object;
+        try std.testing.expect(o.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 2), o.get("steps_executed").?.integer);
+        try std.testing.expect(o.get("hit_pos") != null);
+        if (wsmFindChange(o, "stage.camera_focus")) |ch| {
+            try std.testing.expect(ch.get("removed") == null);
+        }
+        try std.testing.expect(wsmFindChange(o, "film.bloom_intensity") != null);
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(o.get("snapshot").?, "stage.camera_focus"));
+    }
+    try std.testing.expectApproxEqAbs(bloom0 + 0.1, srv.session.current.film.bloom_intensity, 0.01);
+
+    {
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_loupe\",\"uv\":[0.4,0.6]}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":1,\"include_snapshot\":true}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var p = try wsmParse(r.text);
+        defer p.deinit();
+        const snap = p.value.object.get("snapshot").?;
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(snap, "stage.camera_focus"));
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(snap, "stage.loupe"));
+    }
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var p = try wsmParse(r.text);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(p.value, "stage.camera_focus"));
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(p.value, "stage.loupe"));
+    }
+}
+
+test "WS-M M6: a rejected set_loupe changes nothing in Studio's action or Dolly's act" {
+    const allocator = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // 1. Studio semantic action (`kiln_act set_loupe`).
+    {
+        const rig = try WsmCpuRig.create("wsm-loupe-studio", 1600, 960);
+        defer rig.destroy();
+        const app = rig.app;
+        app.vp.mode = .stage;
+        app.vp.loupe_uv = .{ 0.3, 0.7 };
+        var a = rig.adapter();
+        a.renderCurrent();
+
+        const Bad = struct { line: []const u8, code: []const u8 };
+        const bad = [_]Bad{
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"1.5\",\"0.5\"]}", .code = "uv_out_of_bounds" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"0.5\",\"-0.01\"]}", .code = "uv_out_of_bounds" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"value\":\"1.2,0.5\"}", .code = "uv_out_of_bounds" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"virtual_px\",\"99999\",\"5\"]}", .code = "virtual_px_out_of_bounds" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"virtual_px\",\"abc\",\"5\"]}", .code = "invalid_virtual_px" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"value\":\"garbage\"}", .code = "invalid_uv" },
+            .{ .line = "{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"nan\",\"0.5\"]}", .code = "invalid_uv" },
+        };
+        for (bad) |c| {
+            out.clearRetainingCapacity();
+            try rig.actKilnDirect(c.line, &out);
+            var p = try wsmParse(out.written());
+            defer p.deinit();
+            try std.testing.expectEqualStrings(c.code, p.value.object.get("error").?.string);
+            try std.testing.expect(!app.vp.loupe_enabled);
+            try std.testing.expectEqual(pipe_mod.RenderMode.stage, app.vp.mode);
+            try std.testing.expectEqual(@as(f32, 0.3), app.vp.loupe_uv[0]);
+            try std.testing.expectEqual(@as(f32, 0.7), app.vp.loupe_uv[1]);
+        }
+
+        // A valid aim still enables the loupe and switches to film mode.
+        out.clearRetainingCapacity();
+        try rig.actKilnDirect("{\"op\":\"act\",\"action\":\"set_loupe\",\"args\":[\"0.25\",\"0.75\"]}", &out);
+        try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+        try std.testing.expect(app.vp.loupe_enabled);
+        try std.testing.expectEqual(pipe_mod.RenderMode.film, app.vp.mode);
+        try std.testing.expectEqual(@as(f32, 0.25), app.vp.loupe_uv[0]);
+        try std.testing.expectEqual(@as(f32, 0.75), app.vp.loupe_uv[1]);
+    }
+
+    // 2. Dolly `act set_loupe` (headless MCP).
+    {
+        const preset = stage_mod.makePreset("wsm-loupe-act", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+        {
+            var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_mode\",\"mode\":\"stage\"}");
+            defer r.deinit();
+            try std.testing.expect(!r.is_error);
+        }
+        srv.loupe.uv = .{ 0.3, 0.7 };
+
+        const Bad = struct { args: []const u8, code: []const u8 };
+        const bad = [_]Bad{
+            .{ .args = "{\"action\":\"set_loupe\",\"uv\":[1.5,0.5]}", .code = "UvOutOfBounds" },
+            .{ .args = "{\"action\":\"set_loupe\",\"uv\":[0.5,-0.2]}", .code = "UvOutOfBounds" },
+            .{ .args = "{\"action\":\"set_loupe\",\"virtual_px\":[99999,5]}", .code = "VirtualPxOutOfBounds" },
+            .{ .args = "{\"action\":\"set_loupe\",\"uv\":\"garbage\"}", .code = "InvalidUv" },
+            .{ .args = "{\"action\":\"set_loupe\",\"enabled\":\"yes\"}", .code = "InvalidArgument" },
+            .{ .args = "{\"action\":\"set_loupe\",\"uv\":[0.5,0.5],\"virtual_px\":[640,360]}", .code = "AmbiguousLoupeTarget" },
+        };
+        for (bad) |c| {
+            var r = try wsmCallTool(&srv, "act", c.args);
+            defer r.deinit();
+            try std.testing.expect(r.is_error);
+            try std.testing.expect(std.mem.find(u8, r.text, c.code) != null);
+            try std.testing.expect(!srv.loupe.enabled);
+            try std.testing.expectEqual(pipe_mod.RenderMode.stage, srv.mode);
+            try std.testing.expectEqual(@as(f32, 0.3), srv.loupe.uv[0]);
+            try std.testing.expectEqual(@as(f32, 0.7), srv.loupe.uv[1]);
+        }
+
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_loupe\",\"uv\":[0.25,0.75]}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(srv.loupe.enabled);
+        try std.testing.expectEqual(pipe_mod.RenderMode.film, srv.mode);
+    }
+}
+
+test "WS-M M7: live loupe telemetry, aim and stage.loupe node agree on a non-16:9 film" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makePreset("wsm-square", .macro_reveal);
+    preset.meta.resolution = .{ 1080, 1080 };
+    const rig = try WsmLiveRig.create(&preset, 1440, 810);
+    defer rig.destroy();
+    const app = rig.app;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // Studio's picture stays 16:9 whatever the film's aspect is; that is the frame an agent aims in.
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0 / 9.0), app.vp.last_vp_aspect, 0.02);
+
+    try rig.send("{\"op\":\"dolly_seek\",\"args\":{\"t_sec\":4.0}}", &out);
+    try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+
+    // 1. `act set_loupe virtual_px` reports the pixel it was given.
+    var uv_act: [2]f64 = undefined;
+    try rig.send("{\"op\":\"dolly_act\",\"args\":{\"action\":\"set_loupe\",\"virtual_px\":[480,270]}}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const loupe = (p.value.object.get("loupe") orelse return error.MissingLoupeTelemetry).object;
+        try wsmExpectVec2(loupe.get("virtual_px").?, 480.0, 270.0, 1.0);
+        uv_act = .{ try jsonFloat(loupe.get("uv").?.array.items[0]), try jsonFloat(loupe.get("uv").?.array.items[1]) };
+    }
+    try std.testing.expectApproxEqAbs(uv_act[0], @as(f64, app.vp.loupe_uv[0]), 1e-3);
+    try std.testing.expectApproxEqAbs(uv_act[1], @as(f64, app.vp.loupe_uv[1]), 1e-3);
+
+    // 2. `snapshot` telemetry agrees.
+    try rig.send("{\"op\":\"dolly_snapshot\",\"args\":{}}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const loupe = (p.value.object.get("loupe") orelse return error.MissingLoupeTelemetry).object;
+        try wsmExpectVec2(loupe.get("virtual_px").?, 480.0, 270.0, 1.0);
+        try wsmExpectVec2(loupe.get("uv").?, uv_act[0], uv_act[1], 1e-3);
+    }
+
+    // 3. The `stage.loupe` semantic node agrees.
+    try rig.send("{\"op\":\"snapshot\"}", &out);
+    {
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const node = wsmFindNode(p.value, "stage.loupe") orelse return error.MissingLoupeNode;
+        try wsmExpectVec2(node.get("meta").?.object.get("virtual_px").?, 480.0, 270.0, 1.0);
+    }
+
+    // 4. The `click_to_focus virtual_px` reticle lands on the same viewport point.
+    try rig.send("{\"op\":\"dolly_act\",\"args\":{\"action\":\"click_to_focus\",\"virtual_px\":[480,270]}}", &out);
+    try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+    const click_uv = app.vp.last_click_uv orelse return error.MissingReticle;
+    try std.testing.expectApproxEqAbs(uv_act[0], @as(f64, click_uv[0]), 1e-3);
+    try std.testing.expectApproxEqAbs(uv_act[1], @as(f64, click_uv[1]), 1e-3);
+}
+
+test "WS-M M5: --gpu init failure falls back to the CPU driver; headless thrown errors are JSON" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-gpu-fallback", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .headless,
+        .headless_gpu = true,
+        .test_fail_gpu_init = true,
+    });
+    defer srv.deinit();
+
+    // Semantic ops keep working on the CPU driver.
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        var p = try wsmParse(r.text);
+        defer p.deinit();
+        try std.testing.expectEqual(@as(usize, 1), wsmCountNodes(p.value, "stage.camera_focus"));
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.EglNoDisplay), srv.gpu_init_error);
+    try std.testing.expect(srv.gpu_driver == null);
+    try std.testing.expect(srv.cpu_driver != null);
+
+    // PNG ops say why they can't capture.
+    const png_calls = [_][2][]const u8{
+        .{ "kiln_snapshot", "{\"png\":\"wsm-snap.png\"}" },
+        .{ "kiln_export_frame", "{\"png\":\"wsm-frame.png\"}" },
+    };
+    for (png_calls) |call| {
+        var r = try wsmCallTool(&srv, call[0], call[1]);
+        defer r.deinit();
+        try std.testing.expect(r.is_error);
+        var p = try wsmParse(r.text);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("capture_unsupported", p.value.object.get("error").?.string);
+        try std.testing.expectEqualStrings("gpu_init_failed:EglNoDisplay", p.value.object.get("reason").?.string);
+    }
+
+    // Mutations still run, and the failure stays latched (no per-call EGL retry).
+    const focal0 = srv.session.current.lens.focal_length_mm;
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":2}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    try std.testing.expectApproxEqAbs(focal0 + 2.0, srv.session.current.lens.focal_length_mm, 0.01);
+    try std.testing.expectEqual(@as(?anyerror, error.EglNoDisplay), srv.gpu_init_error);
+    try std.testing.expect(srv.gpu_driver == null);
+
+    // A Kiln parse error thrown in-process answers with the same JSON line live Studio's socket sends.
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":null}");
+        defer r.deinit();
+        try std.testing.expect(r.is_error);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"InvalidActionParam\"}", std.mem.trim(u8, r.text, " \r\n"));
+    }
+    try std.testing.expectApproxEqAbs(focal0 + 2.0, srv.session.current.lens.focal_length_mm, 0.01);
+}
+
+test "WS-M M5: --headless --gpu snapshot skips the UI frame while media is current and reloads after edits" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-gpu-snapshot", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    {
+        const frames_dir = try proj.path(&.{"frames"});
+        defer allocator.free(frames_dir);
+        try safe_fs.ensureDirPath(frames_dir);
+        const px: [64 * 36 * 4]u8 = @splat(96);
+        for ([_][]const u8{ "01-studio.png", "02-command-palette.png" }) |name| {
+            const p = try std.Io.Dir.path.join(allocator, &.{ frames_dir, name });
+            defer allocator.free(p);
+            try png_io.savePng(allocator, p, 64, 36, &px, false);
+        }
+    }
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .headless,
+        .headless_gpu = true,
+    });
+    defer srv.deinit();
+
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        if (srv.gpu_init_error) |err| {
+            if (strictIntegration()) return err;
+            return error.SkipZigTest;
+        }
+        try std.testing.expect(!r.is_error);
+    }
+    const app = srv.cpu_app.?;
+    try std.testing.expect(app.vp.pipeline_ready and app.vp.media != null);
+
+    const png_a = try proj.path(&.{ "out", "wsm-a.png" });
+    defer allocator.free(png_a);
+    const png_b = try proj.path(&.{ "out", "wsm-b.png" });
+    defer allocator.free(png_b);
+
+    // Media current: the still renders without a full Studio UI frame.
+    const prepare0 = app.vp.prepare_calls;
+    {
+        const args = try std.fmt.allocPrint(allocator, "{{\"png_path\":\"{s}\",\"width\":320,\"height\":180,\"dof_taps\":4}}", .{png_a});
+        defer allocator.free(args);
+        var r = try wsmCallTool(&srv, "snapshot", args);
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    try std.testing.expectEqual(prepare0, app.vp.prepare_calls);
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, png_a, .{});
+
+    // A stage edit bumps the revision, so the next still reloads through a UI frame.
+    {
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_param\",\"param\":\"lens.aperture_fstop\",\"value\":4.0}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    {
+        const args = try std.fmt.allocPrint(allocator, "{{\"png_path\":\"{s}\",\"width\":320,\"height\":180,\"dof_taps\":4}}", .{png_b});
+        defer allocator.free(args);
+        var r = try wsmCallTool(&srv, "snapshot", args);
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    try std.testing.expect(app.vp.prepare_calls > prepare0);
+    try std.testing.expectEqual(app.session.revision, app.vp.loaded_revision);
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, png_b, .{});
+}

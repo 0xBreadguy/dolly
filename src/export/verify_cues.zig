@@ -362,51 +362,77 @@ fn evaluateSingleCue(
             if (std.mem.eql(u8, s.states[i].transition.type, "crossfade")) crossfade_dur = s.states[i].transition.duration_sec;
         }
     }
-    // Every state's transition as the renderer draws it (a fade still running when the next
-    // state takes over is cut off there). The other states' transitions are masked out of this
-    // cue's measurement when they visibly happened (see `verifyVisualCue`).
+    if (crossfade_dur <= 1e-6) crossfade_dur = 0.0;
+    // The renderer's state timeline on the frame grid (`Drawing`), so every transition is measured
+    // as it is drawn: a fade the next state cuts short, a state that only shows as the start of the
+    // next one's fade, or one a later state hides outright. The other states' transitions are
+    // masked out of this cue's measurement when they visibly happened (see `verifyVisualCue`).
+    const marks = try allocator.alloc(Mark, s.states.len);
+    defer allocator.free(marks);
+    for (s.states, marks) |st, *m| m.* = .{ .t_sec = st.t_sec, .fade_sec = renderedCrossfadeSec(st) };
+    const first_buf = try allocator.alloc(i64, marks.len);
+    defer allocator.free(first_buf);
+    const end_buf = try allocator.alloc(i64, marks.len);
+    defer allocator.free(end_buf);
+    const stage_drawing = Drawing.init(marks, first_buf, end_buf, fps);
+    // A cue on the first state (which has no transition) or on no state at all is measured as a
+    // lone change at its own time.
+    const lone_marks = [2]Mark{ .{ .t_sec = 0.0, .fade_sec = 0.0 }, .{ .t_sec = cue.t_sec, .fade_sec = crossfade_dur } };
+    var lone_first: [2]i64 = undefined;
+    var lone_end: [2]i64 = undefined;
+    const lone_drawing = Drawing.init(&lone_marks, &lone_first, &lone_end, fps);
+
     const own_state = named orelse nearest;
-    const drawn = try allocator.alloc(Drawn, s.states.len);
-    defer allocator.free(drawn);
-    for (drawn, 0..) |*d, i| d.* = drawnTransition(s.states, i, fps);
-    const neighbours = try allocator.alloc(Drawn, s.states.len);
+    // The named or nearest state as drawn, on its own clock (so whether it shows at all doesn't
+    // depend on the cue's time), expected on the cue's. A cue naming a state the stage doesn't
+    // have keeps to its own time too.
+    const named_missing = expect.state_id != null and named == null;
+    const own: Transition = if (own_state != null and own_state.? > 0 and !named_missing)
+        .{ .drawing = &stage_drawing, .state = own_state.?, .shift_sec = cue.t_sec - s.states[own_state.?].t_sec }
+    else
+        .{ .drawing = &lone_drawing, .state = 1 };
+    if (own.drawing == &stage_drawing and stage_drawing.span(own.state) == null) {
+        return .{
+            .id = cue.id,
+            .kind = cue.kind,
+            .expected_t_sec = cue.t_sec,
+            .expected_peak_t_sec = cue.t_sec,
+            .tol_ms = tol_ms,
+            .passed = false,
+            .reason = "state_hidden_by_next_state",
+        };
+    }
+    const neighbours = try allocator.alloc(usize, s.states.len);
     defer allocator.free(neighbours);
     var n_neighbours: usize = 0;
-    for (drawn, 0..) |d, i| {
-        if (i == 0 or (own_state != null and i == own_state.?)) continue;
-        neighbours[n_neighbours] = d;
+    for (1..s.states.len) |j| {
+        if (own_state != null and j == own_state.?) continue;
+        neighbours[n_neighbours] = j;
         n_neighbours += 1;
     }
-    var own: Drawn = .{ .t_sec = cue.t_sec, .fade_sec = crossfade_dur };
-    if (own_state) |i| {
-        // Measure the named state as drawn, but on the cue's clock and expected fade length.
-        own.stop_before = drawn[i].stop_before;
-        own.next_t_sec = drawn[i].next_t_sec;
-        own.first = drawn[i].first;
-        if (i > 0 and drawnSpan(own, fps) == null) {
-            return .{
-                .id = cue.id,
-                .kind = cue.kind,
-                .expected_t_sec = cue.t_sec,
-                .expected_peak_t_sec = cue.t_sec,
-                .tol_ms = tol_ms,
-                .passed = false,
-                .reason = "state_hidden_by_next_state",
-            };
-        }
-    }
+    // Where the change is expected, on the frame grid the renderer draws it on, moved onto the
+    // cue's clock: a cut on the first frame that shows the state (a cut between frames can only
+    // appear on the next one), a crossfade where its drawn change is centred.
+    const expected_peak = if (crossfade_dur > 0.0) blk: {
+        const p = own.drawing.profile(own.state) orelse break :blk cue.t_sec + 0.5 * crossfade_dur;
+        break :blk p.center_t_sec + own.shift_sec;
+    } else if (own.drawing.span(own.state)) |sp|
+        @as(f64, @floatFromInt(sp.first + 1)) / fps + own.shift_sec
+    else
+        cue.t_sec;
     // Camera speed can only jump at keyframes, so they are the only places the crossfade
     // baseline may step (see `regionExcess`).
     const kf_times = try allocator.alloc(f64, s.keyframes.len);
     defer allocator.free(kf_times);
     for (s.keyframes, kf_times) |kf, *t| t.* = kf.t_sec;
     return verifyVisualCue(allocator, media_path, fps, cue, .{
-        .expected_peak = cue.t_sec + crossfade_dur * 0.5,
+        .expected_peak = expected_peak,
         .crossfade_dur = crossfade_dur,
         .own = own,
         .min_delta = expect.luma_delta_min orelse 0.010,
         .tol_ms = tol_ms,
         .keyframe_times = kf_times,
+        .stage = &stage_drawing,
         .neighbours = neighbours[0..n_neighbours],
         .video_start_sec = stream.video_start_sec,
         .pts = pts,
@@ -427,98 +453,237 @@ fn frameIndex(x: f64) i64 {
 }
 const FRAME_INDEX_LIMIT: i64 = 1 << 40;
 
-/// The intervals over which a state switching in at `t_sec` changes the picture, ignoring what
-/// comes next. The renderer shows a state from the first frame at or after `t_sec`; a crossfade's
-/// smoothstep is 0 there and reaches 1 at the first frame at or after `t_sec + crossfade_sec`.
-pub fn transitionSpan(t_sec: f64, crossfade_sec: f64, fps: f64) FrameSpan {
-    if (crossfade_sec > 1e-6) {
-        const fs = frameIndex(@floor(t_sec * fps + 1e-6));
-        const fe = @max(fs + 1, frameIndex(@ceil((t_sec + crossfade_sec) * fps - 1e-6)));
-        return .{ .first = fs, .last = fe - 1 };
-    }
-    const c = frameIndex(@ceil(t_sec * fps - 1e-6));
-    return .{ .first = c - 1, .last = c - 1 };
+/// A state change as `timeline.zig` takes it: the state is current from `t_sec`, and a crossfade
+/// (`fade_sec > 0`; the first state never fades) mixes over from the previous state for `fade_sec`.
+pub const Mark = struct {
+    t_sec: f64,
+    fade_sec: f64,
+};
+
+const FrameTest = enum { at, faded };
+
+/// `timeline.zig`'s own comparisons on frame `k`'s time `k / fps` (`timeSecForFrame`): whether
+/// the state at `t` is due (`time_sec >= st.t_sec`), or its crossfade of `d` is over
+/// (`!(elapsed < d)`).
+fn frameTest(which: FrameTest, k: i64, t: f64, d: f64, fps: f64) bool {
+    const tk = @as(f64, @floatFromInt(k)) / fps;
+    return switch (which) {
+        .at => tk >= t,
+        .faded => tk - t >= d,
+    };
 }
 
-/// A state's transition as `timeline.zig` draws it: a cut, or a smoothstep crossfade that the
-/// next state cuts short if it switches in before the fade completes (from then on the next
-/// state's own change takes over, starting from this state at full).
-pub const Drawn = struct {
-    t_sec: f64,
-    /// Crossfade length (0 = cut).
-    fade_sec: f64,
-    /// First interval of the earliest later state's own change; this transition ends before it.
-    stop_before: ?i64 = null,
-    /// When the next state switches in. A fade still running there is drawn at full from then.
-    next_t_sec: ?f64 = null,
-    /// First interval when the previous state's fade takes the one they share
-    /// (`claimsSharedInterval`); otherwise the transition starts where `transitionSpan` says.
-    first: ?i64 = null,
-};
+/// The first frame `k >= 0` that passes `frameTest`, which stays passed from there on. Exact
+/// against the renderer: `ceil` of the product only guesses, and can be a frame off at an edge.
+fn firstFrame(which: FrameTest, t: f64, d: f64, fps: f64) i64 {
+    const guess = switch (which) {
+        .at => t * fps,
+        .faded => (t + d) * fps,
+    };
+    var k = std.math.clamp(frameIndex(@ceil(guess)), 0, FRAME_INDEX_LIMIT);
+    var steps: usize = 0;
+    while (k > 0 and steps < 4 and frameTest(which, k - 1, t, d, fps)) : (steps += 1) k -= 1;
+    steps = 0;
+    while (k < FRAME_INDEX_LIMIT and steps < 4 and !frameTest(which, k, t, d, fps)) : (steps += 1) k += 1;
+    return k;
+}
 
 fn smoothstep01(u: f64) f64 {
     const x = std.math.clamp(u, 0.0, 1.0);
     return x * x * (3.0 - 2.0 * x);
 }
 
-/// Whether state `i`'s fade, still running when state `i + 1` fades in between two frames, takes
-/// the interval they share. The interval into `i + 1`'s first frame both finishes `i` (it jumps to
-/// full there, `drawnMix`) and starts `i + 1`; it belongs to whichever moves the mix more, which
-/// is nearly always the jump. On the frame grid nothing is shared.
-fn claimsSharedInterval(states: []const stage_mod.UiState, i: usize, fps: f64) bool {
-    if (i == 0 or i + 1 >= states.len) return false;
-    const cur = states[i];
-    const next = states[i + 1];
-    const d_cur = renderedCrossfadeSec(cur);
-    const d_next = renderedCrossfadeSec(next);
-    if (d_cur <= 0.0 or d_next <= 0.0) return false;
-    const c = frameIndex(@ceil(next.t_sec * fps - 1e-6)); // `i + 1`'s first frame
-    if (transitionSpan(next.t_sec, d_next, fps).first != c - 1) return false;
-    const before_t = @as(f64, @floatFromInt(c - 1)) / fps;
-    if (before_t < cur.t_sec) return false; // `i` never on screen before `i + 1`
-    const jump = 1.0 - smoothstep01((before_t - cur.t_sec) / d_cur);
-    const step = smoothstep01((@as(f64, @floatFromInt(c)) / fps - next.t_sec) / d_next);
-    return jump > step;
-}
+/// The renderer's state timeline sampled on the frame grid, exactly as `timeline.zig` evaluates
+/// it: state `i` is current from its first frame `first[i]` until a later state's, and while it
+/// crossfades (until `fade_end[i]`) the picture is the previous state mixed into it by a
+/// smoothstep. Only the current state and the one before it are ever on screen, so a fade still
+/// running when the next state starts is cut off there, and a state can show only as the start
+/// of the next one's fade, or not at all.
+pub const Drawing = struct {
+    marks: []const Mark,
+    first: []const i64,
+    fade_end: []const i64,
+    fps: f64,
 
-/// `transitionSpan(...).first` for state `j`, moved one interval on when the previous fade takes
-/// the interval they share.
-fn drawnFirst(states: []const stage_mod.UiState, j: usize, fps: f64) i64 {
-    const first = transitionSpan(states[j].t_sec, renderedCrossfadeSec(states[j]), fps).first;
-    return if (j > 0 and claimsSharedInterval(states, j - 1, fps)) first + 1 else first;
-}
-
-fn drawnTransition(states: []const stage_mod.UiState, i: usize, fps: f64) Drawn {
-    var d = Drawn{ .t_sec = states[i].t_sec, .fade_sec = renderedCrossfadeSec(states[i]) };
-    if (i + 1 < states.len) d.next_t_sec = states[i + 1].t_sec;
-    // Stop before the earliest later change, not just the next state's: a cut landing on the same
-    // frame as a fade hides that fade and ends this transition one interval sooner.
-    for (i + 1..states.len) |j| {
-        const first = drawnFirst(states, j, fps);
-        d.stop_before = if (d.stop_before) |sb| @min(sb, first) else first;
+    /// Fills `first` and `fade_end` (one per mark; marks sorted by time, as stages are) and
+    /// returns the drawing over them.
+    pub fn init(marks: []const Mark, first: []i64, fade_end: []i64, fps: f64) Drawing {
+        for (marks, first, fade_end, 0..) |m, *f, *e, i| {
+            f.* = firstFrame(.at, m.t_sec, 0.0, fps);
+            e.* = if (i > 0 and m.fade_sec > 0.0) @max(f.*, firstFrame(.faded, m.t_sec, m.fade_sec, fps)) else f.*;
+        }
+        return .{ .marks = marks, .first = first, .fade_end = fade_end, .fps = fps };
     }
-    if (i > 0 and claimsSharedInterval(states, i - 1, fps)) d.first = drawnFirst(states, i, fps);
-    return d;
-}
 
-/// The intervals a drawn transition occupies, or null when the next state takes over before it
-/// changes a single frame (two states at the same time).
-pub fn drawnSpan(d: Drawn, fps: f64) ?FrameSpan {
-    var span = transitionSpan(d.t_sec, d.fade_sec, fps);
-    if (d.first) |f| span.first = @max(span.first, f);
-    if (d.stop_before) |stop| span.last = @min(span.last, stop - 1);
-    return if (span.last >= span.first) span else null;
-}
-
-/// How far the drawn transition has progressed on `frame` (0 = previous state, 1 = this one).
-fn drawnMix(d: Drawn, frame: i64, fps: f64) f64 {
-    const t = @as(f64, @floatFromInt(frame)) / fps;
-    if (d.next_t_sec) |nt| {
-        if (t >= nt) return 1.0;
+    /// The state current on frame `k`: the last one whose first frame has come (the first state
+    /// before then).
+    fn current(self: Drawing, k: i64) usize {
+        var lo: usize = 0;
+        var hi: usize = self.first.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.first[mid] <= k) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) 0 else lo - 1;
     }
-    if (d.fade_sec <= 1e-6) return if (t >= d.t_sec) 1.0 else 0.0;
-    return smoothstep01((t - d.t_sec) / d.fade_sec);
-}
+
+    fn fadingOn(self: Drawing, i: usize, k: i64) bool {
+        return i > 0 and k >= self.first[i] and k < self.fade_end[i];
+    }
+
+    fn mixOn(self: Drawing, i: usize, k: i64) f64 {
+        const m = self.marks[i];
+        return smoothstep01((@as(f64, @floatFromInt(k)) / self.fps - m.t_sec) / m.fade_sec);
+    }
+
+    /// How much of frame `k` is state `i`, from 0 to 1.
+    pub fn presence(self: Drawing, i: usize, k: i64) f64 {
+        const c = self.current(k);
+        if (c == i) return if (self.fadingOn(i, k)) self.mixOn(i, k) else 1.0;
+        if (c == i + 1 and self.fadingOn(i + 1, k)) return 1.0 - self.mixOn(i + 1, k);
+        return 0.0;
+    }
+
+    /// How much more of frame `k + 1` than of frame `k` is state `i` (interval `k`).
+    pub fn rise(self: Drawing, i: usize, k: i64) f64 {
+        return self.presence(i, k + 1) - self.presence(i, k);
+    }
+
+    /// The intervals state `i` rises over, before an interval it shares with a neighbour is given
+    /// to one of them. From the interval into its first frame to the one into its fade's end or
+    /// the next state's first frame, trimmed of ends that don't raise it: a fade starting on a
+    /// frame is still the previous state there, and one the next state cuts off may fall into it.
+    fn risingSpan(self: Drawing, i: usize) ?FrameSpan {
+        if (i == 0 or i >= self.marks.len) return null;
+        const next_first = if (i + 1 < self.marks.len) self.first[i + 1] else FRAME_INDEX_LIMIT;
+        var lo = @max(self.first[i] - 1, 0);
+        var hi = @min(self.fade_end[i], next_first) - 1;
+        var steps: usize = 0;
+        while (lo <= hi and steps < 3 and self.rise(i, lo) <= 0.0) : (steps += 1) lo += 1;
+        steps = 0;
+        while (hi >= lo and steps < 3 and self.rise(i, hi) <= 0.0) : (steps += 1) hi -= 1;
+        return if (hi >= lo) .{ .first = lo, .last = hi } else null;
+    }
+
+    /// The intervals over which state `i` comes onto the screen, or null when it never does (a
+    /// later state takes over on the same frame). Only neighbouring states can rise over the same
+    /// interval (a fade still running when the next one starts between frames); it goes to the
+    /// one that rises more, the earlier on a tie.
+    pub fn span(self: Drawing, i: usize) ?FrameSpan {
+        var sp = self.risingSpan(i) orelse return null;
+        if (i > 1) {
+            if (self.risingSpan(i - 1)) |prev| {
+                if (prev.last == sp.first and self.rise(i - 1, sp.first) >= self.rise(i, sp.first)) sp.first += 1;
+            }
+        }
+        if (self.risingSpan(i + 1)) |next| {
+            if (next.first == sp.last and self.rise(i + 1, sp.last) > self.rise(i, sp.last)) sp.last -= 1;
+        }
+        return if (sp.last >= sp.first) sp else null;
+    }
+
+    pub const Profile = struct {
+        /// The rise-weighted mean of the span's interval midpoints, on the frame grid.
+        center_t_sec: f64,
+        /// The range that mean can take when an interval shared with a neighbouring state (see
+        /// below) carries anywhere from none to all of both states' rise.
+        center_lo_t_sec: f64,
+        center_hi_t_sec: f64,
+        /// The largest single interval's share of the rise (1.0 for a cut).
+        peak_share: f64,
+        /// The most that share can be over the same range.
+        peak_share_max: f64,
+    };
+
+    /// Where state `i`'s drawn change is centred and how concentrated it is; null when it never
+    /// shows or is too long to sample (no window that long can be decoded anyway).
+    ///
+    /// At an end of the span the neighbouring state may rise too (a fade starting between frames
+    /// while the previous one still runs). What that interval does to the picture depends on the
+    /// two states' images: the changes can add up, or cancel when a fade returns to an earlier
+    /// look. So that interval is allowed any weight from none to both rises together.
+    pub fn profile(self: Drawing, i: usize) ?Profile {
+        const sp = self.span(i) orelse return null;
+        if (sp.last - sp.first > PROFILE_MAX_INTERVALS) return null;
+        const mid = struct {
+            fn at(k: i64, fps: f64) f64 {
+                return (@as(f64, @floatFromInt(k)) + 0.5) / fps;
+            }
+        }.at;
+        // Interior intervals, then the shared ends with their drawn rise and their cap.
+        var sum: f64 = 0.0;
+        var t_sum: f64 = 0.0;
+        var peak: f64 = 0.0;
+        var e_a: f64 = 0.0;
+        var cap_a: f64 = 0.0;
+        var e_b: f64 = 0.0;
+        var cap_b: f64 = 0.0;
+        const other_a: f64 = if (i > 1) @max(0.0, self.rise(i - 1, sp.first)) else 0.0;
+        const other_b: f64 = if (i + 1 < self.marks.len) @max(0.0, self.rise(i + 1, sp.last)) else 0.0;
+        var k = sp.first;
+        while (k <= sp.last) : (k += 1) {
+            const e = @max(0.0, self.rise(i, k));
+            if (k == sp.first and other_a > 0.0) {
+                e_a = e;
+                cap_a = e + other_a;
+            } else if (k == sp.last and other_b > 0.0) {
+                e_b = e;
+                cap_b = e + other_b;
+            } else {
+                sum += e;
+                t_sum += e * mid(k, self.fps);
+                peak = @max(peak, e);
+            }
+        }
+        const t_a = mid(sp.first, self.fps);
+        const t_b = mid(sp.last, self.fps);
+        const fallback = @as(f64, @floatFromInt(sp.first + sp.last + 1)) * 0.5 / self.fps;
+        const Weighted = struct {
+            sum: f64,
+            t_sum: f64,
+            peak: f64,
+            fn with(base: @This(), w: f64, t: f64) @This() {
+                return .{ .sum = base.sum + w, .t_sum = base.t_sum + w * t, .peak = @max(base.peak, w) };
+            }
+            fn center(self_: @This()) ?f64 {
+                return if (self_.sum > 1e-12) self_.t_sum / self_.sum else null;
+            }
+            fn share(self_: @This()) ?f64 {
+                return if (self_.sum > 1e-12) self_.peak / self_.sum else null;
+            }
+        };
+        const interior = Weighted{ .sum = sum, .t_sum = t_sum, .peak = peak };
+        const drawn = interior.with(e_a, t_a).with(e_b, t_b);
+        const center = drawn.center() orelse fallback;
+        // The centroid falls as the early end's weight grows and rises with the late end's.
+        const lo = interior.with(cap_a, t_a).center() orelse center;
+        const hi = interior.with(cap_b, t_b).center() orelse center;
+        var share_max: f64 = drawn.share() orelse 1.0;
+        for ([_]f64{ 0.0, cap_a }) |wa| {
+            for ([_]f64{ 0.0, cap_b }) |wb| {
+                if (interior.with(wa, t_a).with(wb, t_b).share()) |s| share_max = @max(share_max, s);
+            }
+        }
+        return .{
+            .center_t_sec = center,
+            .center_lo_t_sec = @min(lo, center),
+            .center_hi_t_sec = @max(hi, center),
+            .peak_share = drawn.share() orelse 1.0,
+            .peak_share_max = share_max,
+        };
+    }
+};
+
+/// Longer than any decodable window (`GRAY_DECODE_LIMIT`), short enough to sample quickly.
+const PROFILE_MAX_INTERVALS: i64 = 1 << 16;
+
+/// A transition to measure: state `state` of `drawing`, expected `shift_sec` later than drawn (a
+/// cue a little off its state's time keeps its own clock).
+const Transition = struct {
+    drawing: *const Drawing,
+    state: usize,
+    shift_sec: f64 = 0.0,
+};
 
 /// The crossfade length the renderer actually draws for a state (`timeline.zig`): 0 for a cut,
 /// an unknown transition type, or a zero-length fade.
@@ -553,19 +718,30 @@ pub const CROSSFADE_FLANK_FRAMES: usize = 4;
 /// a couple of milliseconds; anything later shifts the winning placement and is measured whole.
 pub const CROSSFADE_SHIFT_HYSTERESIS: f64 = 0.05;
 
+/// A drawn change with at least this share outside its largest interval can be told from a hard
+/// cut.
+const HARD_CUT_MIN_SPREAD: f64 = 0.02;
+
 pub const CrossfadeMeasure = struct {
-    /// Excess-weighted centroid of the located transition.
+    /// Excess-weighted centroid of the located transition, each interval at the midpoint of its
+    /// frames' delivered times when those are known, else on the frame grid.
     center_t_sec: f64,
-    /// The same centroid for the stage's smoothstep sampled on the frame grid: where
-    /// `center_t_sec` should land. Equals `t + 0.5 * dur` for frame-aligned fades.
+    /// The same centroid of the drawn change on the frame grid (`Drawing.profile`): where
+    /// `center_t_sec` should land. Equals `t + 0.5 * dur` for a frame-aligned, uninterrupted fade.
     expected_center_t_sec: f64,
+    /// Where it may land when an interval is shared with a neighbouring state
+    /// (`Drawing.Profile`); both equal `expected_center_t_sec` otherwise.
+    expected_lo_t_sec: f64,
+    expected_hi_t_sec: f64,
     /// Frames between the expected span and the located one (negative = early).
     shift_frames: i64,
     peak_excess: f64,
+    /// The two largest intervals' excess together.
+    top2_excess: f64,
     total_excess: f64,
     /// The largest single interval's share of `total_excess` (about 1.0 for a hard cut).
     peak_share: f64,
-    /// The share a frame-sampled smoothstep of this length and phase would have.
+    /// The most concentrated the drawn change can be (`Drawing.Profile.peak_share_max`).
     expected_peak_share: f64,
     /// Delta indices `[lo, hi]` (relative to `first_frame`) the transition was measured over.
     lo: usize,
@@ -574,9 +750,17 @@ pub const CrossfadeMeasure = struct {
     baseline_post: f64,
 
     /// A single-interval jump where a fade spread over several intervals was expected: the
-    /// measured peak share sits closer to a hard cut (1.0) than to the expected profile.
+    /// measured peak share sits closer to a hard cut (1.0) than to the expected profile. A drawn
+    /// change almost all in one interval (a long fade the next state cuts off just after it
+    /// starts) is itself a jump.
     pub fn looksLikeHardCut(self: CrossfadeMeasure) bool {
-        return self.peak_share > self.expected_peak_share + 0.5 * (1.0 - self.expected_peak_share);
+        const spread = 1.0 - self.expected_peak_share;
+        return spread >= HARD_CUT_MIN_SPREAD and self.peak_share > self.expected_peak_share + 0.5 * spread;
+    }
+
+    /// The expected centre nearest `t`.
+    pub fn expectedNear(self: CrossfadeMeasure, t: f64) f64 {
+        return std.math.clamp(t, self.expected_lo_t_sec, self.expected_hi_t_sec);
     }
 };
 
@@ -584,6 +768,7 @@ const RegionExcess = struct {
     sum: f64,
     t_sum: f64,
     peak: f64,
+    peak2: f64,
     base_pre: f64,
     base_post: f64,
 };
@@ -594,7 +779,9 @@ const RegionExcess = struct {
 /// across a keyframe to the far side of the region's edge, and if a keyframe lies inside the
 /// region the baseline steps from the pre to the post level there; otherwise it is interpolated
 /// linearly. Flanks also stop at other states' transitions (`masked`), which are not camera motion.
-fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, keyframe_times: []const f64, masked: []const FrameSpan) RegionExcess {
+/// The centroid weights each interval by the delivered times of its two frames (`times`, one per
+/// frame of `deltas`) when given.
+fn regionExcess(deltas: []const f64, first: i64, fps: f64, times: ?[]const f64, lo: i64, hi: i64, keyframe_times: []const f64, masked: []const FrameSpan) RegionExcess {
     const n_i: i64 = @intCast(deltas.len);
     const flank: i64 = @intCast(CROSSFADE_FLANK_FRAMES);
     const t_lo = @as(f64, @floatFromInt(first + lo)) / fps;
@@ -632,76 +819,65 @@ fn regionExcess(deltas: []const f64, first: i64, fps: f64, lo: i64, hi: i64, key
         }
     }
 
-    var out = RegionExcess{ .sum = 0.0, .t_sum = 0.0, .peak = 0.0, .base_pre = base_pre, .base_post = base_post };
+    var out = RegionExcess{ .sum = 0.0, .t_sum = 0.0, .peak = 0.0, .peak2 = 0.0, .base_pre = base_pre, .base_post = base_post };
     const span_len: f64 = @floatFromInt(@max(@as(i64, 1), hi - lo));
     var j: i64 = lo;
     while (j <= hi) : (j += 1) {
-        const t_mid = (@as(f64, @floatFromInt(first + j)) + 0.5) / fps;
+        const t_grid = (@as(f64, @floatFromInt(first + j)) + 0.5) / fps;
         const base = if (kink) |k|
-            (if (t_mid < k) base_pre else base_post)
+            (if (t_grid < k) base_pre else base_post)
         else
             base_pre + (base_post - base_pre) * (@as(f64, @floatFromInt(j - lo)) / span_len);
         const ex = @max(0.0, deltas[@intCast(j)] - base);
+        const t_mid = if (times) |ts| 0.5 * (ts[@intCast(j)] + ts[@intCast(j + 1)]) else t_grid;
         out.sum += ex;
         out.t_sum += ex * t_mid;
-        out.peak = @max(out.peak, ex);
+        if (ex > out.peak) {
+            out.peak2 = out.peak;
+            out.peak = ex;
+        } else out.peak2 = @max(out.peak2, ex);
     }
     return out;
 }
 
-/// Locates a crossfade in a series of frame-difference energies and measures where it sits.
+/// Locates a drawn transition in a series of frame-difference energies and measures where it sits.
 ///
-/// `deltas[j]` is the difference between frames `first_frame + j` and `first_frame + j + 1`
-/// (midpoint time `(first_frame + j + 0.5) / fps`). The expected span covers the intervals where
-/// the drawn mix changes (`drawnSpan`); it is slid across the whole series (widened by
+/// `deltas[j]` is the difference between frames `first_frame + j` and `first_frame + j + 1`. The
+/// expected span covers the intervals over which `t`'s state comes onto the screen
+/// (`Drawing.span`); it is slid across the whole series (widened by
 /// `CROSSFADE_SPAN_MARGIN_FRAMES`) and the placement with the most excess over its local baselines
 /// (see `regionExcess`) is the transition, near-ties going to the smallest shift
-/// (`CROSSFADE_SHIFT_HYSTERESIS`). Measuring the whole
-/// located transition, not just the part that overlaps the expected span, keeps a late or early
-/// fade from being clipped towards the expected time, and a stronger change elsewhere in the
-/// window wins over a small blip on the span. The centroid of that placement is compared with the
-/// same centroid of the drawn mix sampled on the frame grid, so the two use one convention whatever
-/// the fade's length, phase or interruption. Other states' transitions set aside (`masked`: the
-/// ones known to have happened, or every other drawn span when judging a neighbour) are never part
-/// of the measurement: no placement may overlap one, the measured region is clipped short of them,
-/// and the baselines stop at them. Returns null when
-/// nothing rises above the baselines, when every placement overlaps a masked transition, or when
-/// the span is far longer than the series (it can't be placed there).
-pub fn measureDrawnFade(
+/// (`CROSSFADE_SHIFT_HYSTERESIS`). Measuring the whole located transition, not just the part that
+/// overlaps the expected span, keeps a late or early fade from being clipped towards the expected
+/// time, and a stronger change elsewhere in the window wins over a small blip on the span. The
+/// centroid of that placement is compared with the same centroid of the drawn change
+/// (`Drawing.profile`), so the two use one convention whatever the fade's length, phase or
+/// interruption. Other states' transitions set aside (`masked`: the ones known to have happened,
+/// or every other drawn span when judging a neighbour) are never part of the measurement: no
+/// placement may overlap one, the measured region is clipped short of them, and the baselines stop
+/// at them. Returns null when nothing rises above the baselines, when every placement overlaps a
+/// masked transition, or when the span is far longer than the series (it can't be placed there).
+fn measureDrawnFade(
     deltas: []const f64,
     first_frame: u64,
-    fps: f64,
-    d: Drawn,
+    times: ?[]const f64,
+    t: Transition,
     keyframe_times: []const f64,
     masked: []const FrameSpan,
     bounds: ?FrameSpan,
 ) ?CrossfadeMeasure {
     const n = deltas.len;
-    if (n == 0 or !(fps > 0.0) or !(d.fade_sec > 0.0) or !std.math.isFinite(d.t_sec) or !std.math.isFinite(d.fade_sec)) return null;
+    const fps = t.drawing.fps;
+    if (n == 0 or !(fps > 0.0)) return null;
     const first: i64 = @intCast(first_frame);
     const n_i: i64 = @intCast(n);
 
-    const span = drawnSpan(d, fps) orelse return null;
+    const span = t.drawing.span(t.state) orelse return null;
     if (span.last - span.first > 4 * n_i + 64) return null;
-    const fs: i64 = span.first;
-    const fe: i64 = span.last + 1;
+    const prof = t.drawing.profile(t.state) orelse return null;
 
-    // Expected profile on the frame grid.
-    var e_sum: f64 = 0.0;
-    var e_tsum: f64 = 0.0;
-    var e_peak: f64 = 0.0;
-    var f: i64 = fs;
-    while (f < fe) : (f += 1) {
-        const e = drawnMix(d, f + 1, fps) - drawnMix(d, f, fps);
-        e_sum += e;
-        e_tsum += e * (@as(f64, @floatFromInt(f)) + 0.5) / fps;
-        e_peak = @max(e_peak, e);
-    }
-    const expected_center = if (e_sum > 1e-12) e_tsum / e_sum else d.t_sec + 0.5 * d.fade_sec;
-    const expected_share = if (e_sum > 1e-12) e_peak / e_sum else 1.0;
-
-    const js = fs - first;
-    const je = fe - 1 - first;
+    const js = span.first - first;
+    const je = span.last - first;
     const margin: i64 = @intCast(CROSSFADE_SPAN_MARGIN_FRAMES);
     // Shifts that keep the whole expected span inside the series (and inside `bounds`, absolute
     // intervals, when given); shift 0 is always tried, even when the window clips it, so a short
@@ -736,7 +912,7 @@ pub fn measureDrawnFade(
                 } else on_masked = true;
             }
             if (on_masked or hi < lo) continue;
-            const reg = regionExcess(deltas, first, fps, lo, hi, keyframe_times, masked);
+            const reg = regionExcess(deltas, first, fps, times, lo, hi, keyframe_times, masked);
             const beats = if (best) |b| reg.sum > b.sum * (1.0 + CROSSFADE_SHIFT_HYSTERESIS) + 1e-15 else true;
             if (beats) {
                 best = reg;
@@ -750,12 +926,15 @@ pub fn measureDrawnFade(
     if (reg.sum <= 1e-12) return null;
     return .{
         .center_t_sec = reg.t_sum / reg.sum,
-        .expected_center_t_sec = expected_center,
+        .expected_center_t_sec = prof.center_t_sec,
+        .expected_lo_t_sec = prof.center_lo_t_sec,
+        .expected_hi_t_sec = prof.center_hi_t_sec,
         .shift_frames = best_shift,
         .peak_excess = reg.peak,
+        .top2_excess = reg.peak + reg.peak2,
         .total_excess = reg.sum,
         .peak_share = reg.peak / reg.sum,
-        .expected_peak_share = expected_share,
+        .expected_peak_share = prof.peak_share_max,
         .lo = @intCast(best_lo),
         .hi = @intCast(best_hi),
         .baseline_pre = reg.base_pre,
@@ -763,8 +942,8 @@ pub fn measureDrawnFade(
     };
 }
 
-/// `measureDrawnFade` for an uninterrupted smoothstep crossfade of `dur_sec` starting at
-/// `start_t_sec`.
+/// `measureDrawnFade` for a lone smoothstep crossfade of `dur_sec` starting at `start_t_sec`, on
+/// the frame grid.
 pub fn measureCrossfade(
     deltas: []const f64,
     first_frame: u64,
@@ -774,7 +953,12 @@ pub fn measureCrossfade(
     keyframe_times: []const f64,
     masked: []const FrameSpan,
 ) ?CrossfadeMeasure {
-    return measureDrawnFade(deltas, first_frame, fps, .{ .t_sec = start_t_sec, .fade_sec = dur_sec }, keyframe_times, masked, null);
+    if (!(fps > 0.0) or !std.math.isFinite(start_t_sec) or !std.math.isFinite(dur_sec) or !(dur_sec > 0.0)) return null;
+    const marks = [2]Mark{ .{ .t_sec = 0.0, .fade_sec = 0.0 }, .{ .t_sec = start_t_sec, .fade_sec = dur_sec } };
+    var first: [2]i64 = undefined;
+    var fade_end: [2]i64 = undefined;
+    const drawing = Drawing.init(&marks, &first, &fade_end, fps);
+    return measureDrawnFade(deltas, first_frame, null, .{ .drawing = &drawing, .state = 1 }, keyframe_times, masked, null);
 }
 
 fn medianSmall(values: []const f64, buf: []f64) ?f64 {
@@ -810,10 +994,48 @@ fn pixelChange(pixels: []const u8, a: usize, b: usize) f64 {
 /// changed frame; a flash (a frame or two of something else, then back) differs hugely in the
 /// middle and barely at the end. Per pixel rather than per block: two states can share block means
 /// (inverse patterns, swapped text) and still be completely different pictures.
+///
+///
+/// Where block means carry most of a crossfade's change (`BLOCK_CHANGE_SHOWS_RATIO`), its net
+/// block change must also be this share of its two largest intervals' excess
+/// (`CrossfadeMeasure.top2_excess`). A spread fade's net change dwarfs them; an overshoot (a jump
+/// well past the new state, then partway back) is made of them, yet can keep half its per-pixel
+/// peak. Block means, not pixels, so camera texture moving through the fade doesn't count, and
+/// only the two largest intervals, so camera residue doesn't add up over a long one.
 pub const NET_CHANGE_MIN_RATIO: f64 = 0.5;
+/// The block-mean check applies when the largest block-mean change is at least this share of the
+/// largest per-pixel one. Below that the change is mostly fine detail (text, patterns), whose
+/// block means can rise and fall while every pixel moves one way, so the per-pixel check decides.
+const BLOCK_CHANGE_SHOWS_RATIO: f64 = 0.5;
 /// Frames after a hard cut's jump at which its net change is read (a flash of up to two frames
 /// has reverted by then).
 const CUT_NET_LOOKAHEAD_FRAMES: usize = 3;
+
+/// Whether a located crossfade failed to leave the picture changed (`NET_CHANGE_MIN_RATIO`).
+fn fadeIsFlash(pixels: []const u8, means: []const f64, m: CrossfadeMeasure) bool {
+    var pixel_peak: f64 = 0.0;
+    var block_peak: f64 = 0.0;
+    var k = m.lo + 1;
+    while (k <= m.hi + 1) : (k += 1) {
+        pixel_peak = @max(pixel_peak, pixelChange(pixels, m.lo, k));
+        block_peak = @max(block_peak, blockMeanChange(means, m.lo, k));
+    }
+    if (pixelChange(pixels, m.lo, m.hi + 1) < NET_CHANGE_MIN_RATIO * pixel_peak) return true;
+    return block_peak >= BLOCK_CHANGE_SHOWS_RATIO * pixel_peak and
+        blockMeanChange(means, m.lo, m.hi + 1) < NET_CHANGE_MIN_RATIO * m.top2_excess;
+}
+
+/// Whether a hard cut's jump of `jump` over interval `idx` (relative to `first`) has reverted
+/// `CUT_NET_LOOKAHEAD_FRAMES` on. The net change is never read past the start of another drawn
+/// transition (`spans`, absolute intervals), which changes the picture on purpose.
+fn cutIsFlash(pixels: []const u8, n_frames: usize, first: i64, idx: usize, jump: f64, spans: []const FrameSpan) bool {
+    var end = @min(idx + CUT_NET_LOOKAHEAD_FRAMES, n_frames - 1);
+    for (spans) |sp| {
+        const a = sp.first - first;
+        if (a > @as(i64, @intCast(idx))) end = @min(end, @as(usize, @intCast(a)));
+    }
+    return pixelChange(pixels, idx, end) < NET_CHANGE_MIN_RATIO * jump;
+}
 
 /// The 16x9 linear-light block means of each 160x90 frame, `N_BLOCKS` per frame. Caller owns it.
 pub fn blockMeans(allocator: std.mem.Allocator, pixels: []const u8, n_frames: usize) ![]f64 {
@@ -890,16 +1112,19 @@ fn decodeGrayWindow(allocator: std.mem.Allocator, media_path: []const u8, ss_str
 }
 
 const VisualCueSpec = struct {
-    /// Where the transition should peak: `t + 0.5 * crossfade_dur`.
+    /// Where the transition should be: the cue's time for a cut, the drawn fade's centroid on the
+    /// cue's clock for a crossfade.
     expected_peak: f64,
     crossfade_dur: f64,
-    /// This cue's transition as drawn (`Drawn`), on the cue's clock.
-    own: Drawn,
+    /// This cue's transition as drawn.
+    own: Transition,
     min_delta: f64,
     tol_ms: f64,
     keyframe_times: []const f64,
-    /// Every other state's drawn transition. Only the ones that visibly happened are masked.
-    neighbours: []const Drawn,
+    /// The stage as drawn, and the states whose transitions are the cue's neighbours there. Only
+    /// the ones that visibly happened are masked.
+    stage: *const Drawing,
+    neighbours: []const usize,
     /// Where the video stream starts, relative to the file start (`StreamInfo.video_start_sec`).
     video_start_sec: f64,
     /// Video presentation times relative to the file start, sorted.
@@ -926,6 +1151,12 @@ fn effMinDelta(min_delta: f64, fade_sec: f64, fps: f64) f64 {
     return if (fade_sec > 0.05) @max(0.0008, lin_min / @max(1.0, fade_sec * fps * 0.35)) else lin_min;
 }
 
+/// How long a fade's change is spread over as drawn: its length, or less when the next state cuts
+/// it short.
+fn drawnFadeSec(fade_sec: f64, span: FrameSpan, fps: f64) f64 {
+    return @min(fade_sec, @as(f64, @floatFromInt(span.last - span.first + 1)) / fps);
+}
+
 /// When decoded frame `label` is presented: its own timestamp when the file has one on that grid
 /// slot, else `label / fps`. Frames are numbered on the grid, so this restores any sub-frame offset
 /// the grid check tolerates.
@@ -947,33 +1178,48 @@ fn frameTimeSec(pts: []const f64, fps: f64, label: i64) f64 {
     return t;
 }
 
+/// Decoded frames and their differences for one cue's window.
+const Window = struct {
+    deltas: []const f64,
+    block_deltas: []const f64,
+    pixels: []const u8,
+    means: []const f64,
+    first_frame: u64,
+    n_frames: usize,
+};
+
 /// The span of a neighbouring state's transition when it visibly happened where and how it was
-/// drawn, else null. A fade is measured where it was drawn (no sliding), with every other
-/// transition's drawn span set aside (`others`) so an adjacent step can't leak into it; it has to
-/// sit within a frame of its expected centroid, spread like a fade and clear the signal
-/// threshold. A cut has to be a local peak above it. A neighbour that didn't happen is never
-/// masked, so a late transition of the cue's own that lands on it is still found.
-fn neighbourHappened(nb: Drawn, deltas: []const f64, block_deltas: []const f64, first_frame: u64, fps: f64, keyframe_times: []const f64, others: []const FrameSpan) ?FrameSpan {
-    const span = drawnSpan(nb, fps) orelse return null;
-    const first: i64 = @intCast(first_frame);
-    const n: i64 = @intCast(deltas.len);
+/// drawn, else null. Every other transition's drawn span is set aside (`others`), so an adjacent
+/// change can't stand in for it or hide it. A fade is measured where it was drawn (no sliding):
+/// it has to sit within a frame of its expected centroid, spread like a fade and clear the signal
+/// threshold. A cut has to be a peak above it. Either way the picture has to stay changed
+/// afterwards: a flash where a transition was drawn is not that transition. A neighbour that
+/// didn't happen is never masked, so a late transition of the cue's own that lands on it is
+/// still found.
+fn neighbourHappened(dr: *const Drawing, j: usize, w: Window, keyframe_times: []const f64, others: []const FrameSpan) ?FrameSpan {
+    const span = dr.span(j) orelse return null;
+    const fps = dr.fps;
+    const first: i64 = @intCast(w.first_frame);
+    const n: i64 = @intCast(w.deltas.len);
     if (span.last - first < 0 or span.first - first > n - 1) return null;
-    if (nb.fade_sec > 1e-6 and span.last > span.first) {
-        const m = measureDrawnFade(block_deltas, first_frame, fps, nb, keyframe_times, others, span) orelse return null;
-        if (@abs(m.center_t_sec - m.expected_center_t_sec) > 1.0 / fps or m.looksLikeHardCut()) return null;
+    if (span.last > span.first) {
+        const m = measureDrawnFade(w.block_deltas, w.first_frame, null, .{ .drawing = dr, .state = j }, keyframe_times, others, span) orelse return null;
+        if (@abs(m.center_t_sec - m.expectedNear(m.center_t_sec)) > 1.0 / fps or m.looksLikeHardCut()) return null;
         var peak: f64 = 0.0;
-        for (deltas[m.lo .. m.hi + 1]) |d| peak = @max(peak, d);
-        if (peak < effMinDelta(0.010, nb.fade_sec, fps)) return null;
+        for (w.deltas[m.lo .. m.hi + 1]) |d| peak = @max(peak, d);
+        if (peak < effMinDelta(0.010, drawnFadeSec(dr.marks[j].fade_sec, span, fps), fps)) return null;
+        if (fadeIsFlash(w.pixels, w.means, m)) return null;
         return span;
     }
-    // A cut, or a fade the next state cut down to one interval.
+    // A cut, or a fade drawn over a single interval.
     const c = span.first - first;
     if (c < 0 or c > n - 1) return null;
     const ci: usize = @intCast(c);
-    const v = deltas[ci];
+    const v = w.deltas[ci];
     if (v < effMinDelta(0.010, 0.0, fps)) return null;
-    if (ci > 0 and deltas[ci - 1] > v) return null;
-    if (ci + 1 < deltas.len and deltas[ci + 1] > v) return null;
+    if (ci > 0 and !inSpans(span.first - 1, others) and w.deltas[ci - 1] > v) return null;
+    if (ci + 1 < w.deltas.len and !inSpans(span.first + 1, others) and w.deltas[ci + 1] > v) return null;
+    if (cutIsFlash(w.pixels, w.n_frames, first, ci, v, others)) return null;
     return span;
 }
 
@@ -984,13 +1230,19 @@ fn verifyVisualCue(
     cue: stage_mod.Cue,
     spec: VisualCueSpec,
 ) !CueResult {
-    // The transition plus 0.35 s on each side: room for a 300 ms+ timing regression and for the
-    // crossfade baselines.
-    const half_win: f64 = 0.35 + 0.5 * spec.crossfade_dur;
-    const win_start_frame: u64 = if (spec.expected_peak > half_win)
-        @intCast(@max(0, frameIndex(@floor((spec.expected_peak - half_win) * fps))))
-    else
-        0;
+    const is_crossfade = spec.crossfade_dur > 1e-6;
+    const own_span = spec.own.drawing.span(spec.own.state);
+    // The transition as drawn (a fade the next state cuts short is only as long as it was drawn)
+    // plus 0.35 s on each side: room for a 300 ms+ timing regression and for the crossfade
+    // baselines.
+    var win_mid = spec.expected_peak;
+    var half_win: f64 = 0.35;
+    if (is_crossfade) {
+        if (own_span) |sp| {
+            win_mid = @as(f64, @floatFromInt(sp.first + sp.last + 1)) * 0.5 / fps + spec.own.shift_sec;
+            half_win += 0.5 * @as(f64, @floatFromInt(sp.last - sp.first + 1)) / fps;
+        }
+    }
     const win_len: f64 = half_win * 2.0 + (1.5 / fps);
 
     const frame_bytes: usize = THUMB_W * THUMB_H;
@@ -1000,6 +1252,10 @@ fn verifyVisualCue(
     if (max_frames * @as(f64, @floatFromInt(frame_bytes)) > @as(f64, @floatFromInt(GRAY_DECODE_LIMIT))) {
         return visualFail(cue, spec, "transition_too_long_to_verify");
     }
+    const win_start_frame: u64 = if (win_mid > half_win)
+        @intCast(@max(0, frameIndex(@floor((win_mid - half_win) * fps))))
+    else
+        0;
     // This cue's transition is searched for only in its own window (absolute intervals)...
     const win_first: i64 = @intCast(win_start_frame);
     const win_last: i64 = win_first + frameIndex(@ceil(win_len * fps)) - 1;
@@ -1007,11 +1263,16 @@ fn verifyVisualCue(
     // ...but the decode also takes in every neighbouring transition that reaches into it, whole
     // and with room for baselines, so whether it happened as drawn can be judged
     // (`neighbourHappened`). If that won't fit the decode limit, judge what the window shows.
+    // `all_spans[0]` is this cue's own transition as drawn, the rest its neighbours'.
+    const all_spans = try allocator.alloc(?FrameSpan, spec.neighbours.len + 1);
+    defer allocator.free(all_spans);
+    all_spans[0] = own_span;
+    for (spec.neighbours, all_spans[1..]) |j, *sp| sp.* = spec.stage.span(j);
     var dec_first = win_first;
     var dec_last = win_last + 1;
     const pad: i64 = @intCast(CROSSFADE_FLANK_FRAMES + CROSSFADE_SPAN_MARGIN_FRAMES + 1);
-    for (spec.neighbours) |nb| {
-        const span = drawnSpan(nb, fps) orelse continue;
+    for (all_spans[1..]) |maybe| {
+        const span = maybe orelse continue;
         if (span.last < win_first or span.first > win_last) continue;
         dec_first = @min(dec_first, @max(0, span.first - pad));
         dec_last = @max(dec_last, span.last + 1 + pad);
@@ -1056,6 +1317,12 @@ fn verifyVisualCue(
     defer allocator.free(means);
     const block_deltas = try blockMeanDeltas(allocator, means, n_frames);
     defer allocator.free(block_deltas);
+    // When each decoded frame is presented: sub-frame stream offsets live in the timestamps, not
+    // the frame numbers.
+    const times = try allocator.alloc(f64, n_frames);
+    defer allocator.free(times);
+    for (times, 0..) |*t, j| t.* = frameTimeSec(spec.pts, fps, first_i + @as(i64, @intCast(j)));
+    const w = Window{ .deltas = deltas, .block_deltas = block_deltas, .pixels = pixels, .means = means, .first_frame = first_frame, .n_frames = n_frames };
 
     // Delta indices of this cue's own window inside the decode.
     const own_lo: usize = @intCast(std.math.clamp(own_bounds.first - first_i, 0, @as(i64, @intCast(deltas.len - 1))));
@@ -1070,29 +1337,33 @@ fn verifyVisualCue(
     // Other states' transitions that visibly happened where they were drawn are masked, so a
     // stronger neighbour can't stand in for this cue's own transition. Each is judged with every
     // other drawn span (this cue's included) set aside.
-    const drawn_spans = try allocator.alloc(?FrameSpan, spec.neighbours.len + 1);
-    defer allocator.free(drawn_spans);
-    drawn_spans[0] = drawnSpan(spec.own, fps);
-    for (spec.neighbours, drawn_spans[1..]) |nb, *sp| sp.* = drawnSpan(nb, fps);
-    const others_buf = try allocator.alloc(FrameSpan, spec.neighbours.len);
-    defer allocator.free(others_buf);
+    const span_buf = try allocator.alloc(FrameSpan, all_spans.len);
+    defer allocator.free(span_buf);
     const masked_buf = try allocator.alloc(FrameSpan, spec.neighbours.len);
     defer allocator.free(masked_buf);
     var n_masked: usize = 0;
-    for (spec.neighbours, 1..) |nb, self_idx| {
+    for (spec.neighbours, 1..) |j, self_idx| {
         var n_others: usize = 0;
-        for (drawn_spans, 0..) |maybe, j| {
+        for (all_spans, 0..) |maybe, k| {
             const sp = maybe orelse continue;
-            if (j == self_idx) continue;
-            others_buf[n_others] = sp;
+            if (k == self_idx) continue;
+            span_buf[n_others] = sp;
             n_others += 1;
         }
-        if (neighbourHappened(nb, deltas, block_deltas, first_frame, fps, spec.keyframe_times, others_buf[0..n_others])) |span| {
+        if (neighbourHappened(spec.stage, j, w, spec.keyframe_times, span_buf[0..n_others])) |span| {
             masked_buf[n_masked] = span;
             n_masked += 1;
         }
     }
     const masked = masked_buf[0..n_masked];
+    // Every neighbour's drawn span, whether it happened or not: the picture is meant to change there.
+    var n_drawn: usize = 0;
+    for (all_spans[1..]) |maybe| {
+        const sp = maybe orelse continue;
+        span_buf[n_drawn] = sp;
+        n_drawn += 1;
+    }
+    const drawn = span_buf[0..n_drawn];
 
     // The strongest change in the cue's window that isn't a masked transition.
     var best_idx: ?usize = null;
@@ -1108,45 +1379,34 @@ fn verifyVisualCue(
     // Measure transition timestamp:
     // - For hard cuts: exact frame boundary of max delta (a full-frame cut dominates any camera move).
     // - For crossfades of any length: the located transition's block-mean centroid against the
-    //   drawn mix's centroid (`measureDrawnFade`), so a one-frame fade, a long one and one the next
-    //   state cuts short follow the same convention.
-    // Either way the picture must stay changed afterwards (`NET_CHANGE_MIN_RATIO`), judged per
-    // pixel: a fade between states with matching block means still changes every pixel.
-    const is_crossfade = spec.crossfade_dur > 1e-6;
+    //   drawn change's centroid (`measureDrawnFade`), so a one-frame fade, a long one and one the
+    //   next state cuts short follow the same convention.
+    // Either way the picture must stay changed afterwards (`NET_CHANGE_MIN_RATIO`).
     var expected_t = spec.expected_peak;
     var measured_t: f64 = undefined;
     var signal_peak = best_val;
+    var spread_sec = spec.crossfade_dur;
     var hard_cut_instead = false;
     var flash = false;
     if (is_crossfade) {
-        const m = measureDrawnFade(block_deltas, first_frame, fps, spec.own, spec.keyframe_times, masked, own_bounds) orelse {
+        const m = measureDrawnFade(block_deltas, first_frame, times, spec.own, spec.keyframe_times, masked, own_bounds) orelse {
             var r = visualFail(cue, spec, "crossfade_not_found_near_cue");
             r.peak_signal = best_val;
             r.baseline_signal = baseline;
             return r;
         };
-        // Sub-frame stream offsets live in the timestamps, not the frame numbers.
-        const near: i64 = frameIndex(@round(m.center_t_sec * fps));
-        measured_t = m.center_t_sec + (frameTimeSec(spec.pts, fps, near) - @as(f64, @floatFromInt(near)) / fps);
-        expected_t = m.expected_center_t_sec;
+        measured_t = m.center_t_sec;
+        expected_t = m.expectedNear(measured_t - spec.own.shift_sec) + spec.own.shift_sec;
+        if (own_span) |sp| spread_sec = drawnFadeSec(spec.crossfade_dur, sp, fps);
         // The signal must come from the located transition itself, not from the strongest change
         // anywhere in the window.
         signal_peak = 0.0;
         for (deltas[m.lo .. m.hi + 1]) |d| signal_peak = @max(signal_peak, d);
         hard_cut_instead = m.looksLikeHardCut();
-        var peak_change: f64 = 0.0;
-        var k = m.lo + 1;
-        while (k <= m.hi + 1) : (k += 1) peak_change = @max(peak_change, pixelChange(pixels, m.lo, k));
-        flash = pixelChange(pixels, m.lo, m.hi + 1) < NET_CHANGE_MIN_RATIO * peak_change;
+        flash = fadeIsFlash(pixels, means, m);
     } else if (best_idx) |idx| {
-        measured_t = frameTimeSec(spec.pts, fps, first_i + @as(i64, @intCast(idx)) + 1);
-        // Read the net change a few frames on, but never past the next masked transition.
-        var end = @min(idx + CUT_NET_LOOKAHEAD_FRAMES, n_frames - 1);
-        for (masked) |sp| {
-            const a = sp.first - first_i;
-            if (a > @as(i64, @intCast(idx))) end = @min(end, @as(usize, @intCast(a)));
-        }
-        flash = pixelChange(pixels, idx, end) < NET_CHANGE_MIN_RATIO * best_val;
+        measured_t = times[idx + 1];
+        flash = cutIsFlash(pixels, n_frames, first_i, idx, best_val, drawn);
     } else {
         var r = visualFail(cue, spec, "visual_delta_below_threshold");
         r.baseline_signal = baseline;
@@ -1156,9 +1416,10 @@ fn verifyVisualCue(
     const delta_ms = (measured_t - expected_t) * 1000.0;
     const excess = signal_peak - baseline;
     const lin_min = spec.min_delta * 0.35;
-    const eff_min_delta = effMinDelta(spec.min_delta, spec.crossfade_dur, fps);
+    const eff_min_delta = effMinDelta(spec.min_delta, spread_sec, fps);
     const signal_ok = (signal_peak >= eff_min_delta) and (excess >= eff_min_delta * 0.35 or signal_peak >= lin_min * 1.5);
-    const timing_ok = @abs(delta_ms) <= spec.tol_ms;
+    // A microsecond of slack: ffprobe prints timestamps to six decimals.
+    const timing_ok = @abs(delta_ms) <= spec.tol_ms + 1e-3;
 
     return .{
         .id = cue.id,

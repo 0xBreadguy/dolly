@@ -1,5 +1,57 @@
 const std = @import("std");
 const png_io = @import("../renderer/png_io.zig");
+const safe_fs = @import("safe_fs.zig");
+
+pub const SAMPLE_STUDIO_FILE = "01-studio.png";
+pub const SAMPLE_PALETTE_FILE = "02-command-palette.png";
+pub const SAMPLE_STUDIO_REL = "frames/" ++ SAMPLE_STUDIO_FILE;
+pub const SAMPLE_PALETTE_REL = "frames/" ++ SAMPLE_PALETTE_FILE;
+
+pub fn isStarterSampleRelPath(rel: []const u8) bool {
+    return std.mem.eql(u8, rel, SAMPLE_STUDIO_REL) or std.mem.eql(u8, rel, SAMPLE_PALETTE_REL);
+}
+
+/// Removes `<project_dir>/frames/<file_name>` ONLY if it is a regular (non-symlink) file whose
+/// decoded RGBA pixels match Dolly's unmodified procedural starter sample frame bit-for-bit.
+/// Returns `true` if the unmodified starter file was removed, `false` if absent or user-modified.
+pub fn removeIfUnmodifiedSampleFrame(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    file_name: []const u8,
+) !bool {
+    const is_studio = std.mem.eql(u8, file_name, SAMPLE_STUDIO_FILE);
+    const is_palette = std.mem.eql(u8, file_name, SAMPLE_PALETTE_FILE);
+    if (!is_studio and !is_palette) return false;
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ project_dir, "frames" });
+    defer allocator.free(frames_dir);
+    safe_fs.rejectSymlinkPath(frames_dir) catch return false;
+
+    const full_path = try std.Io.Dir.path.join(allocator, &.{ frames_dir, file_name });
+    defer allocator.free(full_path);
+    safe_fs.rejectSymlinkPath(full_path) catch return false;
+
+    const io = safe_fs.defaultIo();
+    const st = std.Io.Dir.cwd().statFile(io, full_path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file) return false;
+
+    var decoded = png_io.loadPng(allocator, full_path) catch return false;
+    defer decoded.deinit(allocator);
+    const w: u32 = 3840;
+    const h: u32 = 2160;
+    if (decoded.width != w or decoded.height != h) return false;
+
+    const expected = try allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    defer allocator.free(expected);
+    var canvas = Canvas{ .w = w, .h = h, .px = expected };
+    drawStudioBase(&canvas);
+    if (is_palette) drawCommandPaletteOverlay(&canvas);
+
+    if (!std.mem.eql(u8, decoded.pixels, expected)) return false;
+
+    std.Io.Dir.cwd().deleteFile(io, full_path) catch return false;
+    return true;
+}
 
 const Rgba = [4]u8;
 

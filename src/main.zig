@@ -19,6 +19,8 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
+    \\                   [--duration <sec>] [--fps 24|30|60]
+    \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
@@ -72,6 +74,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     } else if (std.mem.eql(u8, cmd, "init")) {
         try cmdInit(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "meta")) {
+        try cmdMeta(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "capture")) {
         try cmdCapture(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "open")) {
@@ -215,11 +219,13 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.
 
 fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]\n", .{});
+        failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored] [--duration <sec>] [--fps 24|30|60]\n", .{});
     }
     const dir = args[0];
     var preset: stage_mod.PresetKind = .macro_reveal;
     var scored = false;
+    var duration_sec: ?f64 = null;
+    var fps: ?u32 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -228,6 +234,20 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
             preset = try stage_mod.PresetKind.fromString(args[i]);
         } else if (std.mem.eql(u8, args[i], "--scored")) {
             scored = true;
+        } else if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
+            i += 1;
+            const d = std.fmt.parseFloat(f64, args[i]) catch failExit(stderr, "Invalid --duration '{s}'.\n", .{args[i]});
+            if (!std.math.isFinite(d) or d <= 0.0 or d > 600.0) {
+                failExit(stderr, "Invalid --duration '{s}': must be in (0, 600] seconds.\n", .{args[i]});
+            }
+            duration_sec = d;
+        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
+            i += 1;
+            const f = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
+            if (f != 24 and f != 30 and f != 60) {
+                failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{args[i]});
+            }
+            fps = f;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{args[i]});
         }
@@ -244,13 +264,86 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     try safe_fs.ensureDirPath(out_dir);
 
     const project_name = std.Io.Dir.path.basename(dir);
-    const s = if (scored) stage_mod.makeScoredPreset(project_name, preset) else stage_mod.makePreset(project_name, preset);
-    try stage_mod.saveAtomic(allocator, stage_path, &s);
+    var built = try stage_mod.makePresetWithOptions(allocator, project_name, preset, scored, duration_sec, fps);
+    defer built.deinit();
+    try stage_mod.saveAtomic(allocator, stage_path, &built.stage);
     try sample_assets.generateSampleFrames(allocator, frames_dir);
 
     try stdout.print("Initialized Dolly project in {s}\n", .{dir});
-    try stdout.print("  stage:  {s} (preset={s}, schema=v{s}{s})\n", .{ stage_path, @tagName(preset), s.schema_version, if (scored) ", scored" else "" });
+    try stdout.print("  stage:  {s} (preset={s}, duration={d:.2}s @ {d}fps, schema=v{s}{s})\n", .{
+        stage_path,
+        @tagName(preset),
+        built.stage.meta.duration_sec,
+        built.stage.meta.fps,
+        built.stage.schema_version,
+        if (scored) ", scored" else "",
+    });
     try stdout.print("  frames: {s}/01-studio.png, 02-command-palette.png (3840x2160 @4x)\n", .{frames_dir});
+}
+
+fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]\n", .{});
+    }
+    const dir = args[0];
+    var duration_sec: ?f64 = null;
+    var fps: ?u32 = null;
+    var seed: ?u32 = null;
+    var name: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--duration") and i + 1 < args.len) {
+            i += 1;
+            const d = std.fmt.parseFloat(f64, args[i]) catch failExit(stderr, "Invalid --duration '{s}'.\n", .{args[i]});
+            if (!std.math.isFinite(d) or d <= 0.0 or d > 600.0) {
+                failExit(stderr, "Invalid --duration '{s}': must be in (0, 600] seconds.\n", .{args[i]});
+            }
+            duration_sec = d;
+        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
+            i += 1;
+            const f = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
+            if (f != 24 and f != 30 and f != 60) {
+                failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{args[i]});
+            }
+            fps = f;
+        } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
+            i += 1;
+            seed = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --seed '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--name") and i + 1 < args.len) {
+            i += 1;
+            if (args[i].len == 0) failExit(stderr, "Invalid --name: must be non-empty.\n", .{});
+            name = args[i];
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly meta`.\n", .{args[i]});
+        }
+    }
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
+    defer allocator.free(stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+
+    var s = loaded.stage().*;
+    const changed = duration_sec != null or fps != null or seed != null or name != null;
+    if (duration_sec) |d| s.meta.duration_sec = d;
+    if (fps) |f| s.meta.fps = f;
+    if (seed) |sd| s.meta.seed = sd;
+    if (name) |n| s.meta.name = n;
+    try s.validate();
+    if (changed) {
+        try stage_mod.saveAtomic(allocator, stage_path, &s);
+    }
+
+    try stdout.print("Meta ({s}): name={s} duration={d:.2}s fps={d} resolution={d}x{d} seed={d}\n", .{
+        stage_path,
+        s.meta.name,
+        s.meta.duration_sec,
+        s.meta.fps,
+        s.meta.resolution[0],
+        s.meta.resolution[1],
+        s.meta.seed,
+    });
 }
 
 fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {

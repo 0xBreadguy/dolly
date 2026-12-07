@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("project/stage.zig");
+const sample_assets = @import("project/sample_assets.zig");
 const safe_fs = @import("project/safe_fs.zig");
 const timeline_mod = @import("project/timeline.zig");
 const watcher_mod = @import("project/watcher.zig");
@@ -4234,5 +4235,82 @@ test "v0.3.0: virtual_px click_to_focus, agent-aimable set_loupe, and inspector 
         try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.vp.loupe_uv[0], 1e-3);
         try std.testing.expectApproxEqAbs(@as(f32, 0.58), app.vp.loupe_uv[1], 1e-3);
         try std.testing.expectEqual(undo_mid, app.session.undo_stack.items.len);
+    }
+}
+
+test "v0.3.0: init --duration scaling and capture starter-sample cleanup safety" {
+    const allocator = std.testing.allocator;
+    const io = safe_fs.defaultIo();
+
+    // 1. `makePresetWithOptions` scales duration, keyframes, states, cues, and scored stem envelopes.
+    {
+        var built = try stage_mod.makePresetWithOptions(allocator, "long-score", .macro_reveal, true, 12.0, 30);
+        defer built.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 12.0), built.stage.meta.duration_sec, 1e-6);
+        try std.testing.expectEqual(@as(u32, 30), built.stage.meta.fps);
+        try std.testing.expectEqual(@as(usize, 3), built.stage.keyframes.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), built.stage.keyframes[0].t_sec, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 6.0), built.stage.keyframes[1].t_sec, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 12.0), built.stage.keyframes[2].t_sec, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 6.0), built.stage.states[1].t_sec, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 6.0), built.stage.cues[1].t_sec, 1e-6);
+
+        const stems = built.stage.audio.?.stems.?;
+        try std.testing.expectApproxEqAbs(@as(f64, 11.6), stems[1].source.tone.end_sec.?, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 11.65), stems[2].source.noise.end_sec.?, 1e-6);
+
+        try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "bad", .macro_reveal, false, 0.0, null));
+        try std.testing.expectError(error.InvalidDuration, stage_mod.makePresetWithOptions(allocator, "bad", .macro_reveal, false, 999.0, null));
+        try std.testing.expectError(error.InvalidFps, stage_mod.makePresetWithOptions(allocator, "bad", .macro_reveal, false, null, 45));
+    }
+
+    // 2. Capturing into a freshly initialized project removes unmodified starter sample frames,
+    //    while preserving any user-modified frame even if it shares the starter filename.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer allocator.free(dir_path);
+        const frames_dir = try std.Io.Dir.path.join(allocator, &.{ dir_path, "frames" });
+        defer allocator.free(frames_dir);
+        const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "stage.json" });
+        defer allocator.free(stage_path);
+
+        try safe_fs.ensureDirPath(frames_dir);
+        const preset = stage_mod.makeScoredPreset("cap-clean", .macro_reveal);
+        try stage_mod.saveAtomic(allocator, stage_path, &preset);
+        try sample_assets.generateSampleFrames(allocator, frames_dir);
+
+        const p_studio = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "01-studio.png" });
+        defer allocator.free(p_studio);
+        const p_palette = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
+        defer allocator.free(p_palette);
+        const p_cap = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "01-capture.png" });
+        defer allocator.free(p_cap);
+
+        // Write a tiny captured frame and sync captured states into the fresh starter project.
+        const px: [64]u8 = @splat(80);
+        try png_io.savePng(allocator, p_cap, 4, 4, &px, false);
+
+        const captured = [_]capture_mod.CapturedState{
+            .{ .id = "home", .label = "Home", .rel_path = "frames/01-capture.png", .t_sec = 0.0 },
+        };
+        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured);
+
+        // Unmodified starter frames must be cleaned out; captured frame remains.
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p_studio, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p_palette, .{}));
+        _ = try std.Io.Dir.cwd().statFile(io, p_cap, .{});
+
+        // Now reset to starter stage + starter frames, but replace `01-studio.png` with user art!
+        try stage_mod.saveAtomic(allocator, stage_path, &preset);
+        try sample_assets.generateSampleFrames(allocator, frames_dir);
+        try png_io.savePng(allocator, p_studio, 4, 4, &px, false);
+
+        try capture_mod.syncCapturedStatesIntoStage(allocator, dir_path, 1280, 720, &captured);
+
+        // User-modified `01-studio.png` MUST be preserved; unmodified `02-command-palette.png` removed.
+        _ = try std.Io.Dir.cwd().statFile(io, p_studio, .{});
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p_palette, .{}));
     }
 }

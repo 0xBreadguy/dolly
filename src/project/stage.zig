@@ -971,3 +971,92 @@ pub fn makeScoredPreset(name: []const u8, preset: PresetKind) Stage {
     };
     return s;
 }
+
+pub const OwnedPresetStage = struct {
+    arena: std.heap.ArenaAllocator,
+    stage: Stage,
+
+    pub fn deinit(self: *OwnedPresetStage) void {
+        self.arena.deinit();
+    }
+};
+
+/// Builds a preset (optionally scored) with an explicit `duration_sec` and/or `fps`, scaling
+/// keyframe, state, cue, and procedural stem envelope times proportionally from the 4.0s default.
+pub fn makePresetWithOptions(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    preset: PresetKind,
+    scored: bool,
+    duration_sec: ?f64,
+    fps: ?u32,
+) !OwnedPresetStage {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var s = if (scored) makeScoredPreset(name, preset) else makePreset(name, preset);
+    if (fps) |f| {
+        if (f != 24 and f != 30 and f != 60) return error.InvalidFps;
+        s.meta.fps = f;
+    }
+
+    if (duration_sec) |dur| {
+        if (!std.math.isFinite(dur) or dur <= 0.0 or dur > 600.0) return error.InvalidDuration;
+        const base_dur = s.meta.duration_sec;
+        if (@abs(dur - base_dur) > 1e-9) {
+            const scale = dur / base_dur;
+            s.meta.duration_sec = dur;
+
+            const states_copy = try a.dupe(UiState, s.states);
+            for (states_copy) |*st| {
+                if (st.t_sec > 0.0) st.t_sec = @min(dur, st.t_sec * scale);
+            }
+            s.states = states_copy;
+
+            const kfs_copy = try a.dupe(Keyframe, s.keyframes);
+            for (kfs_copy, 0..) |*kf, idx| {
+                if (kf.t_sec > 0.0) {
+                    kf.t_sec = if (idx + 1 == kfs_copy.len and @abs(kf.t_sec - base_dur) < 1e-6)
+                        dur
+                    else
+                        @min(dur, kf.t_sec * scale);
+                }
+            }
+            s.keyframes = kfs_copy;
+
+            const cues_copy = try a.dupe(Cue, s.cues);
+            for (cues_copy) |*c| {
+                if (c.t_sec > 0.0) c.t_sec = @min(dur, c.t_sec * scale);
+            }
+            s.cues = cues_copy;
+
+            if (s.audio) |*aud| {
+                if (aud.stems) |orig_stems| {
+                    const stems_copy = try a.dupe(AudioStem, orig_stems);
+                    for (stems_copy) |*st| {
+                        switch (st.source) {
+                            .tone => |*tn| {
+                                if (tn.end_sec) |orig_end| {
+                                    const tail_margin = @max(0.0, base_dur - orig_end);
+                                    tn.end_sec = if (dur > tail_margin + 0.2) dur - tail_margin else orig_end * scale;
+                                }
+                            },
+                            .noise => |*ns| {
+                                if (ns.end_sec) |orig_end| {
+                                    const tail_margin = @max(0.0, base_dur - orig_end);
+                                    ns.end_sec = if (dur > tail_margin + 0.2) dur - tail_margin else orig_end * scale;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                    aud.stems = stems_copy;
+                }
+            }
+        }
+    }
+
+    try s.validate();
+    return .{ .arena = arena, .stage = s };
+}

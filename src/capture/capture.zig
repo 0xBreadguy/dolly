@@ -1,6 +1,7 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
+const sample_assets = @import("../project/sample_assets.zig");
 
 pub const CaptureOptions = struct {
     url: []const u8,
@@ -472,7 +473,7 @@ pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
     return captured.len;
 }
 
-fn syncCapturedStatesIntoStage(
+pub fn syncCapturedStatesIntoStage(
     allocator: std.mem.Allocator,
     project_dir: []const u8,
     logical_w: u32,
@@ -494,6 +495,21 @@ fn syncCapturedStatesIntoStage(
     else
         stage_mod.makePreset(std.Io.Dir.path.basename(project_dir), .macro_reveal);
 
+    // Track whether the existing project only contained starter sample states so we can clean out
+    // unused, unmodified starter sample PNGs after updating stage.json (never touching user art).
+    var had_starter_studio = false;
+    var had_starter_palette = false;
+    var all_prior_were_starters = loaded_opt != null and s.states.len > 0;
+    for (s.states) |st| {
+        if (std.mem.eql(u8, st.source, sample_assets.SAMPLE_STUDIO_REL)) {
+            had_starter_studio = true;
+        } else if (std.mem.eql(u8, st.source, sample_assets.SAMPLE_PALETTE_REL)) {
+            had_starter_palette = true;
+        } else {
+            all_prior_were_starters = false;
+        }
+    }
+
     var new_states = try allocator.alloc(stage_mod.UiState, captured.len);
     defer allocator.free(new_states);
     var new_cues: std.ArrayList(stage_mod.Cue) = .empty;
@@ -507,8 +523,12 @@ fn syncCapturedStatesIntoStage(
     }
 
     var max_state_t: f64 = 0.0;
+    var new_uses_studio = false;
+    var new_uses_palette = false;
     for (captured, 0..) |cap, i| {
         max_state_t = @max(max_state_t, cap.t_sec);
+        if (std.mem.eql(u8, cap.rel_path, sample_assets.SAMPLE_STUDIO_REL)) new_uses_studio = true;
+        if (std.mem.eql(u8, cap.rel_path, sample_assets.SAMPLE_PALETTE_REL)) new_uses_palette = true;
         new_states[i] = .{
             .id = cap.id,
             .label = cap.label,
@@ -547,4 +567,15 @@ fn syncCapturedStatesIntoStage(
     s.cues = new_cues.items;
     s.surface.virtual_resolution = .{ logical_w, logical_h };
     try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    // Clean out unused starter sample frames ONLY when replacing starter sample states and ONLY
+    // when the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames.
+    if (all_prior_were_starters) {
+        if (had_starter_studio and !new_uses_studio) {
+            _ = sample_assets.removeIfUnmodifiedSampleFrame(allocator, project_dir, sample_assets.SAMPLE_STUDIO_FILE) catch {};
+        }
+        if (had_starter_palette and !new_uses_palette) {
+            _ = sample_assets.removeIfUnmodifiedSampleFrame(allocator, project_dir, sample_assets.SAMPLE_PALETTE_FILE) catch {};
+        }
+    }
 }

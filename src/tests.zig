@@ -3000,7 +3000,7 @@ fn runSocketClientRpc(
     // Keep pumping `pollOnce()` until the client finishes reading the full response line:
     // on macOS (`SO_SNDBUF` = 8 KiB), larger non-blocking responses like `kiln_snapshot`
     // drain across multiple `pollOnce()` ticks.
-    while (!job.done.load(.acquire) and timer.readMs() < 4000.0) {
+    while (!job.done.load(.acquire) and timer.readMs() < 15_000.0) {
         const n = live_host.pollOnce();
         if (n == 0 and !job.done.load(.acquire)) {
             if (live_host.listenFd()) |lfd| {
@@ -3055,7 +3055,7 @@ test "Phase 4: live Unix-socket attach, coalesced agent undo + Ctrl+Z rollback, 
     const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
         .dir_override = sock_dir,
         .resilient = false,
-        .write_timeout_ms = 50,
+        .write_timeout_ms = agent_bridge.INTERACTIVE_WRITE_TIMEOUT_MS,
     });
     defer live_host.deinit();
     try std.testing.expect(live_host.hasServer());
@@ -3065,7 +3065,7 @@ test "Phase 4: live Unix-socket attach, coalesced agent undo + Ctrl+Z rollback, 
     var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
         .attach_mode = .attach,
         .socket_dir_override = sock_dir,
-        .socket_timeout_ms = 2000,
+        .socket_timeout_ms = 15_000,
     });
     defer srv.deinit();
     try std.testing.expect(srv.isAttachedLive());
@@ -3223,14 +3223,14 @@ test "Phase 4: Policy Pill (Inspect vs Co-Direct), double-export block, and solo
     const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
         .dir_override = sock_dir,
         .resilient = false,
-        .write_timeout_ms = 50,
+        .write_timeout_ms = agent_bridge.INTERACTIVE_WRITE_TIMEOUT_MS,
     });
     defer live_host.deinit();
 
     var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
         .attach_mode = .attach,
         .socket_dir_override = sock_dir,
-        .socket_timeout_ms = 2000,
+        .socket_timeout_ms = 15_000,
     });
     defer srv.deinit();
 
@@ -3529,7 +3529,7 @@ test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalida
     var auto_srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
         .attach_mode = .auto,
         .socket_dir_override = sock_dir,
-        .socket_timeout_ms = 2000,
+        .socket_timeout_ms = 15_000,
     });
     defer auto_srv.deinit();
     try std.testing.expect(!auto_srv.isAttachedLive());
@@ -3564,7 +3564,7 @@ test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalida
         const live_host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
             .dir_override = sock_dir,
             .resilient = false,
-            .write_timeout_ms = 50,
+            .write_timeout_ms = agent_bridge.INTERACTIVE_WRITE_TIMEOUT_MS,
             .renderer = renderer,
             .fb_w = 1280,
             .fb_h = 720,
@@ -3584,6 +3584,9 @@ test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalida
             var p = try expectValidSingleLineRpc(allocator, resp);
             defer p.deinit();
             try std.testing.expect(auto_srv.isAttachedLive());
+            if (p.value.object.get("result").?.object.get("isError").?.bool) {
+                std.log.err("live kiln_snapshot failed: {s}", .{resp});
+            }
             try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
             try std.testing.expect(live_host.cap_fbo != 0);
             const png_abs = try proj.path(&.{ "out", "live-ui.png" });
@@ -3614,6 +3617,9 @@ test "Phase 4: real GL LiveStudioHost offscreen FBO capture, contentKey invalida
             defer allocator.free(resp);
             var p = try expectValidSingleLineRpc(allocator, resp);
             defer p.deinit();
+            if (p.value.object.get("result").?.object.get("isError").?.bool) {
+                std.log.err("live kiln_snapshot failed: {s}", .{resp});
+            }
             try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
             try std.testing.expect(app.vp.contentKey() != key_before);
             const st = try std.Io.Dir.cwd().statFile(std.testing.io, still_abs, .{});

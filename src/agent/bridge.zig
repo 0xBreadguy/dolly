@@ -216,6 +216,9 @@ pub const LiveStudioHost = struct {
     /// True while processing a live `kiln_seek` RPC so focus/reticle/scroll springs can settle
     /// without advancing film playback or rewinding `app.clock_sec`.
     in_live_seek: bool = false,
+    /// True after `handleSocketLine` has already rendered a fresh offscreen capture frame for a
+    /// read-only `snapshot` command so `capturePngCb` / `probePixelCb` skip a redundant 2nd render.
+    rendered_snapshot_frame: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -543,8 +546,11 @@ pub const LiveStudioHost = struct {
         const self: *LiveStudioHost = @ptrCast(@alignCast(raw));
         const out_fd = self.output_dir_fd orelse return error.CaptureOutputDirUnavailable;
         try png_mod.validateSafeRelativePath(rel_path);
-        // Always render a fresh frame into the offscreen capture FBO so we never read a stale or swapped backbuffer.
-        self.agent_session.renderCurrent(self.backendHooks());
+        // Ensure the offscreen capture FBO holds a fresh frame for this snapshot (skip a duplicate
+        // render when `handleSocketLine` already rendered this read-only `snapshot` command).
+        if (!self.rendered_snapshot_frame) {
+            self.agent_session.renderCurrent(self.backendHooks());
+        }
         const fbo = try self.ensureCaptureFbo();
         const rgba = try png_mod.readFramebufferRgba(self.allocator, fbo, self.cap_w, self.cap_h);
         defer self.allocator.free(rgba);
@@ -560,7 +566,9 @@ pub const LiveStudioHost = struct {
             return masked;
         }
         const fbo = self.ensureCaptureFbo() catch return .{ 0, 0, 0, 0 };
-        self.agent_session.renderCurrent(self.backendHooks());
+        if (!self.rendered_snapshot_frame) {
+            self.agent_session.renderCurrent(self.backendHooks());
+        }
         return png_mod.probePixel(fbo, self.cap_w, self.cap_h, x, y);
     }
 
@@ -682,8 +690,12 @@ pub const LiveStudioHost = struct {
 
         // Always rebuild live layout & SemanticTree before `act` or `snapshot` so user edits
         // (e.g. selecting a keyframe or opening a panel) never leave a stale hit-test tree.
+        const prev_rendered = self.rendered_snapshot_frame;
+        self.rendered_snapshot_frame = false;
+        defer self.rendered_snapshot_frame = prev_rendered;
         if (is_act or is_snapshot or self.agent_session.clock.frame_index == 0) {
             self.agent_session.renderCurrent(self.backendHooks());
+            if (is_snapshot) self.rendered_snapshot_frame = true;
         }
 
         const prev_seek = self.in_live_seek;

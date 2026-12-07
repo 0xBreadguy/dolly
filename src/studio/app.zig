@@ -2622,8 +2622,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 
     while (running) {
         const raw_wait_ms = pacer.status.waitTimeoutMs();
+        const socket_cap_ms: i32 = if (live_host.hasClients()) 8 else 50;
         const wait_ms: i32 = if (live_host.hasServer())
-            (if (raw_wait_ms < 0) 50 else @min(raw_wait_ms, 50))
+            (if (raw_wait_ms < 0) socket_cap_ms else @min(raw_wait_ms, socket_cap_ms))
         else
             raw_wait_ms;
         var pointer_moved = false;

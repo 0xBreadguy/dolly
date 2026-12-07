@@ -30,8 +30,10 @@ pub const CustomTool = kiln_agent.mcp.CustomTool;
 pub const CustomToolHandler = kiln_agent.mcp.CustomToolHandler;
 pub const Transport = kiln_agent.mcp.Transport;
 pub const DEFAULT_SOCKET_TIMEOUT_MS: i32 = kiln_agent.socket.DEFAULT_TIMEOUT_MS;
-/// Short write timeout for the interactive 60fps Studio loop so a slow client never stalls UI.
-pub const INTERACTIVE_WRITE_TIMEOUT_MS: i32 = 50;
+/// Non-blocking outbound stall timeout (ms) for the interactive Studio loop: `pollOnce()` never
+/// blocks, and 500 ms gives macOS's 8 KiB AF_UNIX `SO_SNDBUF` ample headroom to drain large
+/// semantic snapshots across frames while still evicting permanently stalled clients quickly.
+pub const INTERACTIVE_WRITE_TIMEOUT_MS: i32 = 500;
 /// 4 MiB line limit for MCP and live Unix-socket traffic so full `stage.json` / semantic snapshots fit cleanly.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -294,6 +296,11 @@ pub const LiveStudioHost = struct {
 
     pub fn hasServer(self: *const LiveStudioHost) bool {
         return self.server != null;
+    }
+
+    pub fn hasClients(self: *const LiveStudioHost) bool {
+        if (self.server) |*srv| return srv.clientCount() > 0;
+        return false;
     }
 
     pub fn socketPath(self: *const LiveStudioHost) ?[]const u8 {

@@ -2975,8 +2975,10 @@ fn runSocketClientRpc(
         line: []const u8,
         out: ?[]u8 = null,
         err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
             var w: std.Io.Writer.Allocating = .init(self.alloc);
             self.mcp.handleJsonLine(self.line, &w.writer) catch |e| {
                 w.deinit();
@@ -2995,13 +2997,15 @@ fn runSocketClientRpc(
     var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
 
     const timer = safe_fs.Timer.start();
-    var handled: usize = 0;
-    while (handled == 0 and timer.readMs() < 4000.0) {
-        handled += live_host.pollOnce();
-        if (handled == 0) {
+    // Keep pumping `pollOnce()` until the client finishes reading the full response line:
+    // on macOS (`SO_SNDBUF` = 8 KiB), larger non-blocking responses like `kiln_snapshot`
+    // drain across multiple `pollOnce()` ticks.
+    while (!job.done.load(.acquire) and timer.readMs() < 4000.0) {
+        const n = live_host.pollOnce();
+        if (n == 0 and !job.done.load(.acquire)) {
             if (live_host.listenFd()) |lfd| {
                 var pfd = [1]std.c.pollfd{.{ .fd = lfd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.c.poll(&pfd, 1, 5);
+                _ = std.c.poll(&pfd, 1, 1);
             } else {
                 std.Thread.yield() catch {};
             }

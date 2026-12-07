@@ -4654,3 +4654,631 @@ test "v0.3.0: GPU-backed headless MCP (--headless --gpu) and scripted Studio rec
         try std.testing.expectEqualStrings(stage_before, stage_after);
     }
 }
+
+// ---- v0.3.0 review fixes: WS-R ----
+// Scripted recorder (`dolly open --record`): private stage copy, signals, strict scripts, failed
+// MCP calls, targets, timing, audio length, refused tools, CLI flags and output aliasing.
+
+fn wsrWriteFrames(alloc: std.mem.Allocator, proj_dir: []const u8) !void {
+    const fdir = try std.Io.Dir.path.join(alloc, &.{ proj_dir, "frames" });
+    defer alloc.free(fdir);
+    try safe_fs.ensureDirPath(fdir);
+    var px1: [64 * 36 * 4]u8 = undefined;
+    var px2: [64 * 36 * 4]u8 = undefined;
+    for (0..64 * 36) |idx| {
+        px1[idx * 4 + 0] = 36;
+        px1[idx * 4 + 1] = 88;
+        px1[idx * 4 + 2] = 180;
+        px1[idx * 4 + 3] = 255;
+        px2[idx * 4 + 0] = 190;
+        px2[idx * 4 + 1] = 120;
+        px2[idx * 4 + 2] = 48;
+        px2[idx * 4 + 3] = 255;
+    }
+    const p1 = try std.Io.Dir.path.join(alloc, &.{ fdir, "01-studio.png" });
+    defer alloc.free(p1);
+    const p2 = try std.Io.Dir.path.join(alloc, &.{ fdir, "02-command-palette.png" });
+    defer alloc.free(p2);
+    try png_io.savePng(alloc, p1, 64, 36, &px1, false);
+    try png_io.savePng(alloc, p2, 64, 36, &px2, false);
+}
+
+/// One recorder fixture: a project with frames, a short private `tmp_root` (so the live socket
+/// stays under `sockaddr_un` limits), a `renders/` output dir, and the stage's bytes + mtime.
+const WsrRec = struct {
+    proj: TestProject,
+    tmp_root: []u8,
+    out_dir: []u8,
+    stage_before: []u8,
+    stage_mtime: i96,
+    failure: studio_recorder.RecordFailure = .{},
+
+    fn init(tag: []const u8, scored: bool) !WsrRec {
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        const preset = if (scored) stage_mod.makeScoredPreset("wsr-rec", .macro_reveal) else stage_mod.makePreset("wsr-rec", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        errdefer proj.deinit();
+        try wsrWriteFrames(allocator, proj.dir_path);
+        const tmp_root = try makeShortTestSockDir(allocator, tag);
+        errdefer allocator.free(tmp_root);
+        const out_dir = try proj.path(&.{"renders"});
+        errdefer allocator.free(out_dir);
+        try safe_fs.ensureDirPath(out_dir);
+        const stage_before = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+        errdefer allocator.free(stage_before);
+        const st = try std.Io.Dir.cwd().statFile(io, proj.stage_path, .{});
+        return .{
+            .proj = proj,
+            .tmp_root = tmp_root,
+            .out_dir = out_dir,
+            .stage_before = stage_before,
+            .stage_mtime = st.mtime.nanoseconds,
+        };
+    }
+
+    fn deinit(self: *WsrRec) void {
+        const allocator = std.testing.allocator;
+        std.Io.Dir.cwd().deleteTree(std.testing.io, self.tmp_root) catch {};
+        allocator.free(self.tmp_root);
+        allocator.free(self.out_dir);
+        allocator.free(self.stage_before);
+        self.proj.deinit();
+    }
+
+    fn file(self: *const WsrRec, name: []const u8) ![]u8 {
+        return std.Io.Dir.path.join(std.testing.allocator, &.{ self.out_dir, name });
+    }
+
+    fn writeScript(self: *const WsrRec, name: []const u8, json: []const u8) ![]u8 {
+        const p = try self.file(name);
+        errdefer std.testing.allocator.free(p);
+        try safe_fs.writeFileAtomicNoSymlink(p, json);
+        return p;
+    }
+
+    fn opts(self: *WsrRec, script: []const u8, out: []const u8) studio_recorder.RecordOptions {
+        self.failure = .{};
+        return .{
+            .project_dir = self.proj.dir_path,
+            .script_path = script,
+            .out_path = out,
+            .tmp_root = self.tmp_root,
+            .failure = &self.failure,
+        };
+    }
+
+    /// The project's stage.json was never written: same bytes AND same mtime.
+    fn expectStageUntouched(self: *const WsrRec) !void {
+        const io = std.testing.io;
+        const now = try std.Io.Dir.cwd().readFileAlloc(io, self.proj.stage_path, std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(now);
+        try std.testing.expectEqualStrings(self.stage_before, now);
+        const st = try std.Io.Dir.cwd().statFile(io, self.proj.stage_path, .{});
+        try std.testing.expectEqual(self.stage_mtime, st.mtime.nanoseconds);
+    }
+
+    /// No private dir, no temp film or temp file beside the outputs, and nothing under `<project>/out`.
+    fn expectNoLeftovers(self: *const WsrRec) !void {
+        const io = std.testing.io;
+        {
+            var d = try std.Io.Dir.cwd().openDir(io, self.tmp_root, .{ .iterate = true });
+            defer d.close(io);
+            var it = d.iterate();
+            while (try it.next(io)) |entry| {
+                std.debug.print("leftover in recorder tmp_root: {s}\n", .{entry.name});
+                return error.TempLeftover;
+            }
+        }
+        {
+            var d = try std.Io.Dir.cwd().openDir(io, self.out_dir, .{ .iterate = true });
+            defer d.close(io);
+            var it = d.iterate();
+            while (try it.next(io)) |entry| {
+                if (std.mem.find(u8, entry.name, ".recording-") != null or std.mem.startsWith(u8, entry.name, ".dolly-tmp-")) {
+                    std.debug.print("leftover beside outputs: {s}\n", .{entry.name});
+                    return error.TempLeftover;
+                }
+            }
+        }
+        const proj_out = try self.proj.path(&.{"out"});
+        defer std.testing.allocator.free(proj_out);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, proj_out, .{}));
+    }
+
+    fn expectFailureContains(self: *const WsrRec, needle: []const u8) !void {
+        if (std.mem.find(u8, self.failure.message(), needle) == null) {
+            std.debug.print("failure message '{s}' lacks '{s}'\n", .{ self.failure.message(), needle });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+fn wsrSha256File(path: []const u8) ![32]u8 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(256 * 1024 * 1024));
+    defer std.testing.allocator.free(bytes);
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn wsrExpectParseError(raw: []const u8, needle: []const u8) !void {
+    var failure: studio_recorder.RecordFailure = .{};
+    try std.testing.expectError(error.InvalidRecordScript, studio_recorder.testing.parseScript(std.testing.allocator, raw, null, &failure));
+    if (std.mem.find(u8, failure.message(), needle) == null) {
+        std.debug.print("parse failure '{s}' lacks '{s}'\n", .{ failure.message(), needle });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn wsrExpectScheduleError(raw: []const u8, stage_dur: f64, needle: []const u8) !void {
+    var failure: studio_recorder.RecordFailure = .{};
+    try std.testing.expectError(error.InvalidRecordScript, studio_recorder.testing.scheduleFrames(std.testing.allocator, raw, stage_dur, &failure));
+    if (std.mem.find(u8, failure.message(), needle) == null) {
+        std.debug.print("schedule failure '{s}' lacks '{s}'\n", .{ failure.message(), needle });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "WS-R: record scripts parse strictly (types, fractions, pos+target, keys, tools)" {
+    const allocator = std.testing.allocator;
+    // A well-formed script with comments parses.
+    try studio_recorder.testing.parseScript(allocator,
+        \\{ "_note": "demo", "width": 960, "height": 540, "fps": 24, "duration_sec": 1.0, "events": [
+        \\  { "type": "human_click", "at_frame": 2.0, "target": "agent.policy", "uv": [0.5, 0.5], "_why": "x" },
+        \\  { "type": "human_key", "at_sec": 0.25, "key": "ctrl+z" },
+        \\  { "type": "mcp", "at_frame": 3, "tool": "kiln_act", "expect_error": true, "args": { "action": "export_start" } }
+        \\] }
+    , null, null);
+
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"target\": \"agent.policy\", \"pos\": [10, 10] } ] }", "use `pos` or `target`, not both");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_key\", \"key\": \"z\", \"target\": \"agent.policy\" } ] }", "`target` isn't supported here");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_text\", \"text\": \"hi\", \"target\": \"agent.policy\" } ] }", "`target` isn't supported here");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_frame\": 2.5, \"pos\": [1, 1] } ] }", "`at_frame` must be a whole number");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": \"1\", \"pos\": [1, 1] } ] }", "`at_sec` must be a number");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": 1e20, \"pos\": [1, 1] } ] }", "between 0 and 600 seconds");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": -0.5, \"pos\": [1, 1] } ] }", "between 0 and 600 seconds");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"at_sec\": 1, \"at_frame\": 2, \"pos\": [1, 1] } ] }", "not both");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_drag\", \"from\": [1, 1], \"to\": [2, 2], \"duration_frames\": 1e9 } ] }", "`duration_frames` must be between 0 and");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"target\": \"a\", \"uv\": [1.5, 0.5] } ] }", "within [0, 1]");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"pos\": [1, 1], \"at_secs\": 2 } ] }", "unknown field `at_secs`");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\", \"pos\": [1, 1], \"expect_error\": true } ] }", "`expect_error` only applies to mcp events");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_click\" } ] }", "needs `pos` or `target`");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_key\", \"key\": \"definitely-not-a-key\" } ] }", "unknown key");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"human_key\", \"key\": \"z\", \"mods\": [\"hyper\"] } ] }", "unknown modifier");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"mcp\", \"tool\": \"dolly_prepare_render\" } ] }", "unknown MCP tool");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"mcp\", \"tool\": \"act\", \"args\": [1] } ] }", "`args` must be a JSON object");
+    try wsrExpectParseError("{ \"events\": [ { \"type\": \"teleport\" } ] }", "unknown event type");
+    try wsrExpectParseError("{ \"width\": 1600.5 }", "`width` must be a whole number");
+    try wsrExpectParseError("{ \"fps\": 25 }", "`fps` must be 24, 30 or 60");
+    try wsrExpectParseError("{ \"widht\": 1600 }", "unknown field `widht`");
+}
+
+test "WS-R: record schedule keeps every event inside the film (drag release, 600 s cap, overlaps)" {
+    const allocator = std.testing.allocator;
+    // A zero-frame drag still spans one frame, so its pointer-up (frame 3) must fit: 4 frames is enough.
+    try std.testing.expectEqual(@as(u64, 4), try studio_recorder.testing.scheduleFrames(allocator,
+        \\{ "fps": 24, "_": 0, "duration_sec": 0.1667, "events": [
+        \\  { "type": "human_drag", "at_frame": 2, "duration_frames": 0, "from": [10, 10], "to": [20, 10] }
+        \\] }
+    , 0.1, null));
+    // ...but 3 frames is not: the release would be dropped, leaving Studio stuck in "user dragging".
+    try wsrExpectScheduleError(
+        \\{ "fps": 24, "duration_sec": 0.125, "events": [
+        \\  { "type": "human_drag", "at_frame": 2, "duration_frames": 0, "from": [10, 10], "to": [20, 10] }
+        \\] }
+    , 0.1, "ends at frame 3");
+    // An explicit duration shorter than an event is an error, not a silently dropped event.
+    try wsrExpectScheduleError(
+        \\{ "fps": 30, "duration_sec": 1.0, "events": [ { "type": "mcp", "at_sec": 1.5, "tool": "get_stage" } ] }
+    , 4.0, "`duration_sec` only gives frames 0..29");
+    // Derived duration is capped at 600 s: an event at exactly 600 s can't fit.
+    try wsrExpectScheduleError(
+        \\{ "fps": 24, "events": [ { "type": "mcp", "at_sec": 600, "tool": "get_stage" } ] }
+    , 4.0, "past the 600 s limit");
+    // Derived duration: last event + 0.5 s when that is longer than the stage.
+    try std.testing.expectEqual(@as(u64, 60), try studio_recorder.testing.scheduleFrames(allocator,
+        \\{ "fps": 24, "events": [ { "type": "mcp", "at_frame": 48, "tool": "get_stage" } ] }
+    , 1.0, null));
+    // Overlapping drags (and other pointer events inside a drag) are rejected.
+    try wsrExpectScheduleError(
+        \\{ "fps": 24, "duration_sec": 2, "events": [
+        \\  { "type": "human_drag", "at_frame": 2, "duration_frames": 6, "from": [10, 10], "to": [20, 10] },
+        \\  { "type": "human_drag", "at_frame": 8, "duration_frames": 2, "from": [10, 10], "to": [20, 10] }
+        \\] }
+    , 1.0, "pointer gestures can't overlap");
+    try wsrExpectScheduleError(
+        \\{ "fps": 24, "duration_sec": 2, "events": [
+        \\  { "type": "human_drag", "at_frame": 2, "duration_frames": 6, "from": [10, 10], "to": [20, 10] },
+        \\  { "type": "human_click", "at_frame": 5, "pos": [5, 5] }
+        \\] }
+    , 1.0, "pointer gestures can't overlap");
+    // MCP calls and keys during a drag are fine (that's the scripted refusal demo).
+    _ = try studio_recorder.testing.scheduleFrames(allocator,
+        \\{ "fps": 24, "duration_sec": 2, "events": [
+        \\  { "type": "human_drag", "at_frame": 2, "duration_frames": 6, "from": [10, 10], "to": [20, 10] },
+        \\  { "type": "mcp", "at_frame": 4, "tool": "get_stage" },
+        \\  { "type": "human_key", "at_frame": 4, "key": "left" },
+        \\  { "type": "human_click", "at_frame": 9, "pos": [5, 5] }
+        \\] }
+    , 1.0, null);
+}
+
+test "WS-R: MCP responses classify JSON-RPC errors, isError, ok:false and transport failures" {
+    const allocator = std.testing.allocator;
+    const C = studio_recorder.testing;
+    const ok = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"isError\":false}}\n", 7);
+    try std.testing.expect(!ok.failed and !ok.transport);
+    const rpc_err = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}}", 7);
+    try std.testing.expect(rpc_err.failed and !rpc_err.transport);
+    const is_err = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Boom\"}],\"isError\":true}}", 7);
+    try std.testing.expect(is_err.failed and !is_err.transport);
+    const ok_false = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":false,\\\"error\\\":\\\"action_refused\\\"}\"}],\"isError\":false}}", 7);
+    try std.testing.expect(ok_false.failed and !ok_false.transport);
+    const unresponsive = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":false,\\\"error\\\":\\\"studio_unresponsive\\\"}\"}],\"isError\":true}}", 7);
+    try std.testing.expect(unresponsive.failed and unresponsive.transport);
+    const wrong_id = try C.classify(allocator, "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[],\"isError\":false}}", 7);
+    try std.testing.expect(wrong_id.failed and wrong_id.transport);
+    const garbage = try C.classify(allocator, "not json", 7);
+    try std.testing.expect(garbage.failed and garbage.transport);
+    const empty = try C.classify(allocator, "", 7);
+    try std.testing.expect(empty.failed and empty.transport);
+}
+
+test "WS-R: dolly open rejects record-only flags without --record" {
+    const R = studio_recorder.strayRecordOnlyFlag;
+    try std.testing.expectEqualStrings("--out", R(&.{ "--out", "x.mp4" }).?);
+    try std.testing.expectEqualStrings("--codec", R(&.{ "--codec", "h264" }).?);
+    try std.testing.expectEqualStrings("--no-audio", R(&.{"--no-audio"}).?);
+    try std.testing.expectEqualStrings("--log", R(&.{ "--verify-studio", "shots", "--log", "a.jsonl" }).?);
+    try std.testing.expectEqualStrings("--size", R(&.{ "--size", "800x600", "--audio" }).?);
+    try std.testing.expect(R(&.{}) == null);
+    try std.testing.expect(R(&.{ "--verify-studio", "shots" }) == null);
+    // A flag value is not a flag: `--verify-studio --out` names a directory called "--out".
+    try std.testing.expect(R(&.{ "--verify-studio", "--out" }) == null);
+    try std.testing.expect(R(&.{ "--record", "s.json", "--out", "f.mp4", "--codec", "h264", "--no-audio", "--log", "l.jsonl" }) == null);
+}
+
+test "WS-R: --out/--log can't alias stage.json, the script, or each other (nothing created)" {
+    const allocator = std.testing.allocator;
+    var rec = try WsrRec.init("wsr-alias", false);
+    defer rec.deinit();
+    const script = try rec.writeScript("alias.json", "{ \"fps\": 24, \"duration_sec\": 0.25 }");
+    defer allocator.free(script);
+
+    // `--out <project>/./stage.json` is still the stage.
+    const dotted_stage = try rec.proj.path(&.{ ".", "stage.json" });
+    defer allocator.free(dotted_stage);
+    try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, rec.opts(script, dotted_stage)));
+    try rec.expectFailureContains("stage.json");
+
+    try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, rec.opts(script, script)));
+    try rec.expectFailureContains("record script");
+
+    const film = try rec.file("film.mp4");
+    defer allocator.free(film);
+    var o = rec.opts(script, film);
+    o.log_path = film;
+    try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, o));
+    try rec.expectFailureContains("same file");
+
+    var o2 = rec.opts(script, film);
+    o2.log_path = rec.proj.stage_path;
+    try std.testing.expectError(error.OutputAliasesInput, studio_recorder.run(allocator, o2));
+
+    // A malformed script also fails before anything exists.
+    const bad = try rec.writeScript("bad.json", "{ \"events\": [ { \"type\": \"human_click\", \"pos\": [1, 1], \"target\": \"x\" } ] }");
+    defer allocator.free(bad);
+    try std.testing.expectError(error.InvalidRecordScript, studio_recorder.run(allocator, rec.opts(bad, film)));
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, film, .{}));
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+}
+
+test "WS-R: recording twice gives identical films; stage.json never written; zero-frame drag releases" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    var rec = try WsrRec.init("wsr-det", false);
+    defer rec.deinit();
+
+    // Frame 2: zero-frame drag on the picture (spans one frame, releases on frame 3).
+    // Frame 5: an MCP edit that would be refused (`user_dragging`) if the drag never released.
+    const script = try rec.writeScript("det.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.3,
+        \\  "events": [
+        \\    { "at_frame": 1, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.6 } },
+        \\    { "at_frame": 2, "type": "human_drag", "target": "stage.viewport", "from": [0.45, 0.5], "to": [0.55, 0.5], "duration_frames": 0 },
+        \\    { "at_frame": 5, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.4 } },
+        \\    { "at_frame": 6, "type": "mcp", "tool": "get_stage" }
+        \\  ] }
+    );
+    defer allocator.free(script);
+    const film_a = try rec.file("a.mp4");
+    defer allocator.free(film_a);
+    const film_b = try rec.file("b.mp4");
+    defer allocator.free(film_b);
+    const log_a = try rec.file("a.jsonl");
+    defer allocator.free(log_a);
+
+    var oa = rec.opts(script, film_a);
+    oa.log_path = log_a;
+    const sa = studio_recorder.run(allocator, oa) catch |err| {
+        std.debug.print("record failed: {s}\n", .{rec.failure.message()});
+        return err;
+    };
+    try std.testing.expectEqual(@as(u64, 7), sa.frames_recorded);
+    try std.testing.expectEqual(@as(u64, 3), sa.mcp_calls);
+    try std.testing.expectEqual(@as(u64, 1), sa.human_events);
+    try rec.expectStageUntouched();
+
+    const sb = try studio_recorder.run(allocator, rec.opts(script, film_b));
+    try std.testing.expectEqual(sa.frames_recorded, sb.frames_recorded);
+    try std.testing.expectEqualSlices(u8, &(try wsrSha256File(film_a)), &(try wsrSha256File(film_b)));
+
+    // The script's edits went to the private copy: get_stage saw 0.4, the real stage did not change.
+    const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log_a, allocator, .limited(1024 * 1024));
+    defer allocator.free(log_raw);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log_raw, "\n"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log_raw, "\"ok\":true"));
+    try std.testing.expect(std.mem.find(u8, log_raw, "user_dragging") == null);
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+}
+
+test "WS-R: failed MCP steps and expect_error both fail loudly, write the log, and leave the project alone" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    // Scored: its palette cue is labelled "Command Palette" like the screen, giving an ambiguous target.
+    var rec = try WsrRec.init("wsr-fail", true);
+    defer rec.deinit();
+    const film = try rec.file("film.mp4");
+    defer allocator.free(film);
+    const log = try rec.file("film.jsonl");
+    defer allocator.free(log);
+
+    // An existing film at --out must survive a failed recording byte-for-byte.
+    try safe_fs.writeFileAtomicNoSymlink(film, "OLD FILM");
+
+    // 1. An edit, then an unknown param: the second call fails the recording at frame 2.
+    const failing = try rec.writeScript("failing.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.5, "events": [
+        \\  { "at_frame": 1, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } },
+        \\  { "at_frame": 2, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.no_such_param", "value": 1 } }
+        \\] }
+    );
+    defer allocator.free(failing);
+    var o = rec.opts(failing, film);
+    o.log_path = log;
+    try std.testing.expectError(error.McpCallFailed, studio_recorder.run(allocator, o));
+    try rec.expectFailureContains("frame 2: events[1] MCP 'act' returned an error");
+    {
+        const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, allocator, .limited(1024 * 1024));
+        defer allocator.free(log_raw);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_raw, "\n"));
+        try std.testing.expect(std.mem.find(u8, log_raw, "\"ok\":false") != null);
+    }
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, film, allocator, .limited(1024));
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("OLD FILM", kept);
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+
+    // 2. expect_error on a call that succeeds is itself a failure.
+    const unexpected = try rec.writeScript("unexpected.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.25, "events": [
+        \\  { "at_frame": 1, "type": "mcp", "tool": "get_stage", "expect_error": true }
+        \\] }
+    );
+    defer allocator.free(unexpected);
+    try std.testing.expectError(error.McpUnexpectedSuccess, studio_recorder.run(allocator, rec.opts(unexpected, film)));
+    try rec.expectFailureContains("expected an error");
+
+    // 3. Targets resolve strictly against the live UI: missing, ambiguous, and disabled all fail
+    //    before anything is dispatched (no silent fallback to the window center).
+    const targets = [_]struct { json: []const u8, err: anyerror, needle: []const u8 }{
+        .{ .json = "{ \"width\": 960, \"height\": 540, \"fps\": 24, \"duration_sec\": 0.25, \"events\": [ { \"at_frame\": 1, \"type\": \"human_click\", \"target\": \"no.such.control\" } ] }", .err = error.UnknownTarget, .needle = "was not found" },
+        .{ .json = "{ \"width\": 960, \"height\": 540, \"fps\": 24, \"duration_sec\": 0.25, \"events\": [ { \"at_frame\": 1, \"type\": \"human_click\", \"target\": \"Command Palette\" } ] }", .err = error.AmbiguousTarget, .needle = "more than one control" },
+        .{ .json = "{ \"width\": 960, \"height\": 540, \"fps\": 24, \"duration_sec\": 0.25, \"events\": [ { \"at_frame\": 1, \"type\": \"human_click\", \"target\": \"history.undo\" } ] }", .err = error.TargetNotUsable, .needle = "is disabled" },
+        .{ .json = "{ \"width\": 960, \"height\": 540, \"fps\": 24, \"duration_sec\": 0.25, \"events\": [ { \"at_frame\": 1, \"type\": \"human_wheel\", \"target\": \"no.such.control\", \"dy\": 1 } ] }", .err = error.UnknownTarget, .needle = "human_wheel" },
+    };
+    for (targets) |t| {
+        const sp = try rec.writeScript("target.json", t.json);
+        defer allocator.free(sp);
+        try std.testing.expectError(t.err, studio_recorder.run(allocator, rec.opts(sp, film)));
+        try rec.expectFailureContains(t.needle);
+    }
+
+    const kept2 = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, film, allocator, .limited(1024));
+    defer allocator.free(kept2);
+    try std.testing.expectEqualStrings("OLD FILM", kept2);
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+}
+
+test "WS-R: record mode refuses file-writing tools and exports; --audio matches the video length" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    var rec = try WsrRec.init("wsr-refuse", true);
+    defer rec.deinit();
+    const film = try rec.file("refused.mp4");
+    defer allocator.free(film);
+    const log = try rec.file("refused.jsonl");
+    defer allocator.free(log);
+
+    const script = try rec.writeScript("refused.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.5, "audio": true, "events": [
+        \\  { "at_frame": 1, "type": "mcp", "tool": "render", "expect_error": true, "args": { "mode": "bounce" } },
+        \\  { "at_frame": 1, "type": "mcp", "tool": "verify_cues", "expect_error": true, "args": { "media_path": "x.mp4" } },
+        \\  { "at_frame": 2, "type": "mcp", "tool": "snapshot", "expect_error": true, "args": { "png_path": "shot.png" } },
+        \\  { "at_frame": 2, "type": "mcp", "tool": "kiln_snapshot", "expect_error": true, "args": { "png": "shot.png" } },
+        \\  { "at_frame": 3, "type": "mcp", "tool": "kiln_export_frame", "expect_error": true, "args": { "png": "f.png" } },
+        \\  { "at_frame": 3, "type": "mcp", "tool": "kiln_act", "expect_error": true, "args": { "action": "export_start" } },
+        \\  { "at_frame": 4, "type": "mcp", "tool": "snapshot" },
+        \\  { "at_frame": 4, "type": "mcp", "tool": "kiln_snapshot" },
+        \\  { "at_frame": 5, "type": "human_key", "key": "ctrl+e" },
+        \\  { "at_frame": 6, "type": "human_key", "key": "enter" }
+        \\] }
+    );
+    defer allocator.free(script);
+    var o = rec.opts(script, film);
+    o.log_path = log;
+    const summary = studio_recorder.run(allocator, o) catch |err| {
+        std.debug.print("record failed: {s}\n", .{rec.failure.message()});
+        return err;
+    };
+    try std.testing.expectEqual(@as(u64, 12), summary.frames_recorded);
+    try std.testing.expectEqual(@as(u64, 8), summary.mcp_calls);
+    {
+        const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(log_raw);
+        // Five synthesized refusals (their hint says "refuses <tool>") plus the export_start policy refusal.
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, log_raw, "refuses "));
+        try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, log_raw, "\"expect_error\":true"));
+        try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, log_raw, "\"ok\":false"));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_raw, "\"ok\":true"));
+    }
+    // No PNG, report, export or `out/` dir appeared anywhere in the project.
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+    const shot = try rec.proj.path(&.{"shot.png"});
+    defer allocator.free(shot);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, shot, .{}));
+
+    // --audio: the muxed soundtrack is trimmed to the 0.5 s video (the scored stage is 4 s long).
+    const probe = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0", film },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(probe.stdout);
+    defer allocator.free(probe.stderr);
+    try std.testing.expect(probe.term == .exited and probe.term.exited == 0);
+    var video_dur: ?f64 = null;
+    var audio_dur: ?f64 = null;
+    var lines = std.mem.tokenizeScalar(u8, probe.stdout, '\n');
+    while (lines.next()) |line| {
+        var cols = std.mem.splitScalar(u8, std.mem.trim(u8, line, " \r"), ',');
+        const kind = cols.next() orelse continue;
+        const dur = std.fmt.parseFloat(f64, cols.next() orelse continue) catch continue;
+        if (std.mem.eql(u8, kind, "video")) video_dur = dur;
+        if (std.mem.eql(u8, kind, "audio")) audio_dur = dur;
+    }
+    try std.testing.expect(video_dur != null and audio_dur != null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), video_dur.?, 0.01);
+    // AAC frames are 1024 samples (21.3 ms at 48 kHz), so allow priming + one frame of rounding.
+    try std.testing.expectApproxEqAbs(video_dur.?, audio_dur.?, 0.05);
+
+    // Without expect_error, a refused tool fails the recording with the refusal reason.
+    const plain = try rec.writeScript("plain.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.25, "events": [
+        \\  { "at_frame": 1, "type": "mcp", "tool": "render", "args": { "mode": "still" } }
+        \\] }
+    );
+    defer allocator.free(plain);
+    try std.testing.expectError(error.McpCallFailed, studio_recorder.run(allocator, rec.opts(plain, film)));
+    try rec.expectFailureContains("\"reason\":\"recording\"");
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+}
+
+test "WS-R: SIGINT/SIGTERM while a stub encoder blocks: bounded exit, child reaped, nothing published or clobbered" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    const Helper = struct {
+        /// Waits for the stub encoder to start, edits the REAL stage.json (a concurrent Studio edit),
+        /// then signals this process. Never signals if the stub never started (no handler installed).
+        fn run(pidfile: []const u8, stage_path: []const u8, edited: []const u8, sig: std.posix.SIG, sent_at: *?safe_fs.Timer) void {
+            var waited = safe_fs.Timer.start();
+            while (waited.readMs() < 60_000.0) {
+                if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, pidfile, std.testing.allocator, .limited(64))) |b| {
+                    defer std.testing.allocator.free(b);
+                    if (std.mem.endsWith(u8, b, "\n")) break;
+                } else |_| {}
+                var none: [0]std.c.pollfd = .{};
+                _ = std.c.poll(&none, 0, 20);
+            } else return;
+            safe_fs.writeFileAtomicNoSymlink(stage_path, edited) catch return;
+            // Give the recorder time to fill the pipe and block on the non-reading encoder.
+            var none: [0]std.c.pollfd = .{};
+            _ = std.c.poll(&none, 0, 400);
+            sent_at.* = safe_fs.Timer.start();
+            _ = std.c.kill(std.c.getpid(), sig);
+        }
+    };
+
+    for ([_]std.posix.SIG{ .INT, .TERM }) |sig| {
+        var rec = try WsrRec.init(if (sig == .INT) "wsr-sigint" else "wsr-sigterm", false);
+        defer rec.deinit();
+
+        const pidfile = try rec.file("stub.pid");
+        defer allocator.free(pidfile);
+        const stub = try rec.file("fake-ffmpeg.sh");
+        defer allocator.free(stub);
+        const stub_src = try std.fmt.allocPrint(allocator, "#!/bin/sh\necho $$ > '{s}'\nexec sleep 120\n", .{pidfile});
+        defer allocator.free(stub_src);
+        try safe_fs.writeFileAtomicNoSymlink(stub, stub_src);
+        const stub_z = try allocator.dupeSentinel(u8, stub, 0);
+        defer allocator.free(stub_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(stub_z, 0o755));
+
+        const film = try rec.file("film.mp4");
+        defer allocator.free(film);
+        try safe_fs.writeFileAtomicNoSymlink(film, "OLD FILM");
+        const script = try rec.writeScript("sig.json",
+            \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 2.0, "events": [
+            \\  { "at_frame": 1, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.9 } }
+            \\] }
+        );
+        defer allocator.free(script);
+
+        const edited = try std.fmt.allocPrint(allocator, "{s}\n", .{rec.stage_before});
+        defer allocator.free(edited);
+
+        var before: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &before);
+
+        var sent_at: ?safe_fs.Timer = null;
+        const thr = try std.Thread.spawn(.{}, Helper.run, .{ pidfile, rec.proj.stage_path, edited, sig, &sent_at });
+        var o = rec.opts(script, film);
+        o.ffmpeg_path = stub;
+        const result = studio_recorder.run(allocator, o);
+        thr.join();
+        try std.testing.expect(sent_at != null);
+        const exit_ms = sent_at.?.readMs();
+        try std.testing.expectError(error.Interrupted, result);
+        try std.testing.expectEqual(@as(u8, if (sig == .INT) 130 else 143), studio_recorder.interruptExitCode());
+        // Bounded: SIGTERM grace (2 s) plus teardown, nowhere near the stub's 120 s sleep.
+        try std.testing.expect(exit_ms < 15_000.0);
+
+        // The previous handler is back.
+        var after: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &after);
+        try std.testing.expectEqual(before.handler.handler, after.handler.handler);
+
+        // The stub was reaped (signal 0 on a zombie would still succeed).
+        const pid_raw = try std.Io.Dir.cwd().readFileAlloc(io, pidfile, allocator, .limited(64));
+        defer allocator.free(pid_raw);
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_raw, " \n"), 10);
+        const kill_rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
+        const kill_errno = std.c.errno(kill_rc);
+        try std.testing.expectEqual(@as(c_int, -1), kill_rc);
+        try std.testing.expectEqual(std.c.E.SRCH, kill_errno);
+
+        // The existing film is preserved, the concurrent edit to the real stage survives, and no
+        // temp file is left anywhere.
+        const kept = try std.Io.Dir.cwd().readFileAlloc(io, film, allocator, .limited(1024));
+        defer allocator.free(kept);
+        try std.testing.expectEqualStrings("OLD FILM", kept);
+        const stage_now = try std.Io.Dir.cwd().readFileAlloc(io, rec.proj.stage_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(stage_now);
+        try std.testing.expectEqualStrings(edited, stage_now);
+        try rec.expectNoLeftovers();
+    }
+}

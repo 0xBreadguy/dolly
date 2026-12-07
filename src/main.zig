@@ -25,7 +25,7 @@ const USAGE =
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
-    \\                    [--codec h264|hevc10|prores4444] [--audio] [--log <mcp-log.jsonl>]]
+    \\                    [--codec h264|hevc10|prores4444] [--audio | --no-audio] [--log <mcp-log.jsonl>]]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
@@ -269,10 +269,15 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     if (verify_out != null and record_script != null) {
         failExit(stderr, "Cannot combine --verify-studio and --record.\n", .{});
     }
+    // Checked before the desktop window or `--verify-studio` starts (v0.2.0 rejected a stray `--out` too).
+    if (studio_recorder.strayRecordOnlyFlag(args[1..])) |f| {
+        failExit(stderr, "{s} only works with `dolly open <dir> --record <script.json> --out <film.mp4>`.\n", .{f});
+    }
 
     if (record_script) |script_path| {
         const out_path = record_out orelse failExit(stderr, "`dolly open --record` requires --out <film.mp4>.\n", .{});
-        const summary = try studio_recorder.run(allocator, .{
+        var failure: studio_recorder.RecordFailure = .{};
+        const summary = studio_recorder.run(allocator, .{
             .project_dir = dir,
             .script_path = script_path,
             .out_path = out_path,
@@ -283,7 +288,17 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
             .codec = record_codec,
             .audio = record_audio,
             .log_path = record_log,
-        });
+            .failure = &failure,
+        }) catch |err| {
+            // Nothing was published and the project's stage.json was never written.
+            const reason = if (failure.len > 0) failure.message() else @errorName(err);
+            if (err == error.Interrupted) {
+                stderr.print("Recording interrupted; {s} was left untouched.\n", .{out_path}) catch {};
+                stderr.flush() catch {};
+                std.process.exit(studio_recorder.interruptExitCode());
+            }
+            failExit(stderr, "Recording failed ({s}): {s}\n", .{ @errorName(err), reason });
+        };
         try stdout.print("Recorded Studio session -> {s} ({d}x{d} @ {d}fps, {d} frames, {d} MCP call(s), {d} human event(s), {s}, {d:.1} ms)\n", .{
             out_path,
             summary.width,

@@ -4692,6 +4692,33 @@ test "v0.3.0 review: Studio loop settles the frame pacer on idle-skipped frames 
     try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(false, false, false, pacer.status.waitTimeoutMs()));
 }
 
+test "v0.3.0 review: a window that becomes visible (or the first frame) paints without waiting on the pacer" {
+    var pol = studio_app.WindowLoopPolicy{};
+    var pacer = kiln.loop.FramePacer{};
+    // First frame: the pacer starts settled (-1), but nothing has been drawn yet.
+    try std.testing.expectEqual(@as(i32, -1), pacer.status.waitTimeoutMs());
+    try std.testing.expectEqual(@as(i32, 0), pol.pacerWaitMs(pacer.status.waitTimeoutMs(), false, true));
+    try std.testing.expectEqual(@as(i32, 0), pol.waitTimeoutMs(false, false, false, pol.pacerWaitMs(pacer.status.waitTimeoutMs(), false, true)));
+
+    // Occluded and settled: the pacer still says -1 and the occluded cadence governs, even while dirty.
+    _ = pol.updateOcclusion(true);
+    _ = pol.finishIteration(&pacer, false);
+    try std.testing.expectEqual(@as(i32, -1), pol.pacerWaitMs(pacer.status.waitTimeoutMs(), true, true));
+    try std.testing.expectEqual(@as(i32, 50), pol.waitTimeoutMs(false, false, false, pol.pacerWaitMs(pacer.status.waitTimeoutMs(), true, true)));
+
+    // Visible again (the transition dirties the UI) before the pacer has been re-settled:
+    // paint now, with or without a socket, instead of blocking in SDL_WaitEvent or capping at 50 ms.
+    try std.testing.expectEqual(studio_app.WindowLoopPolicy.OcclusionTransition.became_visible, pol.updateOcclusion(false));
+    const raw = pol.pacerWaitMs(pacer.status.waitTimeoutMs(), true, true);
+    try std.testing.expectEqual(@as(i32, 0), raw);
+    try std.testing.expectEqual(@as(i32, 0), pol.waitTimeoutMs(false, false, false, raw));
+    try std.testing.expectEqual(@as(i32, 0), pol.waitTimeoutMs(true, false, false, raw));
+
+    // Once painted (clean), the pacer's own wait is back in charge.
+    try std.testing.expectEqual(@as(i32, -1), pol.pacerWaitMs(-1, true, false));
+    try std.testing.expectEqual(@as(i32, 250), pol.pacerWaitMs(250, true, false));
+}
+
 test "v0.3.0 review: macOS App Nap activity assertion begins and ends (no-op elsewhere)" {
     try std.testing.expectEqual(@as(u64, 0x00EF3FFF), macos_activity.activity_options);
     var act = macos_activity.Activity.begin("Dolly test activity");
@@ -4704,6 +4731,10 @@ test "v0.3.0 review: macOS App Nap activity assertion begins and ends (no-op els
     act.end();
     try std.testing.expect(!act.isActive());
     act.end(); // idempotent
+    // An empty reason would raise inside NSProcessInfo; it must come back inactive instead.
+    var empty = macos_activity.Activity.begin("");
+    defer empty.end();
+    try std.testing.expect(!empty.isActive());
 }
 
 // ---- v0.3.0 review fixes: WS-M ----
@@ -5993,6 +6024,49 @@ test "WS-R: same-frame MCP calls and human gestures run strictly in array order"
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_raw, "\"ok\":false"));
     try rec.expectStageUntouched();
     try rec.expectNoLeftovers();
+}
+
+test "WS-R: a headless MCP server opened on a private stage copy keeps kiln_* edits in that copy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const preset = stage_mod.makePreset("wsr-private", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    const priv_dir = try makeShortTestSockDir(allocator, "wsr-priv");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, priv_dir) catch {};
+        allocator.free(priv_dir);
+    }
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(before);
+    const priv_stage = try std.Io.Dir.path.join(allocator, &.{ priv_dir, "stage.json" });
+    defer allocator.free(priv_stage);
+    try safe_fs.writeFileAtomicNoSymlink(priv_stage, before);
+
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{
+        .attach_mode = .headless,
+        .socket_dir_override = priv_dir,
+        .stage_path = priv_stage,
+    });
+    defer srv.deinit();
+    const focal_before = srv.session.current.lens.focal_length_mm;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":10.0}}}", &out.writer);
+    {
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
+    }
+    // The edit reached the server's session and the private file, and the project file is untouched.
+    try std.testing.expect(srv.session.current.lens.focal_length_mm > focal_before + 1.0);
+    const priv_now = try std.Io.Dir.cwd().readFileAlloc(io, priv_stage, allocator, .limited(1024 * 1024));
+    defer allocator.free(priv_now);
+    try std.testing.expect(!std.mem.eql(u8, before, priv_now));
+    const proj_now = try std.Io.Dir.cwd().readFileAlloc(io, proj.stage_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(proj_now);
+    try std.testing.expectEqualStrings(before, proj_now);
 }
 
 test "WS-R: failed MCP steps and expect_error both fail loudly, write the log, and leave the project alone" {

@@ -108,7 +108,7 @@ Transport problems (no response, a malformed response, the wrong response id, St
 
 ### Refused tools
 
-A recording writes only `--out` and `--log`, so these calls are refused with `{"ok":false,"error":"action_refused","reason":"recording"}`. Use `expect_error` to show a refusal on purpose:
+A recording writes only `--out` and `--log`, so these calls are refused. Use `expect_error` to show a refusal on purpose. The first two groups return `{"ok":false,"error":"action_refused","reason":"recording"}`. Export starts come back as Studio's own `action_refused` error, without the `recording` reason:
 
 - `render` (every mode, including `bounce` and `sound`) and `verify_cues`.
 - `snapshot` with `png_path`, `kiln_snapshot` with `png`, and `kiln_export_frame`.

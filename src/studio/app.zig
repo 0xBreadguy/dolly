@@ -2765,6 +2765,16 @@ pub const WindowLoopPolicy = struct {
         return if (next_occluded) .entered_occluded else .became_visible;
     }
 
+    /// The pacer's wait, except that a visible window with a paint pending (the first frame,
+    /// or just made visible again) never waits. The pacer's status can still be the settled
+    /// `-1` from an occluded iteration, which would otherwise block in `SDL_WaitEvent` (no
+    /// socket) or delay the paint by the 50 ms socket cap. A visible iteration with
+    /// `!has_rendered or ui_dirty` always does a full render and clears both, so this can't spin.
+    pub fn pacerWaitMs(self: *const WindowLoopPolicy, pacer_wait_ms: i32, has_rendered: bool, ui_dirty: bool) i32 {
+        if (!self.occluded and (!has_rendered or ui_dirty)) return 0;
+        return pacer_wait_ms;
+    }
+
     pub fn waitTimeoutMs(
         self: *const WindowLoopPolicy,
         has_server: bool,
@@ -2903,7 +2913,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         const pre_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
         applyOcclusionTransition(loop_policy.updateOcclusion(pre_occluded), &win, layout, renderer, app, &pacer);
 
-        const raw_wait_ms = pacer.status.waitTimeoutMs();
+        const raw_wait_ms = loop_policy.pacerWaitMs(pacer.status.waitTimeoutMs(), has_rendered, app.ui_dirty);
         const wait_ms = loop_policy.waitTimeoutMs(
             live_host.hasServer(),
             live_host.hasClients(),

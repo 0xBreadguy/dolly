@@ -46,8 +46,8 @@ video_dur="$(ffprobe -v error -select_streams v:0 -show_entries stream=duration 
 audio_dur="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$WORK/rec.mp4")"
 echo "video ${video_dur}s, audio ${audio_dur}s"
 test -n "$audio_dur"
-# Audio must not outlast the picture (allow AAC priming/frame granularity).
-awk -v a="$audio_dur" -v v="$video_dur" 'BEGIN { exit !(a <= v + 0.06) }'
+# Audio must cover the picture without outlasting it (allow AAC priming/frame granularity).
+awk -v a="$audio_dur" -v v="$video_dur" 'BEGIN { exit !(a >= v - 0.1 && a <= v + 0.06) }'
 
 test -s "$WORK/rec.jsonl"
 test "$(sha "$STAGE")" = "$BEFORE"
@@ -72,6 +72,8 @@ if "$DOLLY" open "$PROJECT" --record "$WORK/bad.json" --out "$WORK/bad.mp4" --lo
   exit 1
 fi
 test ! -e "$WORK/bad.mp4"
+# The log is still written on failure, with every MCP call made so far.
+test -s "$WORK/bad.jsonl"
 test "$(sha "$STAGE")" = "$BEFORE"
 
 echo "record smoke OK"

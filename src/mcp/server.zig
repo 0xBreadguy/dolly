@@ -334,7 +334,9 @@ pub const McpServer = struct {
     fn ensureHeadlessApp(self: *McpServer) !*studio_app.StudioApp {
         if (self.cpu_app == null) {
             try self.session.flushSave();
-            const app = try studio_app.StudioApp.init(self.allocator, self.session.project_dir);
+            // Same stage file as the session (a private copy under `--record`), never a fresh
+            // `<project_dir>/stage.json`.
+            const app = try studio_app.StudioApp.initWithStagePath(self.allocator, self.session.project_dir, self.session.stage_path);
             app.deterministic_headless = true;
             app.live_mix.async_enabled = false;
             self.cpu_app = app;

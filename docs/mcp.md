@@ -127,4 +127,4 @@ These are real requests and work as-is against a project made with `dolly init m
 - **Calibrate camera rides from data.** The audio report (`render` with `mode: "bounce"` or `"sound"`) includes percentiles for `camera.speed`, `camera.distance_m` and the other telemetry signals. Use them to set a ride's input range instead of guessing.
 - **Look at what you render.** Telemetry tells you the focus distance and coverage, but only the PNG tells you whether the shot reads. Open the stills and sound sheets.
 
-The full `stage.json` format is in [`schemas/stage.v0.2.schema.json`](../schemas/stage.v0.2.schema.json), and the tool schemas are the JSON strings at the top of [`src/mcp/server.zig`](../src/mcp/server.zig).
+The full `stage.json` format is in [`schemas/stage.v0.2.schema.json`](../schemas/stage.v0.2.schema.json), and the tool schemas are the `SCHEMA_*` JSON strings at the top of [`src/agent/domain.zig`](../src/agent/domain.zig).

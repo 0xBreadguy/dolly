@@ -160,7 +160,7 @@ zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
 zig fmt --check build.zig build.zig.zon src
 ```
 
-GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Linux (Mesa llvmpipe) and macOS (`macos-15` arm64), checks formatting, then builds the release binary and smoke-tests `init`, `bounce`, a 1080p still render, and `--verify-studio`. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
+GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Linux (Mesa llvmpipe) and macOS (`macos-15` arm64), checks formatting, then builds the release binary and smoke-tests `init`, `bounce`, a 1080p still render, `--verify-studio`, and a scripted `--record` run. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 

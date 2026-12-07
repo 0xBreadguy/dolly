@@ -24,6 +24,8 @@ pub const Activity = struct {
     /// Objective-C runtime refuses (never fails the caller).
     pub fn begin(reason: [*:0]const u8) Activity {
         if (comptime !is_macos) return .{};
+        // NSProcessInfo raises NSInvalidArgumentException on an empty reason.
+        if (reason[0] == 0) return .{};
         return .{ .token = objc.beginActivity(reason) };
     }
 

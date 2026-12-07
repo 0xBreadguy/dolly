@@ -76,9 +76,18 @@ pub const StageSession = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
+        const default_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
+        defer allocator.free(default_path);
+        return initWithStagePath(allocator, project_dir, default_path);
+    }
+
+    /// Like `init`, but loads, saves, reloads and fingerprints `stage_path_in` instead of
+    /// `<project_dir>/stage.json`. Assets (frames, audio) still resolve against `project_dir`.
+    /// `dolly open --record` uses this to run Studio on a private copy of the stage.
+    pub fn initWithStagePath(allocator: std.mem.Allocator, project_dir: []const u8, stage_path_in: []const u8) !StageSession {
         const dir_copy = try allocator.dupe(u8, project_dir);
         errdefer allocator.free(dir_copy);
-        const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
+        const stage_path = try allocator.dupe(u8, stage_path_in);
         errdefer allocator.free(stage_path);
 
         var loaded = try stage_mod.loadFromFile(allocator, stage_path);

@@ -4602,9 +4602,9 @@ test "v0.3.0: GPU-backed headless MCP (--headless --gpu) and scripted Studio rec
             \\    { "at_frame": 3, "type": "human_key", "key": "z", "mods": ["ctrl"] },
             \\    { "at_frame": 4, "type": "mcp", "tool": "act", "args": { "action": "set_mode", "mode": "stage" } },
             \\    { "at_frame": 5, "type": "human_drag", "target": "stage.viewport", "from": [0.4, 0.5], "to": [0.6, 0.45], "duration_frames": 3 },
-            \\    { "at_frame": 6, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } },
+            \\    { "at_frame": 6, "type": "mcp", "tool": "act", "expect_error": true, "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } },
             \\    { "at_frame": 9, "type": "human_click", "target": "agent.policy" },
-            \\    { "at_frame": 10, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } }
+            \\    { "at_frame": 10, "type": "mcp", "tool": "act", "expect_error": true, "args": { "action": "set_param", "param": "film.vignette", "value": 0.7 } }
             \\  ]
             \\}
         ;

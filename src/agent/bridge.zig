@@ -480,7 +480,8 @@ pub const LiveStudioHost = struct {
         self.agent_session.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
 
         // Pin `<project_dir>/out` as the jailed output directory for `kiln_snapshot` / `kiln_export_frame`.
-        const out_dir = std.Io.Dir.path.join(allocator, &.{ app.session.project_dir, "out" }) catch null;
+        // `dolly open --record` never writes into the project, so it gets no output dir (PNG ops fail closed).
+        const out_dir = if (app.recording) null else std.Io.Dir.path.join(allocator, &.{ app.session.project_dir, "out" }) catch null;
         defer if (out_dir) |d| allocator.free(d);
         if (out_dir) |d| {
             safe_fs.ensureDirPath(d) catch {};
@@ -1201,6 +1202,10 @@ pub const LiveStudioHost = struct {
         }
 
         if (std.mem.eql(u8, op, "dolly_prepare_render")) {
+            if (self.app.recording) {
+                try writeDollyErr(writer, "action_refused", "recording");
+                return;
+            }
             const reserve = domain.getBool(args, "reserve") orelse true;
             if (reserve and self.app.isAnyExportRunning()) {
                 try writeDollyErr(writer, "action_refused", "export_in_progress");

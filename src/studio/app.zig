@@ -214,6 +214,9 @@ pub const StudioApp = struct {
     /// When true (headless `--verify-studio` / pure-CPU MCP), disables wall-clock watcher
     /// debounce and async background bounces so every virtual frame is 100% deterministic.
     deterministic_headless: bool = false,
+    /// True only under `dolly open --record`: exports are refused (button, Enter, `export_start`,
+    /// agent clicks on `export.render` / `export.retry`) so a scripted film never writes to the project.
+    recording: bool = false,
 
     // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
@@ -248,10 +251,23 @@ pub const StudioApp = struct {
     ui_dirty: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, null);
+    }
+
+    /// `dolly open --record`: runs Studio on a private `stage.json` copy at `stage_path` so saves
+    /// never touch `<project_dir>/stage.json`. Assets still resolve against `project_dir`.
+    pub fn initWithStagePath(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, stage_path);
+    }
+
+    fn initInner(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: ?[]const u8) !*StudioApp {
         const self = try allocator.create(StudioApp);
         errdefer allocator.destroy(self);
 
-        const session = try watcher_mod.StageSession.init(allocator, project_dir);
+        const session = if (stage_path) |sp|
+            try watcher_mod.StageSession.initWithStagePath(allocator, project_dir, sp)
+        else
+            try watcher_mod.StageSession.init(allocator, project_dir);
         self.* = .{
             .allocator = allocator,
             .session = session,
@@ -341,7 +357,7 @@ pub const StudioApp = struct {
         if (self.agent_policy == .inspect) return false;
         if ((std.mem.eql(u8, act_in.action, "export_start") or
             std.mem.eql(u8, act_in.target_id, "export.render") or
-            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.isAnyExportRunning())
+            std.mem.eql(u8, act_in.target_id, "export.retry")) and (self.recording or self.isAnyExportRunning()))
         {
             return false;
         }
@@ -732,6 +748,10 @@ pub const StudioApp = struct {
     }
 
     fn startExport(self: *StudioApp) void {
+        if (self.recording) {
+            self.setNotice(false, "Exports are off while recording a script.", .{});
+            return;
+        }
         if (self.isAnyExportRunning()) {
             self.setNotice(false, "An export is already running.", .{});
             return;
@@ -2194,7 +2214,7 @@ pub const StudioApp = struct {
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
-            if (self.isAnyExportRunning()) return .{ .err = "action_refused" };
+            if (self.recording or self.isAnyExportRunning()) return .{ .err = "action_refused" };
             self.perform(.export_start);
             return .ok;
         }

@@ -7,7 +7,6 @@ const clay = clay_mod.c;
 
 const app_mod = @import("app.zig");
 const ui_mod = @import("ui.zig");
-const params = @import("params.zig");
 const edit_mod = @import("../project/edit.zig");
 const stage_mod = @import("../project/stage.zig");
 const export_job_mod = @import("export_job.zig");
@@ -81,7 +80,6 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
             small("where the camera is. Drag to look around, scroll to zoom.", col.muted);
             ui_mod.close();
 
-            // What the coloured lines in this view are.
             var f = ui_mod.floatAt(x0 + m.pic_w - 12, y0 + 12, 2);
             f.attachPoints.element = clay.CLAY_ATTACH_POINT_RIGHT_TOP;
             chipOpen(f);
@@ -99,7 +97,6 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
             ui_mod.close();
         },
         .passes => {
-            // Six tiles, three across and two down, each a step in making the frame.
             const tw = m.pic_w / 3.0;
             const th = m.pic_h / 2.0;
             for (PASS_TILES, 0..) |tile, i| {
@@ -113,7 +110,6 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
         },
     }
 
-    // The lens at this moment. Amber means the value changes over time.
     if (app.vp.mode != .passes) {
         var f = ui_mod.floatAt(x0 + 12, y0 + m.pic_h - 12, 2);
         f.attachPoints.element = clay.CLAY_ATTACH_POINT_LEFT_BOTTOM;
@@ -132,7 +128,7 @@ pub fn pictureOverlays(app: *StudioApp, ui: *Ui, m: Metrics) void {
 pub fn exportButton(app: *StudioApp, ui: *Ui) void {
     const phase = app.export_job.getPhase();
     if (!phase.isRunning() and phase != .done and phase != .failed) {
-        _ = ui_mod.button(ui, "export.button", "Export 4K MP4", .export_toggle, .{
+        _ = ui_mod.button(ui, "export.button", "Export 4K MP4", .{
             .style = .primary,
             .height = 28,
             .pad_x = 13,
@@ -141,9 +137,10 @@ pub fn exportButton(app: *StudioApp, ui: *Ui) void {
         return;
     }
 
-    // While an export runs (or has just ended) the button becomes its status.
     const eid = clay_mod.id("export.button");
     const hot = ui.hovered(eid);
+    const focused = ui.isFocused("export.button");
+    const ring = ui.showFocusRing("export.button");
     const caption: []const u8 = switch (phase) {
         .done => "Exported",
         .failed => "Export failed",
@@ -160,7 +157,7 @@ pub fn exportButton(app: *StudioApp, ui: *Ui) void {
         },
         .backgroundColor = if (app.export_open) col.active else if (hot) col.hover else col.raised,
         .cornerRadius = clay_mod.cornerRadius(5),
-        .border = .{ .color = col.control, .width = clay_mod.borderAll(1) },
+        .border = .{ .color = if (ring) col.white else col.control, .width = clay_mod.borderAll(1) },
         .clip = .{ .horizontal = true, .vertical = true },
     });
     ui_mod.open(.{ .layout = .{
@@ -177,25 +174,21 @@ pub fn exportButton(app: *StudioApp, ui: *Ui) void {
     ui_mod.label(caption, col.text);
     ui_mod.close();
     if (phase.isRunning()) {
-        ui_mod.open(.{
-            .layout = .{ .sizing = .{ .width = fixed(@max(1.0, @round(app.export_job.fraction() * 148.0))), .height = fixed(2) } },
-            .backgroundColor = col.white,
-        });
-        ui_mod.close();
+        ui_mod.meterBar(ui, clay_mod.id("export.btn.progress"), 148, 2, 0, app.export_job.fraction(), col.track, col.white);
     }
     ui_mod.close();
-    ui.hit(eid, .export_toggle);
     ui.sem.annotate(eid, .{
         .id = "export.button",
         .role = .button,
         .label = "Export",
         .value = caption,
-        .actions = .{ .click = true },
+        .focused = focused,
+        .actions = .{ .click = true, .focus = true },
     });
 }
 
 // ---------------------------------------------------------------------------
-// Floating layers
+// Floating layers (SemanticTree modal occlusion truth)
 // ---------------------------------------------------------------------------
 
 fn anchored(target: []const u8, element_point: c_uint, parent_point: c_uint, dx: f32, dy: f32) clay.Clay_FloatingElementConfig {
@@ -209,7 +202,7 @@ fn anchored(target: []const u8, element_point: c_uint, parent_point: c_uint, dx:
     };
 }
 
-fn panelOpen(ui: *Ui, name: []const u8, width: f32, f: clay.Clay_FloatingElementConfig) clay.Clay_ElementId {
+fn panelOpen(name: []const u8, width: f32, f: clay.Clay_FloatingElementConfig) clay.Clay_ElementId {
     const eid = clay_mod.id(name);
     ui_mod.open(.{
         .id = eid,
@@ -224,8 +217,6 @@ fn panelOpen(ui: *Ui, name: []const u8, width: f32, f: clay.Clay_FloatingElement
         .border = .{ .color = col.control, .width = clay_mod.borderAll(1) },
         .floating = f,
     });
-    // A click on the panel itself never falls through to what is behind it.
-    ui.hit(eid, .block);
     return eid;
 }
 
@@ -248,21 +239,19 @@ fn notice(app: *StudioApp, ui: *Ui, m: Metrics) void {
         .border = .{ .color = col.control, .width = clay_mod.borderAll(1) },
         .floating = f,
     });
-    ui.hit(eid, .block);
     const body = ui.fmt("{s}", .{n.text()});
+    ui.sem.annotate(eid, .{ .id = "notice", .role = .panel, .label = "Notice", .value = body });
     ui_mod.label(body, col.text);
     if (n.undo) {
-        _ = ui_mod.button(ui, "notice.undo", "Undo", .notice_undo, .{ .height = 22, .pad_x = 8 });
+        _ = ui_mod.button(ui, "notice.undo", "Undo", .{ .height = 22, .pad_x = 8, .sem_label = "Undo last action" });
     }
-    _ = ui_mod.button(ui, "notice.dismiss", "\u{00D7}", .notice_dismiss, .{ .style = .ghost, .height = 22, .pad_x = 6, .sem_label = "Dismiss" });
+    _ = ui_mod.button(ui, "notice.dismiss", "\u{00D7}", .{ .style = .ghost, .height = 22, .pad_x = 6, .sem_label = "Dismiss" });
     ui_mod.close();
-    ui.sem.annotate(eid, .{ .id = "notice", .role = .text, .label = "Notice", .value = body });
 }
 
-fn presetsMenu(ui: *Ui) void {
-    // Opens upward from the Presets button in the camera row.
+fn presetsMenu(app: *StudioApp, ui: *Ui) void {
     const f = anchored("camera.presets", clay.CLAY_ATTACH_POINT_LEFT_BOTTOM, clay.CLAY_ATTACH_POINT_LEFT_TOP, 0, -6);
-    const eid = panelOpen(ui, "presets.menu", 340, f);
+    const eid = panelOpen("presets.menu", 340, f);
     ui.sem.annotate(eid, .{ .id = "presets.menu", .role = .dialog, .label = "Camera moves", .modal = true });
 
     ui_mod.open(.{ .layout = .{
@@ -277,8 +266,10 @@ fn presetsMenu(ui: *Ui) void {
     ui_mod.hrule(col.line);
 
     for (app_mod.PRESETS, 0..) |p, i| {
+        const sem_id = ui.fmt("preset.{s}", .{@tagName(p.kind)});
         const item = clay_mod.idIndexed("preset.item", @intCast(i));
         const hot = ui.hovered(item);
+        const active = app.menu_nav.active == i or ui.isFocused(sem_id);
         ui_mod.open(.{
             .id = item,
             .layout = .{
@@ -287,8 +278,9 @@ fn presetsMenu(ui: *Ui) void {
                 .childGap = 2,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             },
-            .backgroundColor = if (hot) col.active else col.transparent,
+            .backgroundColor = if (hot or active) col.active else col.transparent,
             .cornerRadius = clay_mod.cornerRadius(5),
+            .border = .{ .color = if (active) col.control else col.transparent, .width = clay_mod.borderAll(if (active) 1 else 0) },
         });
         ui_mod.open(.{ .layout = ui_mod.row(8) });
         ui_mod.text(p.name, ui_mod.FONT_BOLD, 13, col.text);
@@ -297,13 +289,13 @@ fn presetsMenu(ui: *Ui) void {
         ui_mod.close();
         ui_mod.paragraph(p.about, ui_mod.FONT_UI, 12, col.muted);
         ui_mod.close();
-        ui.hit(item, .{ .preset_apply = p.kind });
         ui.sem.annotate(item, .{
-            .id = ui.fmt("preset.{s}", .{@tagName(p.kind)}),
+            .id = sem_id,
             .role = .button,
             .label = p.name,
             .value = p.about,
-            .actions = .{ .click = true },
+            .focused = active,
+            .actions = .{ .click = true, .focus = true },
         });
     }
     ui_mod.close();
@@ -323,12 +315,14 @@ fn easingMenu(app: *StudioApp, ui: *Ui) void {
     const kf = app.selectedKey() orelse return;
     const current = stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out;
     const f = anchored("key.easing", clay.CLAY_ATTACH_POINT_RIGHT_TOP, clay.CLAY_ATTACH_POINT_RIGHT_BOTTOM, 0, 6);
-    const eid = panelOpen(ui, "easing.menu", 268, f);
+    const eid = panelOpen("easing.menu", 268, f);
     ui.sem.annotate(eid, .{ .id = "easing.menu", .role = .dialog, .label = "How the camera arrives", .modal = true });
 
     for (app_mod.EASINGS, 0..) |kind, i| {
+        const sem_id = ui.fmt("easing.{s}", .{@tagName(kind)});
         const item = clay_mod.idIndexed("easing.item", @intCast(i));
         const hot = ui.hovered(item);
+        const active = app.menu_nav.active == i or ui.isFocused(sem_id);
         const chosen = kind == current;
         ui_mod.open(.{
             .id = item,
@@ -339,10 +333,10 @@ fn easingMenu(app: *StudioApp, ui: *Ui) void {
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_TOP },
             },
-            .backgroundColor = if (hot) col.active else col.transparent,
+            .backgroundColor = if (hot or active) col.active else col.transparent,
             .cornerRadius = clay_mod.cornerRadius(5),
+            .border = .{ .color = if (active) col.control else col.transparent, .width = clay_mod.borderAll(if (active) 1 else 0) },
         });
-        // A dot marks the one in use.
         ui_mod.open(.{ .layout = .{
             .sizing = .{ .width = fixed(6), .height = fixed(16) },
             .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
@@ -358,13 +352,13 @@ fn easingMenu(app: *StudioApp, ui: *Ui) void {
         small(easingAbout(kind), col.muted);
         ui_mod.close();
         ui_mod.close();
-        ui.hit(item, .{ .easing_pick = kind });
         ui.sem.annotate(item, .{
-            .id = ui.fmt("easing.{s}", .{@tagName(kind)}),
+            .id = sem_id,
             .role = .button,
             .label = app_mod.easingName(kind),
             .value = if (chosen) "in use" else "",
-            .actions = .{ .click = true },
+            .focused = active,
+            .actions = .{ .click = true, .focus = true },
         });
     }
     ui_mod.close();
@@ -446,8 +440,7 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
         .border = .{ .color = col.control, .width = clay_mod.borderAll(1) },
         .floating = f,
     });
-    ui.hit(eid, .block);
-    ui.sem.annotate(eid, .{ .id = "export.panel", .role = .dialog, .label = "Export", .value = @tagName(phase) });
+    ui.sem.annotate(eid, .{ .id = "export.panel", .role = .dialog, .label = "Export", .value = @tagName(phase), .modal = true });
 
     const file_text = "out/" ++ app_mod.EXPORT_FILE;
     switch (phase) {
@@ -463,8 +456,8 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.gapH(6);
             ui_mod.paragraph("It renders in the background, so you can keep working. An earlier export with this name is replaced only when the new one finishes.", ui_mod.FONT_UI, 12, col.muted);
             buttonsOpen();
-            _ = ui_mod.button(ui, "export.close", "Not now", .export_toggle, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.render", "Render", .export_start, .{ .style = .primary, .height = 28, .pad_x = 14, .hint = "Enter" });
+            _ = ui_mod.button(ui, "export.close", "Not now", .{ .height = 28 });
+            _ = ui_mod.button(ui, "export.render", "Render", .{ .style = .primary, .height = 28, .pad_x = 14, .hint = "Enter" });
             ui_mod.close();
         },
         .starting, .audio, .frames, .encode, .verify => {
@@ -477,18 +470,7 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.close();
             ui_mod.gapH(6);
             const bar_w: f32 = 372 - 32;
-            ui_mod.open(.{
-                .layout = .{ .sizing = .{ .width = fixed(bar_w), .height = fixed(4) }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
-                .backgroundColor = col.track,
-                .cornerRadius = clay_mod.cornerRadius(2),
-            });
-            ui_mod.open(.{
-                .layout = .{ .sizing = .{ .width = fixed(@max(2.0, @round(job.fraction() * bar_w))), .height = fixed(4) } },
-                .backgroundColor = col.white,
-                .cornerRadius = clay_mod.cornerRadius(2),
-            });
-            ui_mod.close();
-            ui_mod.close();
+            ui_mod.meterBar(ui, clay_mod.id("export.panel.progress"), bar_w, 4, 2, job.fraction(), col.track, col.white);
             ui_mod.gapH(8);
 
             const frame = job.frame.load(.acquire);
@@ -506,8 +488,8 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.gapH(6);
             ui_mod.paragraph("This is the film as it was when you pressed Render. Keep editing: changes you make now are not in this file.", ui_mod.FONT_UI, 12, col.muted);
             buttonsOpen();
-            _ = ui_mod.button(ui, "export.hide", "Hide", .export_toggle, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.cancel", "Cancel export", .export_cancel, .{ .style = if (stopping) .plain else .danger, .height = 28, .disabled = stopping });
+            _ = ui_mod.button(ui, "export.hide", "Hide", .{ .height = 28 });
+            _ = ui_mod.button(ui, "export.cancel", "Cancel export", .{ .style = if (stopping) .plain else .danger, .height = 28, .disabled = stopping });
             ui_mod.close();
         },
         .done => {
@@ -553,8 +535,8 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
                 ui_mod.paragraph("This project has no sync cues, so there was nothing to check.", ui_mod.FONT_UI, 12, col.muted);
             }
             buttonsOpen();
-            _ = ui_mod.button(ui, "export.reveal", "Show in folder", .export_reveal, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.done", "Done", .export_close, .{ .style = .primary, .height = 28, .pad_x = 14 });
+            _ = ui_mod.button(ui, "export.reveal", "Show in folder", .{ .height = 28 });
+            _ = ui_mod.button(ui, "export.done", "Done", .{ .style = .primary, .height = 28, .pad_x = 14 });
             ui_mod.close();
         },
         .failed => {
@@ -570,8 +552,8 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.gapH(4);
             ui_mod.paragraph("Nothing was written. Your last export is untouched.", ui_mod.FONT_UI, 12, col.muted);
             buttonsOpen();
-            _ = ui_mod.button(ui, "export.dismiss", "Close", .export_close, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.retry", "Try again", .export_start, .{ .style = .primary, .height = 28, .pad_x = 14 });
+            _ = ui_mod.button(ui, "export.dismiss", "Close", .{ .height = 28 });
+            _ = ui_mod.button(ui, "export.retry", "Try again", .{ .style = .primary, .height = 28, .pad_x = 14 });
             ui_mod.close();
         },
         .cancelled => {
@@ -579,22 +561,22 @@ fn exportPanel(app: *StudioApp, ui: *Ui) void {
             ui_mod.gapH(6);
             ui_mod.paragraph("Nothing was written. Your last export is untouched.", ui_mod.FONT_UI, 12, col.muted);
             buttonsOpen();
-            _ = ui_mod.button(ui, "export.dismiss", "Close", .export_close, .{ .height = 28 });
-            _ = ui_mod.button(ui, "export.retry", "Export again", .export_start, .{ .style = .primary, .height = 28, .pad_x = 14 });
+            _ = ui_mod.button(ui, "export.dismiss", "Close", .{ .height = 28 });
+            _ = ui_mod.button(ui, "export.retry", "Export again", .{ .style = .primary, .height = 28, .pad_x = 14 });
             ui_mod.close();
         },
     }
     ui_mod.close();
 }
 
-/// Called last in the layout pass, with `ui.overlay` set, so these draw and hit-test on top.
+/// Called last in the layout pass, so floating layers draw and hit-test above everything else.
 pub fn draw(app: *StudioApp, ui: *Ui, m: Metrics) void {
     switch (app.menu) {
         .none => {},
-        .presets => presetsMenu(ui),
+        .presets => presetsMenu(app, ui),
         .easing => easingMenu(app, ui),
     }
     if (app.export_open) exportPanel(app, ui);
-    // Emit the notice after modal menus so semantic occlusion matches pointer hit-testing.
+    // Emit the notice after modal panels so notice actions remain clickable above overlays.
     notice(app, ui, m);
 }

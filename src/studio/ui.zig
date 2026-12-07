@@ -1,16 +1,19 @@
-//! Shared drawing helpers for the studio: the palette, text, small shapes, buttons, and the
-//! list of clickable regions each frame produces.
+//! Shared drawing helpers for the studio: palette, typography, single-element CustomPass
+//! vector shapes/graphs, buttons, and SemanticTree-backed action mapping.
 //!
-//! Visual direction: neutral dark grey with no colour
-//! cast (so the interface never tints how the picture reads), one warm accent that means
-//! "this changes over time" and nothing else, and one white button for the main action.
+//! Visual direction: neutral dark grey with no colour cast (so the interface never tints how the
+//! picture reads), one warm accent that means "this changes over time" and nothing else, and one
+//! white button for the main action.
 const std = @import("std");
 const kiln = @import("kiln");
 pub const clay_mod = kiln.layout.clay;
 pub const clay = clay_mod.c;
+pub const custom = kiln.layout.custom;
 pub const semantics = kiln.layout.semantics;
 const stage_mod = @import("../project/stage.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
+const params_mod = @import("params.zig");
+const passes_mod = @import("passes.zig");
 
 pub const Color = clay.Clay_Color;
 
@@ -20,6 +23,19 @@ fn rgb(r: f32, g: f32, b: f32) Color {
 
 pub fn alpha(c: Color, a: f32) Color {
     return .{ .r = c.r, .g = c.g, .b = c.b, .a = a };
+}
+
+pub fn colorF32(c: Color) [4]f32 {
+    return .{ c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0 };
+}
+
+pub fn colorU8(c: Color) [4]u8 {
+    return .{
+        @intFromFloat(std.math.clamp(@round(c.r), 0.0, 255.0)),
+        @intFromFloat(std.math.clamp(@round(c.g), 0.0, 255.0)),
+        @intFromFloat(std.math.clamp(@round(c.b), 0.0, 255.0)),
+        @intFromFloat(std.math.clamp(@round(c.a), 0.0, 255.0)),
+    };
 }
 
 pub const col = struct {
@@ -43,6 +59,8 @@ pub const col = struct {
     pub const positive = rgb(63, 192, 122);
     pub const negative = rgb(229, 86, 111);
     pub const transparent = Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    /// Selection highlight inside TextEdit numeric inputs.
+    pub const sel_bg = Color{ .r = 233, .g = 180, .b = 76, .a = 96 };
     /// Default stem colours, used when a stem does not name its own.
     pub const stems = [_]Color{ rgb(200, 208, 220), rgb(224, 122, 61), rgb(126, 163, 150), rgb(154, 154, 166) };
 };
@@ -52,7 +70,7 @@ pub const FONT_BOLD: u16 = 1;
 pub const FONT_MONO: u16 = 2;
 
 // ---------------------------------------------------------------------------
-// Clickable regions
+// Actions & semantic ID mapping (single truth via Kiln SemanticTree v1)
 // ---------------------------------------------------------------------------
 
 /// Every numeric value the studio can show in a slider or a number field.
@@ -99,7 +117,7 @@ pub const StemParam = enum(u8) {
 
 pub const Section = enum(u8) { lens, surface, film };
 
-/// What a click on a region does. The layout pass records these; the event handler runs them.
+/// What an interaction with a semantic control does.
 pub const Action = union(enum) {
     none,
     /// Swallows the click so it does not fall through to whatever is underneath.
@@ -150,35 +168,136 @@ pub const Action = union(enum) {
     notice_dismiss,
 };
 
-pub const Hit = struct {
-    id: clay.Clay_ElementId,
-    action: Action,
-    /// Regions on a floating layer (menus, the export panel) are tested before the rest.
-    overlay: bool = false,
-    /// A scrolling panel this region lives in. Parts scrolled out of it cannot be clicked.
-    clip: ?clay.Clay_ElementId = null,
-};
+/// Maps any Studio semantic node ID back to its `Action` with zero allocations.
+/// Both human clicks (`SemanticTree.hitTest`) and agent `act` share this single table.
+pub fn actionFromSemId(id: []const u8) Action {
+    if (id.len == 0) return .none;
 
-pub const HitList = struct {
-    items: [768]Hit = undefined,
-    len: usize = 0,
+    // Top bar
+    if (std.mem.eql(u8, id, "mode.film")) return .{ .set_view = .film };
+    if (std.mem.eql(u8, id, "mode.stage")) return .{ .set_view = .stage };
+    if (std.mem.eql(u8, id, "mode.passes")) return .{ .set_view = .passes };
+    if (std.mem.eql(u8, id, "history.undo")) return .undo;
+    if (std.mem.eql(u8, id, "history.redo")) return .redo;
+    if (std.mem.eql(u8, id, "export.button")) return .export_toggle;
 
-    pub fn reset(self: *HitList) void {
-        self.len = 0;
+    // Transport
+    if (std.mem.eql(u8, id, "transport.start")) return .to_start;
+    if (std.mem.eql(u8, id, "transport.back")) return .{ .step = -1 };
+    if (std.mem.eql(u8, id, "transport.play")) return .play_toggle;
+    if (std.mem.eql(u8, id, "transport.forward")) return .{ .step = 1 };
+    if (std.mem.eql(u8, id, "transport.mute")) return .mute_toggle;
+    if (std.mem.eql(u8, id, "transport.loop")) return .loop_toggle;
+
+    // Timeline controls & lanes
+    if (std.mem.eql(u8, id, "timeline.camera")) return .camera_toggle;
+    if (std.mem.eql(u8, id, "camera.presets")) return .presets_toggle;
+    if (std.mem.eql(u8, id, "camera.add_key")) return .add_key;
+    if (std.mem.eql(u8, id, "timeline.audio")) return .audio_toggle;
+    if (std.mem.eql(u8, id, "audio.add_score")) return .add_score;
+
+    if (std.mem.startsWith(u8, id, "timeline.key.")) {
+        const idx = std.fmt.parseUnsigned(usize, id["timeline.key.".len..], 10) catch return .none;
+        return .{ .select_key = idx };
+    }
+    if (std.mem.startsWith(u8, id, "sound.stem.")) {
+        const rest = id["sound.stem.".len..];
+        if (std.fmt.parseUnsigned(usize, rest, 10)) |idx| return .{ .stem_select = idx } else |_| {}
+    }
+    if (std.mem.startsWith(u8, id, "stem.mute.")) {
+        const idx = std.fmt.parseUnsigned(usize, id["stem.mute.".len..], 10) catch return .none;
+        return .{ .stem_mute = idx };
+    }
+    if (std.mem.startsWith(u8, id, "stem.solo.")) {
+        const idx = std.fmt.parseUnsigned(usize, id["stem.solo.".len..], 10) catch return .none;
+        return .{ .stem_solo = idx };
+    }
+    if (std.mem.eql(u8, id, "timeline.ruler") or
+        std.mem.eql(u8, id, "timeline.screens") or
+        std.mem.startsWith(u8, id, "timeline.screen.") or
+        std.mem.eql(u8, id, "timeline.camera.lane") or
+        std.mem.startsWith(u8, id, "timeline.curve.") or
+        std.mem.eql(u8, id, "timeline.audio.lane") or
+        std.mem.eql(u8, id, "timeline.stem.ride") or
+        std.mem.eql(u8, id, "timeline.stem.legacy") or
+        std.mem.eql(u8, id, "timeline.audio.room") or
+        std.mem.eql(u8, id, "timeline.audio.mix"))
+    {
+        return .scrub;
     }
 
-    pub fn add(self: *HitList, hit: Hit) void {
-        if (self.len >= self.items.len) return;
-        self.items[self.len] = hit;
-        self.len += 1;
+    // Inspector sections & discrete buttons
+    if (std.mem.eql(u8, id, "section.lens")) return .{ .section_toggle = .lens };
+    if (std.mem.eql(u8, id, "section.surface")) return .{ .section_toggle = .surface };
+    if (std.mem.eql(u8, id, "section.film")) return .{ .section_toggle = .film };
+    if (std.mem.eql(u8, id, "surface.pixels.rgb")) return .{ .subpixel = 0 };
+    if (std.mem.eql(u8, id, "surface.pixels.oled")) return .{ .subpixel = 1 };
+    if (std.mem.eql(u8, id, "surface.pixels.none")) return .{ .subpixel = 2 };
+    if (std.mem.eql(u8, id, "key.easing")) return .easing_menu_toggle;
+    if (std.mem.eql(u8, id, "key.duplicate")) return .key_duplicate;
+    if (std.mem.eql(u8, id, "key.delete")) return .key_delete;
+    if (std.mem.eql(u8, id, "sound.ride")) return .ride_toggle;
+
+    // Overlays & menus
+    if (std.mem.eql(u8, id, "presets.menu") or
+        std.mem.eql(u8, id, "easing.menu") or
+        std.mem.eql(u8, id, "export.panel") or
+        std.mem.eql(u8, id, "notice"))
+    {
+        return .block;
     }
-};
+    if (std.mem.startsWith(u8, id, "preset.")) {
+        const kind = stage_mod.PresetKind.fromString(id["preset.".len..]) catch return .none;
+        return .{ .preset_apply = kind };
+    }
+    if (std.mem.startsWith(u8, id, "easing.")) {
+        const kind = stage_mod.EasingKind.fromString(id["easing.".len..]) catch return .none;
+        return .{ .easing_pick = kind };
+    }
+    if (std.mem.eql(u8, id, "export.close") or std.mem.eql(u8, id, "export.hide")) return .export_toggle;
+    if (std.mem.eql(u8, id, "export.render") or std.mem.eql(u8, id, "export.retry")) return .export_start;
+    if (std.mem.eql(u8, id, "export.cancel")) return .export_cancel;
+    if (std.mem.eql(u8, id, "export.done") or std.mem.eql(u8, id, "export.dismiss")) return .export_close;
+    if (std.mem.eql(u8, id, "export.reveal")) return .export_reveal;
+    if (std.mem.eql(u8, id, "notice.undo")) return .notice_undo;
+    if (std.mem.eql(u8, id, "notice.dismiss")) return .notice_dismiss;
+
+    // Inspector parameter sub-controls (paired with slider / number / reset / keyframe cluster)
+    if (std.mem.startsWith(u8, id, "num.")) {
+        if (params_mod.fromSemId(id["num.".len..])) |p| return .{ .number = p };
+        return .none;
+    }
+    if (std.mem.startsWith(u8, id, "reset.")) {
+        if (params_mod.fromSemId(id["reset.".len..])) |p| return .{ .reset = p };
+        return .none;
+    }
+    if (std.mem.startsWith(u8, id, "keyframe.")) {
+        if (params_mod.fromSemId(id["keyframe.".len..])) |p| return .{ .anim_key = p };
+        return .none;
+    }
+    if (std.mem.startsWith(u8, id, "kp.")) return .{ .key_jump = -1 };
+    if (std.mem.startsWith(u8, id, "kn.")) return .{ .key_jump = 1 };
+
+    // Primary parameter semantic IDs: sliders for look/stem, number inputs for key.* fields.
+    if (params_mod.fromSemId(id)) |p| {
+        return switch (p) {
+            .look, .stem => .{ .slider = p },
+            .key_time, .key_pos, .key_target, .key_roll, .key_focus_u, .key_focus_v => .{ .number = p },
+        };
+    }
+
+    return .none;
+}
 
 pub const Rect = struct {
     x: f32 = 0,
     y: f32 = 0,
     w: f32 = 0,
     h: f32 = 0,
+
+    pub fn fromBounds(b: semantics.Bounds) Rect {
+        return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+    }
 
     pub fn contains(self: Rect, px: f32, py: f32) bool {
         return px >= self.x and px <= self.x + self.w and py >= self.y and py <= self.y + self.h;
@@ -190,22 +309,25 @@ pub const Rect = struct {
     }
 };
 
-/// One frame's drawing context.
+/// One frame's drawing context (no HitList: every interactive element annotates `sem`).
 pub const Ui = struct {
     layout: *clay_mod.LayoutContext,
     sem: *semantics.SemanticTree,
-    hits: *HitList,
-    /// True while the regions being drawn sit on a floating layer.
-    overlay: bool = false,
-    /// Set while drawing inside a scrolling panel.
-    clip: ?clay.Clay_ElementId = null,
-
-    pub fn hit(self: *Ui, id: clay.Clay_ElementId, action: Action) void {
-        self.hits.add(.{ .id = id, .action = action, .overlay = self.overlay, .clip = self.clip });
-    }
+    passes: *passes_mod.StudioPasses,
+    focused_id: ?[]const u8 = null,
+    focus_visible: bool = false,
 
     pub fn hovered(self: *Ui, id: clay.Clay_ElementId) bool {
         return self.layout.pointerOver(id);
+    }
+
+    pub fn isFocused(self: *const Ui, sem_id: []const u8) bool {
+        const fid = self.focused_id orelse return false;
+        return std.mem.eql(u8, fid, sem_id);
+    }
+
+    pub fn showFocusRing(self: *const Ui, sem_id: []const u8) bool {
+        return self.focus_visible and self.isFocused(sem_id);
     }
 
     /// Formats text that lives until this frame has been drawn.
@@ -301,80 +423,115 @@ pub fn floatRoot(x: f32, y: f32, z: i16) clay.Clay_FloatingElementConfig {
     return f;
 }
 
-/// A keyframe diamond, built from one bar per row because the renderer has no rotation.
-/// `size` should be odd. A hollow diamond is a filled one with a smaller hole in `hole`.
-pub fn diamond(size: u16, color: Color, hole: ?Color) void {
-    const n: usize = size;
-    open(.{ .layout = .{
-        .sizing = .{ .width = fixed(@floatFromInt(size)), .height = fixed(@floatFromInt(size)) },
-        .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_TOP },
-    } });
-    const mid = n / 2;
-    for (0..n) |r| {
-        const dist = if (r <= mid) mid - r else r - mid;
-        const w: f32 = @floatFromInt(n - 2 * dist);
-        if (hole) |hc| {
-            // Outline: a coloured bar with the middle cut out, except at the tips.
-            const inner: f32 = w - 4.0;
-            open(.{
-                .layout = .{
-                    .sizing = .{ .width = fixed(w), .height = fixed(1) },
-                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-                },
-                .backgroundColor = color,
-            });
-            if (inner > 0.0 and dist + 2 <= mid) {
-                open(.{ .layout = .{ .sizing = .{ .width = fixed(inner), .height = fixed(1) } }, .backgroundColor = hc });
-                close();
-            }
-            close();
-        } else {
-            open(.{ .layout = .{ .sizing = .{ .width = fixed(w), .height = fixed(1) } }, .backgroundColor = color });
-            close();
-        }
-    }
+/// Single-element HiDPI-antialiased keyframe diamond rendered via `GlyphPass`.
+pub fn diamond(ui: *Ui, size: u16, color: Color, hollow: bool) void {
+    diamondFloat(ui, size, color, hollow, null);
+}
+
+/// Single-element floating (or inline) diamond rendered via `GlyphPass`.
+pub fn diamondFloat(ui: *Ui, size: u16, color: Color, hollow: bool, floating: ?clay.Clay_FloatingElementConfig) void {
+    const payload = ui.layout.allocCustom(passes_mod.GlyphPayload{
+        .kind = if (hollow) .diamond_hollow else .diamond_filled,
+        .color = colorF32(color),
+        .stroke_px = 1.6,
+    });
+    const elem = ui.layout.allocCustom(custom.CustomElement.customPass(&ui.passes.glyph_pass, payload));
+    const sz: f32 = @floatFromInt(size);
+    var decl: clay.Clay_ElementDeclaration = .{
+        .layout = .{ .sizing = .{ .width = fixed(sz), .height = fixed(sz) } },
+        .custom = .{ .customData = elem },
+    };
+    if (floating) |fl| decl.floating = fl;
+    open(decl);
     close();
 }
 
 pub const Dir = enum { left, right, down, up };
 
-/// A small solid triangle, used for play, step and disclosure arrows.
-pub fn triangle(dir: Dir, size: u16, color: Color) void {
-    const n: usize = size;
-    switch (dir) {
-        .left, .right => {
-            // `size` rows tall, about half as wide.
-            const half = n / 2;
-            open(.{ .layout = .{
-                .sizing = .{ .width = fixed(@floatFromInt(half + 1)), .height = fixed(@floatFromInt(size)) },
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-                .childAlignment = .{ .x = if (dir == .right) clay.CLAY_ALIGN_X_LEFT else clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_TOP },
-            } });
-            for (0..n) |r| {
-                const dist = if (r <= half) half - r else r - half;
-                const w: f32 = @floatFromInt(half + 1 - dist);
-                open(.{ .layout = .{ .sizing = .{ .width = fixed(w), .height = fixed(1) } }, .backgroundColor = color });
-                close();
-            }
-            close();
-        },
-        .down, .up => {
-            const rows = n / 2 + 1;
-            open(.{ .layout = .{
-                .sizing = .{ .width = fixed(@floatFromInt(size)), .height = fixed(@floatFromInt(rows)) },
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_TOP },
-            } });
-            for (0..rows) |r| {
-                const k = if (dir == .down) r else rows - 1 - r;
-                const w: f32 = @floatFromInt(n - 2 * k);
-                open(.{ .layout = .{ .sizing = .{ .width = fixed(@max(1.0, w)), .height = fixed(1) } }, .backgroundColor = color });
-                close();
-            }
-            close();
-        },
-    }
+/// Single-element HiDPI-antialiased triangle rendered via `GlyphPass`.
+pub fn triangle(ui: *Ui, dir: Dir, size: u16, color: Color) void {
+    triangleFloat(ui, dir, size, color, null);
+}
+
+/// Single-element floating (or inline) triangle rendered via `GlyphPass`.
+pub fn triangleFloat(ui: *Ui, dir: Dir, size: u16, color: Color, floating: ?clay.Clay_FloatingElementConfig) void {
+    const n: f32 = @floatFromInt(size);
+    const w: f32 = switch (dir) {
+        .left, .right => @floor(n * 0.5) + 1.0,
+        .down, .up => n,
+    };
+    const h: f32 = switch (dir) {
+        .left, .right => n,
+        .down, .up => @floor(n * 0.5) + 1.0,
+    };
+    const kind: passes_mod.GlyphKind = switch (dir) {
+        .right => .tri_right,
+        .left => .tri_left,
+        .down => .tri_down,
+        .up => .tri_up,
+    };
+    const payload = ui.layout.allocCustom(passes_mod.GlyphPayload{
+        .kind = kind,
+        .color = colorF32(color),
+    });
+    const elem = ui.layout.allocCustom(custom.CustomElement.customPass(&ui.passes.glyph_pass, payload));
+    var decl: clay.Clay_ElementDeclaration = .{
+        .layout = .{ .sizing = .{ .width = fixed(w), .height = fixed(h) } },
+        .custom = .{ .customData = elem },
+    };
+    if (floating) |fl| decl.floating = fl;
+    open(decl);
+    close();
+}
+
+/// Single-element instanced audio waveform rendered via `GraphPass`.
+pub fn waveform(ui: *Ui, peaks: []const f32, height: f32, color: Color) void {
+    const graph_row = ui.passes.allocGraphRow(peaks);
+    const payload = ui.layout.allocCustom(passes_mod.GraphPayload{
+        .row = graph_row,
+        .mode = .waveform,
+        .color = colorF32(color),
+    });
+    const elem = ui.layout.allocCustom(custom.CustomElement.customPass(&ui.passes.graph_pass, payload));
+    open(.{
+        .layout = .{ .sizing = .{ .width = grow(), .height = fixed(height) } },
+        .custom = .{ .customData = elem },
+    });
+    close();
+}
+
+/// Single-element instanced anti-aliased area curve rendered via `GraphPass`.
+pub fn areaChart(ui: *Ui, values: []const f32, span: f32, height: f32, color: Color) void {
+    const graph_row = ui.passes.allocGraphRow(values);
+    const payload = ui.layout.allocCustom(passes_mod.GraphPayload{
+        .row = graph_row,
+        .mode = .area_curve,
+        .color = colorF32(color),
+    });
+    const elem = ui.layout.allocCustom(custom.CustomElement.customPass(&ui.passes.graph_pass, payload));
+    open(.{
+        .layout = .{ .sizing = .{ .width = fixed(span), .height = fixed(height) } },
+        .custom = .{ .customData = elem },
+    });
+    close();
+}
+
+/// Single-element SDF fill-fraction bar suitable for O(1) `patchRectFillFraction()` + `replayPatched()`.
+pub fn meterBar(ui: *Ui, eid: clay.Clay_ElementId, width: f32, height: f32, radius: f32, frac: f32, track_color: Color, fill_color: Color) void {
+    const tc = colorF32(track_color);
+    const elem = ui.layout.allocCustom(custom.CustomElement.sdfRect(.{
+        .fill_top = tc,
+        .fill_bottom = tc,
+        .corner_radii = .{ radius, radius, radius, radius },
+        .fill_fraction = std.math.clamp(frac, 0.0, 1.0),
+        .fill_accent = colorF32(fill_color),
+    }));
+    open(.{
+        .id = eid,
+        .layout = .{ .sizing = .{ .width = fixed(width), .height = fixed(height) } },
+        .custom = .{ .customData = elem },
+    });
+    close();
 }
 
 pub const ButtonStyle = enum {
@@ -390,6 +547,7 @@ pub const ButtonStyle = enum {
 
 pub const ButtonOpts = struct {
     style: ButtonStyle = .plain,
+    role: semantics.Role = .button,
     active: bool = false,
     disabled: bool = false,
     height: f32 = 24,
@@ -402,9 +560,11 @@ pub const ButtonOpts = struct {
     hint: ?[]const u8 = null,
 };
 
-/// A text button. `name` is its stable id, also used by the headless driver.
-pub fn button(ui: *Ui, name: []const u8, caption: []const u8, action: Action, o: ButtonOpts) clay.Clay_ElementId {
+/// A text button. `name` is its stable Clay + SemanticTree ID.
+pub fn button(ui: *Ui, name: []const u8, caption: []const u8, o: ButtonOpts) clay.Clay_ElementId {
     const eid = clay_mod.id(name);
+    const focused = !o.disabled and ui.isFocused(name);
+    const ring = !o.disabled and ui.showFocusRing(name);
     const hot = !o.disabled and ui.hovered(eid);
     const bg: Color = switch (o.style) {
         .primary => if (o.disabled) col.control else if (hot) rgb(255, 255, 255) else col.white,
@@ -417,7 +577,9 @@ pub fn button(ui: *Ui, name: []const u8, caption: []const u8, action: Action, o:
         .danger => col.negative,
         .plain, .ghost => if (o.disabled) rgb(96, 96, 102) else if (o.active) col.text else col.ink2,
     };
-    const border_col: Color = switch (o.style) {
+    const border_col: Color = if (ring)
+        col.white
+    else switch (o.style) {
         .plain => col.control,
         .danger => rgb(92, 44, 54),
         .ghost, .primary => col.transparent,
@@ -439,36 +601,16 @@ pub fn button(ui: *Ui, name: []const u8, caption: []const u8, action: Action, o:
     if (o.hint) |h| text(h, FONT_MONO, 11, if (o.style == .primary) rgb(84, 84, 90) else col.faint);
     close();
 
-    if (!o.disabled) ui.hit(eid, action);
     ui.sem.annotate(eid, .{
         .id = name,
-        .role = .button,
+        .role = o.role,
         .label = o.sem_label orelse caption,
         .value = if (o.active) "active" else "idle",
+        .focused = focused,
         .disabled = o.disabled,
-        .actions = .{ .click = !o.disabled },
+        .actions = .{ .click = !o.disabled, .focus = !o.disabled },
     });
     return eid;
-}
-
-/// A bar chart of `peaks` (0..1) filling the parent, used for every waveform.
-pub fn waveform(peaks: []const f32, height: f32, color: Color) void {
-    open(.{ .layout = .{
-        .sizing = .{ .width = grow(), .height = fixed(height) },
-        .childGap = 1,
-        .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_LEFT, .y = clay.CLAY_ALIGN_Y_CENTER },
-    } });
-    for (peaks) |p| {
-        const h = @max(1.0, @round(std.math.clamp(p, 0.0, 1.0) * (height - 2.0)));
-        open(.{
-            .layout = .{ .sizing = .{ .width = grow(), .height = fixed(h) } },
-            .backgroundColor = color,
-            .cornerRadius = clay_mod.cornerRadius(1),
-        });
-        close();
-    }
-    close();
 }
 
 /// Parses a stem's "#rrggbb" colour.

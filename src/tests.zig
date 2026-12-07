@@ -2331,3 +2331,572 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         try std.testing.expectEqual(@as(u64, 48), rep4.stream.nb_frames);
     }
 }
+
+// === Phase 2: Studio & CpuDriver Tests ===
+
+test "Phase 2 CpuDriver: undo/redo parity, preset apply+undo, TextEdit caret/selection/cancel, SliderState Escape-cancel" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p2-cpu-core", .macro_reveal);
+    preset.meta.duration_sec = 4.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 1600,
+        .height = 960,
+        .dpr = 1.0,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer drv.deinit();
+    drv.stepOne();
+
+    // 1. Undo/redo byte-parity across semantic adjust
+    const initial_json = try stage_mod.serializeAlloc(allocator, &app.session.current);
+    defer allocator.free(initial_json);
+    {
+        const r1 = try drv.adjust("lens.focal_length", 15.0);
+        defer allocator.free(r1);
+        try std.testing.expect(std.mem.find(u8, r1, "\"ok\":true") != null);
+        const edited_json = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(edited_json);
+        try std.testing.expect(!std.mem.eql(u8, initial_json, edited_json));
+
+        const r_undo = try drv.click("history.undo");
+        defer allocator.free(r_undo);
+        const undone_json = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(undone_json);
+        try std.testing.expectEqualStrings(initial_json, undone_json);
+
+        const r_redo = try drv.click("history.redo");
+        defer allocator.free(r_redo);
+        const redone_json = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(redone_json);
+        try std.testing.expectEqualStrings(edited_json, redone_json);
+
+        // Undo back to clean initial state
+        const r_u2 = try drv.click("history.undo");
+        defer allocator.free(r_u2);
+    }
+
+    // 2. Preset apply + undo via notice.undo restores exact bytes
+    {
+        const r_open = try drv.click("camera.presets");
+        defer allocator.free(r_open);
+        try std.testing.expectEqual(studio_app.Menu.presets, app.menu);
+        const r_pick = try drv.click("preset.cinematic_orbit");
+        defer allocator.free(r_pick);
+        try std.testing.expect(std.mem.find(u8, r_pick, "\"ok\":true") != null);
+        try std.testing.expectEqual(studio_app.Menu.none, app.menu);
+        try std.testing.expect(app.notice != null and app.notice.?.undo);
+
+        const r_nundo = try drv.click("notice.undo");
+        defer allocator.free(r_nundo);
+        const restored = try stage_mod.serializeAlloc(allocator, &app.session.current);
+        defer allocator.free(restored);
+        try std.testing.expectEqualStrings(initial_json, restored);
+    }
+
+    // 3. TextEdit: typing, caret move, selection replacement, paste, Escape cancel, and Enter commit
+    app.perform(.{ .select_key = 1 });
+    drv.stepOne();
+    const orig_key_t = app.session.current.keyframes[1].t_sec;
+    {
+        // Click key.time -> begins TextEdit with selectAll()
+        const r_click = try drv.click("key.time");
+        defer allocator.free(r_click);
+        try std.testing.expect(app.edit != null);
+        try std.testing.expect(app.edit.?.ed.hasSelection());
+
+        // Typing replaces selection, Left moves caret, paste inserts at caret
+        app.callbacks().on_event.?(app, .{ .text_input = .{ .text = "15", .source = .user } });
+        try std.testing.expectEqualStrings("15", app.edit.?.text());
+        app.callbacks().on_event.?(app, .{ .key_down = .{ .key = .left, .repeat = false, .mods = .{}, .source = .user } });
+        app.callbacks().on_event.?(app, .{ .paste = .{ .text = ".2x", .source = .user } });
+        try std.testing.expectEqualStrings("1.25", app.edit.?.text());
+
+        // Escape cancels edit without mutating stage
+        const r_esc = try drv.key("Escape");
+        defer allocator.free(r_esc);
+        try std.testing.expect(app.edit == null);
+        try std.testing.expectApproxEqAbs(orig_key_t, app.session.current.keyframes[1].t_sec, 1e-6);
+
+        // Re-open, type 1.75, Enter commits
+        const r_click2 = try drv.click("key.time");
+        defer allocator.free(r_click2);
+        app.callbacks().on_event.?(app, .{ .text_input = .{ .text = "1.75", .source = .user } });
+        const r_enter = try drv.key("Enter");
+        defer allocator.free(r_enter);
+        try std.testing.expect(app.edit == null);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.75), app.session.current.keyframes[1].t_sec, 1e-3);
+    }
+
+    // 4. SliderState drag + Escape-to-cancel restores pre-drag value cleanly
+    app.perform(.deselect);
+    drv.stepOne();
+    const focal_before = app.session.current.lens.focal_length_mm;
+    const undo_depth_before = app.session.undo_stack.items.len;
+    const slider_node = drv.find("lens.focal_length").?;
+    const sx = slider_node.visible_bounds.x + slider_node.visible_bounds.w * 0.1;
+    const sy = slider_node.visible_bounds.y + slider_node.visible_bounds.h * 0.5;
+    app.callbacks().on_event.?(app, .{ .pointer_down = .{ .x = sx, .y = sy, .button = .left, .mods = .{}, .source = .user } });
+    try std.testing.expect(app.isDragging());
+    app.callbacks().on_event.?(app, .{ .pointer_move = .{ .x = sx + slider_node.visible_bounds.w * 0.7, .y = sy, .dx = 100, .dy = 0, .source = .user } });
+    try std.testing.expect(@abs(app.session.current.lens.focal_length_mm - focal_before) > 10.0);
+    // Escape cancels drag and restores exact pre-drag focal length & undo stack depth
+    app.callbacks().on_event.?(app, .{ .key_down = .{ .key = .escape, .repeat = false, .mods = .{}, .source = .user } });
+    try std.testing.expect(!app.isDragging());
+    try std.testing.expectApproxEqAbs(focal_before, app.session.current.lens.focal_length_mm, 1e-4);
+    try std.testing.expectEqual(undo_depth_before, app.session.undo_stack.items.len);
+}
+
+test "Phase 2 CpuDriver: ScrollState clipping, TabFocusOrder + modal occlusion, ListNav menus, NLE keys & clipboard pose" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p2-cpu-nav", .macro_reveal);
+    preset.meta.duration_sec = 4.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    // Shorter window so the inspector genuinely overflows and tests ScrollState clipping
+    var drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 1400,
+        .height = 640,
+        .dpr = 1.0,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer drv.deinit();
+    drv.stepOne();
+    drv.stepOne();
+
+    // 1. ScrollState clipping: bottom slider (`film.grain_amount`) starts clipped; wheel + settle reveals it
+    const grain_before = drv.find("film.grain_amount").?;
+    try std.testing.expect(!grain_before.visible);
+    const insp = drv.find("inspector").?;
+    app.callbacks().on_event.?(app, .{ .wheel = .{
+        .x = insp.visible_bounds.x + 40,
+        .y = insp.visible_bounds.y + 40,
+        .dx = 0,
+        .dy = -12.0,
+        .mods = .{},
+        .source = .user,
+    } });
+    _ = drv.settle(120);
+    try std.testing.expect(app.inspector_scroll.offset[1] > 100.0);
+    try std.testing.expect(!app.inspector_scroll.isMoving());
+    try std.testing.expect(drv.find("film.grain_amount").?.visible);
+
+    // 2. TabFocusOrder cycles forward/backward and respects modal occlusion barriers
+    const r_tab1 = try drv.key("Tab");
+    defer allocator.free(r_tab1);
+    const first_focus = try allocator.dupe(u8, app.focusedId().?);
+    defer allocator.free(first_focus);
+    const r_tab2 = try drv.key("Tab");
+    defer allocator.free(r_tab2);
+    try std.testing.expect(!std.mem.eql(u8, first_focus, app.focusedId().?));
+    const r_stab = try drv.key("shift+Tab");
+    defer allocator.free(r_stab);
+    try std.testing.expectEqualStrings(first_focus, app.focusedId().?);
+
+    // Modal export.panel occludes background controls AND traps Tab cycling inside the modal
+    app.perform(.export_toggle);
+    drv.stepOne();
+    const r_occ = try drv.click("mode.stage");
+    defer allocator.free(r_occ);
+    try std.testing.expect(std.mem.find(u8, r_occ, "\"target_occluded\"") != null);
+    const r_mtab = try drv.key("Tab");
+    defer allocator.free(r_mtab);
+    try std.testing.expect(std.mem.startsWith(u8, app.focusedId().?, "export."));
+    app.perform(.export_toggle);
+    drv.stepOne();
+
+    // 3. ListNav in Presets menu: Down + typeahead ("r" -> Rack) + Enter applies focus_rack
+    app.perform(.presets_toggle);
+    drv.stepOne();
+    try std.testing.expectEqual(@as(?usize, 0), app.menu_nav.active);
+    const r_down = try drv.key("Down");
+    defer allocator.free(r_down);
+    try std.testing.expectEqual(@as(?usize, 1), app.menu_nav.active);
+    const r_type = try drv.key("r");
+    defer allocator.free(r_type);
+    try std.testing.expectEqual(@as(?usize, 2), app.menu_nav.active); // "Rack"
+    const r_commit = try drv.key("Enter");
+    defer allocator.free(r_commit);
+    try std.testing.expectEqual(studio_app.Menu.none, app.menu);
+    try std.testing.expectEqual(@as(usize, 2), app.session.current.keyframes.len);
+
+    // 4. ListNav in Easing menu: Down/Up/Enter updates selected keyframe easing
+    app.perform(.{ .select_key = 1 });
+    drv.stepOne();
+    app.perform(.easing_menu_toggle);
+    drv.stepOne();
+    const r_type_e = try drv.key("s"); // "Steady" or "Spring"
+    defer allocator.free(r_type_e);
+    const chosen_idx = app.menu_nav.active.?;
+    const r_enter_e = try drv.key("Enter");
+    defer allocator.free(r_enter_e);
+    try std.testing.expectEqual(studio_app.Menu.none, app.menu);
+    try std.testing.expectEqualStrings(studio_app.EASINGS[chosen_idx].toString(), app.session.current.keyframes[1].easing);
+
+    // 5. Clipboard camera-pose copy/paste (`Ctrl+C` on key 0 -> `Ctrl+V` on key 1)
+    app.perform(.{ .select_key = 0 });
+    const src_pos = app.session.current.keyframes[0].camera.position;
+    const r_copy = try drv.key("ctrl+c");
+    defer allocator.free(r_copy);
+    try std.testing.expect(app.copied_pose != null);
+    app.perform(.{ .select_key = 1 });
+    const r_paste = try drv.key("ctrl+v");
+    defer allocator.free(r_paste);
+    try std.testing.expectApproxEqAbs(src_pos[0], app.session.current.keyframes[1].camera.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(src_pos[2], app.session.current.keyframes[1].camera.position[2], 1e-5);
+
+    // 6. NLE keys (`.period`, `.comma`, `.left_bracket`, `.right_bracket`, `.media_play_pause`)
+    app.seek(0.0);
+    const r_fwd = try drv.key("period");
+    defer allocator.free(r_fwd);
+    try std.testing.expect(app.vp.playhead_sec > 0.0);
+    const r_back = try drv.key("comma");
+    defer allocator.free(r_back);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), app.vp.playhead_sec, 1e-6);
+    const r_next_k = try drv.key("right_bracket");
+    defer allocator.free(r_next_k);
+    try std.testing.expectApproxEqAbs(app.session.current.keyframes[1].t_sec, app.vp.playhead_sec, 1e-3);
+    const r_prev_k = try drv.key("left_bracket");
+    defer allocator.free(r_prev_k);
+    try std.testing.expectApproxEqAbs(app.session.current.keyframes[0].t_sec, app.vp.playhead_sec, 1e-3);
+    const r_pp = try drv.key("media_play_pause");
+    defer allocator.free(r_pp);
+    try std.testing.expect(app.vp.playing);
+    const r_pp2 = try drv.key("media_play_pause");
+    defer allocator.free(r_pp2);
+    try std.testing.expect(!app.vp.playing);
+
+    // 7. Desired cursor hints per hovered semantic role
+    const vp_node = drv.find("stage.viewport").?;
+    const vp_c = vp_node.hitCenter();
+    app.vp.mode = .film;
+    try std.testing.expectEqual(kiln.host.types.CursorShape.crosshair, app.desiredCursor(vp_c[0], vp_c[1]));
+    app.vp.mode = .stage;
+    try std.testing.expectEqual(kiln.host.types.CursorShape.grab, app.desiredCursor(vp_c[0], vp_c[1]));
+    const sl_c = drv.find("lens.focal_length").?.hitCenter();
+    try std.testing.expectEqual(kiln.host.types.CursorShape.ew_resize, app.desiredCursor(sl_c[0], sl_c[1]));
+    const btn_c = drv.find("mode.film").?.hitCenter();
+    try std.testing.expectEqual(kiln.host.types.CursorShape.pointer, app.desiredCursor(btn_c[0], btn_c[1]));
+}
+
+test "Phase 2 CpuDriver: file_drop insertion/replace/audio, solo non-persistence, curve cache, and <600 element budget" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p2-cpu-budget", .macro_reveal);
+    preset.meta.duration_sec = 1.0;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Create external PNG and 48 kHz stereo WAV files for drag-and-drop tests
+    const drop_png = try proj.path(&.{"drop_screen.png"});
+    defer allocator.free(drop_png);
+    {
+        var px: [16 * 9 * 4]u8 = undefined;
+        for (0..16 * 9) |i| {
+            px[i * 4 + 0] = 60;
+            px[i * 4 + 1] = 140;
+            px[i * 4 + 2] = 220;
+            px[i * 4 + 3] = 255;
+        }
+        try png_io.savePng(allocator, drop_png, 16, 9, &px, false);
+    }
+    const drop_wav = try proj.path(&.{"drop_chime.wav"});
+    defer allocator.free(drop_wav);
+    {
+        var wbuf = try audio_wav.StereoBuffer.initZero(allocator, 4800); // 0.1 s @ 48 kHz
+        defer wbuf.deinit(allocator);
+        for (0..wbuf.frames) |i| {
+            const s: f32 = @floatCast(0.25 * @sin(2.0 * std.math.pi * 440.0 * @as(f64, @floatFromInt(i)) / 48000.0));
+            wbuf.set(i, s, s);
+        }
+        try audio_wav.writeWavF32(allocator, drop_wav, &wbuf);
+    }
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 1600,
+        .height = 960,
+        .dpr = 1.0,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer drv.deinit();
+
+    // 1. Worst-case element-count budget: BOTH camera curves AND multi-stem audio + ride curve open!
+    app.perform(.camera_toggle);
+    app.perform(.audio_toggle);
+    app.perform(.{ .stem_select = 1 }); // camera-ridden stem ("Pull") opens extra ride row
+    drv.stepOne();
+    drv.stepOne();
+    const peak_elems = drv.layout_ctx.elementCount();
+    try std.testing.expect(peak_elems < 450);
+    // Curve cache hits on unchanged frames (rebuilds stays 1 across repeated stepOne() calls)
+    const rebuilds_before = app.curve_cache.eval_rebuilds;
+    try std.testing.expect(rebuilds_before >= 1);
+    drv.stepOne();
+    drv.stepOne();
+    try std.testing.expectEqual(rebuilds_before, app.curve_cache.eval_rebuilds);
+
+    // 2. Domain `on_action` verbs (`seek`, `set_mode`, `solo_stem`)
+    {
+        const r_seek = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"seek\",\"value\":\"0.5\"}");
+        defer allocator.free(r_seek);
+        try std.testing.expect(std.mem.find(u8, r_seek, "\"ok\":true") != null);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), app.vp.playhead_sec, 1e-4);
+
+        const r_mode = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"set_mode\",\"value\":\"stage\"}");
+        defer allocator.free(r_mode);
+        try std.testing.expectEqual(pipe_mod.RenderMode.stage, app.vp.mode);
+
+        const r_solo = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"solo_stem\",\"value\":\"0\"}");
+        defer allocator.free(r_solo);
+        try std.testing.expect(app.live_mix.isSolo(0));
+    }
+
+    // 3. `solo` is strictly session-only and never persisted to stage.json
+    try app.session.flushSave();
+    const raw_stage = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, app.session.stage_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(raw_stage);
+    try std.testing.expect(std.mem.find(u8, raw_stage, "\"solo\"") == null);
+
+    // 4. `Event.file_drop`: PNG onto Screens lane inserts a new state at timeAtX(x)
+    const states_before = app.session.current.states.len;
+    const screens_lane = drv.find("timeline.screens").?;
+    const drop_x = screens_lane.visible_bounds.x + screens_lane.visible_bounds.w * 0.5;
+    const drop_y = screens_lane.visible_bounds.y + screens_lane.visible_bounds.h * 0.5;
+    app.callbacks().on_event.?(app, .{ .file_drop = .{ .path = drop_png, .x = drop_x, .y = drop_y } });
+    try std.testing.expectEqual(states_before + 1, app.session.current.states.len);
+
+    // 5. `Event.file_drop`: PNG onto Picture replaces active state's source and writes frames/ file
+    const active_idx = @min(app.eval.next_state_idx, app.session.current.states.len - 1);
+    const prev_source = try allocator.dupe(u8, app.session.current.states[active_idx].source);
+    defer allocator.free(prev_source);
+    const vp_c = drv.find("stage.viewport").?.hitCenter();
+    app.callbacks().on_event.?(app, .{ .file_drop = .{ .path = drop_png, .x = vp_c[0], .y = vp_c[1] } });
+    try std.testing.expectEqual(states_before + 1, app.session.current.states.len);
+    const replaced_source = app.session.current.states[active_idx].source;
+    try std.testing.expect(!std.mem.eql(u8, prev_source, replaced_source));
+    try std.testing.expect(std.mem.startsWith(u8, replaced_source, "frames/"));
+    const replaced_abs = try proj.path(&.{replaced_source});
+    defer allocator.free(replaced_abs);
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, replaced_abs, .{});
+
+    // 6. `Event.file_drop`: WAV onto Audio lane imports 48 kHz WAV and appends stem
+    const stems_before = app.session.current.audio.?.stems.?.len;
+    const audio_c = drv.find("timeline.audio.lane").?.hitCenter();
+    app.callbacks().on_event.?(app, .{ .file_drop = .{ .path = drop_wav, .x = audio_c[0], .y = audio_c[1] } });
+    try std.testing.expectEqual(stems_before + 1, app.session.current.audio.?.stems.?.len);
+
+    // 7. Off-thread LiveMix async bounce completes without blocking and matches deterministic sync hash
+    app.live_mix.async_enabled = true;
+    app.session.markDirty();
+    app.live_mix.notifyStageRevisionAt(app.session.revision, true, 0.0);
+    // Advance virtual clock past 0.15s debounce -> spawns worker thread without blocking UI
+    _ = app.live_mix.tickAt(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, 0.5, false);
+    try std.testing.expect(app.live_mix.isBouncingAsync());
+    const wait_timer = safe_fs.Timer.start();
+    while (app.live_mix.isBouncingAsync() and wait_timer.readMs() < 5000.0) {
+        _ = app.live_mix.tickAt(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, 0.6, false);
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(!app.live_mix.isBouncingAsync());
+    const async_hash = app.live_mix.bounced.?.master.sha256Hex();
+    // Force synchronous bounce on exact same revision -> byte-identical master hash!
+    try app.live_mix.rebounceNow(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision);
+    const sync_hash = app.live_mix.bounced.?.master.sha256Hex();
+    try std.testing.expectEqualStrings(&sync_hash, &async_hash);
+}
+
+test "Phase 2 CpuDriver: stress element budget (16 stems, 24 screens, 12 keys) and adversarial regressions" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makeScoredPreset("p2-stress", .macro_reveal);
+    preset.meta.duration_sec = 4.0;
+
+    // Build a maxed-out stage: 24 screens, 12 keyframes, 16 stems (first has camera ride)
+    var states: [24]stage_mod.UiState = undefined;
+    var state_ids: [24][16]u8 = undefined;
+    for (0..24) |i| {
+        const id_slice = std.fmt.bufPrint(&state_ids[i], "scr-{d:0>2}", .{i}) catch unreachable;
+        states[i] = .{
+            .id = id_slice,
+            .source = "frames/frame_0001.png",
+            .t_sec = @as(f64, @floatFromInt(i)) * (3.8 / 23.0),
+        };
+    }
+    preset.states = &states;
+
+    var kfs: [12]stage_mod.Keyframe = undefined;
+    var kf_ids: [12][16]u8 = undefined;
+    for (0..12) |i| {
+        const kid = std.fmt.bufPrint(&kf_ids[i], "kf-{d:0>2}", .{i}) catch unreachable;
+        const frac: f32 = @as(f32, @floatFromInt(i)) / 11.0;
+        kfs[i] = .{
+            .id = kid,
+            .t_sec = @as(f64, frac) * 4.0,
+            .camera = .{
+                .position = .{ -0.6 + frac * 1.2, 0.15, 1.4 - frac * 0.4 },
+                .target = .{ 0.0, 0.0, 0.0 },
+                .roll_deg = 0.0,
+            },
+            .easing = stage_mod.EasingKind.ease_in_out.toString(),
+        };
+    }
+    preset.keyframes = &kfs;
+
+    var stems: [16]stage_mod.AudioStem = undefined;
+    var stem_ids: [16][16]u8 = undefined;
+    var stem_labels: [16][16]u8 = undefined;
+    const base_stems = preset.audio.?.stems.?;
+    for (0..16) |i| {
+        const sid = std.fmt.bufPrint(&stem_ids[i], "stem-{d:0>2}", .{i}) catch unreachable;
+        const slbl = std.fmt.bufPrint(&stem_labels[i], "Stem {d:0>2}", .{i}) catch unreachable;
+        stems[i] = base_stems[i % base_stems.len];
+        stems[i].id = sid;
+        stems[i].label = slbl;
+    }
+    preset.audio.?.stems = &stems;
+
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Prepare a valid 48 kHz WAV for the 17th-stem overflow drop test (H1)
+    const drop_wav = try proj.path(&.{"overflow_17th.wav"});
+    defer allocator.free(drop_wav);
+    {
+        var wbuf = try audio_wav.StereoBuffer.initZero(allocator, 4800);
+        defer wbuf.deinit(allocator);
+        try audio_wav.writeWavF32(allocator, drop_wav, &wbuf);
+    }
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+
+    var drv = try kiln.headless.cpu_driver.CpuDriver.init(allocator, .{
+        .width = 1600,
+        .height = 960,
+        .dpr = 1.0,
+    }, @embedFile("studio_atlas"), app.callbacks());
+    defer drv.deinit();
+
+    // 1. Stress element budget: 16 stems + 24 screens + 12 keyframes + camera curves + audio + ride curve
+    //    (Pre-Phase-2 emitted >3,100 Clay elements here; CustomPass keeps it O(rows) < 800.)
+    app.perform(.camera_toggle);
+    app.perform(.audio_toggle);
+    app.perform(.{ .stem_select = 1 });
+    drv.stepOne();
+    drv.stepOne();
+    const stress_elems = drv.layout_ctx.elementCount();
+    try std.testing.expect(stress_elems < 800);
+
+    // 2. H1 regression: dropping a 17th WAV onto a 16-stem stage fails cleanly, preserves valid stage, leaves no orphan
+    const audio_c = drv.find("timeline.audio.lane").?.hitCenter();
+    app.callbacks().on_event.?(app, .{ .file_drop = .{ .path = drop_wav, .x = audio_c[0], .y = audio_c[1] } });
+    try std.testing.expectEqual(@as(usize, 16), app.session.current.audio.?.stems.?.len);
+    try std.testing.expect(app.notice != null);
+    // Stage must remain valid and serializable (no dangling slice pointers!)
+    const ser_after_fail = try stage_mod.serializeAlloc(allocator, &app.session.current);
+    defer allocator.free(ser_after_fail);
+    const orphan_check = try proj.path(&.{ "audio", "overflow_17th.wav" });
+    defer allocator.free(orphan_check);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, orphan_check, .{}));
+
+    // 3. H2 regression: non-finite / out-of-range delta on select_key and solo_stem returns invalid_index without crashing
+    {
+        const r_big_key = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"select_key\",\"delta\":1e30}");
+        defer allocator.free(r_big_key);
+        try std.testing.expect(std.mem.find(u8, r_big_key, "\"invalid_index\"") != null);
+
+        const r_big_stem = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"solo_stem\",\"delta\":1e30}");
+        defer allocator.free(r_big_stem);
+        try std.testing.expect(std.mem.find(u8, r_big_stem, "\"invalid_index\"") != null);
+
+        const r_oob_stem = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"mute_stem\",\"value\":\"99\"}");
+        defer allocator.free(r_oob_stem);
+        try std.testing.expect(std.mem.find(u8, r_oob_stem, "\"invalid_index\"") != null);
+    }
+
+    // 4. M5 regression: invalid numeric text returns invalid_number; unselected keyframe target rejects without pushing undo
+    {
+        app.perform(.deselect);
+        drv.stepOne();
+        const undo_before = app.session.undo_stack.items.len;
+
+        const r_nan = try drv.text("lens.focal_length", "abc");
+        defer allocator.free(r_nan);
+        try std.testing.expect(std.mem.find(u8, r_nan, "\"invalid_number\"") != null);
+
+        const r_nokey = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"text\",\"target\":\"key.time\",\"value\":\"1.5\"}");
+        defer allocator.free(r_nokey);
+        try std.testing.expect(std.mem.find(u8, r_nokey, "\"ok\":false") != null);
+
+        // Direct callback guard when no keyframe is selected (defends against stale-tree actions)
+        const direct_text = app.callbacks().on_action.?(app, .{ .action = "text", .target = "key.time", .value = "1.5" });
+        try std.testing.expectEqualStrings("no_keyframe_selected", direct_text.err);
+
+        const direct_adj = app.callbacks().on_action.?(app, .{ .action = "adjust", .target = "key.time", .delta = 0.5 });
+        try std.testing.expectEqualStrings("no_keyframe_selected", direct_adj.err);
+
+        try std.testing.expectEqual(undo_before, app.session.undo_stack.items.len);
+    }
+
+    // 5. M1 regression: mid-drag Ctrl+Z is swallowed; subsequent Escape still rolls back exact pre-drag focal length & undo depth
+    {
+        const focal_before = app.session.current.lens.focal_length_mm;
+        const undo_before = app.session.undo_stack.items.len;
+        const sl = drv.find("lens.focal_length").?;
+        const sx = sl.visible_bounds.x + sl.visible_bounds.w * 0.15;
+        const sy = sl.visible_bounds.y + sl.visible_bounds.h * 0.5;
+        app.callbacks().on_event.?(app, .{ .pointer_down = .{ .x = sx, .y = sy, .button = .left, .mods = .{}, .source = .user } });
+        app.callbacks().on_event.?(app, .{ .pointer_move = .{ .x = sx + sl.visible_bounds.w * 0.6, .y = sy, .dx = 80, .dy = 0, .source = .user } });
+        try std.testing.expect(@abs(app.session.current.lens.focal_length_mm - focal_before) > 5.0);
+        // Attempt mid-drag Ctrl+Z (must be swallowed!)
+        app.callbacks().on_event.?(app, .{ .key_down = .{ .key = .z, .repeat = false, .mods = .{ .ctrl = true }, .source = .user } });
+        try std.testing.expect(app.isDragging());
+        // Escape cleanly restores pre-drag focal length and undo depth
+        app.callbacks().on_event.?(app, .{ .key_down = .{ .key = .escape, .repeat = false, .mods = .{}, .source = .user } });
+        try std.testing.expect(!app.isDragging());
+        try std.testing.expectApproxEqAbs(focal_before, app.session.current.lens.focal_length_mm, 1e-4);
+        try std.testing.expectEqual(undo_before, app.session.undo_stack.items.len);
+    }
+
+    // 6. M2 regression: collapsing a focused slider's section clears stale focus instead of mutating hidden control
+    {
+        const r_foc = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"focus\",\"target\":\"lens.focal_length\"}");
+        defer allocator.free(r_foc);
+        try std.testing.expect(std.mem.find(u8, r_foc, "\"ok\":true") != null);
+        const focal_before = app.session.current.lens.focal_length_mm;
+        app.perform(.{ .section_toggle = .lens });
+        app.seek(0.0);
+        drv.stepOne();
+        const r_right = try drv.key("Right");
+        defer allocator.free(r_right);
+        try std.testing.expectApproxEqAbs(focal_before, app.session.current.lens.focal_length_mm, 1e-5);
+        try std.testing.expect(app.focusedId() == null);
+        try std.testing.expect(app.vp.playhead_sec > 0.0);
+        app.perform(.{ .section_toggle = .lens });
+    }
+
+    // 7. Clipboard pose JSON: valid `.paste` updates camera pose; invalid/non-finite `.paste` does NOT fall back to stale pose
+    {
+        app.perform(.{ .select_key = 0 });
+        const r_copy = try drv.key("ctrl+c");
+        defer allocator.free(r_copy);
+        try std.testing.expect(app.copied_pose != null);
+
+        app.perform(.{ .select_key = 2 });
+        const good_json = "{\"dolly_camera_pose\":{\"position\":[0.42,-0.15,1.88],\"target\":[0.05,0.02,0.0],\"roll_deg\":3.5}}";
+        app.callbacks().on_event.?(app, .{ .paste = .{ .text = good_json, .source = .user } });
+        try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.session.current.keyframes[2].camera.position[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.5), app.session.current.keyframes[2].camera.roll_deg, 1e-4);
+
+        // Invalid JSON paste must NOT overwrite keyframe 2 with stale `copied_pose` from keyframe 0!
+        app.callbacks().on_event.?(app, .{ .paste = .{ .text = "not json at all", .source = .user } });
+        try std.testing.expectApproxEqAbs(@as(f32, 0.42), app.session.current.keyframes[2].camera.position[0], 1e-4);
+    }
+}

@@ -2275,6 +2275,25 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         try std.testing.expectApproxEqAbs(@as(f64, 2.0), rep1.stream.duration_sec, 0.06);
     }
 
+    // Record Step 1 segment filenames so Step 4 deterministically targets the newly rendered
+    // Segment 1 (never an unused stale Step 1 segment regardless of filesystem readdir order).
+    var step1_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (step1_names.items) |name| allocator.free(name);
+        step1_names.deinit(allocator);
+    }
+    {
+        var cdir = try std.Io.Dir.cwd().openDir(std.testing.io, cache_dir, .{ .iterate = true });
+        defer cdir.close(std.testing.io);
+        var it = cdir.iterate();
+        while (try it.next(std.testing.io)) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".mp4")) {
+                try step1_names.append(allocator, try allocator.dupe(u8, entry.name));
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), step1_names.items.len);
+    }
+
     // 2. Edit ONLY the final keyframe in Segment 1 (t = 2.0s) -> Segment 0 MUST hit cache,
     //    only Segment 1 re-renders!
     kfs[2].camera.position = .{ 0.35, -0.08, 1.75 };
@@ -2316,8 +2335,8 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
     try std.testing.expectEqual(@as(u64, 2), sum3.segments_cached);
     try std.testing.expectEqual(@as(u64, 0), sum3.segments_rendered);
 
-    // 4. Corrupt one cached `.mp4` segment -> probe detects corruption, regenerates that segment,
-    //    and still delivers an untruncated 48-frame verified file.
+    // 4. Corrupt the active newly-rendered Segment 1 `.mp4` -> probe detects corruption,
+    //    regenerates ONLY that segment (1 cached, 1 rendered), and delivers an untruncated 48-frame file.
     {
         var cdir = try std.Io.Dir.cwd().openDir(std.testing.io, cache_dir, .{ .iterate = true });
         defer cdir.close(std.testing.io);
@@ -2325,7 +2344,15 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         var corrupted: ?[]u8 = null;
         defer if (corrupted) |p| allocator.free(p);
         while (try it.next(std.testing.io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".mp4")) {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".mp4")) continue;
+            var in_step1 = false;
+            for (step1_names.items) |prev| {
+                if (std.mem.eql(u8, prev, entry.name)) {
+                    in_step1 = true;
+                    break;
+                }
+            }
+            if (!in_step1) {
                 const full = try std.Io.Dir.path.join(allocator, &.{ cache_dir, entry.name });
                 try safe_fs.writeFileAtomicNoSymlink(full, "not-a-valid-mp4");
                 corrupted = full;
@@ -2347,7 +2374,8 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         .use_cache = true,
         .cache_dir = cache_dir,
     });
-    try std.testing.expect(sum4.segments_rendered >= 1);
+    try std.testing.expectEqual(@as(u64, 1), sum4.segments_cached);
+    try std.testing.expectEqual(@as(u64, 1), sum4.segments_rendered);
     {
         var rep4 = try verify_cues.verifyMedia(allocator, &s, out4);
         defer rep4.deinit(allocator);

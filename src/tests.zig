@@ -5949,6 +5949,52 @@ test "WS-R: recording twice gives identical films; stage.json never written; zer
     try rec.expectNoLeftovers();
 }
 
+test "WS-R: same-frame MCP calls and human gestures run strictly in array order" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    var rec = try WsrRec.init("wsr-order", false);
+    defer rec.deinit();
+
+    // Clicking `agent.policy` toggles Inspect, which refuses `act`. Frame 2 lists the edit
+    // first, so it must land before the click; frame 4 lists the click (back to Co-direct)
+    // first, so the edit after it must succeed; frame 6 clicks into Inspect first, so the
+    // edit after it must be refused.
+    const script = try rec.writeScript("order.json",
+        \\{ "width": 960, "height": 540, "fps": 24, "duration_sec": 0.4,
+        \\  "events": [
+        \\    { "at_frame": 2, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.6 } },
+        \\    { "at_frame": 2, "type": "human_click", "target": "agent.policy" },
+        \\    { "at_frame": 4, "type": "human_click", "target": "agent.policy" },
+        \\    { "at_frame": 4, "type": "mcp", "tool": "act", "args": { "action": "set_param", "param": "film.vignette", "value": 0.4 } },
+        \\    { "at_frame": 6, "type": "human_click", "target": "agent.policy" },
+        \\    { "at_frame": 6, "type": "mcp", "tool": "act", "expect_error": true, "args": { "action": "set_param", "param": "film.vignette", "value": 0.2 } }
+        \\  ] }
+    );
+    defer allocator.free(script);
+    const film = try rec.file("order.mp4");
+    defer allocator.free(film);
+    const log = try rec.file("order.jsonl");
+    defer allocator.free(log);
+
+    var o = rec.opts(script, film);
+    o.log_path = log;
+    const s = studio_recorder.run(allocator, o) catch |err| {
+        std.debug.print("record failed: {s}\n", .{rec.failure.message()});
+        return err;
+    };
+    try std.testing.expectEqual(@as(u64, 3), s.mcp_calls);
+    try std.testing.expectEqual(@as(u64, 3), s.human_events);
+
+    const log_raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, allocator, .limited(1024 * 1024));
+    defer allocator.free(log_raw);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log_raw, "\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log_raw, "\"ok\":true"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_raw, "\"ok\":false"));
+    try rec.expectStageUntouched();
+    try rec.expectNoLeftovers();
+}
+
 test "WS-R: failed MCP steps and expect_error both fail loudly, write the log, and leave the project alone" {
     const allocator = std.testing.allocator;
     var egl_probe = try initEglOrSkip();

@@ -1606,15 +1606,18 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
         app.clock_sec = t_sec;
         live_host.syncFrame(fb_w, fb_h, logical_w, logical_h, dpr, t_sec, frame_idx);
 
-        // 1. Scripted human gestures & events at `frame_idx`, in script order.
+        // 1. Scripted events at `frame_idx`, strictly in script order: human gestures through the
+        //    shared input router, MCP calls over the private live Unix socket. A same-frame MCP
+        //    edit listed before a click lands before that click (and vice versa).
         var dispatched = false;
         for (script.events.items) |*ev| {
-            try dispatchHumanAt(&input_ctx, ev, frame_idx, &dispatched, &human_events);
-        }
-
-        // 2. Scripted MCP calls over the private live Unix socket at `frame_idx`.
-        for (script.events.items) |*ev| {
-            if (ev.kind != .mcp or frame_idx != ev.start_frame) continue;
+            if (ev.kind != .mcp) {
+                try dispatchHumanAt(&input_ctx, ev, frame_idx, &dispatched, &human_events);
+                continue;
+            }
+            if (frame_idx != ev.start_frame) continue;
+            // An MCP call can change the UI, so later same-frame human targets must re-resolve.
+            defer dispatched = true;
             if (interrupted()) return error.Interrupted;
             const tool = ev.tool.?;
             const this_id = rpc_id;
@@ -1668,7 +1671,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
             }
         }
 
-        // 3. Step Studio simulation, layout, and GPU render into `egl.fbo`.
+        // 2. Step Studio simulation, layout, and GPU render into `egl.fbo`.
         _ = studio_app.StudioApp.updateCb(app, dt, t_sec, frame_idx);
         const thumbs_fp = app.passes.thumb_sources_hash;
         const cur_fp = @import("passes.zig").StudioPasses.thumbFingerprint(app.session.current.states, app.session.sources_hash);
@@ -1698,7 +1701,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
             .semantics = &sem,
         });
 
-        // 4. Async GPU readback straight into `ffmpeg` stdin.
+        // 3. Async GPU readback straight into `ffmpeg` stdin.
         switch (readback_path) {
             .nv12_gpu, .p010_gpu, .rgba16_gpu => {
                 if (try ring_setup.ring.pushTextureAndMap(egl.color_tex)) |mapped| {

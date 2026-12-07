@@ -149,56 +149,62 @@ pub fn responseIsError(allocator: std.mem.Allocator, json_line: []const u8) bool
     return false;
 }
 
-fn extractTargetId(obj: std.json.ObjectMap) ?[]const u8 {
-    return domain.getStr(obj, "target") orelse domain.getStr(obj, "ref");
+/// The target a Kiln `act` step resolves, read the way Kiln's own parser reads it: `target` and
+/// `ref` are aliases, the later key in the object wins, and a non-string or empty value clears it.
+fn kilnStepTarget(obj: std.json.ObjectMap) ?[]const u8 {
+    var tid: ?[]const u8 = null;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        if (!std.mem.eql(u8, k, "target") and !std.mem.eql(u8, k, "ref")) continue;
+        tid = switch (entry.value_ptr.*) {
+            .string => |s| if (s.len > 0) s else null,
+            else => null,
+        };
+    }
+    return tid;
 }
 
-fn extractErrorCode(allocator: std.mem.Allocator, json_line: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, json_line, " \t\r\n");
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return "action_failed";
-    defer parsed.deinit();
-    if (parsed.value != .object) return "action_failed";
-    const err_str = domain.getStr(parsed.value.object, "error") orelse return "action_failed";
-    // Return static known Kiln/Dolly error codes so the slice stays valid after `parsed.deinit()`.
-    const known = [_][]const u8{
-        "target_not_found",
-        "target_ambiguous",
-        "target_clipped",
-        "target_occluded",
-        "target_disabled",
-        "action_refused",
-        "action_not_supported",
-        "action_not_handled",
-        "missing_target",
-        "missing_key",
-        "missing_text",
-        "missing_delta",
-        "missing_time",
-        "missing_index",
-        "missing_preset",
-        "missing_mode",
-        "unknown_action",
-        "unknown_target",
-        "unknown_preset",
-        "unknown_mode",
-        "invalid_number",
-        "invalid_delta",
-        "invalid_time",
-        "invalid_index",
-        "invalid_uv",
-        "invalid_virtual_px",
-        "virtual_px_out_of_bounds",
-        "target_behind_camera",
-        "target_out_of_frame",
-        "no_audio",
-        "no_stem_selected",
-        "no_keyframe_selected",
-        "semantic_tree_truncated",
+/// Numeric value of a JSON number (`integer`, `float`, or an unparsed `number_string` such as
+/// `1e400` or an integer wider than i64), or null for every other JSON type.
+fn jsonNumberValue(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        // An unparseable number string still counts as a huge number for budget checks.
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch std.math.inf(f64),
+        else => null,
     };
-    for (known) |code| {
-        if (std.mem.eql(u8, err_str, code)) return code;
+}
+
+/// True for any JSON number strictly greater than `limit`, including floats (`1000.0`) and huge
+/// or non-finite values that `domain.getInt` would silently drop.
+fn jsonNumberExceeds(v: std.json.Value, limit: f64) bool {
+    const n = jsonNumberValue(v) orelse return false;
+    return !(n <= limit);
+}
+
+/// Live `kiln_seek` `settle` budget: the frame cap Kiln will actually use. Kiln falls back to its
+/// 180-frame default for an absent, non-numeric or negative `max_frames`, so those count as 180.
+fn liveSettleFramesExceed(max_frames: ?std.json.Value, limit: f64) bool {
+    const v = max_frames orelse return 180.0 > limit;
+    const n = jsonNumberValue(v) orelse return 180.0 > limit;
+    if (n < 0.0) return 180.0 > limit;
+    return !(n <= limit);
+}
+
+/// Step keys forwarded to Kiln when a batch is split into single-step requests: exactly the
+/// fields Kiln's `parseStepObject` reads. Anything else (`op`, `include_snapshot`, `png`, `dpr`,
+/// ...) would change meaning at the top level of a request, so it is dropped.
+const FORWARDED_STEP_KEYS = [_][]const u8{
+    "action", "target", "ref", "key", "text", "value", "delta", "mods", "dx", "dy", "steps", "from", "args",
+};
+
+fn isForwardedStepKey(key: []const u8) bool {
+    for (FORWARDED_STEP_KEYS) |k| {
+        if (std.mem.eql(u8, k, key)) return true;
     }
-    return "action_failed";
+    return false;
 }
 
 fn serializeSingleActStep(allocator: std.mem.Allocator, step_obj: std.json.ObjectMap) ![]u8 {
@@ -206,6 +212,28 @@ fn serializeSingleActStep(allocator: std.mem.Allocator, step_obj: std.json.Objec
     errdefer out.deinit();
     try out.writer.writeAll("{\"op\":\"act\"");
     var it = step_obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!isForwardedStepKey(key)) continue;
+        // Inside a step, `steps` is a drag step count. Kiln ignores a non-number there, but at
+        // the top level an array would turn this single step into a nested batch.
+        if (std.mem.eql(u8, key, "steps") and jsonNumberValue(entry.value_ptr.*) == null) continue;
+        try out.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(key, .{}, &out.writer);
+        try out.writer.writeByte(':');
+        try std.json.Stringify.value(entry.value_ptr.*, .{}, &out.writer);
+    }
+    try out.writer.writeByte('}');
+    return try out.toOwnedSlice();
+}
+
+/// Re-serializes a parsed request object with its `op` replaced by `op`.
+fn serializeRequestWithOp(allocator: std.mem.Allocator, root: std.json.ObjectMap, op: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"op\":");
+    try std.json.Stringify.encodeJsonString(op, .{}, &out.writer);
+    var it = root.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "op")) continue;
         try out.writer.writeByte(',');
@@ -217,11 +245,168 @@ fn serializeSingleActStep(allocator: std.mem.Allocator, step_obj: std.json.Objec
     return try out.toOwnedSlice();
 }
 
+/// The op name the split path's up-front validation sends. Kiln parses every request field and
+/// every step (throwing exactly what a direct `act` would throw) before it dispatches on `op`,
+/// and answers an op it does not know with `unknown_op` and no side effects.
+pub const KILN_VALIDATE_OP = "validate";
+
+/// Runs `root` through Kiln's own request parser without executing it. Throws whatever Kiln's
+/// parser throws (`InvalidActionParam`, `TooManySteps`, `TooManyArgs`, `StringTooLong`, ...).
+/// Fails closed with `error.KilnValidateContractChanged` if Kiln stops answering `unknown_op`.
+fn validateActShapeWithKiln(allocator: std.mem.Allocator, driver: anytype, root: std.json.ObjectMap) !void {
+    const vline = try serializeRequestWithOp(allocator, root, KILN_VALIDATE_OP);
+    defer allocator.free(vline);
+    var vbuf: std.Io.Writer.Allocating = .init(allocator);
+    defer vbuf.deinit();
+    try driver.handleCommandJson(vline, &vbuf.writer);
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, vbuf.written(), "\r\n"), "{\"ok\":false,\"error\":\"unknown_op\"}")) {
+        return error.KilnValidateContractChanged;
+    }
+}
+
+const StepOutcome = struct {
+    /// Owned copy of Kiln's raw error string when the step failed.
+    err: ?[]u8 = null,
+    hit_pos: ?[2]f32 = null,
+};
+
+/// Reads one single-step Kiln `act` response. A missing, malformed or `ok`-less response is a
+/// hard error rather than a guessed outcome.
+fn parseStepOutcome(allocator: std.mem.Allocator, resp: []const u8) !StepOutcome {
+    const trimmed = std.mem.trim(u8, resp, " \t\r\n");
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.MalformedKilnActResponse;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.MalformedKilnActResponse;
+    const obj = parsed.value.object;
+    const ok = domain.getBool(obj, "ok") orelse return error.MalformedKilnActResponse;
+    if (!ok) {
+        const code = domain.getStr(obj, "error") orelse return error.MalformedKilnActResponse;
+        return .{ .err = try allocator.dupe(u8, code) };
+    }
+    var out: StepOutcome = .{};
+    if (obj.get("hit_pos")) |hp| {
+        if (hp == .array and hp.array.items.len == 2) {
+            const x = jsonNumberValue(hp.array.items[0]) orelse return error.MalformedKilnActResponse;
+            const y = jsonNumberValue(hp.array.items[1]) orelse return error.MalformedKilnActResponse;
+            out.hit_pos = .{ @floatCast(x), @floatCast(y) };
+        } else return error.MalformedKilnActResponse;
+    }
+    return out;
+}
+
+/// Dolly copy of Kiln v1.0.0's private `SemanticDiff` (`headless/session.zig`): the `changes`
+/// array of an `act` response. Skips `.hidden` nodes, redacts `.secret` values, same JSON shape.
+const SemanticDiff = struct {
+    const NodeSnap = struct {
+        id: []u8,
+        value: []u8,
+        focused: bool,
+        visible: bool,
+    };
+
+    allocator: std.mem.Allocator,
+    before: std.ArrayList(NodeSnap) = .empty,
+
+    fn capture(allocator: std.mem.Allocator, sem: *const semantics_mod.SemanticTree) !SemanticDiff {
+        var diff = SemanticDiff{ .allocator = allocator };
+        errdefer diff.deinit();
+        for (sem.nodes.items) |n| {
+            if (n.privacy == .hidden) continue;
+            const id_copy = try allocator.dupe(u8, n.id);
+            errdefer allocator.free(id_copy);
+            const raw_val = if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
+            const val_copy = try allocator.dupe(u8, raw_val);
+            errdefer allocator.free(val_copy);
+            try diff.before.append(allocator, .{
+                .id = id_copy,
+                .value = val_copy,
+                .focused = n.focused,
+                .visible = n.visible,
+            });
+        }
+        return diff;
+    }
+
+    fn deinit(self: *SemanticDiff) void {
+        for (self.before.items) |item| {
+            self.allocator.free(item.id);
+            self.allocator.free(item.value);
+        }
+        self.before.deinit(self.allocator);
+    }
+
+    fn findBefore(self: *const SemanticDiff, id: []const u8) ?NodeSnap {
+        for (self.before.items) |item| {
+            if (std.mem.eql(u8, item.id, id)) return item;
+        }
+        return null;
+    }
+
+    fn writeChangesJson(self: *const SemanticDiff, after: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) !void {
+        try writer.writeByte('[');
+        var first = true;
+        for (after.nodes.items) |n| {
+            if (n.privacy == .hidden) continue;
+            const cur_val = if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
+            if (self.findBefore(n.id)) |prev| {
+                const val_changed = !std.mem.eql(u8, prev.value, cur_val);
+                const foc_changed = prev.focused != n.focused;
+                const vis_changed = prev.visible != n.visible;
+                if (!val_changed and !foc_changed and !vis_changed) continue;
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try writer.writeAll("{\"id\":");
+                try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+                if (val_changed) {
+                    try writer.writeAll(",\"value\":");
+                    try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
+                }
+                if (foc_changed) try writer.print(",\"focused\":{}", .{n.focused});
+                if (vis_changed) try writer.print(",\"visible\":{}", .{n.visible});
+                try writer.writeByte('}');
+            } else {
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try writer.writeAll("{\"id\":");
+                try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+                try writer.writeAll(",\"added\":true,\"value\":");
+                try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
+                try writer.print(",\"focused\":{},\"visible\":{}}}", .{ n.focused, n.visible });
+            }
+        }
+        for (self.before.items) |prev| {
+            var still_present = false;
+            for (after.nodes.items) |n| {
+                if (n.privacy != .hidden and std.mem.eql(u8, n.id, prev.id)) {
+                    still_present = true;
+                    break;
+                }
+            }
+            if (!still_present) {
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try writer.writeAll("{\"id\":");
+                try std.json.Stringify.encodeJsonString(prev.id, .{}, writer);
+                try writer.writeAll(",\"removed\":true}");
+            }
+        }
+        try writer.writeByte(']');
+    }
+};
+
+pub const AutoScrollOptions = struct {
+    /// Test hook: take the per-step split path even when no step needs scrolling, so tests can
+    /// prove it answers byte-for-byte what Kiln answers for the same batch.
+    force_split: bool = false,
+};
+
 /// Executes a `kiln_act` NDJSON request while automatically scrolling valid, non-occluded
 /// inspector controls into view before dispatch (both single-step and multi-step `steps` batches).
-/// `driver` must provide `.session` (`*AgentSession` or `AgentSession`), `.renderCurrent()`, and
-/// `.handleCommandJson(line, writer)`. Restores `inspector_scroll` on failure and returns `true`
-/// iff the action/batch succeeded. Caller owns the surrounding `beginAgentBatch` / `endAgentBatch` / `rollbackAgentBatch`.
+/// `driver` must provide `.session` (`*AgentSession` or `AgentSession`), `.stepOne()`,
+/// `.renderCurrent()`, and `.handleCommandJson(line, writer)`. Restores `inspector_scroll` on
+/// failure (including thrown errors) and returns `true` iff the action/batch succeeded. The
+/// response is exactly what Kiln's own `act` handler writes. Caller owns the surrounding
+/// `beginAgentBatch` / `endAgentBatch` / `rollbackAgentBatch`.
 pub fn executeKilnActWithAutoScroll(
     allocator: std.mem.Allocator,
     app: *studio_app.StudioApp,
@@ -229,7 +414,25 @@ pub fn executeKilnActWithAutoScroll(
     line: []const u8,
     writer: *std.Io.Writer,
 ) !bool {
+    return executeKilnActWithAutoScrollOpts(allocator, app, driver, line, writer, .{});
+}
+
+pub fn executeKilnActWithAutoScrollOpts(
+    allocator: std.mem.Allocator,
+    app: *studio_app.StudioApp,
+    driver: anytype,
+    line: []const u8,
+    writer: *std.Io.Writer,
+    opts: AutoScrollOptions,
+) !bool {
     const saved_scroll = app.inspector_scroll;
+    // A thrown error (Kiln parse errors such as `InvalidActionParam`, OOM, ...) must not leave the
+    // inspector scrolled; stage and undo rollback run in the callers.
+    errdefer {
+        app.inspector_scroll = saved_scroll;
+        app.ui_dirty = true;
+        driver.renderCurrent();
+    }
     const can_scroll = app.agent_policy != .inspect and !app.isUserDragging();
 
     var parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
@@ -253,78 +456,24 @@ pub fn executeKilnActWithAutoScroll(
                                 all_objects = false;
                                 break;
                             }
-                            if (extractTargetId(item.object)) |tid| {
-                                if (driver.session.semantics.resolveTarget(tid) == .found) {
-                                    const n = driver.session.semantics.resolveTarget(tid).found;
-                                    if (!n.visible and !n.occluded and !n.disabled) {
+                            if (kilnStepTarget(item.object)) |tid| {
+                                switch (driver.session.semantics.resolveTarget(tid)) {
+                                    .found => |n| if (!n.visible and !n.occluded and !n.disabled) {
                                         any_inspector_scroll_candidate = true;
-                                    }
+                                    },
+                                    .not_found, .ambiguous => {},
                                 }
                             }
                         }
-                        if (all_objects and (any_inspector_scroll_candidate or (st_val.array.items.len > 1 and app.inspector_scroll.canScrollY()))) {
-                            const include_snapshot = domain.getBool(root, "include_snapshot") orelse false;
-                            var steps_executed: usize = 0;
-                            var step_buf: std.Io.Writer.Allocating = .init(allocator);
-                            defer step_buf.deinit();
-
-                            for (st_val.array.items, 0..) |item, idx| {
-                                if (extractTargetId(item.object)) |tid| {
-                                    if (app.scrollInspectorTargetIntoView(&driver.session.semantics, tid)) {
-                                        driver.renderCurrent();
-                                    }
-                                }
-                                const single_line = try serializeSingleActStep(allocator, item.object);
-                                defer allocator.free(single_line);
-
-                                step_buf.clearRetainingCapacity();
-                                try driver.handleCommandJson(single_line, &step_buf.writer);
-                                if (responseIsError(allocator, step_buf.written())) {
-                                    const err_code = extractErrorCode(allocator, step_buf.written());
-                                    app.inspector_scroll = saved_scroll;
-                                    driver.renderCurrent();
-                                    try writer.writeAll("{\"ok\":false,\"error\":");
-                                    try std.json.Stringify.encodeJsonString(err_code, .{}, writer);
-                                    try writer.print(",\"failed_step\":{d},\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{
-                                        idx,
-                                        steps_executed,
-                                        driver.session.clock.frame_index,
-                                        driver.session.settled,
-                                    });
-                                    if (include_snapshot) {
-                                        step_buf.clearRetainingCapacity();
-                                        try driver.handleCommandJson("{\"op\":\"snapshot\"}", &step_buf.writer);
-                                        const snap_trim = std.mem.trimEnd(u8, step_buf.written(), "\r\n");
-                                        if (snap_trim.len > 0) {
-                                            try writer.writeAll(",\"snapshot\":");
-                                            try writer.writeAll(snap_trim);
-                                        }
-                                    }
-                                    try writer.writeAll("}\n");
-                                    return false;
-                                }
-                                steps_executed += 1;
-                            }
-
-                            try writer.print("{{\"ok\":true,\"frame\":{d},\"steps_executed\":{d},\"settled\":{}", .{
-                                driver.session.clock.frame_index,
-                                steps_executed,
-                                driver.session.settled,
-                            });
-                            if (include_snapshot) {
-                                step_buf.clearRetainingCapacity();
-                                try driver.handleCommandJson("{\"op\":\"snapshot\"}", &step_buf.writer);
-                                const snap_trim = std.mem.trimEnd(u8, step_buf.written(), "\r\n");
-                                if (snap_trim.len > 0) {
-                                    try writer.writeAll(",\"snapshot\":");
-                                    try writer.writeAll(snap_trim);
-                                }
-                            }
-                            try writer.writeAll("}\n");
-                            return true;
+                        // Keep splitting multi-step batches whenever the inspector can scroll: a target
+                        // can become clipped, or appear, only after an earlier step runs.
+                        if (all_objects and (opts.force_split or any_inspector_scroll_candidate or
+                            (st_val.array.items.len > 1 and app.inspector_scroll.canScrollY())))
+                        {
+                            return executeSplitBatch(allocator, app, driver, root, st_val.array.items, saved_scroll, writer);
                         }
                     }
-                } else if (extractTargetId(root)) |tid| {
+                } else if (kilnStepTarget(root)) |tid| {
                     if (app.scrollInspectorTargetIntoView(&driver.session.semantics, tid)) {
                         driver.renderCurrent();
                     }
@@ -339,11 +488,178 @@ pub fn executeKilnActWithAutoScroll(
     const failed = responseIsError(allocator, act_buf.written());
     if (failed) {
         app.inspector_scroll = saved_scroll;
+        app.ui_dirty = true;
         driver.renderCurrent();
     }
     try writer.writeAll(act_buf.written());
     return !failed;
 }
+
+/// Runs a `steps` batch one Kiln `act` per step so each target can be scrolled into view right
+/// before its step resolves it, while answering exactly what Kiln's own batched `act` answers:
+/// the same up-front parse errors, batch hooks, `changes`, `hit_pos`, `truncated`, raw error
+/// strings, `failed_step` and `include_snapshot` / `include_hidden` handling.
+fn executeSplitBatch(
+    allocator: std.mem.Allocator,
+    app: *studio_app.StudioApp,
+    driver: anytype,
+    root: std.json.ObjectMap,
+    items: []const std.json.Value,
+    saved_scroll: @TypeOf(app.inspector_scroll),
+    writer: *std.Io.Writer,
+) !bool {
+    // 1. Shape-only validation through Kiln's own parser, before anything runs. Targets are NOT
+    //    pre-resolved: like Kiln, each step resolves its target when it executes.
+    try validateActShapeWithKiln(allocator, driver, root);
+    const include_snapshot = domain.getBool(root, "include_snapshot") orelse false;
+    const include_hidden = domain.getBool(root, "include_hidden") orelse false;
+
+    // 2. Same prologue as Kiln's `act`: settle frame 0, then snapshot the tree for `changes`.
+    if (driver.session.clock.frame_index == 0) driver.stepOne();
+    var diff = try SemanticDiff.capture(allocator, &driver.session.semantics);
+    defer diff.deinit();
+
+    var failed_code: ?[]u8 = null;
+    defer if (failed_code) |c| allocator.free(c);
+    var failed_step_idx: ?usize = null;
+    var last_hit: ?[2]f32 = null;
+    var steps_executed: usize = 0;
+
+    {
+        const app_cbs = driver.session.app;
+        if (app_cbs.on_batch_begin) |begin_fn| {
+            begin_fn(app_cbs.ctx, .{ .step_count = items.len, .source = .agent });
+        }
+        defer if (app_cbs.on_batch_end) |end_fn| {
+            end_fn(app_cbs.ctx, .{
+                .step_count = items.len,
+                .steps_executed = steps_executed,
+                .ok = failed_code == null,
+                .failed_step = failed_step_idx,
+                .error_code = failed_code,
+                .source = .agent,
+            });
+        };
+
+        var step_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer step_buf.deinit();
+        for (items, 0..) |item, idx| {
+            if (kilnStepTarget(item.object)) |tid| {
+                if (app.scrollInspectorTargetIntoView(&driver.session.semantics, tid)) {
+                    driver.renderCurrent();
+                }
+            }
+            const single_line = try serializeSingleActStep(allocator, item.object);
+            defer allocator.free(single_line);
+
+            step_buf.clearRetainingCapacity();
+            try driver.handleCommandJson(single_line, &step_buf.writer);
+            const outcome = try parseStepOutcome(allocator, step_buf.written());
+            if (outcome.hit_pos) |hp| last_hit = hp;
+            if (outcome.err) |code| {
+                failed_code = code;
+                failed_step_idx = idx;
+                break;
+            }
+            steps_executed += 1;
+        }
+    }
+
+    // 3. Response, byte-compatible with Kiln's `act` handler. On failure it describes the tree
+    //    BEFORE the scroll is restored, like the non-split path (Kiln answers, then Dolly restores).
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+    const w = &resp.writer;
+    const truncated = driver.session.semantics.truncated;
+    if (failed_code) |code| {
+        try w.writeAll("{\"ok\":false,\"error\":");
+        try std.json.Stringify.encodeJsonString(code, .{}, w);
+        try w.print(",\"failed_step\":{d}", .{failed_step_idx.?});
+        try w.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{
+            steps_executed,
+            driver.session.clock.frame_index,
+            driver.session.settled,
+        });
+    } else {
+        try w.print("{{\"ok\":true,\"frame\":{d}", .{driver.session.clock.frame_index});
+        if (last_hit) |hp| try w.print(",\"hit_pos\":[{d:.1},{d:.1}]", .{ hp[0], hp[1] });
+        try w.print(",\"steps_executed\":{d}", .{steps_executed});
+        try w.print(",\"settled\":{}", .{driver.session.settled});
+    }
+    if (truncated) try w.writeAll(",\"truncated\":true");
+    try w.writeAll(",\"changes\":");
+    try diff.writeChangesJson(&driver.session.semantics, w);
+    if (include_snapshot) {
+        // Kiln's `snapshot` op writes the same object `act` embeds (no PNG, no probes) and has no
+        // side effects once frame 0 has been stepped.
+        var snap_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer snap_buf.deinit();
+        const snap_req = if (include_hidden) "{\"op\":\"snapshot\",\"include_hidden\":true}" else "{\"op\":\"snapshot\"}";
+        try driver.handleCommandJson(snap_req, &snap_buf.writer);
+        try w.writeAll(",\"snapshot\":");
+        try w.writeAll(std.mem.trimEnd(u8, snap_buf.written(), "\r\n"));
+    }
+    try w.writeAll("}\n");
+
+    if (failed_code != null) {
+        app.inspector_scroll = saved_scroll;
+        app.ui_dirty = true;
+        driver.renderCurrent();
+    }
+    try writer.writeAll(resp.written());
+    return failed_code == null;
+}
+
+/// Plain `--headless` `kiln_*` driver: Kiln's pure-CPU `CpuDriver` driven through its session with
+/// Dolly's own backend hooks, so every semantic rebuild (`stepOne`, `renderCurrent`, and each frame
+/// an `act` or `seek` steps) re-emits the `stage.camera_focus` / `stage.loupe` viewport nodes,
+/// exactly like `LiveStudioHost` without a renderer. Holds pointers only; build one per call.
+pub const CpuStudioDriver = struct {
+    drv: *kiln.headless.cpu_driver.CpuDriver,
+    app: *studio_app.StudioApp,
+    session: *session_mod.AgentSession,
+
+    pub fn init(drv: *kiln.headless.cpu_driver.CpuDriver, app: *studio_app.StudioApp) CpuStudioDriver {
+        return .{ .drv = drv, .app = app, .session = &drv.session };
+    }
+
+    pub fn backendHooks(self: *CpuStudioDriver) session_mod.BackendHooks {
+        return .{
+            .ctx = self,
+            .render_frame = renderFrameCb,
+            .viewport_info = viewportInfoCb,
+            .resize = resizeCb,
+        };
+    }
+
+    pub fn stepOne(self: *CpuStudioDriver) void {
+        self.session.stepOne(self.backendHooks());
+    }
+
+    pub fn renderCurrent(self: *CpuStudioDriver) void {
+        self.session.renderCurrent(self.backendHooks());
+    }
+
+    pub fn handleCommandJson(self: *CpuStudioDriver, line: []const u8, writer: *std.Io.Writer) !void {
+        try self.session.handleCommandJson(self.backendHooks(), line, writer);
+    }
+
+    fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
+        const self: *CpuStudioDriver = @ptrCast(@alignCast(raw));
+        self.drv.last_command_count = cmds.length;
+        self.app.vp.emitDirectSemantics(self.app.viewportLogicalRect(), sem);
+    }
+
+    fn viewportInfoCb(raw: *anyopaque) session_mod.ViewportInfo {
+        const self: *CpuStudioDriver = @ptrCast(@alignCast(raw));
+        return .{ .width = self.drv.width, .height = self.drv.height, .dpr = self.drv.dpr };
+    }
+
+    fn resizeCb(raw: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void {
+        const self: *CpuStudioDriver = @ptrCast(@alignCast(raw));
+        try self.drv.resize(width, height, dpr);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // McpHost: wraps `kiln_agent.mcp.McpServer` behind our stability adapter
@@ -900,16 +1216,16 @@ pub const LiveStudioHost = struct {
                 try writer.writeByte('\n');
                 return;
             }
-            if (domain.getInt(root, "frames")) |nf| {
-                if (nf > 16) {
+            // Budget on what Kiln will actually step: floats (`1000.0`) and huge numbers count too.
+            if (root.get("frames")) |nf| {
+                if (jsonNumberExceeds(nf, 16)) {
                     try writeDollyErr(writer, "seek_budget_exceeded", "live_max_16_frames");
                     try writer.writeByte('\n');
                     return;
                 }
             }
             if (domain.getBool(root, "settle") orelse false) {
-                const mf = domain.getInt(root, "max_frames") orelse 180;
-                if (mf > 16) {
+                if (liveSettleFramesExceed(root.get("max_frames"), 16)) {
                     try writeDollyErr(writer, "seek_budget_exceeded", "live_max_16_frames");
                     try writer.writeByte('\n');
                     return;
@@ -947,8 +1263,8 @@ pub const LiveStudioHost = struct {
                         }
                         for (arr.items) |item| {
                             if (item == .object) {
-                                if (domain.getInt(item.object, "steps")) |ds| {
-                                    if (ds > 16) {
+                                if (item.object.get("steps")) |ds| {
+                                    if (jsonNumberExceeds(ds, 16)) {
                                         try writeDollyErr(writer, "drag_budget_exceeded", "live_max_16_drag_steps");
                                         try writer.writeByte('\n');
                                         return;
@@ -957,14 +1273,14 @@ pub const LiveStudioHost = struct {
                             }
                         }
                     },
-                    .integer => |ds| {
-                        if (ds > 16) {
+                    // Top-level drag step count; any number over budget counts (Kiln reads floats too).
+                    else => {
+                        if (jsonNumberExceeds(st_val, 16)) {
                             try writeDollyErr(writer, "drag_budget_exceeded", "live_max_16_drag_steps");
                             try writer.writeByte('\n');
                             return;
                         }
                     },
-                    else => {},
                 }
             }
             self.app.beginAgentBatch("Studio action");
@@ -991,6 +1307,10 @@ pub const LiveStudioHost = struct {
             const LiveDriverAdapter = struct {
                 host: *LiveStudioHost,
                 session: *session_mod.AgentSession,
+
+                pub fn stepOne(a: *@This()) void {
+                    a.session.stepOne(a.host.backendHooks());
+                }
 
                 pub fn renderCurrent(a: *@This()) void {
                     a.session.renderCurrent(a.host.backendHooks());
@@ -1028,6 +1348,16 @@ pub const LiveStudioHost = struct {
         } else if (is_act) {
             self.app.ui_dirty = true;
         }
+    }
+
+    /// Loupe state as Studio shows it: `uv` is measured in Studio's picture, whose aspect
+    /// (`last_vp_aspect`) can differ from the film's `meta.resolution`.
+    fn liveLoupeState(self: *const LiveStudioHost) domain.LoupeState {
+        return .{
+            .enabled = self.app.vp.loupe_enabled,
+            .uv = self.app.vp.loupe_uv,
+            .view_aspect = self.app.vp.last_vp_aspect,
+        };
     }
 
     fn handleDollyOp(self: *LiveStudioHost, op: []const u8, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
@@ -1084,10 +1414,7 @@ pub const LiveStudioHost = struct {
                 }
             }
 
-            const loupe_state = domain.LoupeState{
-                .enabled = self.app.vp.loupe_enabled,
-                .uv = self.app.vp.loupe_uv,
-            };
+            const loupe_state = self.liveLoupeState();
             try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,
@@ -1116,10 +1443,7 @@ pub const LiveStudioHost = struct {
             };
             self.app.vp.playing = false;
             self.app.seek(target_t);
-            const loupe_state = domain.LoupeState{
-                .enabled = self.app.vp.loupe_enabled,
-                .uv = self.app.vp.loupe_uv,
-            };
+            const loupe_state = self.liveLoupeState();
             try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,
@@ -1151,10 +1475,7 @@ pub const LiveStudioHost = struct {
                 _ = self.app.rollbackAgentBatch();
             };
 
-            var loupe_state = domain.LoupeState{
-                .enabled = self.app.vp.loupe_enabled,
-                .uv = self.app.vp.loupe_uv,
-            };
+            var loupe_state = self.liveLoupeState();
             const res = domain.executeAct(
                 self.allocator,
                 &self.app.session,
@@ -1183,10 +1504,7 @@ pub const LiveStudioHost = struct {
                 self.app.vp.triggerGhostReticle(uv);
             }
             self.app.ui_dirty = true;
-            const final_loupe = domain.LoupeState{
-                .enabled = self.app.vp.loupe_enabled,
-                .uv = self.app.vp.loupe_uv,
-            };
+            const final_loupe = self.liveLoupeState();
             try domain.writeTelemetryJsonFull(
                 &self.app.session,
                 self.app.vp.playhead_sec,

@@ -23,7 +23,8 @@ const USAGE =
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
-    \\                     [--codec h264|prores4444] [--transparent] [--stems]
+    \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
+    \\                     [--cache] [--cache-dir <path>]
     \\                     [--remux <existing_video>]
     \\                     [--verify-cues | --no-verify-cues] [--out <path>]
     \\                     [--stage-file <path>] [--progress]
@@ -398,7 +399,7 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>] [--taps <1..256>] [--codec h264|prores4444] [--transparent] [--stems] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
@@ -411,6 +412,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var codec: render_4k.VideoCodec = .h264;
     var transparent = false;
     var write_stems = false;
+    var use_cache = false;
+    var cache_dir: ?[]const u8 = null;
     var remux_src: ?[]const u8 = null;
     var verify_override: ?bool = null;
     var out_path_opt: ?[]const u8 = null;
@@ -459,15 +462,28 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             i += 1;
             if (std.mem.eql(u8, args[i], "h264")) {
                 codec = .h264;
+            } else if (std.mem.eql(u8, args[i], "hevc10")) {
+                codec = .hevc10;
             } else if (std.mem.eql(u8, args[i], "prores4444")) {
                 codec = .prores4444;
+            } else if (std.mem.eql(u8, args[i], "png-seq")) {
+                codec = .png_seq;
             } else {
-                failExit(stderr, "Invalid codec '{s}' (expected h264 or prores4444).\n", .{args[i]});
+                failExit(stderr, "Invalid codec '{s}' (expected h264, hevc10, prores4444, or png-seq).\n", .{args[i]});
             }
         } else if (std.mem.eql(u8, arg, "--transparent")) {
             transparent = true;
         } else if (std.mem.eql(u8, arg, "--stems")) {
             write_stems = true;
+        } else if (std.mem.eql(u8, arg, "--cache")) {
+            use_cache = true;
+        } else if (std.mem.eql(u8, arg, "--cache-dir")) {
+            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') {
+                failExit(stderr, "Missing directory path after `--cache-dir`.\n", .{});
+            }
+            i += 1;
+            use_cache = true;
+            cache_dir = args[i];
         } else if (std.mem.eql(u8, arg, "--remux") and i + 1 < args.len) {
             i += 1;
             remux_src = args[i];
@@ -535,11 +551,18 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
                 .stage => "stage.png",
                 .passes => "passes.png",
             })
-        else
-            (if (codec == .prores4444) "film.mov" else "film.mp4");
+        else switch (codec) {
+            .prores4444 => "film.mov",
+            .png_seq => "frames",
+            .h264, .hevc10 => "film.mp4",
+        };
         default_out = try std.Io.Dir.path.join(allocator, &.{ dir, "out", fname });
         break :blk default_out.?;
     };
+
+    if (!is_still and codec == .png_seq and verify_override == true) {
+        failExit(stderr, "--verify-cues requires a video container (h264, hevc10, or prores4444), not png-seq.\n", .{});
+    }
 
     const summary = try render_4k.run(allocator, .{
         .project_dir = dir,
@@ -553,6 +576,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .codec = codec,
         .transparent = transparent,
         .write_stems = write_stems,
+        .use_cache = use_cache,
+        .cache_dir = cache_dir,
         .stage_path = stage_file,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
     });
@@ -567,10 +592,22 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         out_path,
     });
     try stdout.print("  gpu:   {s} (readback={s})\n", .{ summary.gpuRenderer(), @tagName(summary.readback_path) });
+    if (summary.held_passes_skipped > 0 or summary.held_full_reused > 0) {
+        try stdout.print("  held:  {d} pass1-3 skipped, {d} full-frame reused\n", .{
+            summary.held_passes_skipped,
+            summary.held_full_reused,
+        });
+    }
+    if (summary.segments_rendered > 0 or summary.segments_cached > 0) {
+        try stdout.print("  cache: {d} segment(s) cached, {d} rendered\n", .{
+            summary.segments_cached,
+            summary.segments_rendered,
+        });
+    }
     try stdout.print("  time:  {d:.1} ms total ({d:.2} ms/frame)\n", .{ summary.elapsed_ms, ms_per_frame });
 
     // Automated post-export cue-sync verification for rendered video clips
-    if (!is_still) {
+    if (!is_still and codec != .png_seq) {
         const default_stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
         defer allocator.free(default_stage_path);
         // Check against the same stage the frames were rendered from.

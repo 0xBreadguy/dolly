@@ -1,4 +1,5 @@
 const std = @import("std");
+const kiln = @import("kiln");
 const safe_fs = @import("../project/safe_fs.zig");
 
 const PNG_IMAGE_VERSION: u32 = 1;
@@ -23,9 +24,7 @@ comptime {
 
 extern "c" fn png_image_begin_read_from_file(image: *png_image, file_name: [*:0]const u8) c_int;
 extern "c" fn png_image_finish_read(image: *png_image, background: ?*const anyopaque, buffer: [*]u8, row_stride: i32, colormap: ?*anyopaque) c_int;
-extern "c" fn png_image_write_to_stdio(image: *png_image, file: *std.c.FILE, convert_to_8bit: c_int, buffer: [*]const u8, row_stride: i32, colormap: ?*const anyopaque) c_int;
 extern "c" fn png_image_free(image: *png_image) void;
-extern "c" fn fdopen(fd: c_int, mode: [*:0]const u8) ?*std.c.FILE;
 
 pub const MAX_PNG_DIM: u32 = 16384;
 /// Maximum decoded pixel count (64M pixels = 256 MiB RGBA8) to block allocation bombs.
@@ -77,8 +76,10 @@ pub fn loadPng(allocator: std.mem.Allocator, path: []const u8) !ImageRgba {
     };
 }
 
-/// Write top-down RGBA8 buffer to a lossless PNG file via an exclusively created
-/// temp file (`O_EXCL | O_NOFOLLOW`) and atomic rename, rejecting symlink targets.
+/// Write RGBA8 buffer to a lossless PNG file using Kiln's pure-Zig parallel SIMD encoder
+/// (`kiln.headless.png`) via an exclusively created temp file (`O_EXCL | O_NOFOLLOW`) and
+/// atomic rename, rejecting symlink targets. When `flip_y` is true, encodes bottom-up
+/// OpenGL pixels directly via `encodePngBottomUp` with zero flip-buffer copy.
 pub fn savePng(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -94,52 +95,20 @@ pub fn savePng(
     const total_bytes = std.math.mul(usize, row_bytes, @as(usize, height)) catch return error.PngDimensionsTooLarge;
     if (rgba.len < total_bytes) return error.BufferTooSmall;
 
-    var write_buf: []const u8 = rgba;
-    var flipped: ?[]u8 = null;
-    defer if (flipped) |f| allocator.free(f);
-
-    if (flip_y) {
-        const buf = try allocator.alloc(u8, total_bytes);
-        flipped = buf;
-        for (0..height) |y| {
-            const src_row = rgba[(height - 1 - y) * row_bytes ..][0..row_bytes];
-            const dst_row = buf[y * row_bytes ..][0..row_bytes];
-            @memcpy(dst_row, src_row);
-        }
-        write_buf = buf;
+    // Fail fast on symlink or directory targets before spending CPU encoding a 4K PNG.
+    try safe_fs.rejectSymlinkPath(path);
+    if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .directory) return error.IsDir;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
 
-    var image: png_image = .{
-        .version = PNG_IMAGE_VERSION,
-        .width = width,
-        .height = height,
-        .format = PNG_FORMAT_RGBA,
-    };
+    const png_bytes = if (flip_y)
+        try kiln.headless.png.encodePngBottomUp(allocator, @intCast(width), @intCast(height), rgba[0..total_bytes])
+    else
+        try kiln.headless.png.encodePng(allocator, @intCast(width), @intCast(height), rgba[0..total_bytes]);
+    defer allocator.free(png_bytes);
 
-    const io = safe_fs.defaultIo();
-    const base_name = std.Io.Dir.path.basename(path);
-    var tmp = try safe_fs.openExclusiveTempForPath(path);
-    var fd_owned_by_fp = false;
-    var committed = false;
-    errdefer {
-        if (!committed) {
-            if (!fd_owned_by_fp) {
-                tmp.cleanupUnfinished();
-            } else {
-                tmp.dir.deleteFile(io, tmp.tmpName()) catch {};
-                tmp.dir.close(io);
-            }
-        }
-    }
-
-    const fp = fdopen(tmp.file.handle, "wb") orelse return error.PngWriteFailed;
-    fd_owned_by_fp = true;
-
-    const ok = png_image_write_to_stdio(&image, fp, 0, write_buf.ptr, 0, null);
-    const close_rc = std.c.fclose(fp);
-    if (ok == 0 or close_rc != 0) return error.PngWriteFailed;
-
-    try tmp.dir.rename(tmp.tmpName(), tmp.dir, base_name, io);
-    tmp.dir.close(io);
-    committed = true;
+    try safe_fs.writeFileAtomicNoSymlink(path, png_bytes);
 }

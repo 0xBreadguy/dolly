@@ -1668,3 +1668,666 @@ test "Kiln 1.0 parity: stage.json v0.1/v0.2 round-trip preserves untouched v0.1 
         try std.testing.expect(std.mem.find(u8, rep_raw, "\"determinism_epoch\": \"" ++ audio_loud.DETERMINISM_EPOCH ++ "\"") != null);
     }
 }
+
+// === Phase 3: Export, P010, Held-Time & Cache Tests ===
+
+fn hasFfmpegEncoder(allocator: std.mem.Allocator, encoder_name: []const u8) !bool {
+    const res = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-hide_banner", "-encoders" },
+        .stdout_limit = .limited(2 * 1024 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return false;
+    return std.mem.find(u8, res.stdout, encoder_name) != null;
+}
+
+fn writeSolidTestPng(allocator: std.mem.Allocator, path: []const u8, w: u32, h: u32, rgba: [4]u8) !void {
+    const px = try allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+    defer allocator.free(px);
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) {
+        px[i + 0] = rgba[0];
+        px[i + 1] = rgba[1];
+        px[i + 2] = rgba[2];
+        px[i + 3] = rgba[3];
+    }
+    try png_io.savePng(allocator, path, w, h, px, false);
+}
+
+test "Phase 3: desiredReadbackFormat and appendFfmpegArgs for hevc10 (p010 + rgba16 fallback) and closed-GOP" {
+    const allocator = std.testing.allocator;
+
+    // P010 requires even width & height; odd dims gracefully fall back to rgba16_from_half_float.
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.p010, render_4k.desiredReadbackFormat(.hevc10, 3840, 2160));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.p010, render_4k.desiredReadbackFormat(.hevc10, 1922, 1080));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba16_from_half_float, render_4k.desiredReadbackFormat(.hevc10, 1921, 1080));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba16_from_half_float, render_4k.desiredReadbackFormat(.hevc10, 1920, 1081));
+    try std.testing.expectEqual(kiln.headless.readback.PixelFormat.rgba8, render_4k.desiredReadbackFormat(.png_seq, 1920, 1080));
+
+    // HEVC10 P010 GPU path: p010le input, zero vflip/scale, BT.709 tags, libx265 yuv420p10le hvc1 + AAC 256k.
+    {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
+            .readback_path = .p010_gpu,
+            .codec = .hevc10,
+            .transparent = false,
+            .size_str = "3840x2160",
+            .fps_str = "60",
+            .audio_master_wav = "out/audio/master.wav",
+            .out_path = "out/film.mp4",
+        });
+        const joined = try std.mem.join(allocator, " ", argv.items);
+        defer allocator.free(joined);
+        try std.testing.expect(std.mem.find(u8, joined, "-pix_fmt p010le -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "vflip") == null);
+        try std.testing.expect(std.mem.find(u8, joined, "-c:v libx265") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-pix_fmt yuv420p10le") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-tag:v hvc1") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-movflags +faststart") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-c:a aac -b:a 256k") != null);
+    }
+
+    // HEVC10 RGBA16 fallback + closed-GOP segment options.
+    {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
+            .readback_path = .rgba16_gpu,
+            .codec = .hevc10,
+            .transparent = false,
+            .size_str = "1920x1080",
+            .fps_str = "30",
+            .out_path = "out/.seg-cache/seg.mp4",
+            .closed_gop_str = "30",
+            .x265_params_str = "log-level=error:open-gop=0:bframes=0:keyint=30:min-keyint=30:scenecut=0",
+            .track_timescale_str = "30000",
+        });
+        const joined = try std.mem.join(allocator, " ", argv.items);
+        defer allocator.free(joined);
+        try std.testing.expect(std.mem.find(u8, joined, "-pix_fmt rgba64le") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "scale=out_color_matrix=bt709:out_range=tv") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-g 30 -keyint_min 30 -sc_threshold 0 -bf 0") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "open-gop=0:bframes=0:keyint=30") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-video_track_timescale 30000") != null);
+    }
+
+    // H.264 closed-GOP flags.
+    {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
+            .readback_path = .nv12_gpu,
+            .codec = .h264,
+            .transparent = false,
+            .size_str = "1280x720",
+            .fps_str = "24",
+            .out_path = "out/.seg-cache/seg.mp4",
+            .closed_gop_str = "24",
+            .track_timescale_str = "24000",
+        });
+        const joined = try std.mem.join(allocator, " ", argv.items);
+        defer allocator.free(joined);
+        try std.testing.expect(std.mem.find(u8, joined, "-g 24 -keyint_min 24 -sc_threshold 0 -bf 0 -flags +cgop") != null);
+        try std.testing.expect(std.mem.find(u8, joined, "-video_track_timescale 24000") != null);
+    }
+}
+
+test "Phase 3: png_io.savePng (kiln.headless.png) round-trip and --codec png-seq PngStreamEncoder" {
+    const allocator = std.testing.allocator;
+
+    // 1. Pure-Zig parallel PNG write + libpng read round-trip (both top-down and bottom-up).
+    {
+        var proj = try TestProject.init(null);
+        defer proj.deinit();
+
+        const w: u32 = 160;
+        const h: u32 = 96;
+        const src = try allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+        defer allocator.free(src);
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const idx = (y * w + x) * 4;
+                src[idx + 0] = @intCast((x * 7 + y * 3) & 0xFF);
+                src[idx + 1] = @intCast((y * 11 + x) & 0xFF);
+                src[idx + 2] = @intCast((x ^ (y * 5)) & 0xFF);
+                src[idx + 3] = @intCast(128 + ((x + y) & 0x7F));
+            }
+        }
+
+        const p_top = try proj.path(&.{"top.png"});
+        defer allocator.free(p_top);
+        try png_io.savePng(allocator, p_top, w, h, src, false);
+        var dec_top = try png_io.loadPng(allocator, p_top);
+        defer dec_top.deinit(allocator);
+        try std.testing.expectEqual(w, dec_top.width);
+        try std.testing.expectEqual(h, dec_top.height);
+        try std.testing.expectEqualSlices(u8, src, dec_top.pixels);
+
+        const p_bot = try proj.path(&.{"bot.png"});
+        defer allocator.free(p_bot);
+        try png_io.savePng(allocator, p_bot, w, h, src, true);
+        var dec_bot = try png_io.loadPng(allocator, p_bot);
+        defer dec_bot.deinit(allocator);
+        const row_bytes = @as(usize, w) * 4;
+        for (0..h) |y| {
+            const expected_row = src[(h - 1 - y) * row_bytes ..][0..row_bytes];
+            const actual_row = dec_bot.pixels[y * row_bytes ..][0..row_bytes];
+            try std.testing.expectEqualSlices(u8, expected_row, actual_row);
+        }
+    }
+
+    // 2. End-to-end `--codec png-seq` export using `PngStreamEncoder` + Held-Time reuse.
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    var s = stage_mod.makePreset("p3-png-seq", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 0.25; // 6 frames: [0..3] state 0, [4..5] state 1
+    s.meta.resolution = .{ 640, 360 };
+    s.film.grain_amount = 0.0;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "s1", .label = "Dark", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "s2", .label = "Bright", .t_sec = 0.16, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &.{};
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 160, 96, .{ 22, 30, 44, 255 });
+    try writeSolidTestPng(allocator, f2, 160, 96, .{ 220, 230, 245, 255 });
+
+    const seq_dir = try proj.path(&.{ "out", "seq" });
+    defer allocator.free(seq_dir);
+    const summary = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = seq_dir,
+        .width = 160,
+        .height = 96,
+        .dof_taps = 16,
+        .codec = .png_seq,
+        .transparent = true,
+    });
+    try std.testing.expectEqual(render_4k.ReadbackPath.png_seq, summary.readback_path);
+    try std.testing.expectEqual(@as(u64, 6), summary.frames_rendered);
+    // Frames 0..3 are state 0 (frames 1,2,3 reused); frames 4..5 are state 1 (frame 5 reused) => 4 reused!
+    try std.testing.expectEqual(@as(u64, 4), summary.held_full_reused);
+
+    var imgs: [6]png_io.ImageRgba = undefined;
+    var loaded_n: usize = 0;
+    defer for (imgs[0..loaded_n]) |*im| im.deinit(allocator);
+    for (0..6) |idx| {
+        const fname = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{idx});
+        defer allocator.free(fname);
+        const fpath = try std.Io.Dir.path.join(allocator, &.{ seq_dir, fname });
+        defer allocator.free(fpath);
+        imgs[idx] = try png_io.loadPng(allocator, fpath);
+        loaded_n += 1;
+        try std.testing.expectEqual(@as(u32, 160), imgs[idx].width);
+        try std.testing.expectEqual(@as(u32, 96), imgs[idx].height);
+    }
+    try std.testing.expectEqualSlices(u8, imgs[0].pixels, imgs[1].pixels);
+    try std.testing.expectEqualSlices(u8, imgs[0].pixels, imgs[3].pixels);
+    try std.testing.expect(!std.mem.eql(u8, imgs[3].pixels, imgs[4].pixels));
+    try std.testing.expectEqualSlices(u8, imgs[4].pixels, imgs[5].pixels);
+
+    // 3. Re-rendering a shorter sequence over the same directory prunes stale tail frames
+    //    while preserving unrelated user files.
+    const note_path = try std.Io.Dir.path.join(allocator, &.{ seq_dir, "notes.txt" });
+    defer allocator.free(note_path);
+    try safe_fs.writeFileAtomicNoSymlink(note_path, "keep me\n");
+
+    s.meta.duration_sec = 0.125; // 3 frames (frames 3..5 must be pruned)
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    const short_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = seq_dir,
+        .width = 160,
+        .height = 96,
+        .dof_taps = 16,
+        .codec = .png_seq,
+        .transparent = true,
+    });
+    try std.testing.expectEqual(@as(u64, 3), short_sum.frames_rendered);
+    const stale_frame = try std.Io.Dir.path.join(allocator, &.{ seq_dir, "frame_000005.png" });
+    defer allocator.free(stale_frame);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, stale_frame, .{}));
+    const kept_note = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, note_path, allocator, .limited(1024));
+    defer allocator.free(kept_note);
+    try std.testing.expectEqualStrings("keep me\n", kept_note);
+}
+
+test "Phase 3: Held-Time 4K is pixel-identical vs unskipped for grain > 0 and grain == 0" {
+    const allocator = std.testing.allocator;
+
+    var s = stage_mod.makePreset("p3-held-time", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 0.5; // 12 frames: [0..5] held s1, [6..11] held s2
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "s1", .label = "State 1", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "s2", .label = "State 2", .t_sec = 0.25, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ -0.1, 0.02, 1.2 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &.{};
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 160, 96, .{ 40, 80, 140, 255 });
+    try writeSolidTestPng(allocator, f2, 160, 96, .{ 210, 140, 60, 255 });
+
+    // Scope Subtests A & B so EglHeadless/Pipeline/StateMediaSet each deinit exactly once
+    // before Subtest C invokes `render_4k.run` (which owns its own EGL/CGL context).
+    {
+        var egl = try initEglOrSkip();
+        defer egl.deinit();
+
+        const caps = gl_mod.GlCaps.queryLive();
+        var pipeline = try pipe_mod.Pipeline.init(caps, 160, 96);
+        defer pipeline.deinit();
+        var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, s.states, caps, s.meta.fps, false);
+        defer media.deinit(true);
+        const aspect = media.planeAspect();
+
+        // Subtest A: grain_amount > 0 -> Passes 1-3 skipped on held frames, Pass 4 still runs,
+        // pixels match unskipped render bit-for-bit AND grain differs across consecutive held frames!
+        {
+            s.film.grain_amount = 0.045;
+            const n_bytes: usize = 160 * 96 * 4;
+            const ref_bufs = try allocator.alloc([]u8, 12);
+            defer {
+                for (ref_bufs) |b| allocator.free(b);
+                allocator.free(ref_bufs);
+            }
+            for (0..12) |fi| {
+                ref_bufs[fi] = try allocator.alloc(u8, n_bytes);
+                const eval = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(fi, s.meta.fps), fi, aspect);
+                const out = pipeline.renderFrame(&s, &eval, media.textures, .film, .{ .dof_taps = 24, .enable_held_skip = false }, false);
+                try std.testing.expect(!out.passes13_skipped);
+                pipeline.readbackRgba8(out.fbo, ref_bufs[fi]);
+            }
+
+            // Verify consecutive held frames actually have different grain.
+            try std.testing.expect(!std.mem.eql(u8, ref_bufs[1], ref_bufs[2]));
+
+            pipeline.invalidateHeldCache();
+            const opt_buf = try allocator.alloc(u8, n_bytes);
+            defer allocator.free(opt_buf);
+            var skipped_count: usize = 0;
+            for (0..12) |fi| {
+                const eval = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(fi, s.meta.fps), fi, aspect);
+                const out = pipeline.renderFrame(&s, &eval, media.textures, .film, .{ .dof_taps = 24, .enable_held_skip = true }, false);
+                if (out.passes13_skipped) skipped_count += 1;
+                const expect_skip = (fi != 0 and fi != 6);
+                try std.testing.expectEqual(expect_skip, out.passes13_skipped);
+                pipeline.readbackRgba8(out.fbo, opt_buf);
+                try std.testing.expectEqualSlices(u8, ref_bufs[fi], opt_buf);
+            }
+            try std.testing.expectEqual(@as(usize, 10), skipped_count);
+        }
+
+        // Subtest B: Optical hash sensitivity checks (video frame key, transparent flag, axial_ca, exposure_ev).
+        {
+            const eval_base = timeline_mod.evaluate(&s, 0.0, 0, aspect);
+            const h_base = pipeline.computeFrameOpticalHashes(&s, &eval_base, media.textures, .film, .{ .dof_taps = 24 }, false);
+            const h_trans = pipeline.computeFrameOpticalHashes(&s, &eval_base, media.textures, .film, .{ .dof_taps = 24 }, true);
+            try std.testing.expect(!std.mem.eql(u8, &h_base.pass13, &h_trans.pass13));
+
+            var s_axial = s;
+            s_axial.film.axial_ca += 0.05;
+            const h_axial = pipeline.computeFrameOpticalHashes(&s_axial, &eval_base, media.textures, .film, .{ .dof_taps = 24 }, false);
+            try std.testing.expect(!std.mem.eql(u8, &h_base.pass13, &h_axial.pass13));
+
+            var eval_exp = eval_base;
+            eval_exp.exposure_ev += 0.5;
+            const h_exp = pipeline.computeFrameOpticalHashes(&s, &eval_exp, media.textures, .film, .{ .dof_taps = 24 }, false);
+            try std.testing.expectEqualSlices(u8, &h_base.pass13, &h_exp.pass13);
+            try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h_exp.pass4));
+
+            // Video state key increments must bust pass13 hash.
+            var s_vid = s;
+            const vstates = [_]stage_mod.UiState{
+                .{ .id = "v0", .label = "Vid", .t_sec = 0.0, .source = "frames/demo.mp4" },
+            };
+            s_vid.states = &vstates;
+            const h_v0 = pipeline.computeFrameOpticalHashes(&s_vid, &eval_base, media.textures, .film, .{ .dof_taps = 24, .video_keys = .{ .curr_frame = 0 } }, false);
+            const h_v1 = pipeline.computeFrameOpticalHashes(&s_vid, &eval_base, media.textures, .film, .{ .dof_taps = 24, .video_keys = .{ .curr_frame = 1 } }, false);
+            try std.testing.expect(!std.mem.eql(u8, &h_v0.pass13, &h_v1.pass13));
+        }
+    }
+
+    // Subtest C: grain_amount == 0.0 end-to-end full-frame reuse matches unskipped render bit-for-bit.
+    s.film.grain_amount = 0.0;
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+
+    const ref_dir = try proj.path(&.{ "out", "ref_seq" });
+    defer allocator.free(ref_dir);
+    const opt_dir = try proj.path(&.{ "out", "opt_seq" });
+    defer allocator.free(opt_dir);
+
+    const sum_ref = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = ref_dir,
+        .width = 160,
+        .height = 96,
+        .dof_taps = 24,
+        .codec = .png_seq,
+        .held_time_opt = false,
+    });
+    try std.testing.expectEqual(@as(u64, 0), sum_ref.held_passes_skipped);
+    try std.testing.expectEqual(@as(u64, 0), sum_ref.held_full_reused);
+
+    const sum_opt = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = opt_dir,
+        .width = 160,
+        .height = 96,
+        .dof_taps = 24,
+        .codec = .png_seq,
+        .held_time_opt = true,
+    });
+    try std.testing.expectEqual(@as(u64, 0), sum_opt.held_passes_skipped);
+    try std.testing.expectEqual(@as(u64, 10), sum_opt.held_full_reused);
+
+    for (0..12) |fi| {
+        const fname = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{fi});
+        defer allocator.free(fname);
+        const rp = try std.Io.Dir.path.join(allocator, &.{ ref_dir, fname });
+        defer allocator.free(rp);
+        const op = try std.Io.Dir.path.join(allocator, &.{ opt_dir, fname });
+        defer allocator.free(op);
+        var im_ref = try png_io.loadPng(allocator, rp);
+        defer im_ref.deinit(allocator);
+        var im_opt = try png_io.loadPng(allocator, op);
+        defer im_opt.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, im_ref.pixels, im_opt.pixels);
+    }
+}
+
+test "Phase 3: HEVC10 P010 GPU export reports yuv420p10le + BT.709 tags and passes verify-cues" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    if (!(try hasFfmpegEncoder(allocator, "libx265"))) {
+        if (strictIntegration()) return error.MissingLibx265Encoder;
+        return error.SkipZigTest;
+    }
+
+    var s = stage_mod.makeScoredPreset("p3-hevc10", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 1.5;
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .label = "Palette", .t_sec = 0.75, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ -0.1, 0.0, 1.3 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k1", .t_sec = 1.5, .camera = .{ .position = .{ 0.1, 0.0, 1.5 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "palette_open", .t_sec = 0.75, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 50.0 } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &cues;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 256, 144, .{ 18, 22, 32, 255 });
+    try writeSolidTestPng(allocator, f2, 256, 144, .{ 235, 240, 248, 255 });
+
+    const out_mp4 = try proj.path(&.{ "out", "hevc10.mp4" });
+    defer allocator.free(out_mp4);
+
+    const summary = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out_mp4,
+        .width = 256,
+        .height = 144,
+        .dof_taps = 16,
+        .codec = .hevc10,
+    });
+    try std.testing.expectEqual(@as(u64, 36), summary.frames_rendered);
+    try std.testing.expect(summary.readback_path == .p010_gpu or summary.readback_path == .rgba16_gpu or summary.readback_path == .rgba16_cpu);
+
+    // Probe stream pixel format, codec tag, and BT.709 color tags with ffprobe.
+    const probe = try std.process.run(allocator, std.testing.io, .{
+        .argv = &.{
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,codec_tag_string,pix_fmt,color_space,color_primaries,color_transfer,color_range,nb_frames",
+            "-of",
+            "json",
+            out_mp4,
+        },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer allocator.free(probe.stdout);
+    defer allocator.free(probe.stderr);
+    try std.testing.expectEqual(@as(u8, 0), probe.term.exited);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"codec_name\": \"hevc\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"codec_tag_string\": \"hvc1\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"pix_fmt\": \"yuv420p10le\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"color_space\": \"bt709\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"color_primaries\": \"bt709\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"color_transfer\": \"bt709\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"color_range\": \"tv\"") != null);
+    try std.testing.expect(std.mem.find(u8, probe.stdout, "\"nb_frames\": \"36\"") != null);
+
+    var report = try verify_cues.verifyMedia(allocator, &s, out_mp4);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.ok);
+    try std.testing.expect(report.stream.has_audio);
+
+    // Odd-dimension HEVC10 gracefully falls back to `rgba16_from_half_float` (`rgba64le`) + even pad.
+    const out_odd = try proj.path(&.{ "out", "hevc10_odd.mp4" });
+    defer allocator.free(out_odd);
+    const odd_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out_odd,
+        .width = 255,
+        .height = 143,
+        .dof_taps = 16,
+        .codec = .hevc10,
+    });
+    try std.testing.expect(odd_sum.readback_path == .rgba16_gpu or odd_sum.readback_path == .rgba16_cpu);
+    var odd_rep = try verify_cues.verifyMedia(allocator, &s, out_odd);
+    defer odd_rep.deinit(allocator);
+    try std.testing.expect(odd_rep.ok);
+    try std.testing.expectEqual(@as(u64, 36), odd_rep.stream.nb_frames);
+}
+
+test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail edit and passes verify-cues" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+
+    if (!(try hasFfmpegEncoder(allocator, "libx264"))) {
+        if (strictIntegration()) return error.MissingLibx264Encoder;
+        return error.SkipZigTest;
+    }
+
+    var s = stage_mod.makeScoredPreset("p3-seg-cache", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0; // 48 frames = 2x 1-second segments
+    s.meta.resolution = .{ 640, 360 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .label = "Palette", .t_sec = 0.5, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ -0.1, 0.0, 1.3 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k1", .t_sec = 1.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k2", .t_sec = 2.0, .camera = .{ .position = .{ 0.15, 0.04, 1.55 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "palette_open", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "palette", .luma_delta_min = 0.02, .tol_ms = 50.0 } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &cues;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 256, 144, .{ 20, 26, 36, 255 });
+    try writeSolidTestPng(allocator, f2, 256, 144, .{ 232, 238, 248, 255 });
+
+    const cache_dir = try proj.path(&.{ "out", ".seg-cache" });
+    defer allocator.free(cache_dir);
+    const out1 = try proj.path(&.{ "out", "cold.mp4" });
+    defer allocator.free(out1);
+    const out2 = try proj.path(&.{ "out", "warm_tail.mp4" });
+    defer allocator.free(out2);
+    const out3 = try proj.path(&.{ "out", "warm_full.mp4" });
+    defer allocator.free(out3);
+
+    // 1. Cold `--cache` render populates both 1-second segments and passes verify-cues.
+    const sum1 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out1,
+        .width = 256,
+        .height = 144,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+        .cache_dir = cache_dir,
+    });
+    try std.testing.expectEqual(@as(u64, 2), sum1.segments_rendered);
+    try std.testing.expectEqual(@as(u64, 0), sum1.segments_cached);
+
+    {
+        var rep1 = try verify_cues.verifyMedia(allocator, &s, out1);
+        defer rep1.deinit(allocator);
+        try std.testing.expect(rep1.ok);
+        try std.testing.expectEqual(@as(u64, 48), rep1.stream.nb_frames);
+        try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep1.stream.fps, 0.1);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), rep1.stream.duration_sec, 0.06);
+    }
+
+    // 2. Edit ONLY the final keyframe in Segment 1 (t = 2.0s) -> Segment 0 MUST hit cache,
+    //    only Segment 1 re-renders!
+    kfs[2].camera.position = .{ 0.35, -0.08, 1.75 };
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+
+    const sum2 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out2,
+        .width = 256,
+        .height = 144,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+        .cache_dir = cache_dir,
+    });
+    try std.testing.expectEqual(@as(u64, 1), sum2.segments_cached);
+    try std.testing.expectEqual(@as(u64, 1), sum2.segments_rendered);
+
+    {
+        var rep2 = try verify_cues.verifyMedia(allocator, &s, out2);
+        defer rep2.deinit(allocator);
+        try std.testing.expect(rep2.ok);
+        try std.testing.expectEqual(@as(u64, 48), rep2.stream.nb_frames);
+        try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep2.stream.fps, 0.1);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), rep2.stream.duration_sec, 0.06);
+    }
+
+    // 3. Re-render unchanged stage -> 100% cache hit (2 cached, 0 rendered).
+    const sum3 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out3,
+        .width = 256,
+        .height = 144,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+        .cache_dir = cache_dir,
+    });
+    try std.testing.expectEqual(@as(u64, 2), sum3.segments_cached);
+    try std.testing.expectEqual(@as(u64, 0), sum3.segments_rendered);
+
+    // 4. Corrupt one cached `.mp4` segment -> probe detects corruption, regenerates that segment,
+    //    and still delivers an untruncated 48-frame verified file.
+    {
+        var cdir = try std.Io.Dir.cwd().openDir(std.testing.io, cache_dir, .{ .iterate = true });
+        defer cdir.close(std.testing.io);
+        var it = cdir.iterate();
+        var corrupted: ?[]u8 = null;
+        defer if (corrupted) |p| allocator.free(p);
+        while (try it.next(std.testing.io)) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".mp4")) {
+                const full = try std.Io.Dir.path.join(allocator, &.{ cache_dir, entry.name });
+                try safe_fs.writeFileAtomicNoSymlink(full, "not-a-valid-mp4");
+                corrupted = full;
+                break;
+            }
+        }
+        try std.testing.expect(corrupted != null);
+    }
+
+    const out4 = try proj.path(&.{ "out", "recovered.mp4" });
+    defer allocator.free(out4);
+    const sum4 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out4,
+        .width = 256,
+        .height = 144,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+        .cache_dir = cache_dir,
+    });
+    try std.testing.expect(sum4.segments_rendered >= 1);
+    {
+        var rep4 = try verify_cues.verifyMedia(allocator, &s, out4);
+        defer rep4.deinit(allocator);
+        try std.testing.expect(rep4.ok);
+        try std.testing.expectEqual(@as(u64, 48), rep4.stream.nb_frames);
+    }
+}

@@ -6,7 +6,7 @@ const gl = gl_mod.c;
 pub const GLSL_HEADER = if (gl_mod.is_macos)
     "#version 410 core\n"
 else
-    "#version 300 es\nprecision highp float;\n";
+    "#version 300 es\nprecision highp float;\nprecision highp int;\n";
 
 pub const FULLSCREEN_VERT = GLSL_HEADER ++
     \\out vec2 vUv;

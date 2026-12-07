@@ -139,6 +139,9 @@ pub const ActWarning = struct {
     code: []const u8,
     detail: []const u8,
     keyframe_id: ?[]const u8 = null,
+    /// Static machine-readable sub-codes, written as the additive `warnings` array (`set_meta`).
+    items: [4][]const u8 = undefined,
+    items_len: u8 = 0,
 };
 
 pub const ActResult = struct {
@@ -247,10 +250,18 @@ pub fn writeTelemetryJsonFull(
     const state_id = s.states[eval.curr_state_idx].id;
     const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
 
+    var warn_items: [4][]const u8 = undefined;
+    var warn_len: usize = 0;
+    if (warning) |w| {
+        warn_len = w.items_len;
+        @memcpy(warn_items[0..warn_len], w.items[0..warn_len]);
+    }
+
     const SnapshotPayload = struct {
         ok: bool = true,
         warning: ?[]const u8 = null,
         warning_detail: ?[]const u8 = null,
+        warnings: ?[]const []const u8 = null,
         overridden_by_keyframe: ?[]const u8 = null,
         project: []const u8,
         mode: []const u8,
@@ -293,6 +304,7 @@ pub fn writeTelemetryJsonFull(
     const body = SnapshotPayload{
         .warning = if (warning) |w| w.code else null,
         .warning_detail = if (warning) |w| w.detail else null,
+        .warnings = if (warn_len > 0) warn_items[0..warn_len] else null,
         .overridden_by_keyframe = if (warning) |w| w.keyframe_id else null,
         .project = s.meta.name,
         .mode = @tagName(mode),
@@ -597,22 +609,39 @@ pub fn executeAct(
     }
 
     if (std.mem.eql(u8, action, "set_meta")) {
-        var next_dur: ?f64 = null;
-        var next_fps: ?u32 = null;
-        if (getFloat(args, "duration_sec")) |d| {
-            if (d <= 0.0 or d > 600.0) return error.InvalidDuration;
+        var next_dur = s.meta.duration_sec;
+        var next_fps = s.meta.fps;
+        const dur_arg = getFloat(args, "duration_sec");
+        if (dur_arg) |d| {
+            try stage_mod.validateDuration(d);
             next_dur = d;
         }
-        if (getInt(args, "fps")) |f| {
-            if (f != 24 and f != 30 and f != 60) return error.InvalidFps;
-            next_fps = @intCast(f);
+        if (getInt(args, "fps")) |f| next_fps = try stage_mod.validateFps(f);
+
+        // `set_meta` never retimes the timeline; say what a new duration leaves unplayable.
+        var warning: ?ActWarning = null;
+        if (dur_arg != null) {
+            const past = stage_mod.pastEnd(s, next_dur);
+            if (past.any()) {
+                var w = ActWarning{
+                    .code = "timeline_past_duration",
+                    .detail = "The new duration leaves keyframes, states, cues or stem envelopes past the end. They are kept but will not play; retime them or extend duration_sec.",
+                };
+                w.items_len = @intCast(past.codes(&w.items).len);
+                warning = w;
+            }
+        }
+
+        // A no-op leaves stage.json byte-identical and records no undo step.
+        if (next_dur == s.meta.duration_sec and next_fps == s.meta.fps) {
+            return .{ .mutated_stage = false, .warning = warning };
         }
         if (record_checkpoint) session.checkpointWithSource("set_meta", .agent);
-        if (next_dur) |d| s.meta.duration_sec = d;
-        if (next_fps) |f| s.meta.fps = f;
+        s.meta.duration_sec = next_dur;
+        s.meta.fps = next_fps;
         session.markDirty();
         try session.flushSave();
-        return .{ .mutated_stage = true };
+        return .{ .mutated_stage = true, .warning = warning };
     }
 
     if (std.mem.eql(u8, action, "set_stem_param")) {

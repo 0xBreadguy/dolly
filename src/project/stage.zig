@@ -647,6 +647,112 @@ pub const Stage = struct {
     }
 };
 
+/// Timeline items a duration would leave unplayable. Changing `meta.duration_sec` never retimes
+/// anything, so `dolly meta` and MCP `set_meta` report these instead of silently dropping them.
+pub const PastEnd = struct {
+    /// Keyframes after the end (a keyframe exactly at the end is the normal terminal pose).
+    keyframes: usize = 0,
+    /// States (after the first) starting at or after the end: their frames are never drawn.
+    states: usize = 0,
+    /// Cues at or after the end: nothing can play or be verified there.
+    cues: usize = 0,
+    /// Tone/noise stems ending after the end, or WAV/tone/noise stems starting at or after it.
+    stem_ends: usize = 0,
+
+    pub fn any(self: PastEnd) bool {
+        return self.keyframes + self.states + self.cues + self.stem_ends > 0;
+    }
+
+    /// Stable machine-readable codes, one per non-empty category, in a fixed order.
+    pub fn codes(self: PastEnd, buf: *[4][]const u8) []const []const u8 {
+        var n: usize = 0;
+        if (self.keyframes > 0) {
+            buf[n] = "keyframes_past_end";
+            n += 1;
+        }
+        if (self.states > 0) {
+            buf[n] = "states_past_end";
+            n += 1;
+        }
+        if (self.cues > 0) {
+            buf[n] = "cues_past_end";
+            n += 1;
+        }
+        if (self.stem_ends > 0) {
+            buf[n] = "stem_ends_past_end";
+            n += 1;
+        }
+        return buf[0..n];
+    }
+};
+
+pub fn pastEnd(s: *const Stage, duration_sec: f64) PastEnd {
+    const eps = 1e-9;
+    var r = PastEnd{};
+    for (s.keyframes) |kf| {
+        if (kf.t_sec > duration_sec + eps) r.keyframes += 1;
+    }
+    for (s.states, 0..) |st, i| {
+        if (i > 0 and st.t_sec >= duration_sec - eps) r.states += 1;
+    }
+    for (s.cues) |c| {
+        if (c.t_sec > 0.0 and c.t_sec >= duration_sec - eps) r.cues += 1;
+    }
+    if (s.audio) |aud| {
+        if (aud.stems) |stems| {
+            for (stems) |st| {
+                const late = switch (st.source) {
+                    .tone => |tn| tn.start_sec >= duration_sec - eps or (if (tn.end_sec) |e| e > duration_sec + eps else false),
+                    .noise => |ns| ns.start_sec >= duration_sec - eps or (if (ns.end_sec) |e| e > duration_sec + eps else false),
+                    .wav => |wv| wv.offset_sec >= duration_sec - eps,
+                    else => false,
+                };
+                if (late) r.stem_ends += 1;
+            }
+        }
+    }
+    return r;
+}
+
+/// `dolly meta` edits. Null fields are left alone.
+pub const MetaEdit = struct {
+    duration_sec: ?f64 = null,
+    fps: ?u32 = null,
+    seed: ?u32 = null,
+    name: ?[]const u8 = null,
+};
+
+/// Applies `edit` to `s.meta` and returns whether any value actually changed. Callers save only
+/// on `true`, so re-setting current values leaves `stage.json` (and an older schema) untouched.
+pub fn applyMetaEdit(s: *Stage, edit: MetaEdit) bool {
+    var changed = false;
+    if (edit.duration_sec) |d| {
+        if (d != s.meta.duration_sec) {
+            s.meta.duration_sec = d;
+            changed = true;
+        }
+    }
+    if (edit.fps) |f| {
+        if (f != s.meta.fps) {
+            s.meta.fps = f;
+            changed = true;
+        }
+    }
+    if (edit.seed) |sd| {
+        if (sd != s.meta.seed) {
+            s.meta.seed = sd;
+            changed = true;
+        }
+    }
+    if (edit.name) |n| {
+        if (!std.mem.eql(u8, n, s.meta.name)) {
+            s.meta.name = n;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 pub const LoadedStage = struct {
     parsed: std.json.Parsed(Stage),
 

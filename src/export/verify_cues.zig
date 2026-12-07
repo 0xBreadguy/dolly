@@ -846,8 +846,8 @@ fn regionExcess(deltas: []const f64, first: i64, fps: f64, times: ?[]const f64, 
 /// expected span covers the intervals over which `t`'s state comes onto the screen
 /// (`Drawing.span`); it is slid across the whole series (widened by
 /// `CROSSFADE_SPAN_MARGIN_FRAMES`) and the placement with the most excess over its local baselines
-/// (see `regionExcess`) is the transition, near-ties going to the smallest shift
-/// (`CROSSFADE_SHIFT_HYSTERESIS`). Measuring the whole located transition, not just the part that
+/// (see `regionExcess`) is the transition, near-ties going to the placement nearest the expected
+/// one, the drawn span moved by `t.shift_sec` (`CROSSFADE_SHIFT_HYSTERESIS`). Measuring the whole located transition, not just the part that
 /// overlaps the expected span, keeps a late or early fade from being clipped towards the expected
 /// time, and a stronger change elsewhere in the window wins over a small blip on the span. The
 /// centroid of that placement is compared with the same centroid of the drawn change
@@ -879,24 +879,37 @@ fn measureDrawnFade(
     const js = span.first - first;
     const je = span.last - first;
     const margin: i64 = @intCast(CROSSFADE_SPAN_MARGIN_FRAMES);
+    // Where the span is expected: as drawn, moved onto the cue's clock (`shift_sec`, clamped so a
+    // state far off the film can't overflow it).
+    const s_exp: i64 = blk: {
+        const x = @round(t.shift_sec * fps);
+        const lim: f64 = @floatFromInt(2 * FRAME_INDEX_LIMIT);
+        break :blk if (std.math.isFinite(x)) @intFromFloat(std.math.clamp(x, -lim, lim)) else 0;
+    };
     // Shifts that keep the whole expected span inside the series (and inside `bounds`, absolute
-    // intervals, when given); shift 0 is always tried, even when the window clips it, so a short
-    // window still measures what it has.
-    var s_min: i64 = @min(0, -js);
-    var s_max: i64 = @max(0, (n_i - 1) - je);
+    // intervals, when given); the expected shift is always tried, even when the window clips it,
+    // so a short window still measures what it has. Only placements that reach the series are
+    // tried at all, so the search stays within the decoded frames however far the span is drawn
+    // from them.
+    var s_min: i64 = @min(s_exp, -js);
+    var s_max: i64 = @max(s_exp, (n_i - 1) - je);
     if (bounds) |bd| {
-        s_min = @min(0, @max(s_min, (bd.first - first) - js));
-        s_max = @max(0, @min(s_max, (bd.last - first) - je));
+        s_min = @min(s_exp, @max(s_min, (bd.first - first) - js));
+        s_max = @max(s_exp, @min(s_max, (bd.last - first) - je));
     }
+    s_min = @max(s_min, -je - margin);
+    s_max = @min(s_max, (n_i - 1) - js + margin);
+    if (s_min > s_max) return null;
+    const s_c = std.math.clamp(s_exp, s_min, s_max);
 
     var best: ?RegionExcess = null;
     var best_shift: i64 = 0;
     var best_lo: i64 = 0;
     var best_hi: i64 = 0;
-    const reach: i64 = @max(-s_min, s_max);
+    const reach: i64 = @max(s_c - s_min, s_max - s_c);
     var r: i64 = 0;
     while (r <= reach) : (r += 1) {
-        for ([_]i64{ -r, r }, 0..) |s, side| {
+        for ([_]i64{ s_c - r, s_c + r }, 0..) |s, side| {
             if (r == 0 and side == 1) continue;
             if (s < s_min or s > s_max) continue;
             var lo = @max(0, js + s - margin);
@@ -1356,14 +1369,6 @@ fn verifyVisualCue(
         }
     }
     const masked = masked_buf[0..n_masked];
-    // Every neighbour's drawn span, whether it happened or not: the picture is meant to change there.
-    var n_drawn: usize = 0;
-    for (all_spans[1..]) |maybe| {
-        const sp = maybe orelse continue;
-        span_buf[n_drawn] = sp;
-        n_drawn += 1;
-    }
-    const drawn = span_buf[0..n_drawn];
 
     // The strongest change in the cue's window that isn't a masked transition.
     var best_idx: ?usize = null;
@@ -1406,7 +1411,9 @@ fn verifyVisualCue(
         flash = fadeIsFlash(pixels, means, m);
     } else if (best_idx) |idx| {
         measured_t = times[idx + 1];
-        flash = cutIsFlash(pixels, n_frames, first_i, idx, best_val, drawn);
+        // Whether the picture stays changed is judged up to the next change the film shows as a
+        // neighbour's; a neighbour that was planned but didn't happen doesn't cut it short.
+        flash = cutIsFlash(pixels, n_frames, first_i, idx, best_val, masked);
     } else {
         var r = visualFail(cue, spec, "visual_delta_below_threshold");
         r.baseline_signal = baseline;

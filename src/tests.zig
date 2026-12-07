@@ -2203,6 +2203,35 @@ test "Phase 3: HEVC10 P010 GPU export reports yuv420p10le + BT.709 tags and pass
     try std.testing.expectEqual(@as(u64, 36), odd_rep.stream.nb_frames);
 }
 
+/// Prints the verifier's per-frame block-mean change for frames `[k_from, k_to]` of `media`, so a
+/// failing CI run on another platform shows what the film looked like to it.
+fn printBlockDeltas(allocator: std.mem.Allocator, label: []const u8, media: []const u8, k_from: usize, k_to: usize) void {
+    const res = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "ffmpeg", "-v", "error", "-i", media, "-an", "-fps_mode", "passthrough", "-vf", "scale=160:90:flags=area,format=gray", "-f", "rawvideo", "pipe:1" },
+        .stdout_limit = .limited(256 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    }) catch return;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    const n = res.stdout.len / (160 * 90);
+    if (n < 2) return;
+    const means = verify_cues.blockMeans(allocator, res.stdout, n) catch return;
+    defer allocator.free(means);
+    const deltas = verify_cues.blockMeanDeltas(allocator, means, n) catch return;
+    defer allocator.free(deltas);
+    std.debug.print("{s}: block deltas (frame k -> k+1):", .{label});
+    for (k_from..@min(k_to + 1, deltas.len)) |k| std.debug.print(" {d}:{d:.5}", .{ k, deltas[k] });
+    std.debug.print("\n", .{});
+}
+
+/// Prints a verify-cues report in full, so a failing CI run shows why a film didn't verify.
+fn printVerifyReport(allocator: std.mem.Allocator, label: []const u8, rep: *const verify_cues.VerifyReport) void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    rep.writeJson(&out.writer) catch return;
+    std.debug.print("{s}: verify-cues report:\n{s}\n", .{ label, out.written() });
+}
+
 test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail edit and passes verify-cues" {
     const allocator = std.testing.allocator;
     var egl_probe = try initEglOrSkip();
@@ -2271,6 +2300,10 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
     {
         var rep1 = try verify_cues.verifyMedia(allocator, &s, out1);
         defer rep1.deinit(allocator);
+        if (!rep1.ok) {
+            printVerifyReport(allocator, "segment cache (cold)", &rep1);
+            printBlockDeltas(allocator, "segment cache (cold)", out1, 0, 47);
+        }
         try std.testing.expect(rep1.ok);
         try std.testing.expectEqual(@as(u64, 48), rep1.stream.nb_frames);
         try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep1.stream.fps, 0.1);
@@ -2317,6 +2350,7 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
     {
         var rep2 = try verify_cues.verifyMedia(allocator, &s, out2);
         defer rep2.deinit(allocator);
+        if (!rep2.ok) printVerifyReport(allocator, "segment cache (warm)", &rep2);
         try std.testing.expect(rep2.ok);
         try std.testing.expectEqual(@as(u64, 48), rep2.stream.nb_frames);
         try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep2.stream.fps, 0.1);
@@ -7908,6 +7942,54 @@ test "WS-C review: a flash where a neighbour was drawn is not that neighbour" {
     try std.testing.expect(!std.mem.eql(u8, rep3.cues[0].reason, "ok"));
 }
 
+test "WS-C review: a planned neighbour that didn't happen doesn't shorten a cut's flash check" {
+    const allocator = std.testing.allocator;
+    // A cut at frame 30 and another drawn at frame 31, but the film shows white frames 30 and 31
+    // and then black again: the second cut never happened, so the first is a flash.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "own", .t_sec = 1.0, .source = "frames/02.png" },
+        .{ .id = "next", .t_sec = 31.0 / 30.0, .source = "frames/02.png" },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "own", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "own", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+    };
+    var s = wscStage("wsc-flash-planned", 30, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "flash.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=2,format=gray,geq=lum='if(between(N\\,30\\,31)\\,255\\,0)',format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expectEqualStrings("flash_where_transition_expected", rep.cues[0].reason);
+}
+
+test "WS-C review: a cue naming a state far off the film is measured in its own window" {
+    const allocator = std.testing.allocator;
+    // The named state's one-second fade is drawn at 1e10 s, the cue at 1.0 s, and the film is a
+    // static clip. The fade is searched for around the cue, not across the frames in between, so
+    // the check finishes and reports the missing transition.
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "far", .t_sec = 1e10, .source = "frames/02.png", .transition = .{ .type = "crossfade", .duration_sec = 1.0 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "far", .t_sec = 1.0, .kind = "state_cut", .expect = .{ .state_id = "far", .luma_delta_min = 0.01, .tol_ms = 20.0 } },
+    };
+    var s = wscStage("wsc-far-state", 30, 2.0, &states, &cues);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{ "out", "static.mkv" });
+    defer allocator.free(media);
+    try safe_fs.ensureDirPath(std.Io.Dir.path.dirname(media).?);
+    wscMake(allocator, &.{ "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=2,format=yuv420p", "-c:v", "mpeg4", "-q:v", "2", media }) catch |err| return skipIfToolMissing(err);
+    var rep = try verify_cues.verifyMedia(allocator, &s, media);
+    defer rep.deinit(allocator);
+    try std.testing.expect(!rep.cues[0].passed);
+}
+
 test "WS-C review: fade timing uses every frame's delivered time" {
     const allocator = std.testing.allocator;
     // A 250 ms fade from 1.0 s with a 2 ms tolerance. Delaying frames 23-31 except 27 by 8 ms
@@ -8293,6 +8375,7 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
         for (rep.cues) |cr| {
             if (!cr.passed) std.debug.print("WS-C cut: cue {s} delta={?d} reason={s}\n", .{ cr.id, cr.delta_ms, cr.reason });
         }
+        if (!rep.ok) printVerifyReport(allocator, "WS-C cut", &rep);
         if (rep.loudness) |l| {
             if (!l.passed) std.debug.print("WS-C cut: loudness {s}\n", .{l.reason});
         }
@@ -8327,6 +8410,15 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
             for (rep.cues) |cr| {
                 if (!cr.passed or rep.max_abs_delta_ms > 25.0) {
                     std.debug.print("WS-C sweep {s} scored={} d={d} fps={d}: cue {s} delta={?d} reason={s}\n", .{ @tagName(c[0]), c[1], c[2], c[3], cr.id, cr.delta_ms, cr.reason });
+                }
+            }
+            if (!rep.ok or rep.max_abs_delta_ms > 25.0) {
+                printVerifyReport(allocator, @tagName(c[0]), &rep);
+                for (rep.cues) |cr| {
+                    if (cr.passed or cr.measured_t_sec == null) continue;
+                    const fps_f: f64 = @floatFromInt(c[3]);
+                    const k0: usize = @intFromFloat(@max(0.0, (cr.expected_t_sec - 0.6) * fps_f));
+                    printBlockDeltas(allocator, cr.id, out, k0, k0 + @as(usize, @intFromFloat(1.5 * fps_f)));
                 }
             }
             try std.testing.expect(rep.ok);

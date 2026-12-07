@@ -215,6 +215,10 @@ pub const StudioApp = struct {
     /// When true (headless `--verify-studio` / pure-CPU MCP), disables wall-clock watcher
     /// debounce and async background bounces so every virtual frame is 100% deterministic.
     deterministic_headless: bool = false,
+    /// Set by the headless MCP server (`dolly mcp --headless`), whose loupe telemetry measures
+    /// `uv` in the film's aspect rather than Studio's picture. The Studio `set_loupe virtual_px`
+    /// action aims in the same aspect so its result matches that telemetry.
+    loupe_in_film_aspect: bool = false,
     /// True only under `dolly open --record`: exports are refused (button, Enter, `export_start`,
     /// agent clicks on `export.render` / `export.retry`) so a scripted film never writes to the project.
     recording: bool = false,
@@ -2176,11 +2180,14 @@ pub const StudioApp = struct {
                 const vx = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_virtual_px" };
                 const vy = std.fmt.parseFloat(f32, act_in.args[2]) catch return .{ .err = "invalid_virtual_px" };
                 const eval = self.vp.currentEval();
+                // Aim in the aspect the loupe telemetry measures: Studio's picture live (and in
+                // `--record`), the film's `meta.resolution` under `dolly mcp --headless`.
+                const aim_aspect = if (self.loupe_in_film_aspect) vp_bridge.filmAspect(&self.session.current) else self.vp.last_vp_aspect;
                 const proj = vp_bridge.projectVirtualPx(
                     &self.session.current,
                     &eval,
                     self.vp.plane_aspect,
-                    self.vp.last_vp_aspect,
+                    aim_aspect,
                     .{ vx, vy },
                 ) catch |err| return .{ .err = switch (err) {
                     error.InvalidVirtualPx => "invalid_virtual_px",

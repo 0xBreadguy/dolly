@@ -5000,6 +5000,12 @@ test "WS-M M1: forced split batch answers byte-for-byte what Kiln answers" {
     };
 
     for (cases) |c| {
+        // Start every case from a freshly rendered tree on both rigs, as production does before
+        // each call, so one case's failure can't leak into the next case's `changes`.
+        var ra = a.adapter();
+        ra.renderCurrent();
+        var rb = b.adapter();
+        rb.renderCurrent();
         const focal_before = b.app.session.current.lens.focal_length_mm;
         out_a.clearRetainingCapacity();
         out_b.clearRetainingCapacity();
@@ -5606,6 +5612,191 @@ test "WS-M M5: --headless --gpu snapshot skips the UI frame while media is curre
     try std.testing.expect(app.vp.prepare_calls > prepare0);
     try std.testing.expectEqual(app.session.revision, app.vp.loaded_revision);
     _ = try std.Io.Dir.cwd().statFile(std.testing.io, png_b, .{});
+}
+
+test "WS-M review: live click_to_focus uv puts the loupe on the focused point for a non-16:9 film" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makePreset("wsm-sqlive", .cinematic_orbit);
+    preset.meta.resolution = .{ 1080, 1080 };
+    const rig = try WsmLiveRig.create(&preset, 1440, 810);
+    defer rig.destroy();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try rig.send("{\"op\":\"dolly_seek\",\"args\":{\"t_sec\":1.3}}", &out);
+    const cases = [_][]const u8{
+        "{\"op\":\"dolly_act\",\"args\":{\"action\":\"click_to_focus\",\"uv\":[0.2,0.5]}}",
+        "{\"op\":\"dolly_act\",\"args\":{\"action\":\"click_to_focus\",\"uv\":[0.05,0.1]}}",
+        "{\"op\":\"dolly_act\",\"args\":{\"action\":\"click_to_focus\",\"uv\":[0.95,0.9]}}",
+    };
+    for (cases) |c| {
+        try rig.send("{\"op\":\"dolly_act\",\"args\":{\"action\":\"set_loupe\",\"enabled\":true}}", &out);
+        try rig.send(c, &out);
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const l = (p.value.object.get("loupe") orelse return error.NoLoupeTelemetry).object;
+        // The loupe samples the plane point that was focused: its depth is the focus distance,
+        // so its CoC is ~0 (an off-target loupe on this film read about +/-1.2 px).
+        try std.testing.expectApproxEqAbs(@as(f64, rig.app.session.current.lens.focus_distance_m), try jsonFloat(l.get("depth_m").?), 1e-3);
+        try std.testing.expect(@abs(try jsonFloat(l.get("coc_px").?)) < 0.05);
+    }
+}
+
+test "WS-M review: headless kiln_act set_loupe virtual_px lands where loupe telemetry says on a non-16:9 film" {
+    const allocator = std.testing.allocator;
+    var preset = stage_mod.makePreset("wsm-sq", .macro_reveal);
+    preset.meta.resolution = .{ 1080, 1080 };
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    {
+        var r = try wsmCallTool(&srv, "seek", "{\"t_sec\":4.0}");
+        defer r.deinit();
+    }
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"set_loupe\",\"args\":[\"virtual_px\",\"480\",\"270\"]}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    var r = try wsmCallTool(&srv, "snapshot", "{}");
+    defer r.deinit();
+    var p = try wsmParse(r.text);
+    defer p.deinit();
+    const vpx = (p.value.object.get("loupe") orelse return error.NoLoupeTelemetry).object.get("virtual_px").?.array.items;
+    try std.testing.expectApproxEqAbs(@as(f64, 480.0), try jsonFloat(vpx[0]), 0.5);
+    try std.testing.expectApproxEqAbs(@as(f64, 270.0), try jsonFloat(vpx[1]), 0.5);
+}
+
+test "WS-M review: a single kiln_act with a numeric steps still auto-scrolls its target" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-drag", .macro_reveal);
+    const rig = try WsmLiveRig.create(&preset, 1440, 810);
+    defer rig.destroy();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    {
+        const bloom = rig.host.agent_session.semantics.find("film.bloom_intensity") orelse return error.MissingBloomNode;
+        try std.testing.expect(!bloom.visible);
+    }
+    try rig.send("{\"op\":\"act\",\"action\":\"drag\",\"target\":\"film.bloom_intensity\",\"dx\":10,\"steps\":2}", &out);
+    var p = try wsmParse(out.written());
+    defer p.deinit();
+    if (p.value.object.get("ok").?.bool != true) {
+        std.debug.print("drag with numeric steps: {s}\n", .{out.written()});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "WS-M review: a failed or no-op agent batch keeps the user's redo history; a committed one clears it" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("wsm-redo", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    var sess = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+    defer sess.deinit();
+
+    // The user edits, then undoes: one redo entry.
+    const f0 = sess.current.lens.focal_length_mm;
+    sess.checkpointWithSource("user edit", .user);
+    sess.current.lens.focal_length_mm = f0 + 5.0;
+    sess.markDirty();
+    _ = sess.undo();
+    try std.testing.expectEqual(@as(usize, 1), sess.redo_stack.items.len);
+
+    // A failed agent batch rolls back its edit and leaves the redo entry alone.
+    sess.beginAgentBatch("probe");
+    sess.checkpoint("adjust");
+    sess.current.lens.focal_length_mm = f0 + 1.0;
+    sess.markDirty();
+    try std.testing.expect(sess.rollbackAgentBatch());
+    try std.testing.expectApproxEqAbs(f0, sess.current.lens.focal_length_mm, 1e-4);
+    try std.testing.expectEqual(@as(usize, 1), sess.redo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.undo_stack.items.len);
+
+    // So does a batch that checkpointed but changed nothing.
+    sess.beginAgentBatch("look");
+    sess.checkpoint("look");
+    try std.testing.expect(sess.endAgentBatch() == null);
+    try std.testing.expectEqual(@as(usize, 1), sess.redo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.undo_stack.items.len);
+
+    // Redo still re-applies the user's edit.
+    try std.testing.expect(sess.redo() != null);
+    try std.testing.expectApproxEqAbs(f0 + 5.0, sess.current.lens.focal_length_mm, 1e-4);
+    _ = sess.undo();
+
+    // A committed agent batch is a new action, so it discards redo as usual.
+    sess.beginAgentBatch("commit");
+    sess.checkpoint("adjust");
+    sess.current.lens.focal_length_mm = f0 + 2.0;
+    sess.markDirty();
+    try std.testing.expect(sess.endAgentBatch() != null);
+    try std.testing.expectEqual(@as(usize, 0), sess.redo_stack.items.len);
+    try std.testing.expectEqual(watcher_mod.InputSource.agent, sess.lastUndoSource().?);
+
+    // With a full undo stack, a failed batch also gives back the oldest entry its checkpoint trimmed.
+    while (sess.undo_stack.items.len < watcher_mod.StageSession.HISTORY_MAX) sess.checkpointWithSource("filler", .user);
+    try std.testing.expectEqualStrings("Agent: commit", sess.undo_stack.items[0].label());
+    sess.beginAgentBatch("full");
+    sess.checkpoint("adjust");
+    sess.current.lens.focal_length_mm = f0 + 3.0;
+    sess.markDirty();
+    try std.testing.expect(sess.rollbackAgentBatch());
+    try std.testing.expectEqual(watcher_mod.StageSession.HISTORY_MAX, sess.undo_stack.items.len);
+    try std.testing.expectEqualStrings("Agent: commit", sess.undo_stack.items[0].label());
+}
+
+test "WS-M review: a --gpu re-init failure after a working GPU session falls back for one call, then recovers" {
+    const allocator = std.testing.allocator;
+    var egl_probe = try initEglOrSkip();
+    egl_probe.deinit();
+    const preset = stage_mod.makePreset("wsm-latch", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+    try wsrWriteFrames(allocator, proj.dir_path);
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless, .headless_gpu = true });
+    defer srv.deinit();
+    {
+        var r = try wsmCallTool(&srv, "kiln_seek", "{\"frames\":3}");
+        defer r.deinit();
+        try std.testing.expect(srv.gpu_driver != null);
+    }
+    // `render` releases the GPU driver; the next kiln_* call has to start it again.
+    const out_png = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "wsm-still.png" });
+    defer allocator.free(out_png);
+    const rargs = try std.fmt.allocPrint(allocator, "{{\"out_path\":\"{s}\",\"still_sec\":1.0,\"width\":320,\"height\":180,\"dof_taps\":4}}", .{out_png});
+    defer allocator.free(rargs);
+    {
+        var r = try wsmCallTool(&srv, "render", rargs);
+        defer r.deinit();
+        if (r.is_error) std.debug.print("render: {s}\n", .{r.text});
+        try std.testing.expect(!r.is_error);
+    }
+    try std.testing.expect(srv.gpu_driver == null);
+
+    // One transient failure: this call says why, and nothing is latched.
+    srv.test_fail_gpu_init = true;
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{\"png\":\"wsm-fail.png\"}");
+        defer r.deinit();
+        try std.testing.expect(std.mem.find(u8, r.text, "gpu_init_failed:EglNoDisplay") != null);
+    }
+    try std.testing.expect(srv.gpu_init_error == null);
+
+    // EGL is back: the next call restarts the GPU driver and captures.
+    srv.test_fail_gpu_init = false;
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{\"png\":\"wsm-recover.png\"}");
+        defer r.deinit();
+        if (std.mem.find(u8, r.text, "capture_unsupported") != null) {
+            std.debug.print("png after recovery: {s}\n", .{r.text});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(srv.gpu_driver != null);
+    const png = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "wsm-recover.png" });
+    defer allocator.free(png);
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, png, .{});
 }
 
 // ---- v0.3.0 review fixes: WS-R ----

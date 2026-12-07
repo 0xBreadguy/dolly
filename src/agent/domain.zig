@@ -492,6 +492,25 @@ pub fn executeAct(
             focus_dist = hit.distance_m;
             focus_plane_uv = if (hit.inside_plane) hit.plane_uv else null;
             reticle_uv = uv;
+            // `uv` is in the film frame. Live, the reticle and loupe live in Studio's picture
+            // (`view_aspect`), so re-project the focused plane point there; otherwise a
+            // non-16:9 film would aim the loupe at a different point from the one focused.
+            if (loupe.view_aspect) |va| {
+                if (hit.inside_plane) {
+                    if (cam_mod.projectPlaneUvToViewport(
+                        eval.camera_pos,
+                        eval.camera_target,
+                        eval.roll_deg,
+                        eval.focal_length_mm,
+                        va,
+                        hit.plane_uv,
+                        plane_w,
+                        plane_h,
+                    )) |proj| {
+                        reticle_uv = if (proj.in_viewport) proj.viewport_uv else null;
+                    }
+                }
+            }
         }
 
         if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);

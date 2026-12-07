@@ -447,8 +447,11 @@ pub fn executeKilnActWithAutoScrollOpts(
         if (parsed_opt) |p| {
             if (p.value == .object) {
                 const root = p.value.object;
-                if (root.get("steps")) |st_val| {
-                    if (st_val == .array and st_val.array.items.len > 0) {
+                // Only an array `steps` is a batch; a numeric one (e.g. a drag's `steps`) is a
+                // single action and still gets the single-target scroll below.
+                const batch_steps: ?std.json.Value = if (root.get("steps")) |v| (if (v == .array) v else null) else null;
+                if (batch_steps) |st_val| {
+                    if (st_val.array.items.len > 0) {
                         var all_objects = true;
                         var any_inspector_scroll_candidate = false;
                         for (st_val.array.items) |item| {

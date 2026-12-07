@@ -89,6 +89,11 @@ pub const McpServer = struct {
     /// Latched `--gpu` driver init failure: logged once, never retried. Semantic `kiln_*` ops then
     /// run on the CPU driver and PNG ops answer `capture_unsupported` / `gpu_init_failed:<err>`.
     gpu_init_error: ?anyerror = null,
+    /// The `--gpu` driver started at least once this session. A later re-init failure (after
+    /// `render` released it) then falls back for that call only and is retried next call.
+    gpu_driver_started: bool = false,
+    /// The current streak's re-init failure after `gpu_driver_started` (cleared on success).
+    gpu_retry_error: ?anyerror = null,
     test_fail_gpu_init: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !McpServer {
@@ -338,6 +343,7 @@ pub const McpServer = struct {
             // `<project_dir>/stage.json`.
             const app = try studio_app.StudioApp.initWithStagePath(self.allocator, self.session.project_dir, self.session.stage_path);
             app.deterministic_headless = true;
+            app.loupe_in_film_aspect = true;
             app.live_mix.async_enabled = false;
             self.cpu_app = app;
         }
@@ -367,8 +373,18 @@ pub const McpServer = struct {
         return agent_bridge.CpuStudioDriver.init(&self.cpu_driver.?, self.cpu_app.?);
     }
 
-    /// Records a `--gpu` driver init failure once (never retried) and says so on stderr.
+    /// Records a `--gpu` driver init failure and says so on stderr. Latched (never retried) only
+    /// when the driver has never started; after a successful start, the failure covers this
+    /// call and the next call retries.
     fn latchGpuInitFailure(self: *McpServer, err: anyerror) void {
+        if (self.gpu_driver_started) {
+            if (self.gpu_retry_error == null) std.log.warn(
+                "dolly mcp --headless --gpu: GPU driver re-init failed ({s}); falling back to the CPU driver for this call and retrying on the next one.",
+                .{@errorName(err)},
+            );
+            self.gpu_retry_error = err;
+            return;
+        }
         if (self.gpu_init_error != null) return;
         self.gpu_init_error = err;
         std.log.warn(
@@ -401,6 +417,8 @@ pub const McpServer = struct {
             }
             self.gpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
             self.gpu_driver.?.stepOne();
+            self.gpu_driver_started = true;
+            self.gpu_retry_error = null;
         }
         return &self.gpu_driver.?;
     }
@@ -524,8 +542,15 @@ pub const McpServer = struct {
             return;
         }
 
-        // `--gpu` driver init failed earlier: PNG ops say why instead of a bare `capture_unsupported`.
-        if (self.gpu_init_error) |gerr| {
+        // `--gpu` driver init failed (latched, or this call's re-init): PNG ops say why instead of
+        // a bare `capture_unsupported`.
+        const gpu_err: ?anyerror = if (self.gpu_init_error != null)
+            self.gpu_init_error
+        else if (self.headless_gpu)
+            self.gpu_retry_error
+        else
+            null;
+        if (gpu_err) |gerr| {
             if (wants_png) {
                 try writer.print(
                     "{{\"ok\":false,\"error\":\"capture_unsupported\",\"reason\":\"gpu_init_failed:{s}\"}}\n",

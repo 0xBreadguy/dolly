@@ -98,7 +98,7 @@ fn renderWav(
     errdefer out.deinit(allocator);
 
     const rel_path = resolveWavPath(w);
-    const full_path = try std.fs.path.join(allocator, &.{ project_dir, rel_path });
+    const full_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, rel_path });
     defer allocator.free(full_path);
 
     var src = wav_mod.readWavStereo48k(allocator, full_path) catch |err| blk: {
@@ -135,33 +135,33 @@ fn resolveHitTimes(
     s: *const stage_mod.Stage,
     at: []const []const u8,
 ) ![]f64 {
-    var list = std.ArrayList(f64).init(allocator);
-    defer list.deinit();
+    var list: std.ArrayList(f64) = .empty;
+    defer list.deinit(allocator);
 
     const dur = s.meta.duration_sec;
     for (at) |spec| {
         if (std.mem.eql(u8, spec, "state:*") or std.mem.eql(u8, spec, "states")) {
             for (s.states) |st| {
-                if (st.t_sec >= 0.0 and st.t_sec < dur) try list.append(st.t_sec);
+                if (st.t_sec >= 0.0 and st.t_sec < dur) try list.append(allocator, st.t_sec);
             }
         } else if (std.mem.startsWith(u8, spec, "state:")) {
             const target = spec["state:".len..];
             for (s.states) |st| {
                 if (std.mem.eql(u8, st.id, target) and st.t_sec >= 0.0 and st.t_sec < dur) {
-                    try list.append(st.t_sec);
+                    try list.append(allocator, st.t_sec);
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "cue:")) {
             const target = spec["cue:".len..];
             for (s.cues) |c| {
                 if (std.mem.eql(u8, c.id, target) and c.t_sec >= 0.0 and c.t_sec < dur) {
-                    try list.append(c.t_sec);
+                    try list.append(allocator, c.t_sec);
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "t:")) {
             const t_val = std.fmt.parseFloat(f64, spec["t:".len..]) catch continue;
             if (std.math.isFinite(t_val) and t_val >= 0.0 and t_val < dur) {
-                try list.append(t_val);
+                try list.append(allocator, t_val);
             }
         } else if (std.mem.startsWith(u8, spec, "every:")) {
             const step = std.fmt.parseFloat(f64, spec["every:".len..]) catch continue;
@@ -170,7 +170,7 @@ fn resolveHitTimes(
                 while (true) : (k += 1) {
                     const t_val = @as(f64, @floatFromInt(k)) * step;
                     if (t_val >= dur - 1e-6) break;
-                    try list.append(t_val);
+                    try list.append(allocator, t_val);
                 }
             }
         }
@@ -178,14 +178,14 @@ fn resolveHitTimes(
 
     std.mem.sort(f64, list.items, {}, std.sort.asc(f64));
     // Deduplicate timestamps within 1 ms so overlapping triggers (e.g. every:0.5 + cue:2.0) don't double-fire
-    var dedup = std.ArrayList(f64).init(allocator);
-    defer dedup.deinit();
+    var dedup: std.ArrayList(f64) = .empty;
+    defer dedup.deinit(allocator);
     for (list.items) |t| {
         if (dedup.items.len == 0 or (t - dedup.items[dedup.items.len - 1]) > 0.001) {
-            try dedup.append(t);
+            try dedup.append(allocator, t);
         }
     }
-    return try dedup.toOwnedSlice();
+    return try dedup.toOwnedSlice(allocator);
 }
 
 fn renderHits(
@@ -205,7 +205,7 @@ fn renderHits(
     var sample_wav: ?wav_mod.StereoBuffer = null;
     defer if (sample_wav) |*sw| sw.deinit(allocator);
     if (h.wav_path) |wp| {
-        const full = try std.fs.path.join(allocator, &.{ project_dir, wp });
+        const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, wp });
         defer allocator.free(full);
         sample_wav = try wav_mod.readWavStereo48k(allocator, full);
     }
@@ -314,10 +314,10 @@ fn renderTone(
 
     var rng = dsp_mod.SplitMix64.init(seed ^ 0x544F_4E45_0001);
     const max_voices: usize = @min(t_spec.notes.len, 8);
-    var phase_l: [8]f64 = .{0.0} ** 8;
-    var phase_r: [8]f64 = .{0.0} ** 8;
-    var freq_l: [8]f64 = .{0.0} ** 8;
-    var freq_r: [8]f64 = .{0.0} ** 8;
+    var phase_l: [8]f64 = @splat(0.0);
+    var phase_r: [8]f64 = @splat(0.0);
+    var freq_l: [8]f64 = @splat(0.0);
+    var freq_r: [8]f64 = @splat(0.0);
 
     for (0..max_voices) |v| {
         const f0 = parseNoteHz(t_spec.notes[v]);

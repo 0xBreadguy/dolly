@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const stage_mod = @import("../project/stage.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const cam_mod = @import("../renderer/camera.zig");
@@ -125,40 +126,55 @@ pub const McpServer = struct {
 
     /// Runs the blocking stdio JSON-RPC 2.0 MCP loop until EOF.
     pub fn runStdio(self: *McpServer) !void {
-        const stdin = std.io.getStdIn().reader();
-        const stdout = std.io.getStdOut().writer();
-        var line_buf = std.ArrayList(u8).init(self.allocator);
+        const io = safe_fs.defaultIo();
+        var stdin_buf: [8192]u8 = undefined;
+        var stdin_r = std.Io.File.stdin().readerStreaming(io, &stdin_buf);
+        var stdout_buf: [8192]u8 = undefined;
+        var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
+
+        var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_buf.deinit();
-        var out_buf = std.ArrayList(u8).init(self.allocator);
+        var out_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer out_buf.deinit();
 
+        const max_line_bytes: usize = 4 * 1024 * 1024;
         while (true) {
             line_buf.clearRetainingCapacity();
-            stdin.streamUntilDelimiter(line_buf.writer(), '\n', 4 * 1024 * 1024) catch |err| switch (err) {
-                error.EndOfStream => {
-                    if (line_buf.items.len == 0) break;
-                },
+            var eof = false;
+            if (stdin_r.interface.streamDelimiterLimit(&line_buf.writer, '\n', .limited(max_line_bytes + 1))) |_| {
+                _ = stdin_r.interface.takeByte() catch |err| switch (err) {
+                    error.EndOfStream => eof = true,
+                    error.ReadFailed => return stdin_r.err orelse error.ReadFailed,
+                };
+                if (eof and line_buf.written().len == 0) break;
+                const trimmed = std.mem.trim(u8, line_buf.written(), " \r\t");
+                if (trimmed.len > 0) {
+                    out_buf.clearRetainingCapacity();
+                    try self.handleJsonLine(trimmed, &out_buf.writer);
+                    if (out_buf.written().len > 0) {
+                        stdout_w.interface.writeAll(out_buf.written()) catch return stdout_w.err orelse error.WriteFailed;
+                        stdout_w.interface.writeByte('\n') catch return stdout_w.err orelse error.WriteFailed;
+                        stdout_w.interface.flush() catch return stdout_w.err orelse error.WriteFailed;
+                    }
+                }
+            } else |err| switch (err) {
                 error.StreamTooLong => {
-                    stdin.skipUntilDelimiterOrEof('\n') catch {};
-                    try stdout.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request exceeds 4 MiB line limit\"}}\n");
-                    continue;
+                    _ = stdin_r.interface.discardDelimiterInclusive('\n') catch |de| switch (de) {
+                        error.EndOfStream => eof = true,
+                        error.ReadFailed => return stdin_r.err orelse error.ReadFailed,
+                    };
+                    stdout_w.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request exceeds 4 MiB line limit\"}}\n") catch return stdout_w.err orelse error.WriteFailed;
+                    stdout_w.interface.flush() catch return stdout_w.err orelse error.WriteFailed;
                 },
-                else => return err,
-            };
-            const trimmed = std.mem.trim(u8, line_buf.items, " \r\t");
-            if (trimmed.len == 0) continue;
-
-            out_buf.clearRetainingCapacity();
-            try self.handleJsonLine(trimmed, out_buf.writer());
-            if (out_buf.items.len > 0) {
-                try stdout.writeAll(out_buf.items);
-                try stdout.writeByte('\n');
+                error.ReadFailed => return stdin_r.err orelse error.ReadFailed,
+                error.WriteFailed => return error.OutOfMemory,
             }
+            if (eof) break;
         }
     }
 
     /// Processes a single JSON-RPC 2.0 request line (also directly testable in unit tests).
-    pub fn handleJsonLine(self: *McpServer, line: []const u8, writer: anytype) !void {
+    pub fn handleJsonLine(self: *McpServer, line: []const u8, writer: *std.Io.Writer) !void {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
             try writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
             return;
@@ -230,12 +246,12 @@ pub const McpServer = struct {
                 else => null,
             } else null;
 
-            var payload = std.ArrayList(u8).init(self.allocator);
+            var payload: std.Io.Writer.Allocating = .init(self.allocator);
             defer payload.deinit();
 
-            const call_res = self.dispatchTool(tool_name, args_obj, payload.writer());
+            const call_res = self.dispatchTool(tool_name, args_obj, &payload.writer);
             if (call_res) |_| {
-                try writeToolResult(writer, id_val, payload.items, false);
+                try writeToolResult(writer, id_val, payload.written(), false);
             } else |err| {
                 var err_buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
@@ -260,7 +276,7 @@ pub const McpServer = struct {
         self: *McpServer,
         name: []const u8,
         args: ?std.json.ObjectMap,
-        writer: anytype,
+        writer: *std.Io.Writer,
     ) !void {
         // Pick up any external stage.json edits before acting or inspecting
         _ = self.session.pollExternalReload();
@@ -281,15 +297,15 @@ pub const McpServer = struct {
         return error.UnknownTool;
     }
 
-    fn toolGetStage(self: *McpServer, writer: anytype) !void {
+    fn toolGetStage(self: *McpServer, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"ok\":true,\"stage\":");
-        try std.json.stringify(self.session.current, .{ .emit_null_optional_fields = false }, writer);
+        try std.json.Stringify.value(self.session.current, .{ .emit_null_optional_fields = false }, writer);
         try writer.writeAll(",\"parameters\":");
-        try std.json.stringify(&PARAM_SPECS, .{ .emit_null_optional_fields = false }, writer);
+        try std.json.Stringify.value(&PARAM_SPECS, .{ .emit_null_optional_fields = false }, writer);
         try writer.writeByte('}');
     }
 
-    fn toolSnapshot(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
+    fn toolSnapshot(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         var req_mode = self.mode;
         var sound_sheet = false;
         if (getStr(args, "mode")) |ms| {
@@ -304,7 +320,7 @@ pub const McpServer = struct {
         var render_ms: f64 = 0.0;
 
         if (getStr(args, "png_path")) |png_path| {
-            var timer = try std.time.Timer.start();
+            var timer = safe_fs.Timer.start();
             if (sound_sheet) {
                 var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, null);
                 defer bounced.deinit(self.allocator);
@@ -329,14 +345,14 @@ pub const McpServer = struct {
                 );
                 try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
             }
-            render_ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+            render_ms = timer.readMs();
             rendered_png = png_path;
         }
 
         try self.writeTelemetryJson(writer, req_mode, rendered_png, render_ms);
     }
 
-    fn toolAct(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
+    fn toolAct(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         const action = getStr(args, "action") orelse return error.MissingAction;
         const s = &self.session.current;
 
@@ -470,18 +486,18 @@ pub const McpServer = struct {
             .overrides = if (has_ov) ov else null,
         };
 
-        var list = std.ArrayList(stage_mod.Keyframe).init(self.allocator);
-        defer list.deinit();
+        var list: std.ArrayList(stage_mod.Keyframe) = .empty;
+        defer list.deinit(self.allocator);
         var replaced = false;
         for (s.keyframes) |kf| {
             if (std.mem.eql(u8, kf.id, id)) {
-                try list.append(new_kf);
+                try list.append(self.allocator, new_kf);
                 replaced = true;
             } else {
-                try list.append(kf);
+                try list.append(self.allocator, kf);
             }
         }
-        if (!replaced) try list.append(new_kf);
+        if (!replaced) try list.append(self.allocator, new_kf);
 
         std.mem.sort(stage_mod.Keyframe, list.items, {}, struct {
             fn lessThan(_: void, a: stage_mod.Keyframe, b: stage_mod.Keyframe) bool {
@@ -513,18 +529,18 @@ pub const McpServer = struct {
             },
         };
 
-        var list = std.ArrayList(stage_mod.Cue).init(self.allocator);
-        defer list.deinit();
+        var list: std.ArrayList(stage_mod.Cue) = .empty;
+        defer list.deinit(self.allocator);
         var replaced = false;
         for (s.cues) |c| {
             if (std.mem.eql(u8, c.id, id)) {
-                try list.append(new_cue);
+                try list.append(self.allocator, new_cue);
                 replaced = true;
             } else {
-                try list.append(c);
+                try list.append(self.allocator, c);
             }
         }
-        if (!replaced) try list.append(new_cue);
+        if (!replaced) try list.append(self.allocator, new_cue);
 
         std.mem.sort(stage_mod.Cue, list.items, {}, struct {
             fn lessThan(_: void, a: stage_mod.Cue, b: stage_mod.Cue) bool {
@@ -608,7 +624,7 @@ pub const McpServer = struct {
         try self.session.flushSave();
     }
 
-    fn toolSeek(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
+    fn toolSeek(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         const s = &self.session.current;
         if (getFloat(args, "t_sec")) |t| {
             self.playhead_sec = std.math.clamp(t, 0.0, s.meta.duration_sec);
@@ -653,36 +669,36 @@ pub const McpServer = struct {
         try self.writeTelemetryJson(writer, self.mode, null, 0.0);
     }
 
-    fn toolRender(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
+    fn toolRender(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         const out_path = getStr(args, "out_path") orelse return error.MissingOutPath;
         const write_stems: bool = getBool(args, "stems") orelse false;
 
         if (getStr(args, "mode")) |m| {
             if (std.mem.eql(u8, m, "sound")) {
                 try self.session.flushSave();
-                var timer = try std.time.Timer.start();
+                var timer = safe_fs.Timer.start();
                 var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, null);
                 defer bounced.deinit(self.allocator);
                 try audio_mixer.renderSoundSheet(self.allocator, &self.session.current, &bounced, out_path);
-                const ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
-                try writer.print("{{\"ok\":true,\"mode\":\"sound\",\"out_path\":{},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(out_path, .{}), ms });
-                try std.json.stringify(bounced.report, .{ .emit_null_optional_fields = false }, writer);
+                const ms = timer.readMs();
+                try writer.print("{{\"ok\":true,\"mode\":\"sound\",\"out_path\":{f},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(out_path, .{}), ms });
+                try std.json.Stringify.value(bounced.report, .{ .emit_null_optional_fields = false }, writer);
                 try writer.writeByte('}');
                 return;
             }
             if (std.mem.eql(u8, m, "bounce")) {
                 try self.session.flushSave();
-                var timer = try std.time.Timer.start();
-                const out_dir = std.fs.path.dirname(out_path) orelse ".";
-                const prev_rep = try std.fs.path.join(self.allocator, &.{ out_dir, "report.json" });
+                var timer = safe_fs.Timer.start();
+                const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
+                const prev_rep = try std.Io.Dir.path.join(self.allocator, &.{ out_dir, "report.json" });
                 defer self.allocator.free(prev_rep);
                 var bounced = try audio_mixer.bounce(self.allocator, &self.session.current, self.session.project_dir, self.session.plane_aspect, prev_rep);
                 defer bounced.deinit(self.allocator);
                 const master_path = try audio_mixer.writeBounceOutputs(self.allocator, &bounced, out_dir, out_path, write_stems);
                 defer self.allocator.free(master_path);
-                const ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
-                try writer.print("{{\"ok\":true,\"mode\":\"bounce\",\"out_path\":{},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(master_path, .{}), ms });
-                try std.json.stringify(bounced.report, .{ .emit_null_optional_fields = false }, writer);
+                const ms = timer.readMs();
+                try writer.print("{{\"ok\":true,\"mode\":\"bounce\",\"out_path\":{f},\"elapsed_ms\":{d:.2},\"audio_report\":", .{ std.json.fmt(master_path, .{}), ms });
+                try std.json.Stringify.value(bounced.report, .{ .emit_null_optional_fields = false }, writer);
                 try writer.writeByte('}');
                 return;
             }
@@ -725,7 +741,7 @@ pub const McpServer = struct {
 
         const is_still = still_sec != null or still_frame != null;
         try writer.print(
-            "{{\"ok\":true,\"out_path\":{},\"width\":{d},\"height\":{d},\"frames\":{d},\"elapsed_ms\":{d:.2},\"gpu\":{}",
+            "{{\"ok\":true,\"out_path\":{f},\"width\":{d},\"height\":{d},\"frames\":{d},\"elapsed_ms\":{d:.2},\"gpu\":{f}",
             .{
                 std.json.fmt(out_path, .{}),
                 summary.width,
@@ -741,7 +757,7 @@ pub const McpServer = struct {
                 var rep = rep_val;
                 defer rep.deinit(self.allocator);
                 try writer.writeAll(",\"cue_verification\":");
-                try std.json.stringify(rep, .{}, writer);
+                try std.json.Stringify.value(rep, .{}, writer);
             } else |err| {
                 try writer.print(",\"cue_verification\":{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
             }
@@ -749,7 +765,7 @@ pub const McpServer = struct {
         try writer.writeByte('}');
     }
 
-    fn toolVerifyCues(self: *McpServer, args: ?std.json.ObjectMap, writer: anytype) !void {
+    fn toolVerifyCues(self: *McpServer, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         const media_path = getStr(args, "media_path") orelse return error.MissingMediaPath;
         var rep = try verify_cues.verifyMedia(self.allocator, &self.session.current, media_path);
         defer rep.deinit(self.allocator);
@@ -757,7 +773,7 @@ pub const McpServer = struct {
         if (getStr(args, "report_path")) |rp| {
             try rep.saveAtomic(self.allocator, rp);
         }
-        try std.json.stringify(rep, .{}, writer);
+        try std.json.Stringify.value(rep, .{}, writer);
     }
 
     fn currentEval(self: *const McpServer) timeline_mod.EvaluatedFrame {
@@ -868,7 +884,7 @@ pub const McpServer = struct {
 
     fn writeTelemetryJson(
         self: *const McpServer,
-        writer: anytype,
+        writer: *std.Io.Writer,
         mode: pipe_mod.RenderMode,
         png_path: ?[]const u8,
         render_ms: f64,
@@ -956,7 +972,7 @@ pub const McpServer = struct {
                 .stems = stem_count,
             },
         };
-        try std.json.stringify(body, .{ .emit_null_optional_fields = false }, writer);
+        try std.json.Stringify.value(body, .{ .emit_null_optional_fields = false }, writer);
     }
 
     fn ensureGpu(self: *McpServer, w: u32, h: u32) !void {
@@ -1074,25 +1090,25 @@ fn parseMode(s: []const u8) !pipe_mod.RenderMode {
     return error.InvalidMode;
 }
 
-fn writeRpcOk(writer: anytype, id_val: std.json.Value, raw_result_json: []const u8) !void {
+fn writeRpcOk(writer: *std.Io.Writer, id_val: std.json.Value, raw_result_json: []const u8) !void {
     try writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try std.json.stringify(id_val, .{}, writer);
+    try std.json.Stringify.value(id_val, .{}, writer);
     try writer.writeAll(",\"result\":");
     try writer.writeAll(raw_result_json);
     try writer.writeByte('}');
 }
 
-fn writeRpcErr(writer: anytype, id_val: std.json.Value, code: i32, msg: []const u8) !void {
+fn writeRpcErr(writer: *std.Io.Writer, id_val: std.json.Value, code: i32, msg: []const u8) !void {
     try writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try std.json.stringify(id_val, .{}, writer);
-    try writer.print(",\"error\":{{\"code\":{d},\"message\":{}}}}}", .{ code, std.json.fmt(msg, .{}) });
+    try std.json.Stringify.value(id_val, .{}, writer);
+    try writer.print(",\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{ code, std.json.fmt(msg, .{}) });
 }
 
-fn writeToolResult(writer: anytype, id_val: std.json.Value, text_json: []const u8, is_error: bool) !void {
+fn writeToolResult(writer: *std.Io.Writer, id_val: std.json.Value, text_json: []const u8, is_error: bool) !void {
     try writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-    try std.json.stringify(id_val, .{}, writer);
+    try std.json.Stringify.value(id_val, .{}, writer);
     try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.stringify(text_json, .{}, writer);
+    try std.json.Stringify.value(text_json, .{}, writer);
     try writer.print("}}],\"isError\":{}}}}}", .{is_error});
 }
 

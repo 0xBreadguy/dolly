@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("stage.zig");
+const safe_fs = @import("safe_fs.zig");
 const video_source = @import("../renderer/video_source.zig");
 
 /// Manages live two-way sync between Dolly's in-memory mutable `Stage` and `<dir>/stage.json`:
@@ -23,7 +24,7 @@ pub const StageSession = struct {
     revision: u64 = 1,
 
     /// Optional 96-bin normalized audio waveform peaks (0..1) for the bottom timeline.
-    audio_peaks: [96]f32 = .{0.0} ** 96,
+    audio_peaks: [96]f32 = @splat(0.0),
     has_audio_peaks: bool = false,
     /// True aspect ratio of `states[0]` read from its 24-byte PNG IHDR header (available before EGL init).
     plane_aspect: f32 = 16.0 / 9.0,
@@ -34,8 +35,8 @@ pub const StageSession = struct {
 
     /// Undo and redo stacks. Each entry is the whole stage serialised as it was before (undo) or
     /// after (redo) one user action, so a restore can never leave dangling slices.
-    undo_stack: std.ArrayListUnmanaged(HistoryEntry) = .{},
-    redo_stack: std.ArrayListUnmanaged(HistoryEntry) = .{},
+    undo_stack: std.ArrayList(HistoryEntry) = .empty,
+    redo_stack: std.ArrayList(HistoryEntry) = .empty,
 
     pub const HISTORY_MAX: usize = 64;
 
@@ -48,7 +49,7 @@ pub const StageSession = struct {
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
         const dir_copy = try allocator.dupe(u8, project_dir);
         errdefer allocator.free(dir_copy);
-        const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+        const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
         errdefer allocator.free(stage_path);
 
         var loaded = try stage_mod.loadFromFile(allocator, stage_path);
@@ -81,7 +82,7 @@ pub const StageSession = struct {
         self.allocator.free(self.project_dir);
     }
 
-    fn clearHistory(self: *StageSession, stack: *std.ArrayListUnmanaged(HistoryEntry)) void {
+    fn clearHistory(self: *StageSession, stack: *std.ArrayList(HistoryEntry)) void {
         for (stack.items) |e| self.allocator.free(e.bytes);
         stack.clearRetainingCapacity();
     }
@@ -126,8 +127,8 @@ pub const StageSession = struct {
 
     fn stepHistory(
         self: *StageSession,
-        from: *std.ArrayListUnmanaged(HistoryEntry),
-        to: *std.ArrayListUnmanaged(HistoryEntry),
+        from: *std.ArrayList(HistoryEntry),
+        to: *std.ArrayList(HistoryEntry),
     ) ?[]const u8 {
         const entry = from.pop() orelse return null;
         const now_bytes = stage_mod.serializeAlloc(self.allocator, &self.current) catch {
@@ -163,7 +164,7 @@ pub const StageSession = struct {
 
     pub fn markDirty(self: *StageSession) void {
         self.dirty = true;
-        self.dirty_since_ns = std.time.nanoTimestamp();
+        self.dirty_since_ns = safe_fs.nowNs();
         self.status_label = "EDITING";
         self.revision += 1;
     }
@@ -186,7 +187,7 @@ pub const StageSession = struct {
     /// Periodic tick: flushes debounced saves (~150ms) and polls for external `stage.json` edits (~250ms).
     /// Returns true if an external edit was hot-reloaded.
     pub fn tick(self: *StageSession, force_flush: bool) bool {
-        const now = std.time.nanoTimestamp();
+        const now = safe_fs.nowNs();
         if (self.dirty and (force_flush or (now - self.dirty_since_ns) >= 150 * std.time.ns_per_ms)) {
             self.flushSave() catch |err| {
                 if (err == error.ExternalConflict) {
@@ -209,10 +210,12 @@ pub const StageSession = struct {
     }
 
     pub fn flushSave(self: *StageSession) !void {
+        const io = safe_fs.defaultIo();
         // Detect concurrent external edits before overwriting (e.g. MCP + Studio open simultaneously)
-        if (std.fs.cwd().statFile(self.stage_path)) |st| {
-            if (st.mtime != self.last_seen_mtime and self.last_seen_mtime != 0) {
-                if (std.fs.cwd().readFileAlloc(self.allocator, self.stage_path, 8 * 1024 * 1024)) |raw| {
+        if (std.Io.Dir.cwd().statFile(io, self.stage_path, .{})) |st| {
+            const st_mtime: i128 = @intCast(st.mtime.nanoseconds);
+            if (st_mtime != self.last_seen_mtime and self.last_seen_mtime != 0) {
+                if (std.Io.Dir.cwd().readFileAlloc(io, self.stage_path, self.allocator, .limited(8 * 1024 * 1024))) |raw| {
                     defer self.allocator.free(raw);
                     if (std.hash.Wyhash.hash(0, raw) != self.last_written_hash) {
                         return error.ExternalConflict;
@@ -244,8 +247,10 @@ pub const StageSession = struct {
 
     pub fn pollExternalReload(self: *StageSession) bool {
         if (self.dirty) return false;
-        const stat = std.fs.cwd().statFile(self.stage_path) catch return false;
-        if (stat.mtime == self.last_seen_mtime) {
+        const io = safe_fs.defaultIo();
+        const stat = std.Io.Dir.cwd().statFile(io, self.stage_path, .{}) catch return false;
+        const stat_mtime: i128 = @intCast(stat.mtime.nanoseconds);
+        if (stat_mtime == self.last_seen_mtime) {
             // Still refresh asset mtime hash so in-place PNG recaptures trigger texture reloads
             const prev_src = self.sources_hash;
             self.refreshAssetMetadata();
@@ -256,11 +261,11 @@ pub const StageSession = struct {
             return false;
         }
 
-        const raw = std.fs.cwd().readFileAlloc(self.allocator, self.stage_path, 8 * 1024 * 1024) catch return false;
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, self.stage_path, self.allocator, .limited(8 * 1024 * 1024)) catch return false;
         defer self.allocator.free(raw);
         const h = std.hash.Wyhash.hash(0, raw);
         if (h == self.last_written_hash) {
-            self.last_seen_mtime = stat.mtime;
+            self.last_seen_mtime = stat_mtime;
             return false;
         }
 
@@ -270,7 +275,7 @@ pub const StageSession = struct {
             return false;
         };
 
-        self.last_seen_mtime = stat.mtime;
+        self.last_seen_mtime = stat_mtime;
         self.loaded.deinit();
         self.loaded = next_loaded;
         self.current = self.loaded.stage().*;
@@ -283,14 +288,15 @@ pub const StageSession = struct {
     }
 
     fn refreshAssetMetadata(self: *StageSession) void {
+        const io = safe_fs.defaultIo();
         var hasher = std.hash.Wyhash.init(0xD011_7001);
         for (self.current.states, 0..) |st, i| {
             hasher.update(st.source);
             hasher.update(&[_]u8{0});
-            const full = std.fs.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
+            const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
             defer self.allocator.free(full);
-            if (std.fs.cwd().statFile(full)) |fstat| {
-                const mt: i64 = @truncate(fstat.mtime);
+            if (std.Io.Dir.cwd().statFile(io, full, .{})) |fstat| {
+                const mt: i64 = @truncate(fstat.mtime.nanoseconds);
                 hasher.update(std.mem.asBytes(&mt));
                 hasher.update(std.mem.asBytes(&fstat.size));
             } else |_| {}
@@ -306,10 +312,11 @@ pub const StageSession = struct {
     }
 
     fn readPngAspect(path: []const u8) ?f32 {
-        var f = std.fs.cwd().openFile(path, .{}) catch return null;
-        defer f.close();
+        const io = safe_fs.defaultIo();
+        var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+        defer f.close(io);
         var hdr: [24]u8 = undefined;
-        const n = f.readAll(&hdr) catch return null;
+        const n = f.readPositionalAll(io, &hdr, 0) catch return null;
         if (n < 24) return null;
         const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
         if (!std.mem.eql(u8, hdr[0..8], &sig)) return null;
@@ -321,10 +328,11 @@ pub const StageSession = struct {
     }
 
     fn refreshDiskFingerprint(self: *StageSession) void {
-        if (std.fs.cwd().statFile(self.stage_path)) |st| {
-            self.last_seen_mtime = st.mtime;
+        const io = safe_fs.defaultIo();
+        if (std.Io.Dir.cwd().statFile(io, self.stage_path, .{})) |st| {
+            self.last_seen_mtime = @intCast(st.mtime.nanoseconds);
         } else |_| {}
-        if (std.fs.cwd().readFileAlloc(self.allocator, self.stage_path, 8 * 1024 * 1024)) |raw| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, self.stage_path, self.allocator, .limited(8 * 1024 * 1024))) |raw| {
             defer self.allocator.free(raw);
             self.last_written_hash = std.hash.Wyhash.hash(0, raw);
         } else |_| {}
@@ -334,10 +342,11 @@ pub const StageSession = struct {
         self.has_audio_peaks = false;
         const aud = self.current.audio orelse return;
         const rel_path = aud.path orelse return;
-        const full = std.fs.path.join(self.allocator, &.{ self.project_dir, rel_path }) catch return;
+        const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, rel_path }) catch return;
         defer self.allocator.free(full);
 
-        const data = std.fs.cwd().readFileAlloc(self.allocator, full, 32 * 1024 * 1024) catch return;
+        const io = safe_fs.defaultIo();
+        const data = std.Io.Dir.cwd().readFileAlloc(io, full, self.allocator, .limited(32 * 1024 * 1024)) catch return;
         defer self.allocator.free(data);
 
         // Parse standard RIFF/WAVE 16-bit PCM header cleanly for timeline waveform preview

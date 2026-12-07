@@ -409,8 +409,8 @@ fn stepRow(name: []const u8, state: StepState, detail: []const u8) void {
 }
 
 fn stepState(phase: export_job_mod.Phase, step: export_job_mod.Phase) StepState {
-    const p = @intFromEnum(phase);
-    const st = @intFromEnum(step);
+    const p = @backingInt(phase);
+    const st = @backingInt(step);
     if (p > st) return .done;
     if (p == st) return .now;
     return .waiting;

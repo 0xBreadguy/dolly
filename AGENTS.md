@@ -12,10 +12,10 @@ Supports **Linux** (EGL + GLES 3.x) and **macOS** (CGL + OpenGL 4.1 Core; tested
 
 ## Toolchain
 
-- **Zig 0.14.1 exactly.** Zig 0.15+ fails to compile both Dolly's and Kiln's `build.zig`. `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a newer Zig by rewriting build code; check `zig version` first. On Apple Silicon, Zig 0.14.1 requires a macOS 15 SDK (Xcode 16.x, e.g. `DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), since macOS 26+ SDK `.tbd` stubs omit `arm64-macos`.
+- **Zig 0.17.1.** `mise install` picks it up from `mise.toml`, or download it from ziglang.org. Don't "fix" errors that come from a different Zig version by rewriting build code; check `zig version` first.
 - System libraries:
   - **Linux:** EGL, GLESv2, libpng16 and zlib for everything; SDL3 only for the desktop binary.
-  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools / Xcode 16), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
+  - **macOS:** `OpenGL.framework` (from Xcode Command Line Tools), `libpng` and `zlib` for everything; `sdl3` for the desktop binary (`brew install libpng sdl3 ffmpeg`).
 - Runtime tools: `ffmpeg` and `ffprobe` (the tests use them too); Node 26 + Chromium/Chrome only for `dolly capture`.
 
 ## Commands
@@ -93,7 +93,6 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 
 - GPU and ffmpeg tests **skip** when a headless EGL/CGL context or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
 - On macOS, OpenGL 4.1 Core shaders use `#version 410 core` (via `shaders.GLSL_HEADER`), and `textures.zig` allocates mip chains with `glTexImage2D` instead of `glTexStorage2D` (OpenGL 4.2). Keep every fullscreen draw bound to a VAO, and avoid duplicate `LC_RPATH` entries in `build.zig` (macOS `dyld` aborts on duplicates).
-- The first build fetches Kiln and bakes the studio font atlas. The `kiln-bake-atlas` line on stderr is normal output, not an error.
-- Newer Zig versions create a `zig-pkg/` folder in the repo. It's ignored, but it means you're on the wrong Zig.
+- The first build fetches Kiln and bakes the studio font atlas. The `[kiln-bake-atlas]` summary line on stdout (from Kiln `v0.5.0+`) is normal output, not an error.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.
 - `dolly capture` adds `--no-sandbox` only when running as root or when `DOLLY_NO_SANDBOX=1` is set; set `DOLLY_BROWSER` if Chromium isn't on `PATH`.

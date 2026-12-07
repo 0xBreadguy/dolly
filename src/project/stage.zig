@@ -602,7 +602,8 @@ pub const LoadedStage = struct {
 };
 
 pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !LoadedStage {
-    const data = try std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024 * 1024);
+    const io = safe_fs.defaultIo();
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(data);
     return loadFromSlice(allocator, data);
 }
@@ -628,19 +629,22 @@ pub fn writeBytesAtomic(path: []const u8, bytes: []const u8) !void {
 /// Serialises `s` exactly as `saveAtomic` writes it (caller owns the bytes). Does not validate,
 /// so it is safe for undo snapshots of a stage that is mid-edit.
 pub fn serializeAlloc(allocator: std.mem.Allocator, s: *const Stage) ![]u8 {
-    var buf = std.ArrayList(u8).init(allocator);
-    errdefer buf.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
 
-    try std.json.stringify(s.*, .{
+    try std.json.Stringify.value(s.*, .{
         .whitespace = .indent_2,
         .emit_null_optional_fields = false,
-    }, buf.writer());
-    try buf.append('\n');
-    return buf.toOwnedSlice();
+    }, &out.writer);
+    try out.writer.writeByte('\n');
+    return try out.toOwnedSlice();
 }
 
 pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
     try s.validate();
+    if (std.Io.Dir.path.dirname(path)) |dir| {
+        if (dir.len > 0) try safe_fs.ensureDirPath(dir);
+    }
     const bytes = try serializeAlloc(allocator, s);
     defer allocator.free(bytes);
     try writeBytesAtomic(path, bytes);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const tex_mod = @import("textures.zig");
+const safe_fs = @import("../project/safe_fs.zig");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 
@@ -22,7 +23,7 @@ pub const VideoInfo = struct {
 
 /// Returns true if `path` has a supported video container extension (`.mp4`, `.webm`, `.mov`, `.m4v`, `.mkv`).
 pub fn isVideoPath(path: []const u8) bool {
-    const ext = std.fs.path.extension(path);
+    const ext = std.Io.Dir.path.extension(path);
     return std.ascii.eqlIgnoreCase(ext, ".mp4") or
         std.ascii.eqlIgnoreCase(ext, ".webm") or
         std.ascii.eqlIgnoreCase(ext, ".mov") or
@@ -43,7 +44,7 @@ pub fn videoFrameIndex(local_t_sec: f64, target_fps: f64) u64 {
 }
 
 pub fn parseFraction(raw: []const u8) f64 {
-    if (std.mem.indexOfScalar(u8, raw, '/')) |slash| {
+    if (std.mem.findScalar(u8, raw, '/')) |slash| {
         const num = std.fmt.parseFloat(f64, raw[0..slash]) catch return 0.0;
         const den = std.fmt.parseFloat(f64, raw[slash + 1 ..]) catch return 0.0;
         if (den <= 0.0) return 0.0;
@@ -54,8 +55,8 @@ pub fn parseFraction(raw: []const u8) f64 {
 
 /// Probes dimensions, frame rate, and duration of a video clip via `ffprobe -of json`.
 pub fn probeVideo(allocator: std.mem.Allocator, path: []const u8) !VideoInfo {
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const io = safe_fs.defaultIo();
+    const res = try std.process.run(allocator, io, .{
         .argv = &.{
             "ffprobe",
             "-v",
@@ -68,13 +69,14 @@ pub fn probeVideo(allocator: std.mem.Allocator, path: []const u8) !VideoInfo {
             "json",
             path,
         },
-        .max_output_bytes = 256 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(64 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
     switch (res.term) {
-        .Exited => |code| if (code != 0) return error.VideoProbeFailed,
+        .exited => |code| if (code != 0) return error.VideoProbeFailed,
         else => return error.VideoProbeFailed,
     }
 
@@ -184,16 +186,17 @@ fn tryDecodeSingleFrame(
     seek_t: f64,
     dst: []u8,
 ) !bool {
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
+    const io = safe_fs.defaultIo();
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
 
     var ss_buf: [48]u8 = undefined;
-    try argv.appendSlice(&.{ "ffmpeg", "-v", "error" });
+    try argv.appendSlice(allocator, &.{ "ffmpeg", "-v", "error" });
     if (seek_t > 0.0001) {
         const ss_str = try std.fmt.bufPrint(&ss_buf, "{d:.6}", .{seek_t});
-        try argv.appendSlice(&.{ "-ss", ss_str });
+        try argv.appendSlice(allocator, &.{ "-ss", ss_str });
     }
-    try argv.appendSlice(&.{
+    try argv.appendSlice(allocator, &.{
         "-i",        path,
         "-frames:v", "1",
         "-f",        "rawvideo",
@@ -201,33 +204,41 @@ fn tryDecodeSingleFrame(
         "-",
     });
 
-    var child = std.process.Child.init(argv.items, allocator);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Ignore;
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    errdefer if (!reaped) {
+        if (child.stdout) |out| {
+            out.close(io);
+            child.stdout = null;
+        }
+        child.kill(io);
+    };
 
-    try child.spawn();
-    errdefer {
-        _ = child.kill() catch {};
-        _ = child.wait() catch {};
-    }
-
-    const got = try readExact(child.stdout.?, dst);
-    child.stdout.?.close();
+    const got = try readExact(io, child.stdout.?, dst);
+    child.stdout.?.close(io);
     child.stdout = null;
 
-    const term = try child.wait();
+    const term = try child.wait(io);
+    reaped = true;
     const ok_exit = switch (term) {
-        .Exited => |code| code == 0,
+        .exited => |code| code == 0,
         else => false,
     };
     return ok_exit and got == dst.len;
 }
 
-fn readExact(file: std.fs.File, dst: []u8) !usize {
+fn readExact(io: std.Io, file: std.Io.File, dst: []u8) !usize {
     var total: usize = 0;
     while (total < dst.len) {
-        const n = try file.read(dst[total..]);
+        const n = file.readStreaming(io, &.{dst[total..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
         if (n == 0) break;
         total += n;
     }
@@ -269,42 +280,42 @@ pub const VideoStream = struct {
     }
 
     fn closeChild(self: *VideoStream) void {
+        const io = safe_fs.defaultIo();
         if (self.child) |*ch| {
             if (ch.stdout) |out| {
-                out.close();
+                out.close(io);
                 ch.stdout = null;
             }
-            _ = ch.kill() catch {};
-            _ = ch.wait() catch {};
+            ch.kill(io);
             self.child = null;
         }
     }
 
     fn spawn(self: *VideoStream) !void {
+        const io = safe_fs.defaultIo();
         self.closeChild();
         var vf_buf: [48]u8 = undefined;
         const vf_str = try std.fmt.bufPrint(&vf_buf, "fps={d}", .{self.stream_fps});
 
-        var child = std.process.Child.init(&.{
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            self.path,
-            "-vf",
-            vf_str,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        }, self.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Ignore;
-
-        try child.spawn();
-        self.child = child;
+        self.child = try std.process.spawn(io, .{
+            .argv = &.{
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                self.path,
+                "-vf",
+                vf_str,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
         self.has_frame = false;
         self.current_frame_idx = 0;
         self.eof = false;
@@ -335,7 +346,7 @@ pub const VideoStream = struct {
                 if (self.has_frame) return self.frame_buf;
                 return error.VideoDecodeFailed;
             };
-            const got = try readExact(stdout, self.frame_buf);
+            const got = try readExact(safe_fs.defaultIo(), stdout, self.frame_buf);
             if (got < self.frame_buf.len) {
                 self.eof = true;
                 self.closeChild();
@@ -401,7 +412,7 @@ pub const StateMediaSet = struct {
         }
 
         for (states, 0..) |st, i| {
-            const full_path = try std.fs.path.join(allocator, &.{ project_dir, st.source });
+            const full_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, st.source });
             defer allocator.free(full_path);
 
             if (isVideoPath(st.source)) {

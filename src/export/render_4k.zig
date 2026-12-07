@@ -38,8 +38,8 @@ pub const FfmpegArgsConfig = struct {
     out_path: []const u8,
 };
 
-pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig) !void {
-    try argv.appendSlice(&.{
+pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig) !void {
+    try argv.appendSlice(allocator, &.{
         "ffmpeg",
         "-y",
         "-loglevel",
@@ -50,7 +50,7 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
 
     switch (cfg.readback_path) {
         .nv12_gpu => {
-            try argv.appendSlice(&.{
+            try argv.appendSlice(allocator, &.{
                 "-pix_fmt",         "nv12",
                 "-color_range",     "tv",
                 "-colorspace",      "bt709",
@@ -59,21 +59,21 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
             });
         },
         .rgba16_gpu, .rgba16_cpu => {
-            try argv.appendSlice(&.{ "-pix_fmt", "rgba64le" });
+            try argv.appendSlice(allocator, &.{ "-pix_fmt", "rgba64le" });
         },
         .rgba8_cpu, .still_png => {
-            try argv.appendSlice(&.{ "-pix_fmt", "rgba" });
+            try argv.appendSlice(allocator, &.{ "-pix_fmt", "rgba" });
         },
     }
 
-    try argv.appendSlice(&.{
+    try argv.appendSlice(allocator, &.{
         "-s", cfg.size_str,
         "-r", cfg.fps_str,
         "-i", "pipe:0",
     });
 
     if (cfg.audio_master_wav) |aud_p| {
-        try argv.appendSlice(&.{ "-i", aud_p });
+        try argv.appendSlice(allocator, &.{ "-i", aud_p });
     }
 
     // Explicit BT.709 color/VUI tags so UI brand colors never shift.
@@ -86,7 +86,7 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
         .rgba8_cpu, .still_png => "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
     };
 
-    try argv.appendSlice(&.{
+    try argv.appendSlice(allocator, &.{
         "-vf",              vf_str,
         "-colorspace",      "bt709",
         "-color_primaries", "bt709",
@@ -96,7 +96,7 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
 
     switch (cfg.codec) {
         .h264 => {
-            try argv.appendSlice(&.{
+            try argv.appendSlice(allocator, &.{
                 "-c:v",      "libx264",
                 "-preset",   "medium",
                 "-crf",      "16",
@@ -105,7 +105,7 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
             });
         },
         .prores4444 => {
-            try argv.appendSlice(&.{
+            try argv.appendSlice(allocator, &.{
                 "-c:v",       "prores_ks",
                 "-profile:v", "4",
                 "-vendor",    "apl0",
@@ -115,16 +115,16 @@ pub fn appendFfmpegArgs(argv: *std.ArrayList([]const u8), cfg: FfmpegArgsConfig)
     }
 
     if (cfg.audio_master_wav != null) {
-        try argv.appendSlice(&.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
+        try argv.appendSlice(allocator, &.{ "-map", "0:v:0", "-map", "1:a:0", "-ar", "48000" });
         switch (cfg.codec) {
-            .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k" }),
-            .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+            .h264 => try argv.appendSlice(allocator, &.{ "-c:a", "aac", "-b:a", "256k" }),
+            .prores4444 => try argv.appendSlice(allocator, &.{ "-c:a", "pcm_s24le" }),
         }
     } else {
-        try argv.append("-an");
+        try argv.append(allocator, "-an");
     }
 
-    try argv.append(cfg.out_path);
+    try argv.append(allocator, cfg.out_path);
 }
 
 pub const RenderOptions = struct {
@@ -173,7 +173,7 @@ pub const RenderSummary = struct {
     frames_rendered: u64,
     elapsed_ms: f64,
     readback_path: ReadbackPath = .still_png,
-    gpu_renderer_buf: [160]u8 = .{0} ** 160,
+    gpu_renderer_buf: [160]u8 = @splat(0),
     gpu_renderer_len: usize = 0,
 
     pub fn gpuRenderer(self: *const RenderSummary) []const u8 {
@@ -196,7 +196,8 @@ pub const RenderSummary = struct {
 };
 
 pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
-    const default_stage_path = try std.fs.path.join(allocator, &.{ opts.project_dir, "stage.json" });
+    const io = safe_fs.defaultIo();
+    const default_stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "stage.json" });
     defer allocator.free(default_stage_path);
     const stage_path = opts.stage_path orelse default_stage_path;
 
@@ -239,7 +240,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         .dof_taps = opts.dof_taps,
     };
 
-    var timer = try std.time.Timer.start();
+    var timer = safe_fs.Timer.start();
 
     // Still PNG export path using Kiln's parallel pure-Zig PNG encoder (13.2ms @ 4K!)
     if (is_still) {
@@ -258,7 +259,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             width,
             height,
             1,
-            @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
+            timer.readMs(),
             .still_png,
             caps.renderer,
         );
@@ -308,10 +309,10 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     defer if (audio_master_wav) |p| allocator.free(p);
     if (s.audio != null) {
         if (opts.progress) |p| p.emit(.audio, 0, total_frames);
-        const out_dir = std.fs.path.dirname(opts.out_path) orelse ".";
-        const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+        const out_dir = std.Io.Dir.path.dirname(opts.out_path) orelse ".";
+        const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
-        const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+        const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
         defer allocator.free(prev_rep);
 
         var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, plane_aspect, prev_rep);
@@ -320,9 +321,9 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
     }
 
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
-    try appendFfmpegArgs(&argv, .{
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try appendFfmpegArgs(allocator, &argv, .{
         .readback_path = readback_path,
         .codec = opts.codec,
         .transparent = opts.transparent,
@@ -332,13 +333,20 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         .out_path = opts.out_path,
     });
 
-    var child = std.process.Child.init(argv.items, allocator);
-    child.stdin_behavior = .Pipe;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Inherit;
-
-    try child.spawn();
-    errdefer _ = child.kill() catch {};
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    var reaped = false;
+    errdefer if (!reaped) {
+        if (child.stdin) |in| {
+            in.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+    };
 
     const stdin_file = child.stdin.?;
     var frame_idx: u64 = 0;
@@ -352,27 +360,28 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             .nv12_gpu, .rgba16_gpu => {
                 if (try ring.pushTextureAndMap(out.tex)) |mapped| {
                     defer mapped.release();
-                    try stdin_file.writeAll(mapped.bytes);
+                    try stdin_file.writeStreamingAll(io, mapped.bytes);
                 }
             },
             .rgba16_cpu, .rgba8_cpu, .still_png => {
                 if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
-                    try stdin_file.writeAll(ready_bytes);
+                    try stdin_file.writeStreamingAll(io, ready_bytes);
                 }
             },
         }
     }
     if (try ring.flushLast()) |last_bytes| {
-        try stdin_file.writeAll(last_bytes);
+        try stdin_file.writeStreamingAll(io, last_bytes);
     }
 
-    stdin_file.close();
+    stdin_file.close(io);
     child.stdin = null;
     if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
 
-    const term = try child.wait();
+    const term = try child.wait(io);
+    reaped = true;
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             if (code != 0) return error.FfmpegFailed;
         },
         else => return error.FfmpegTerminated,
@@ -382,7 +391,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         width,
         height,
         total_frames,
-        @as(f64, @floatFromInt(timer.read())) / 1_000_000.0,
+        timer.readMs(),
         readback_path,
         caps.renderer,
     );
@@ -398,9 +407,10 @@ pub fn remuxAudio(
     codec: VideoCodec,
     write_stems: bool,
 ) !f64 {
-    var timer = try std.time.Timer.start();
+    const io = safe_fs.defaultIo();
+    var timer = safe_fs.Timer.start();
 
-    const stage_path = try std.fs.path.join(allocator, &.{ project_dir, "stage.json" });
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
     defer allocator.free(stage_path);
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
@@ -408,10 +418,10 @@ pub fn remuxAudio(
     if (s.audio == null) return error.NoAudioConfigured;
 
     try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, out_path);
-    const out_dir = std.fs.path.dirname(out_path) orelse ".";
-    const audio_out_dir = try std.fs.path.join(allocator, &.{ out_dir, "audio" });
+    const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
+    const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
     defer allocator.free(audio_out_dir);
-    const prev_rep = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+    const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
     defer allocator.free(prev_rep);
 
     var bounced = try audio_mixer.bounce(allocator, s, project_dir, null, prev_rep);
@@ -428,32 +438,32 @@ pub fn remuxAudio(
     defer allocator.free(target_path);
     try safe_fs.rejectSymlinkPath(target_path);
 
-    var argv = std.ArrayList([]const u8).init(allocator);
-    defer argv.deinit();
-    try argv.appendSlice(&.{
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
         "ffmpeg", "-y",       "-loglevel", "error",
         "-i",     video_path, "-i",        master_wav,
         "-map",   "0:v:0",    "-map",      "1:a:0",
         "-c:v",   "copy",     "-ar",       "48000",
     });
     switch (codec) {
-        .h264 => try argv.appendSlice(&.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),
-        .prores4444 => try argv.appendSlice(&.{ "-c:a", "pcm_s24le" }),
+        .h264 => try argv.appendSlice(allocator, &.{ "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" }),
+        .prores4444 => try argv.appendSlice(allocator, &.{ "-c:a", "pcm_s24le" }),
     }
-    try argv.append(target_path);
+    try argv.append(allocator, target_path);
 
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, io, .{
         .argv = argv.items,
-        .max_output_bytes = 256 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
-    if (res.term != .Exited or res.term.Exited != 0) return error.FfmpegRemuxFailed;
+    if (res.term != .exited or res.term.exited != 0) return error.FfmpegRemuxFailed;
 
     if (same_path) {
-        try std.fs.cwd().rename(target_path, out_path);
+        try std.Io.Dir.cwd().rename(target_path, std.Io.Dir.cwd(), out_path, io);
     }
 
-    return @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+    return timer.readMs();
 }

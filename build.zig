@@ -1,21 +1,11 @@
 const std = @import("std");
 const kiln_build = @import("kiln");
 
-const Manifest = struct {
-    version: []const u8,
-};
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const manifest = std.zon.parse.fromSlice(
-        Manifest,
-        b.allocator,
-        @embedFile("build.zig.zon"),
-        null,
-        .{ .ignore_unknown_fields = true },
-    ) catch @panic("failed to parse build.zig.zon version");
+    const manifest = @import("build.zig.zon");
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", manifest.version);
@@ -59,9 +49,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run dolly CLI");
     run_step.dependOn(&run_cmd.step);
 
@@ -90,37 +78,37 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
 }
 
-fn dirExists(path: []const u8) bool {
-    var d = std.fs.openDirAbsolute(path, .{}) catch return false;
-    d.close();
+fn dirExists(io: std.Io, path: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    d.close(io);
     return true;
 }
 
-fn addPrefixPaths(b: *std.Build, step: *std.Build.Step.Compile, prefix: []const u8) void {
+fn addPrefixPaths(b: *std.Build, mod: *std.Build.Module, prefix: []const u8) void {
     const inc = b.pathJoin(&.{ prefix, "include" });
-    if (dirExists(inc)) step.addSystemIncludePath(.{ .cwd_relative = inc });
+    if (dirExists(b.graph.io, inc)) mod.addSystemIncludePath(.{ .cwd_relative = inc });
     const lib = b.pathJoin(&.{ prefix, "lib" });
-    if (dirExists(lib)) step.addLibraryPath(.{ .cwd_relative = lib });
+    if (dirExists(b.graph.io, lib)) mod.addLibraryPath(.{ .cwd_relative = lib });
 }
 
 fn addMacosSearchPaths(
     b: *std.Build,
-    step: *std.Build.Step.Compile,
+    mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     kiln_added_defaults: bool,
 ) void {
-    if (target.result.os.tag != .macos) return;
+    if (target.result.os.tag != .macos or b.graph.host.result.os.tag != .macos) return;
     // macOS dyld aborts on duplicate LC_RPATH entries, so never add the same prefix twice
     // (kiln_build.linkDesktop already adds /opt/homebrew and /usr/local).
-    const brew_raw = b.graph.env_map.get("HOMEBREW_PREFIX") orelse "";
-    const brew = std.mem.trimRight(u8, brew_raw, "/");
+    const brew_raw = b.graph.environ_map.get("HOMEBREW_PREFIX") orelse "";
+    const brew = std.mem.trimEnd(u8, brew_raw, "/");
     const is_default_prefix = std.mem.eql(u8, brew, "/opt/homebrew") or std.mem.eql(u8, brew, "/usr/local");
-    if (brew.len > 0 and std.fs.path.isAbsolute(brew) and !is_default_prefix) {
-        addPrefixPaths(b, step, brew);
+    if (brew.len > 0 and std.Io.Dir.path.isAbsolute(brew) and !is_default_prefix) {
+        addPrefixPaths(b, mod, brew);
     }
     if (!kiln_added_defaults) {
-        addPrefixPaths(b, step, "/opt/homebrew");
-        addPrefixPaths(b, step, "/usr/local");
+        addPrefixPaths(b, mod, "/opt/homebrew");
+        addPrefixPaths(b, mod, "/usr/local");
     }
 }
 
@@ -130,7 +118,8 @@ fn linkPng(
     target: std.Build.ResolvedTarget,
     kiln_added_defaults: bool,
 ) void {
-    addMacosSearchPaths(b, step, target, kiln_added_defaults);
-    step.linkSystemLibrary("png16");
-    step.linkSystemLibrary("z");
+    const m = step.root_module;
+    addMacosSearchPaths(b, m, target, kiln_added_defaults);
+    m.linkSystemLibrary("png16", .{});
+    m.linkSystemLibrary("z", .{});
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const safe_fs = @import("../project/safe_fs.zig");
 const stage_mod = @import("../project/stage.zig");
 const wav_mod = @import("wav.zig");
 const dsp_mod = @import("dsp.zig");
@@ -9,7 +10,7 @@ pub const WAVE_BINS: usize = 96;
 pub const MAX_STUDIO_STEMS: usize = 16;
 
 pub const PlayheadLevels = struct {
-    stem_db: [MAX_STUDIO_STEMS]f32 = .{-120.0} ** MAX_STUDIO_STEMS,
+    stem_db: [MAX_STUDIO_STEMS]f32 = @splat(-120.0),
     reverb_db: f32 = -120.0,
     master_db: f32 = -120.0,
     stem_count: usize = 0,
@@ -33,11 +34,11 @@ pub const LiveMix = struct {
     status: []const u8 = "IDLE",
 
     /// Normalized [0..1] waveform peaks computed once per bounce.
-    master_peaks: [WAVE_BINS]f32 = .{0.0} ** WAVE_BINS,
-    reverb_peaks: [WAVE_BINS]f32 = .{0.0} ** WAVE_BINS,
-    stem_peaks: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = [_][WAVE_BINS]f32{.{0.0} ** WAVE_BINS} ** MAX_STUDIO_STEMS,
+    master_peaks: [WAVE_BINS]f32 = @splat(0.0),
+    reverb_peaks: [WAVE_BINS]f32 = @splat(0.0),
+    stem_peaks: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = @splat(@splat(0.0)),
     /// Normalized [0..1] preview of each stem's first active camera ride.
-    ride_bins: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = [_][WAVE_BINS]f32{.{0.0} ** WAVE_BINS} ** MAX_STUDIO_STEMS,
+    ride_bins: [MAX_STUDIO_STEMS][WAVE_BINS]f32 = @splat(@splat(0.0)),
 
     pub fn init(allocator: std.mem.Allocator) LiveMix {
         return .{ .allocator = allocator };
@@ -93,7 +94,7 @@ pub const LiveMix = struct {
         }
         if (revision != self.bounced_revision and revision != self.pending_revision) {
             self.pending_revision = revision;
-            self.pending_since_ns = std.time.nanoTimestamp();
+            self.pending_since_ns = safe_fs.nowNs();
             self.dirty_bounce = true;
             self.status = "BOUNCING";
         }
@@ -113,7 +114,7 @@ pub const LiveMix = struct {
         if (s.audio == null) return false;
         if (!self.dirty_bounce and self.bounced != null and !force) return false;
 
-        const now = std.time.nanoTimestamp();
+        const now = safe_fs.nowNs();
         if (!force and self.bounced != null and (now - self.pending_since_ns) < 150 * std.time.ns_per_ms) {
             return false;
         }
@@ -136,7 +137,7 @@ pub const LiveMix = struct {
         revision: u64,
     ) !void {
         if (s.audio == null) return;
-        var timer = try std.time.Timer.start();
+        var timer = safe_fs.Timer.start();
         var next = try mixer_mod.bounce(self.allocator, s, project_dir, plane_aspect, null);
         errdefer next.deinit(self.allocator);
 
@@ -145,7 +146,7 @@ pub const LiveMix = struct {
         self.bounced_revision = revision;
         self.pending_revision = revision;
         self.dirty_bounce = false;
-        self.last_bounce_ms = @as(f64, @floatFromInt(timer.read())) / 1_000_000.0;
+        self.last_bounce_ms = timer.readMs();
         self.status = "SYNCED";
 
         // Clear any solo bits beyond new stem count

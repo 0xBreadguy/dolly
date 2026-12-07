@@ -1,10 +1,31 @@
 const std = @import("std");
 const safe_fs = @import("../project/safe_fs.zig");
 
-const c = @cImport({
-    @cInclude("png.h");
-    @cInclude("stdio.h");
-});
+const PNG_IMAGE_VERSION: u32 = 1;
+const PNG_FORMAT_RGBA: u32 = 0x03;
+
+const png_image = extern struct {
+    opaque_ptr: ?*anyopaque = null,
+    version: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    format: u32 = 0,
+    flags: u32 = 0,
+    colormap_entries: u32 = 0,
+    warning_or_error: u32 = 0,
+    message: [64]u8 = @splat(0),
+};
+comptime {
+    std.debug.assert(@sizeOf(png_image) == std.mem.alignForward(usize, @sizeOf(?*anyopaque) + 28 + 64, @alignOf(?*anyopaque)));
+    std.debug.assert(@offsetOf(png_image, "version") == @sizeOf(?*anyopaque));
+    std.debug.assert(@offsetOf(png_image, "message") == @sizeOf(?*anyopaque) + 28);
+}
+
+extern "c" fn png_image_begin_read_from_file(image: *png_image, file_name: [*:0]const u8) c_int;
+extern "c" fn png_image_finish_read(image: *png_image, background: ?*const anyopaque, buffer: [*]u8, row_stride: i32, colormap: ?*anyopaque) c_int;
+extern "c" fn png_image_write_to_stdio(image: *png_image, file: *std.c.FILE, convert_to_8bit: c_int, buffer: [*]const u8, row_stride: i32, colormap: ?*const anyopaque) c_int;
+extern "c" fn png_image_free(image: *png_image) void;
+extern "c" fn fdopen(fd: c_int, mode: [*:0]const u8) ?*std.c.FILE;
 
 pub const MAX_PNG_DIM: u32 = 16384;
 /// Maximum decoded pixel count (64M pixels = 256 MiB RGBA8) to block allocation bombs.
@@ -23,18 +44,17 @@ pub const ImageRgba = struct {
 };
 
 pub fn loadPng(allocator: std.mem.Allocator, path: []const u8) !ImageRgba {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
-    var image: c.png_image = std.mem.zeroes(c.png_image);
-    image.version = c.PNG_IMAGE_VERSION;
+    var image: png_image = .{ .version = PNG_IMAGE_VERSION };
 
-    if (c.png_image_begin_read_from_file(&image, path_z.ptr) == 0) {
+    if (png_image_begin_read_from_file(&image, path_z.ptr) == 0) {
         return error.PngReadHeaderFailed;
     }
-    defer c.png_image_free(&image);
+    defer png_image_free(&image);
 
-    image.format = c.PNG_FORMAT_RGBA;
+    image.format = PNG_FORMAT_RGBA;
     const width: u32 = image.width;
     const height: u32 = image.height;
     if (width == 0 or height == 0 or width > MAX_PNG_DIM or height > MAX_PNG_DIM) {
@@ -46,7 +66,7 @@ pub fn loadPng(allocator: std.mem.Allocator, path: []const u8) !ImageRgba {
     const pixels = try allocator.alloc(u8, byte_len);
     errdefer allocator.free(pixels);
 
-    if (c.png_image_finish_read(&image, null, pixels.ptr, 0, null) == 0) {
+    if (png_image_finish_read(&image, null, pixels.ptr, 0, null) == 0) {
         return error.PngDecodeFailed;
     }
 
@@ -89,13 +109,15 @@ pub fn savePng(
         write_buf = buf;
     }
 
-    var image: c.png_image = std.mem.zeroes(c.png_image);
-    image.version = c.PNG_IMAGE_VERSION;
-    image.width = width;
-    image.height = height;
-    image.format = c.PNG_FORMAT_RGBA;
+    var image: png_image = .{
+        .version = PNG_IMAGE_VERSION,
+        .width = width,
+        .height = height,
+        .format = PNG_FORMAT_RGBA,
+    };
 
-    const base_name = std.fs.path.basename(path);
+    const io = safe_fs.defaultIo();
+    const base_name = std.Io.Dir.path.basename(path);
     var tmp = try safe_fs.openExclusiveTempForPath(path);
     var fd_owned_by_fp = false;
     var committed = false;
@@ -104,20 +126,20 @@ pub fn savePng(
             if (!fd_owned_by_fp) {
                 tmp.cleanupUnfinished();
             } else {
-                std.posix.unlinkat(tmp.dir.fd, tmp.tmpName(), 0) catch {};
-                tmp.dir.close();
+                tmp.dir.deleteFile(io, tmp.tmpName()) catch {};
+                tmp.dir.close(io);
             }
         }
     }
 
-    const fp = c.fdopen(tmp.file.handle, "wb") orelse return error.PngWriteFailed;
+    const fp = fdopen(tmp.file.handle, "wb") orelse return error.PngWriteFailed;
     fd_owned_by_fp = true;
 
-    const ok = c.png_image_write_to_stdio(&image, fp, 0, write_buf.ptr, 0, null);
-    const close_rc = c.fclose(fp);
+    const ok = png_image_write_to_stdio(&image, fp, 0, write_buf.ptr, 0, null);
+    const close_rc = std.c.fclose(fp);
     if (ok == 0 or close_rc != 0) return error.PngWriteFailed;
 
-    try std.posix.renameat(tmp.dir.fd, tmp.tmpName(), tmp.dir.fd, base_name);
-    tmp.dir.close();
+    try tmp.dir.rename(tmp.tmpName(), tmp.dir, base_name, io);
+    tmp.dir.close(io);
     committed = true;
 }

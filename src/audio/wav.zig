@@ -1,4 +1,5 @@
 const std = @import("std");
+const safe_fs = @import("../project/safe_fs.zig");
 const stage_mod = @import("../project/stage.zig");
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -63,8 +64,8 @@ pub const StereoBuffer = struct {
 
 /// Writes a canonical 48 kHz stereo IEEE 32-bit float RIFF/WAVE file atomically.
 pub fn writeWavF32(allocator: std.mem.Allocator, path: []const u8, buf: *const StereoBuffer) !void {
-    if (std.fs.path.dirname(path)) |dir| {
-        if (dir.len > 0) try std.fs.cwd().makePath(dir);
+    if (std.Io.Dir.path.dirname(path)) |dir| {
+        if (dir.len > 0) try safe_fs.ensureDirPath(dir);
     }
     const data_bytes: u32 = @intCast(buf.frames * CHANNELS * 4);
     const total_size: usize = 44 + data_bytes;
@@ -104,7 +105,8 @@ pub fn writeWavF32(allocator: std.mem.Allocator, path: []const u8, buf: *const S
 /// Reads a 48 kHz mono or stereo WAV (PCM16, PCM24, or IEEE Float32) into a StereoBuffer.
 /// Rejects non-48 kHz files with `error.UnsupportedSampleRate` (use `dolly audio import`).
 pub fn readWavStereo48k(allocator: std.mem.Allocator, path: []const u8) !StereoBuffer {
-    const data = try std.fs.cwd().readFileAlloc(allocator, path, 256 * 1024 * 1024);
+    const io = safe_fs.defaultIo();
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
     defer allocator.free(data);
 
     if (data.len < 44 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) {
@@ -194,11 +196,11 @@ fn decodeSample(bytes: []const u8, format: u16, bits: u16) !f32 {
 /// Converts any audio file (MP3, OGG, FLAC, 44.1k WAV, etc.) once via `ffmpeg` into a canonical
 /// 48 kHz stereo float32 WAV and returns the lowercase hex SHA-256 of the written file.
 pub fn importWithFfmpeg(allocator: std.mem.Allocator, src_path: []const u8, dst_wav_path: []const u8) ![64]u8 {
-    if (std.fs.path.dirname(dst_wav_path)) |dir| {
-        if (dir.len > 0) try std.fs.cwd().makePath(dir);
+    const io = safe_fs.defaultIo();
+    if (std.Io.Dir.path.dirname(dst_wav_path)) |dir| {
+        if (dir.len > 0) try safe_fs.ensureDirPath(dir);
     }
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, io, .{
         .argv = &.{
             "ffmpeg",
             "-y",
@@ -215,14 +217,15 @@ pub fn importWithFfmpeg(allocator: std.mem.Allocator, src_path: []const u8, dst_
             "pcm_f32le",
             dst_wav_path,
         },
-        .max_output_bytes = 256 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
-    if (res.term != .Exited or res.term.Exited != 0) {
+    if (res.term != .exited or res.term.exited != 0) {
         return error.FfmpegAudioImportFailed;
     }
-    const raw = try std.fs.cwd().readFileAlloc(allocator, dst_wav_path, 256 * 1024 * 1024);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, dst_wav_path, allocator, .limited(256 * 1024 * 1024));
     defer allocator.free(raw);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
@@ -232,8 +235,8 @@ pub fn importWithFfmpeg(allocator: std.mem.Allocator, src_path: []const u8, dst_
 /// Reads an arbitrary audio file via ffmpeg into a 48 kHz StereoBuffer (used as fallback for
 /// legacy v0.1 beds that might be 44.1 kHz or MP3/OGG).
 pub fn decodeViaFfmpeg48k(allocator: std.mem.Allocator, path: []const u8) !StereoBuffer {
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const io = safe_fs.defaultIo();
+    const res = try std.process.run(allocator, io, .{
         .argv = &.{
             "ffmpeg",
             "-v",
@@ -249,11 +252,12 @@ pub fn decodeViaFfmpeg48k(allocator: std.mem.Allocator, path: []const u8) !Stere
             "f32le",
             "pipe:1",
         },
-        .max_output_bytes = 256 * 1024 * 1024,
+        .stdout_limit = .limited(256 * 1024 * 1024),
+        .stderr_limit = .limited(256 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
-    if (res.term != .Exited or res.term.Exited != 0) {
+    if (res.term != .exited or res.term.exited != 0) {
         return error.FfmpegAudioDecodeFailed;
     }
     const total_frames = res.stdout.len / 8;

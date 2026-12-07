@@ -330,7 +330,7 @@ pub const StudioApp = struct {
     // -----------------------------------------------------------------------
 
     pub fn setNotice(self: *StudioApp, undo: bool, comptime format: []const u8, args: anytype) void {
-        var n = Notice{ .undo = undo, .shown_ns = std.time.nanoTimestamp(), .life_sec = if (undo) 9.0 else 4.0 };
+        var n = Notice{ .undo = undo, .shown_ns = safe_fs.nowNs(), .life_sec = if (undo) 9.0 else 4.0 };
         const out = std.fmt.bufPrint(&n.buf, format, args) catch n.buf[0..0];
         n.len = out.len;
         self.notice = n;
@@ -426,16 +426,18 @@ pub const StudioApp = struct {
     }
 
     fn revealExport(self: *StudioApp) void {
-        const out_dir = std.fs.path.join(self.allocator, &.{ self.session.project_dir, "out" }) catch return;
+        const io = safe_fs.defaultIo();
+        const out_dir = std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, "out" }) catch return;
         defer self.allocator.free(out_dir);
-        const abs_out = std.fs.cwd().realpathAlloc(self.allocator, out_dir) catch return;
+        const abs_out = std.Io.Dir.cwd().realPathFileAlloc(io, out_dir, self.allocator) catch return;
         defer self.allocator.free(abs_out);
         const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
-        var child = std.process.Child.init(&.{ opener, abs_out }, self.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Ignore;
-        child.stderr_behavior = .Ignore;
-        child.spawn() catch {
+        _ = std.process.spawn(io, .{
+            .argv = &.{ opener, abs_out },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch {
             self.setNotice(false, "The film is in {s}", .{out_dir});
             return;
         };
@@ -539,7 +541,7 @@ pub const StudioApp = struct {
                 }
             },
             .section_toggle => |sec| {
-                const i = @intFromEnum(sec);
+                const i = @backingInt(sec);
                 self.section_user[i] = !self.sectionOpen(sec);
             },
             .subpixel => |which| {
@@ -604,7 +606,7 @@ pub const StudioApp = struct {
     /// Whether an inspector section is unfolded. A keyframe or a sound takes the top of the
     /// panel when selected, so the sections it pushes down fold unless opened by hand.
     pub fn sectionOpen(self: *const StudioApp, sec: ui_mod.Section) bool {
-        if (self.section_user[@intFromEnum(sec)]) |v| return v;
+        if (self.section_user[@backingInt(sec)]) |v| return v;
         if (self.selected_stem != null and self.audio_open) return false;
         if (self.selected_key != null) return sec == .lens;
         return true;
@@ -740,7 +742,7 @@ pub const StudioApp = struct {
         }
 
         const f = found orelse return;
-        const now = std.time.nanoTimestamp();
+        const now = safe_fs.nowNs();
         const double = f.hit.id.id == self.last_down_id and (now - self.last_down_ns) < 400 * std.time.ns_per_ms;
         self.last_down_id = f.hit.id.id;
         self.last_down_ns = now;
@@ -854,7 +856,7 @@ pub const StudioApp = struct {
                 .num0, .num1, .num2, .num3, .num4, .num5, .num6, .num7, .num8, .num9 => {
                     // In the desktop window digits come from the key watcher, with "." and "-".
                     if (!self.text_from_watch) {
-                        const digit: u8 = @intCast(@intFromEnum(key) - @intFromEnum(host_types.Key.num0));
+                        const digit: u8 = @intCast(@backingInt(key) - @backingInt(host_types.Key.num0));
                         self.typeChar('0' + digit);
                     }
                 },
@@ -947,7 +949,7 @@ pub const StudioApp = struct {
 
         var notice_live = false;
         if (self.notice) |n| {
-            const age = @as(f64, @floatFromInt(std.time.nanoTimestamp() - n.shown_ns)) / 1e9;
+            const age = @as(f64, @floatFromInt(safe_fs.nowNs() - n.shown_ns)) / 1e9;
             if (age > n.life_sec) self.notice = null else notice_live = true;
         }
 
@@ -1172,6 +1174,11 @@ pub const StudioApp = struct {
 
 const sdl = kiln.host.sdl3.sdl;
 
+const SdlEventFilter = *const fn (userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool;
+extern "c" fn SDL_SetWindowMinimumSize(window: ?*sdl.SDL_Window, min_w: c_int, min_h: c_int) bool;
+extern "c" fn SDL_AddEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) bool;
+extern "c" fn SDL_RemoveEventWatch(filter: SdlEventFilter, userdata: ?*anyopaque) void;
+
 // SDL keycodes for the characters a number field accepts. Kiln's key enum covers letters,
 // top-row digits and navigation, so "." and "-" and the number pad are read here instead.
 const SDLK_COMMA: u32 = 0x2c;
@@ -1194,7 +1201,7 @@ fn charForKeycode(k: u32) ?u8 {
     };
 }
 
-fn textWatch(userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.C) bool {
+fn textWatch(userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool {
     const app: *StudioApp = @ptrCast(@alignCast(userdata orelse return true));
     if (event.*.type == sdl.SDL_EVENT_KEY_DOWN and app.edit != null) {
         if (charForKeycode(@intCast(event.*.key.key))) |ch| app.typeChar(ch);
@@ -1207,7 +1214,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer app.deinit();
     app.text_from_watch = true;
 
-    const title = try std.fmt.allocPrintZ(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name});
+    const title = try std.fmt.allocPrintSentinel(allocator, "Dolly Studio \u{2014} {s}", .{app.session.current.meta.name}, 0);
     defer allocator.free(title);
 
     gl_mod.preferSyncSoftwareJit();
@@ -1221,10 +1228,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     });
     defer win.deinit();
     // Below this the timeline's label column and the settings panel leave no room for the picture.
-    _ = sdl.SDL_SetWindowMinimumSize(win.window, 1100, 680);
+    _ = SDL_SetWindowMinimumSize(win.window, 1100, 680);
 
-    _ = sdl.SDL_AddEventWatch(textWatch, app);
-    defer sdl.SDL_RemoveEventWatch(textWatch, app);
+    _ = SDL_AddEventWatch(textWatch, app);
+    defer SDL_RemoveEventWatch(textWatch, app);
 
     const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
         .fb_width = win.fb_w,
@@ -1250,7 +1257,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer audio_player.deinit();
 
     var running = true;
-    var timer = try std.time.Timer.start();
+    var timer = safe_fs.Timer.start();
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
     // Presses that started on the picture keep going to the picture until release.
@@ -1282,7 +1289,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                             // Finish any typing and close the export panel before the picture
                             // takes the press.
                             StudioApp.onEventCb(app, cur);
-                            if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods))) {
+                            if (renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
                                 picture_drag = true;
                             }
                         }
@@ -1290,7 +1297,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                     .pointer_up => |p| {
                         layout.setPointerState(p.x, p.y, false);
                         if (picture_drag) {
-                            _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods));
+                            _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
                             picture_drag = false;
                         }
                         StudioApp.onEventCb(app, cur);
@@ -1311,7 +1318,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         }
         if (!running) break;
 
-        const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lap())) / 1_000_000_000.0);
+        const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lapNs())) / 1_000_000_000.0);
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
 
@@ -1392,8 +1399,11 @@ pub const VERIFY_SHOTS = [_][]const u8{
 };
 
 pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !void {
+    const io = safe_fs.defaultIo();
     const summary = try verifyStudioHeadlessQuiet(allocator, project_dir, out_dir);
-    const stdout = std.io.getStdOut().writer();
+    var out_buf: [4096]u8 = undefined;
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const stdout = &stdout_w.interface;
     try stdout.print("[dolly-studio-verify] PASS: {d} studio states rendered ({d} prepares, {d} focus click, undo and two-way stage.json verified)\n", .{
         VERIFY_SHOTS.len,
         summary.prepare_calls,
@@ -1401,35 +1411,37 @@ pub fn verifyStudioHeadless(allocator: std.mem.Allocator, project_dir: []const u
     });
     try stdout.writeAll("  screenshots:");
     for (VERIFY_SHOTS) |name| {
-        const p = try std.fs.path.join(allocator, &.{ out_dir, name });
+        const p = try std.Io.Dir.path.join(allocator, &.{ out_dir, name });
         defer allocator.free(p);
         try stdout.print(" {s}", .{p});
     }
     try stdout.writeByte('\n');
+    try stdout.flush();
 }
 
 /// Kiln's headless layout holds 2048 elements; staying under it keeps every state drawable.
 const HEADLESS_ELEMENT_BUDGET: i32 = 2000;
 
-fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.ArrayList(u8), comptime name: []const u8) !void {
+fn snapshot(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, comptime name: []const u8) !void {
     // The driver only draws when it is stepped, so step it to pick up whatever just changed.
     // Twice, because a few sizes (the scroll thumb) are read back from the frame before.
     driver.stepOne();
     driver.stepOne();
     resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"" ++ name ++ "\"}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioSnapshotFailed;
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"" ++ name ++ "\"}", &resp.writer);
+    if (std.mem.find(u8, resp.written(), "\"ok\":true") == null) return error.StudioSnapshotFailed;
     if (driver.layout_ctx.elementCount() > HEADLESS_ELEMENT_BUDGET) return error.StudioLayoutTooLarge;
 }
 
-fn act(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.ArrayList(u8), comptime json: []const u8) !void {
+fn act(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, comptime json: []const u8) !void {
     resp.clearRetainingCapacity();
-    try driver.handleCommandJson(json, resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.StudioActionFailed;
+    try driver.handleCommandJson(json, &resp.writer);
+    if (std.mem.find(u8, resp.written(), "\"ok\":true") == null) return error.StudioActionFailed;
 }
 
 pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []const u8, out_dir: []const u8) !VerifyStudioSummary {
-    try std.fs.cwd().makePath(out_dir);
+    const io = safe_fs.defaultIo();
+    try safe_fs.ensureDirPath(out_dir);
 
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
@@ -1443,20 +1455,20 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     }, STUDIO_ATLAS, app.callbacks());
     defer driver.deinit();
 
-    var resp = std.ArrayList(u8).init(allocator);
+    var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
 
     // 1. Film, nothing selected. File names are relative: Kiln confines writes to `output_dir`.
     try snapshot(&driver, &resp, "studio-film.png");
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"stage.camera_focus\"") == null) return error.Missing3DSemantics;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"lens.aperture\"") == null) return error.MissingInspectorSemantics;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"timeline.camera\"") == null) return error.MissingTimelineSemantics;
     // Keep the list of named controls beside the screenshots, so the studio can be checked
     // (and driven) by reading as well as by looking.
     {
-        const nodes_path = try std.fs.path.join(allocator, &.{ out_dir, "studio-film.json" });
+        const nodes_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, "studio-film.json" });
         defer allocator.free(nodes_path);
-        try safe_fs.writeFileAtomicNoSymlink(nodes_path, resp.items);
+        try safe_fs.writeFileAtomicNoSymlink(nodes_path, resp.written());
     }
 
     // 2. Click the picture to set focus, then let the focus pull settle.
@@ -1465,7 +1477,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     try act(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.55,0.45]}");
     if (app.vp.focus_clicks != 1) return error.FocusClickDidNotFire;
     resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":90}", resp.writer());
+    try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":90}", &resp.writer);
 
     // 3. Undo takes the focus click back, byte for byte; redo restores it. (On a project
     //    this check has already run on, the click lands on the focus it set last time, so
@@ -1490,7 +1502,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     const mid_key = app.session.current.keyframes.len / 2;
     app.perform(.{ .select_key = mid_key });
     try snapshot(&driver, &resp, "studio-key.png");
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"key.time\"") == null) return error.MissingKeyframeInspector;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"key.time\"") == null) return error.MissingKeyframeInspector;
     if (app.selected_key != mid_key) return error.KeySelectFailed;
 
     // 5. The presets menu, then apply one and undo it.
@@ -1538,7 +1550,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     try snapshot(&driver, &resp, "studio-audio.png");
     if (app.vp.mode != .film) return error.PictureLeftTheScreen;
     if (app.live_mix.hasAudio()) {
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
+        if (std.mem.find(u8, resp.written(), "\"id\":\"sound.loudness\"") == null) return error.MissingLoudnessSemantics;
     }
 
     // 8. The export panel: before rendering, then as it looks part-way through. The second
@@ -1546,19 +1558,19 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
     app.perform(.audio_toggle);
     app.perform(.export_toggle);
     try snapshot(&driver, &resp, "studio-export.png");
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"export.render\"") == null) return error.MissingExportPanel;
+    if (std.mem.find(u8, resp.written(), "\"id\":\"export.render\"") == null) return error.MissingExportPanel;
     {
         const total = app.session.current.totalFrames();
         app.export_job.total.store(total, .release);
         app.export_job.frame.store(total * 55 / 100, .release);
-        app.export_job.phase.store(@intFromEnum(export_job_mod.Phase.frames), .release);
+        app.export_job.phase.store(@backingInt(export_job_mod.Phase.frames), .release);
         defer {
-            app.export_job.phase.store(@intFromEnum(export_job_mod.Phase.idle), .release);
+            app.export_job.phase.store(@backingInt(export_job_mod.Phase.idle), .release);
             app.export_job.frame.store(0, .release);
             app.export_job.total.store(0, .release);
         }
         try snapshot(&driver, &resp, "studio-exporting.png");
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"export.cancel\"") == null) return error.MissingExportCancel;
+        if (std.mem.find(u8, resp.written(), "\"id\":\"export.cancel\"") == null) return error.MissingExportCancel;
     }
     app.perform(.export_toggle);
 
@@ -1572,7 +1584,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         app.session.markDirty();
         app.vp.seekTo(0.0);
         try snapshot(&driver, &resp, "studio-no-audio.png");
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
+        if (std.mem.find(u8, resp.written(), "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
         if (app.session.undo() == null) return error.UndoDidNothing;
         const back = try stage_mod.serializeAlloc(allocator, &app.session.current);
         defer allocator.free(back);
@@ -1580,7 +1592,7 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
         _ = app.live_mix.tick(&app.session.current, app.session.project_dir, app.session.plane_aspect, app.session.revision, true);
     } else {
         try snapshot(&driver, &resp, "studio-no-audio.png");
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
+        if (std.mem.find(u8, resp.written(), "\"id\":\"audio.add_score\"") == null) return error.MissingAddSoundtrack;
     }
 
     // Solo is for listening only: it holds in memory and must never reach stage.json.
@@ -1591,9 +1603,9 @@ pub fn verifyStudioHeadlessQuiet(allocator: std.mem.Allocator, project_dir: []co
 
     // 10. What is on screen is what is on disk, and solo never leaks into the file.
     try app.session.flushSave();
-    const raw_stage = try std.fs.cwd().readFileAlloc(allocator, app.session.stage_path, 4 * 1024 * 1024);
+    const raw_stage = try std.Io.Dir.cwd().readFileAlloc(io, app.session.stage_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(raw_stage);
-    if (std.mem.indexOf(u8, raw_stage, "\"solo\"") != null) return error.SoloLeakedToDisk;
+    if (std.mem.find(u8, raw_stage, "\"solo\"") != null) return error.SoloLeakedToDisk;
 
     var reloaded = try stage_mod.loadFromFile(allocator, app.session.stage_path);
     defer reloaded.deinit();

@@ -1,5 +1,6 @@
 const std = @import("std");
 const stage_mod = @import("stage.zig");
+const safe_fs = @import("safe_fs.zig");
 const cam_mod = @import("../renderer/camera.zig");
 
 pub const EvaluatedFrame = struct {
@@ -65,10 +66,11 @@ pub fn telemetry(s: *const stage_mod.Stage, time_sec: f64, plane_aspect: f32) Te
 
 /// Reads PNG width/height directly from the 24-byte PNG IHDR header without needing an EGL/GL context.
 pub fn readPngAspect(path: []const u8) ?f32 {
-    var f = std.fs.cwd().openFile(path, .{}) catch return null;
-    defer f.close();
+    const io = safe_fs.defaultIo();
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
     var hdr: [24]u8 = undefined;
-    const n = f.readAll(&hdr) catch return null;
+    const n = f.readPositionalAll(io, &hdr, 0) catch return null;
     if (n < 24) return null;
     const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
     if (!std.mem.eql(u8, hdr[0..8], &sig)) return null;
@@ -81,7 +83,7 @@ pub fn readPngAspect(path: []const u8) ?f32 {
 
 pub fn resolveProjectPlaneAspect(allocator: std.mem.Allocator, project_dir: []const u8, s: *const stage_mod.Stage) f32 {
     if (s.states.len == 0) return 16.0 / 9.0;
-    const full = std.fs.path.join(allocator, &.{ project_dir, s.states[0].source }) catch return 16.0 / 9.0;
+    const full = std.Io.Dir.path.join(allocator, &.{ project_dir, s.states[0].source }) catch return 16.0 / 9.0;
     defer allocator.free(full);
     return readPngAspect(full) orelse 16.0 / 9.0;
 }

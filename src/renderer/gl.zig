@@ -15,6 +15,7 @@ pub const GL_R8: c.GLint = 0x8229;
 pub const GL_SRGB8_ALPHA8: c.GLint = 0x8C43;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+pub extern "c" fn glClearDepth(d: f64) void;
 
 /// Makes Apple's OpenGL Software Renderer (`GLRendererFloat`, the only GL on GitHub's
 /// arm64 macOS runners and other GPU-less Macs) deterministic.
@@ -72,7 +73,7 @@ pub const GlCaps = struct {
         const vendor = kiln.gfx.gl.getString(c.GL_VENDOR);
         const renderer = kiln.gfx.gl.getString(c.GL_RENDERER);
         const version = kiln.gfx.gl.getString(c.GL_VERSION);
-        const is_gles = std.mem.indexOf(u8, version, "OpenGL ES") != null;
+        const is_gles = std.mem.find(u8, version, "OpenGL ES") != null;
 
         var major: c.GLint = 3;
         var minor: c.GLint = 0;

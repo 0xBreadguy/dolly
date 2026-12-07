@@ -115,8 +115,8 @@ const KEY_FOCUS_V = Spec{ .label = "Focus point down", .sem_id = "key.focus.v", 
 
 pub fn spec(p: Param) Spec {
     return switch (p) {
-        .look => |id| LOOK_SPECS[@intFromEnum(id)],
-        .stem => |id| STEM_SPECS[@intFromEnum(id)],
+        .look => |id| LOOK_SPECS[@backingInt(id)],
+        .stem => |id| STEM_SPECS[@backingInt(id)],
         .key_time => KEY_TIME,
         .key_pos => |axis| KEY_POS[@min(axis, 2)],
         .key_target => |axis| KEY_TARGET[@min(axis, 2)],
@@ -214,7 +214,7 @@ pub fn parseTyped(s: Spec, typed: []const u8) ?f32 {
 // ---------------------------------------------------------------------------
 
 pub fn stemValue(s: *const stage_mod.Stage, stem_idx: usize, id: StemParam) f32 {
-    const aud = s.audio orelse return STEM_SPECS[@intFromEnum(id)].default;
+    const aud = s.audio orelse return STEM_SPECS[@backingInt(id)].default;
     const m = aud.master orelse stage_mod.AudioMaster{};
     switch (id) {
         .master_lufs => return m.target_lufs,

@@ -227,7 +227,7 @@ pub fn bounce(
             var ir = switch (rev_cfg.ir) {
                 .noise => |ns| try dsp_mod.generateRoomIr(allocator, ns, s.meta.seed),
                 .wav => |wp| b: {
-                    const full = try std.fs.path.join(allocator, &.{ project_dir, wp });
+                    const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, wp });
                     defer allocator.free(full);
                     break :b try wav_mod.readWavStereo48k(allocator, full);
                 },
@@ -347,10 +347,10 @@ fn buildAudioReport(
         allocator.free(stem_reports);
     }
 
-    var lint = std.ArrayList([]const u8).init(allocator);
+    var lint: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (lint.items) |f| allocator.free(f);
-        lint.deinit();
+        lint.deinit(allocator);
     }
 
     var dry_max_lufs: f32 = -70.0;
@@ -374,7 +374,7 @@ fn buildAudioReport(
                 .pct_clamped = br.pct_clamped,
             };
             if (br.enabled and @abs(br.max_val - br.min_val) < 1e-4) {
-                try lint.append(try std.fmt.allocPrint(allocator, "ride_stuck:{s}.{s}", .{ st.id, br.param_name }));
+                try lint.append(allocator, try std.fmt.allocPrint(allocator, "ride_stuck:{s}.{s}", .{ st.id, br.param_name }));
             }
         }
 
@@ -407,7 +407,7 @@ fn buildAudioReport(
         }
 
         if (!st.mute and s_res.metrics.sample_peak_dbfs < -60.0) {
-            try lint.append(try std.fmt.allocPrint(allocator, "inaudible_stem:{s}", .{st.id}));
+            try lint.append(allocator, try std.fmt.allocPrint(allocator, "inaudible_stem:{s}", .{st.id}));
         }
 
         stem_reports[si] = .{
@@ -422,13 +422,13 @@ fn buildAudioReport(
     }
 
     if (m_res.metrics.clipped_samples > 0) {
-        try lint.append(try allocator.dupe(u8, "clipping"));
+        try lint.append(allocator, try allocator.dupe(u8, "clipping"));
     }
     if (master_cfg.fade_out_sec < 1e-4 and m_res.metrics.tail_last_100ms_dbfs > -50.0) {
-        try lint.append(try allocator.dupe(u8, "tail_truncated"));
+        try lint.append(allocator, try allocator.dupe(u8, "tail_truncated"));
     }
     if (rev_lufs > -68.0 and dry_max_lufs > -68.0 and rev_lufs > @as(f64, dry_max_lufs) + 1.0) {
-        try lint.append(try allocator.dupe(u8, "reverb_louder_than_dry"));
+        try lint.append(allocator, try allocator.dupe(u8, "reverb_louder_than_dry"));
     }
 
     const delta = if (prev_report_path) |pp|
@@ -446,7 +446,7 @@ fn buildAudioReport(
         .short_term_10hz_lufs = m_res.short_term_10hz,
         .telemetry_percentiles = tel.percentiles,
         .stems = stem_reports,
-        .lint_flags = try lint.toOwnedSlice(),
+        .lint_flags = try lint.toOwnedSlice(allocator),
         .delta = delta,
     };
 }
@@ -471,37 +471,37 @@ pub fn writeBounceOutputs(
     write_stems: bool,
 ) ![]u8 {
     try safe_fs.rejectSymlinkPath(audio_out_dir);
-    try std.fs.cwd().makePath(audio_out_dir);
+    try safe_fs.ensureDirPath(audio_out_dir);
 
     const master_path = if (master_wav_override) |p|
         try allocator.dupe(u8, p)
     else
-        try std.fs.path.join(allocator, &.{ audio_out_dir, "master.wav" });
+        try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "master.wav" });
     errdefer allocator.free(master_path);
     try safe_fs.rejectSymlinkPath(master_path);
 
     try wav_mod.writeWavF32(allocator, master_path, &res.master);
 
-    const report_path = try std.fs.path.join(allocator, &.{ audio_out_dir, "report.json" });
+    const report_path = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
     defer allocator.free(report_path);
     try safe_fs.rejectSymlinkPath(report_path);
     try res.report.saveAtomic(allocator, report_path);
 
     if (write_stems) {
         var stems_handle = try safe_fs.ensureSubdirNoSymlink(audio_out_dir, &.{"stems"});
-        stems_handle.close();
-        const stems_dir = try std.fs.path.join(allocator, &.{ audio_out_dir, "stems" });
+        stems_handle.close(safe_fs.defaultIo());
+        const stems_dir = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "stems" });
         defer allocator.free(stems_dir);
         for (res.stems) |st| {
             if (!isSafePathSegment(st.id)) return error.UnsafeStemId;
             const fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{st.id});
             defer allocator.free(fname);
-            const sp = try std.fs.path.join(allocator, &.{ stems_dir, fname });
+            const sp = try std.Io.Dir.path.join(allocator, &.{ stems_dir, fname });
             defer allocator.free(sp);
             try safe_fs.rejectSymlinkPath(sp);
             try wav_mod.writeWavF32(allocator, sp, &st.dry);
         }
-        const rev_path = try std.fs.path.join(allocator, &.{ stems_dir, "_reverb.wav" });
+        const rev_path = try std.Io.Dir.path.join(allocator, &.{ stems_dir, "_reverb.wav" });
         defer allocator.free(rev_path);
         try safe_fs.rejectSymlinkPath(rev_path);
         try wav_mod.writeWavF32(allocator, rev_path, &res.reverb_return);

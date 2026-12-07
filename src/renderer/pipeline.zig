@@ -498,7 +498,7 @@ pub const Pipeline = struct {
         if (gl_mod.is_macos) {
             // Desktop OpenGL 4.1 Core: prefer `glClearDepth` over the ES-compat
             // `glClearDepthf` (Apple's Software Renderer can ignore `glClearDepthf`).
-            gl.glClearDepth(1.0);
+            gl_mod.glClearDepth(1.0);
         } else {
             gl.glClearDepthf(1.0);
         }
@@ -541,7 +541,7 @@ pub const Pipeline = struct {
             @floatFromInt(s.surface.virtual_resolution[0]),
             @floatFromInt(s.surface.virtual_resolution[1]),
         });
-        setInt(self.win_prog, "uSubpixelLayout", @intCast(@intFromEnum(subpixel_layout_enum)));
+        setInt(self.win_prog, "uSubpixelLayout", @intCast(@backingInt(subpixel_layout_enum)));
         setFloat(self.win_prog, "uSubpixelStrength", s.surface.subpixel_strength);
         setFloat(self.win_prog, "uSubpixelPeak", s.surface.subpixel_peak);
         setFloat(self.win_prog, "uPixelGap", s.surface.pixel_gap);

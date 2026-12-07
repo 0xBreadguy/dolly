@@ -34,7 +34,15 @@ const audio_live = @import("audio/live_mix.zig");
 /// Tests that need a GPU (headless EGL) or ffmpeg/ffprobe skip when those are
 /// missing. Set DOLLY_TEST_STRICT=1 (CI does) to turn those skips into failures.
 fn strictIntegration() bool {
-    return std.posix.getenv("DOLLY_TEST_STRICT") != null;
+    return std.c.getenv("DOLLY_TEST_STRICT") != null;
+}
+
+fn jsonFloat(v: std.json.Value) !f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => error.ExpectedNumber,
+    };
 }
 
 /// Headless EGL context, or `error.SkipZigTest` when no EGL/GLES stack is available.
@@ -55,16 +63,16 @@ fn skipIfToolMissing(err: anyerror) anyerror {
 /// A temp project directory with `stage.json`, freed with `deinit`.
 const TestProject = struct {
     tmp: std.testing.TmpDir,
-    dir_path: []const u8,
+    dir_path: [:0]const u8,
     stage_path: []const u8,
 
     fn init(stage: ?*const stage_mod.Stage) !TestProject {
         const allocator = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+        const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
         errdefer allocator.free(dir_path);
-        const stage_path = try std.fs.path.join(allocator, &.{ dir_path, "stage.json" });
+        const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "stage.json" });
         errdefer allocator.free(stage_path);
         if (stage) |s| try stage_mod.saveAtomic(allocator, stage_path, s);
         return .{ .tmp = tmp, .dir_path = dir_path, .stage_path = stage_path };
@@ -75,7 +83,7 @@ const TestProject = struct {
         var buf: [8][]const u8 = undefined;
         buf[0] = self.dir_path;
         @memcpy(buf[1..][0..parts.len], parts);
-        return std.fs.path.join(std.testing.allocator, buf[0 .. parts.len + 1]);
+        return std.Io.Dir.path.join(std.testing.allocator, buf[0 .. parts.len + 1]);
     }
 
     fn deinit(self: *TestProject) void {
@@ -204,10 +212,10 @@ test "pipeline renders byte-identical Film frames, distinct Stage/OLED frames, a
     var egl = try initEglOrSkip();
     defer egl.deinit();
     const caps = gl_mod.GlCaps.queryLive();
-    if (gl_mod.is_macos and std.mem.indexOf(u8, caps.renderer, "Software") != null) {
+    if (gl_mod.is_macos and std.mem.find(u8, caps.renderer, "Software") != null) {
         // Deferred LLVM JIT on Apple's Software Renderer makes identical draws drift by
         // 1 LSB; byte-identical frames need GLLLVM_SYNC_JIT=1 before the first context.
-        const v = std.posix.getenv("GLLLVM_SYNC_JIT") orelse "";
+        const v = if (std.c.getenv("GLLLVM_SYNC_JIT")) |p| std.mem.span(p) else "";
         try std.testing.expectEqualStrings("1", v);
     }
 
@@ -274,7 +282,7 @@ test "pipeline renders byte-identical Film frames, distinct Stage/OLED frames, a
 // ---------------------------------------------------------------------------
 
 fn expectValidSingleLineRpc(allocator: std.mem.Allocator, raw: []const u8) !std.json.Parsed(std.json.Value) {
-    try std.testing.expect(std.mem.indexOfScalar(u8, raw, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, raw, '\n') == null);
     return try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
 }
 
@@ -287,22 +295,22 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
     var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
     defer srv.deinit();
 
-    var out = std.ArrayList(u8).init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
 
     // 1. initialize (valid single-line JSON + instructions)
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expect(p.value.object.get("result").?.object.get("instructions") != null);
     }
 
     // 2. tools/list exposes all 6 MCP tools on a single NDJSON line
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         const tools = p.value.object.get("result").?.object.get("tools").?.array.items;
         try std.testing.expectEqual(@as(usize, 6), tools.len);
@@ -310,42 +318,42 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
 
     // 3. get_stage returns stage + parameter catalog
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_stage\",\"arguments\":{}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         const res = p.value.object.get("result").?.object;
         try std.testing.expectEqual(false, res.get("isError").?.bool);
         const inner = res.get("content").?.array.items[0].object.get("text").?.string;
-        try std.testing.expect(std.mem.indexOf(u8, inner, "\"parameters\":[") != null);
+        try std.testing.expect(std.mem.find(u8, inner, "\"parameters\":[") != null);
     }
 
     // 4. semantic snapshot returns raycasted framing & optics telemetry without GPU init
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         const inner = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
         var sp = try std.json.parseFromSlice(std.json.Value, allocator, inner, .{});
         defer sp.deinit();
-        const cov = sp.value.object.get("framing").?.object.get("screen_coverage").?.float;
+        const cov = try jsonFloat(sp.value.object.get("framing").?.object.get("screen_coverage").?);
         try std.testing.expect(cov > 0.2 and cov <= 1.0);
         try std.testing.expect(!srv.egl_ready);
     }
 
     // 5. act: set_param + upsert_keyframe persist atomically to stage.json
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"surface.subpixel_layout\",\"value\":\"oled_stripe\"}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"surface.subpixel_layout\",\"value\":\"oled_stripe\"}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
     }
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"upsert_keyframe\",\"id\":\"mid_beat\",\"t_sec\":1.5,\"aperture_fstop\":1.8}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"upsert_keyframe\",\"id\":\"mid_beat\",\"t_sec\":1.5,\"aperture_fstop\":1.8}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
     }
@@ -356,32 +364,32 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
 
     // 6. seek by cue_id moves playhead to exact cue timestamp (2.0s)
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"cue_id\":\"palette_open\"}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"seek\",\"arguments\":{\"cue_id\":\"palette_open\"}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectApproxEqAbs(@as(f64, 2.0), srv.playhead_sec, 1e-6);
     }
 
     // 7. Error paths: negative width (no panic!), unknown tool (-32602), missing method with id (-32600)
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{\"png_path\":\"/tmp/never.png\",\"width\":-50}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{\"png_path\":\"/tmp/never.png\",\"width\":-50}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
     }
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus_tool\",\"arguments\":{}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus_tool\",\"arguments\":{}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(@as(i64, -32602), p.value.object.get("error").?.object.get("code").?.integer);
     }
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":\"req-10\"}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":\"req-10\"}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(@as(i64, -32600), p.value.object.get("error").?.object.get("code").?.integer);
     }
@@ -438,9 +446,9 @@ test "M4a: scored v0.2 bounce determinism, FPS independence, exact length, and s
     defer proj.deinit();
 
     // Round-trip v0.2 JSON load + verify `solo` never appears in serialized JSON
-    const raw_json = try std.fs.cwd().readFileAlloc(allocator, proj.stage_path, 4 * 1024 * 1024);
+    const raw_json = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(raw_json);
-    try std.testing.expect(std.mem.indexOf(u8, raw_json, "\"solo\"") == null);
+    try std.testing.expect(std.mem.find(u8, raw_json, "\"solo\"") == null);
 
     var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
     defer loaded.deinit();
@@ -491,7 +499,7 @@ test "M4a: scored v0.2 bounce determinism, FPS independence, exact length, and s
     const sheet_path = try proj.path(&.{ "out", "sound-sheet.png" });
     defer allocator.free(sheet_path);
     try audio_mixer.renderSoundSheet(allocator, loaded.stage(), b1, sheet_path);
-    const stat = try std.fs.cwd().statFile(sheet_path);
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, sheet_path, .{});
     try std.testing.expect(stat.size > 4096);
 }
 
@@ -530,7 +538,7 @@ test "M4a: master agrees with FFmpeg ebur128 within 0.1 LU, honors the true-peak
     try std.testing.expect(ff_master.true_peak_dbtp <= -1.4);
 
     // 2. Cue-locked hit onset on printed ticks stem lands within +/- 1 ms of 2.000 s
-    const ticks_wav = try std.fs.path.join(allocator, &.{ audio_out, "stems", "ticks.wav" });
+    const ticks_wav = try std.Io.Dir.path.join(allocator, &.{ audio_out, "stems", "ticks.wav" });
     defer allocator.free(ticks_wav);
     var ticks_buf = try audio_wav.readWavStereo48k(allocator, ticks_wav);
     defer ticks_buf.deinit(allocator);
@@ -606,13 +614,13 @@ test "M4a: MCP telemetry snapshot, audio act, solo rejection, and GPU-free bounc
     var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
     defer srv.deinit();
 
-    var out = std.ArrayList(u8).init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
 
     // 1. snapshot includes camera telemetry and stem count
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"snapshot\",\"arguments\":{}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         const inner = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
         var sp = try std.json.parseFromSlice(std.json.Value, allocator, inner, .{});
@@ -623,16 +631,16 @@ test "M4a: MCP telemetry snapshot, audio act, solo rejection, and GPU-free bounc
 
     // 2. act set_stem_param updates gain_db and rejects persisting `solo`
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"gain_db\",\"value\":-3.5}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"gain_db\",\"value\":-3.5}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
     }
     out.clearRetainingCapacity();
-    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"solo\",\"value\":true}}}", out.writer());
+    try srv.handleJsonLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_stem_param\",\"stem_id\":\"pull\",\"param\":\"solo\",\"value\":true}}}", &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(true, p.value.object.get("result").?.object.get("isError").?.bool);
     }
@@ -640,12 +648,12 @@ test "M4a: MCP telemetry snapshot, audio act, solo rejection, and GPU-free bounc
     // 3. render mode=bounce returns audio_report without EGL
     const wav_out = try proj.path(&.{ "out", "audio", "master.wav" });
     defer allocator.free(wav_out);
-    const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"render\",\"arguments\":{{\"mode\":\"bounce\",\"out_path\":{}}}}}}}", .{std.json.fmt(wav_out, .{})});
+    const req = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"render\",\"arguments\":{{\"mode\":\"bounce\",\"out_path\":{f}}}}}}}", .{std.json.fmt(wav_out, .{})});
     defer allocator.free(req);
     out.clearRetainingCapacity();
-    try srv.handleJsonLine(req, out.writer());
+    try srv.handleJsonLine(req, &out.writer);
     {
-        var p = try expectValidSingleLineRpc(allocator, out.items);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
         try std.testing.expectEqual(false, p.value.object.get("result").?.object.get("isError").?.bool);
         try std.testing.expect(!srv.egl_ready);
@@ -745,7 +753,7 @@ test "capture CLI flags default use_gpu=false and enable --gpu cleanly" {
     try std.testing.expectEqual(@as(u32, 1500), d_opts.wait_ms);
     const d_json = try capture_mod.serializeConfigJson(allocator, d_opts, "/tmp/d/frames");
     defer allocator.free(d_json);
-    try std.testing.expect(std.mem.indexOf(u8, d_json, "\"useGpu\":false") != null);
+    try std.testing.expect(std.mem.find(u8, d_json, "\"useGpu\":false") != null);
 
     const gpu_args = [_][]const u8{ "https://example.org/", "--dir", "/tmp/v", "--gpu", "--size", "1440x900", "--scale", "4" };
     const g_opts = try capture_mod.parseCliArgs(&gpu_args);
@@ -755,7 +763,7 @@ test "capture CLI flags default use_gpu=false and enable --gpu cleanly" {
     try std.testing.expectEqual(@as(u32, 4), g_opts.scale);
     const g_json = try capture_mod.serializeConfigJson(allocator, g_opts, "/tmp/v/frames");
     defer allocator.free(g_json);
-    try std.testing.expect(std.mem.indexOf(u8, g_json, "\"useGpu\":true") != null);
+    try std.testing.expect(std.mem.find(u8, g_json, "\"useGpu\":true") != null);
 
     const bad_args = [_][]const u8{ "https://example.com", "--bogus" };
     try std.testing.expectError(error.UnknownFlag, capture_mod.parseCliArgs(&bad_args));
@@ -788,9 +796,9 @@ test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 P
 
     // 2. H.264 GPU NV12: raw nv12 input, BT.709 setparams, NO vflip, NO software RGB->YUV scale
     {
-        var argv = std.ArrayList([]const u8).init(allocator);
-        defer argv.deinit();
-        try render_4k.appendFfmpegArgs(&argv, .{
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
             .readback_path = .nv12_gpu,
             .codec = .h264,
             .transparent = false,
@@ -804,16 +812,16 @@ test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 P
         try std.testing.expect(argvContainsPair(argv.items, "-colorspace", "bt709"));
         try std.testing.expect(argvContainsPair(argv.items, "-c:a", "aac"));
         const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
-        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip") == null);
-        try std.testing.expect(std.mem.indexOf(u8, vf, "scale=") == null);
-        try std.testing.expect(std.mem.indexOf(u8, vf, "setparams=") != null);
+        try std.testing.expect(std.mem.find(u8, vf, "vflip") == null);
+        try std.testing.expect(std.mem.find(u8, vf, "scale=") == null);
+        try std.testing.expect(std.mem.find(u8, vf, "setparams=") != null);
     }
 
     // 3. ProRes 4444 transparent (rgba16_gpu): raw rgba64le input, yuva444p10le output, pcm_s24le audio, NO vflip
     {
-        var argv = std.ArrayList([]const u8).init(allocator);
-        defer argv.deinit();
-        try render_4k.appendFfmpegArgs(&argv, .{
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
             .readback_path = .rgba16_gpu,
             .codec = .prores4444,
             .transparent = true,
@@ -826,15 +834,15 @@ test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 P
         try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "yuva444p10le"));
         try std.testing.expect(argvContainsPair(argv.items, "-c:a", "pcm_s24le"));
         const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
-        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip") == null);
-        try std.testing.expect(std.mem.indexOf(u8, vf, "scale=out_color_matrix=bt709") != null);
+        try std.testing.expect(std.mem.find(u8, vf, "vflip") == null);
+        try std.testing.expect(std.mem.find(u8, vf, "scale=out_color_matrix=bt709") != null);
     }
 
     // 4. ProRes 4444 opaque: yuv444p10le output
     {
-        var argv = std.ArrayList([]const u8).init(allocator);
-        defer argv.deinit();
-        try render_4k.appendFfmpegArgs(&argv, .{
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
             .readback_path = .rgba16_gpu,
             .codec = .prores4444,
             .transparent = false,
@@ -847,9 +855,9 @@ test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 P
 
     // 5. H.264 RGBA8 fallback still keeps vflip + scale
     {
-        var argv = std.ArrayList([]const u8).init(allocator);
-        defer argv.deinit();
-        try render_4k.appendFfmpegArgs(&argv, .{
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try render_4k.appendFfmpegArgs(allocator, &argv, .{
             .readback_path = .rgba8_cpu,
             .codec = .h264,
             .transparent = false,
@@ -859,7 +867,7 @@ test "export readback format selection and ffmpeg arg generation (NV12, RGBA16 P
         });
         try std.testing.expect(argvContainsPair(argv.items, "-pix_fmt", "rgba"));
         const vf = argvValueAfter(argv.items, "-vf") orelse return error.MissingVf;
-        try std.testing.expect(std.mem.indexOf(u8, vf, "vflip,") != null);
+        try std.testing.expect(std.mem.find(u8, vf, "vflip,") != null);
     }
 }
 
@@ -882,12 +890,11 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
     defer proj.deinit();
     const frames_dir = try proj.path(&.{"frames"});
     defer allocator.free(frames_dir);
-    try std.fs.cwd().makePath(frames_dir);
-    const clip_path = try std.fs.path.join(allocator, &.{ frames_dir, "ui-anim.mp4" });
+    try safe_fs.ensureDirPath(frames_dir);
+    const clip_path = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "ui-anim.mp4" });
     defer allocator.free(clip_path);
 
-    const gen = std.process.Child.run(.{
-        .allocator = allocator,
+    const gen = std.process.run(allocator, std.testing.io, .{
         .argv = &.{
             "ffmpeg",
             "-y",
@@ -911,11 +918,12 @@ test "animated video UI states: probe, deterministic seek/stream decode, and 3D 
             "yuv420p",
             clip_path,
         },
-        .max_output_bytes = 64 * 1024,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
     }) catch |err| return skipIfToolMissing(err);
     defer allocator.free(gen.stdout);
     defer allocator.free(gen.stderr);
-    try std.testing.expect(gen.term == .Exited and gen.term.Exited == 0);
+    try std.testing.expect(gen.term == .exited and gen.term.exited == 0);
 
     // 1. ffprobe dimensions, fps, duration, and pre-EGL aspect ratio
     const info = video_source.probeVideo(allocator, clip_path) catch |err| return skipIfToolMissing(err);
@@ -1170,7 +1178,7 @@ test "Studio headless verify smoke: every studio state is drawn inside output_di
 
     const frames_dir = try proj.path(&.{"frames"});
     defer allocator.free(frames_dir);
-    try std.fs.cwd().makePath(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
 
     // Create two fast synthetic 320x180 PNG frames for the scored preset
     const tw: u32 = 320;
@@ -1186,9 +1194,9 @@ test "Studio headless verify smoke: every studio state is drawn inside output_di
             px[idx + 3] = 255;
         }
     }
-    const f1 = try std.fs.path.join(allocator, &.{ frames_dir, "01-studio.png" });
+    const f1 = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "01-studio.png" });
     defer allocator.free(f1);
-    const f2 = try std.fs.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
+    const f2 = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
     defer allocator.free(f2);
     try kiln.headless.png.writePng(allocator, f1, @intCast(tw), @intCast(th), px);
     try kiln.headless.png.writePng(allocator, f2, @intCast(tw), @intCast(th), px);
@@ -1201,9 +1209,9 @@ test "Studio headless verify smoke: every studio state is drawn inside output_di
     try std.testing.expect(summary.prepare_calls > 0);
 
     for (studio_app.VERIFY_SHOTS) |name| {
-        const p = try std.fs.path.join(allocator, &.{ verify_dir, name });
+        const p = try std.Io.Dir.path.join(allocator, &.{ verify_dir, name });
         defer allocator.free(p);
-        const st = try std.fs.cwd().statFile(p);
+        const st = try std.Io.Dir.cwd().statFile(std.testing.io, p, .{});
         try std.testing.expect(st.size > 4096);
     }
 }
@@ -1212,7 +1220,7 @@ test "release hardening: version build option and safe stem path segments" {
     const allocator = std.testing.allocator;
 
     try std.testing.expect(build_options.version.len > 0);
-    try std.testing.expect(std.mem.indexOfScalar(u8, build_options.version, '.') != null);
+    try std.testing.expect(std.mem.findScalar(u8, build_options.version, '.') != null);
 
     try std.testing.expect(audio_mixer.isSafePathSegment("bed"));
     try std.testing.expect(audio_mixer.isSafePathSegment("ui_clicks-01"));
@@ -1306,20 +1314,20 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
 
     const frames_dir = try proj.path(&.{"frames"});
     defer allocator.free(frames_dir);
-    try std.fs.cwd().makePath(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
 
     const px = try allocator.alloc(u8, 160 * 90 * 4);
     defer allocator.free(px);
     @memset(px, 180);
     for ([_][]const u8{ "01-studio.png", "02-command-palette.png" }) |fname| {
-        const fp = try std.fs.path.join(allocator, &.{ frames_dir, fname });
+        const fp = try std.Io.Dir.path.join(allocator, &.{ frames_dir, fname });
         defer allocator.free(fp);
         try kiln.headless.png.writePng(allocator, fp, 160, 90, px);
     }
 
     const out_dir = try proj.path(&.{"hidpi-out"});
     defer allocator.free(out_dir);
-    try std.fs.cwd().makePath(out_dir);
+    try safe_fs.ensureDirPath(out_dir);
 
     const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
     defer app.deinit();
@@ -1333,16 +1341,16 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
     }, @embedFile("studio_atlas"), app.callbacks());
     defer driver.deinit();
 
-    var resp = std.ArrayList(u8).init(allocator);
+    var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
     driver.stepOne();
     driver.stepOne();
-    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"hidpi-film.png\"}", resp.writer());
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"hidpi-film.png\"}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
 
     resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.5,0.5]}", resp.writer());
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\"ok\":true") != null);
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.5,0.5]}", &resp.writer);
+    try std.testing.expect(std.mem.find(u8, resp.written(), "\"ok\":true") != null);
     try std.testing.expectEqual(@as(u64, 1), app.vp.focus_clicks);
     const click_uv = app.vp.last_click_uv orelse return error.ExpectedClickUv;
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), click_uv[0], 0.02);
@@ -1362,9 +1370,9 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
     ) orelse return error.ExpectedHit;
     try std.testing.expectApproxEqAbs(expected_hit.distance_m, app.vp.focus_spring.target, 1e-3);
 
-    const png_path = try std.fs.path.join(allocator, &.{ out_dir, "hidpi-film.png" });
+    const png_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, "hidpi-film.png" });
     defer allocator.free(png_path);
-    const st = try std.fs.cwd().statFile(png_path);
+    const st = try std.Io.Dir.cwd().statFile(std.testing.io, png_path, .{});
     try std.testing.expect(st.size > 4096);
 }
 
@@ -1374,16 +1382,16 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
     // 1. External sentinel dir + project dir with symlinked `out` and leaf symlinks
     var ext_dir = std.testing.tmpDir(.{});
     defer ext_dir.cleanup();
-    const ext_path = try ext_dir.dir.realpathAlloc(allocator, ".");
+    const ext_path = try ext_dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(ext_path);
 
     const sentinel_text = "DO_NOT_CLOBBER_SENTINEL";
-    const sentinel_path = try std.fs.path.join(allocator, &.{ ext_path, "sentinel.txt" });
+    const sentinel_path = try std.Io.Dir.path.join(allocator, &.{ ext_path, "sentinel.txt" });
     defer allocator.free(sentinel_path);
     {
-        var f = try std.fs.cwd().createFile(sentinel_path, .{});
-        defer f.close();
-        try f.writeAll(sentinel_text);
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, sentinel_path, .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, sentinel_text);
     }
 
     var proj = try TestProject.init(null);
@@ -1392,7 +1400,7 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
     // Parent-directory symlink: <proj>/out -> <ext_path>
     const out_link = try proj.path(&.{"out"});
     defer allocator.free(out_link);
-    try std.posix.symlink(ext_path, out_link);
+    try std.Io.Dir.cwd().symLink(std.testing.io, ext_path, out_link, .{});
 
     try std.testing.expectError(error.SymlinkNotAllowed, safe_fs.ensureSubdirNoSymlink(proj.dir_path, &.{"out"}));
     const escaped_film = try proj.path(&.{ "out", "sentinel.txt" });
@@ -1404,18 +1412,18 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
     try std.testing.expectError(error.SymlinkNotAllowed, job.start(proj.dir_path, "sentinel.txt", "{}"));
 
     // Leaf symlinks: <proj>/stage.json -> sentinel, <proj>/still.png -> sentinel
-    try std.posix.symlink(sentinel_path, proj.stage_path);
+    try std.Io.Dir.cwd().symLink(std.testing.io, sentinel_path, proj.stage_path, .{});
     const preset = stage_mod.makePreset("sym-test", .macro_reveal);
     try std.testing.expectError(error.SymlinkNotAllowed, stage_mod.saveAtomic(allocator, proj.stage_path, &preset));
 
     const png_link = try proj.path(&.{"still.png"});
     defer allocator.free(png_link);
-    try std.posix.symlink(sentinel_path, png_link);
+    try std.Io.Dir.cwd().symLink(std.testing.io, sentinel_path, png_link, .{});
     const px = [_]u8{ 255, 0, 0, 255 };
     try std.testing.expectError(error.SymlinkNotAllowed, png_io.savePng(allocator, png_link, 1, 1, &px, false));
 
     // Sentinel file must remain byte-identical
-    const after = try std.fs.cwd().readFileAlloc(allocator, sentinel_path, 1024);
+    const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, sentinel_path, allocator, .limited(1024));
     defer allocator.free(after);
     try std.testing.expectEqualStrings(sentinel_text, after);
 
@@ -1433,16 +1441,16 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
         ihdr[15] = 0;
         ihdr[16] = 0;
         const crc = std.hash.Crc32.hash(&ihdr);
-        var f = try std.fs.cwd().createFile(huge_png_path, .{});
-        defer f.close();
-        try f.writeAll("\x89PNG\r\n\x1a\n");
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, huge_png_path, .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "\x89PNG\r\n\x1a\n");
         var len_be: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_be, 13, .big);
-        try f.writeAll(&len_be);
-        try f.writeAll(&ihdr);
+        try f.writeStreamingAll(std.testing.io, &len_be);
+        try f.writeStreamingAll(std.testing.io, &ihdr);
         var crc_be: [4]u8 = undefined;
         std.mem.writeInt(u32, &crc_be, crc, .big);
-        try f.writeAll(&crc_be);
+        try f.writeStreamingAll(std.testing.io, &crc_be);
     }
     const png_res = png_io.loadPng(allocator, huge_png_path);
     try std.testing.expect(std.meta.isError(png_res));

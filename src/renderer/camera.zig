@@ -40,7 +40,7 @@ pub fn normalize(v: Vec3) Vec3 {
 }
 
 pub fn mulMat4(a: Mat4, b: Mat4) Mat4 {
-    var out: Mat4 = .{0} ** 16;
+    var out: Mat4 = @splat(0);
     for (0..4) |col| {
         for (0..4) |row| {
             var sum: f32 = 0.0;

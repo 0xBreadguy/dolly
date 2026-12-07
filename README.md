@@ -3,8 +3,8 @@
 # Dolly
 
 [![CI](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml/badge.svg)](https://github.com/0xBreadguy/dolly/actions/workflows/ci.yml)
-![Zig 0.14.1](https://img.shields.io/badge/zig-0.14.1-f7a41d?style=flat-square)
-[![Kiln v0.4.0](https://img.shields.io/badge/kiln-v0.4.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v0.4.0)
+![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat-square)
+[![Kiln v0.5.0](https://img.shields.io/badge/kiln-v0.5.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v0.5.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 **Turn flat screenshots of your app into close-up 3D product films.**
@@ -53,9 +53,9 @@ Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (OpenGL 4.1 Core
 
 You'll need:
 
-- Zig `0.14.1` exactly. Newer Zig releases won't build it yet, so grab 0.14.1 from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
+- Zig `0.17.1` from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
 - **Linux:** Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, zlib, and SDL3 (for the desktop binary and `dolly open`)
-- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`. On Apple Silicon, Zig `0.14.1` requires a macOS 15 SDK (Xcode 16.x, e.g. `export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer`), because macOS 26+ SDK `.tbd` stubs dropped the `arm64-macos` slice in favor of `arm64e-macos`.
+- **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg`.
 - `ffmpeg` and `ffprobe` on your `PATH`
 - Node 26 + Chromium or Chrome, only if you want `dolly capture` (set `DOLLY_BROWSER` if your browser isn't in standard system paths or on `PATH`)
 

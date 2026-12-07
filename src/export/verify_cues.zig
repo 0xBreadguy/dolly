@@ -71,16 +71,19 @@ pub const VerifyReport = struct {
         allocator.free(self.cues);
     }
 
-    pub fn writeJson(self: *const VerifyReport, writer: anytype) !void {
-        try std.json.stringify(self.*, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, writer);
+    pub fn writeJson(self: *const VerifyReport, writer: *std.Io.Writer) !void {
+        try std.json.Stringify.value(self.*, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, writer);
     }
 
     pub fn saveAtomic(self: *const VerifyReport, allocator: std.mem.Allocator, out_path: []const u8) !void {
-        var buf = std.ArrayList(u8).init(allocator);
-        defer buf.deinit();
-        try self.writeJson(buf.writer());
-        try buf.append('\n');
-        try stage_mod.writeBytesAtomic(out_path, buf.items);
+        if (std.Io.Dir.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) try safe_fs.ensureDirPath(dir);
+        }
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try self.writeJson(&out.writer);
+        try out.writer.writeByte('\n');
+        try stage_mod.writeBytesAtomic(out_path, out.written());
     }
 };
 
@@ -114,14 +117,14 @@ pub fn verifyMedia(
     }
 
     // Build list of cues to check: explicit stage.cues[], or auto-derived state transitions if empty
-    var cue_specs = std.ArrayList(stage_mod.Cue).init(allocator);
-    defer cue_specs.deinit();
+    var cue_specs: std.ArrayList(stage_mod.Cue) = .empty;
+    defer cue_specs.deinit(allocator);
 
     if (s.cues.len > 0) {
-        try cue_specs.appendSlice(s.cues);
+        try cue_specs.appendSlice(allocator, s.cues);
     } else if (s.states.len > 1) {
         for (s.states[1..]) |st| {
-            try cue_specs.append(.{
+            try cue_specs.append(allocator, .{
                 .id = st.id,
                 .t_sec = st.t_sec,
                 .kind = "state_cut",
@@ -239,12 +242,12 @@ fn evaluateSingleCue(
         // verify onset cleanly on the isolated stem (zero music/reverb bleed).
         if (expect.stem_id) |sid| {
             if (safe_fs.isSafePathSegment(sid)) {
-                const media_dir = std.fs.path.dirname(media_path) orelse ".";
+                const media_dir = std.Io.Dir.path.dirname(media_path) orelse ".";
                 const stem_fname = try std.fmt.allocPrint(allocator, "{s}.wav", .{sid});
                 defer allocator.free(stem_fname);
-                const stem_path = try std.fs.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
+                const stem_path = try std.Io.Dir.path.join(allocator, &.{ media_dir, "audio", "stems", stem_fname });
                 defer allocator.free(stem_path);
-                if (std.fs.cwd().statFile(stem_path)) |_| {
+                if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), stem_path, .{})) |_| {
                     return verifyAudioBeat(allocator, stem_path, cue, tol_ms);
                 } else |_| {}
             }
@@ -313,8 +316,7 @@ fn verifyVisualCue(
     defer allocator.free(t_str);
 
     // Fast accurate input seek (-ss BEFORE -i decodes from preceding keyframe and trims accurately to seek_t)
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
         .argv = &.{
             "ffmpeg",
             "-v",
@@ -332,12 +334,13 @@ fn verifyVisualCue(
             "rawvideo",
             "pipe:1",
         },
-        .max_output_bytes = 64 * 1024 * 1024,
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
-    if (res.term != .Exited or res.term.Exited != 0) {
+    if (res.term != .exited or res.term.exited != 0) {
         return .{
             .id = cue.id,
             .kind = cue.kind,
@@ -456,8 +459,7 @@ fn verifyAudioBeat(
     const t_str = try std.fmt.allocPrint(allocator, "{d:.6}", .{win_len});
     defer allocator.free(t_str);
 
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
         .argv = &.{
             "ffmpeg",
             "-v",
@@ -477,12 +479,13 @@ fn verifyAudioBeat(
             "f32le",
             "pipe:1",
         },
-        .max_output_bytes = 16 * 1024 * 1024,
+        .stdout_limit = .limited(16 * 1024 * 1024),
+        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
-    if (res.term != .Exited or res.term.Exited != 0) {
+    if (res.term != .exited or res.term.exited != 0) {
         return .{
             .id = cue.id,
             .kind = cue.kind,
@@ -618,8 +621,7 @@ const FfprobeOutputJson = struct {
 };
 
 fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo {
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
         .argv = &.{
             "ffprobe",
             "-v",
@@ -630,12 +632,13 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
             "json",
             media_path,
         },
-        .max_output_bytes = 256 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
-    if (res.term != .Exited or res.term.Exited != 0) return error.FfprobeFailed;
+    if (res.term != .exited or res.term.exited != 0) return error.FfprobeFailed;
 
     var parsed = try std.json.parseFromSlice(FfprobeOutputJson, allocator, res.stdout, .{
         .ignore_unknown_fields = true,
@@ -688,7 +691,7 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
 }
 
 pub fn parseFraction(s: []const u8) f64 {
-    if (std.mem.indexOfScalar(u8, s, '/')) |slash| {
+    if (std.mem.findScalar(u8, s, '/')) |slash| {
         const num = std.fmt.parseFloat(f64, s[0..slash]) catch return 0.0;
         const den = std.fmt.parseFloat(f64, s[slash + 1 ..]) catch return 1.0;
         return if (den > 0.0) num / den else 0.0;
@@ -705,8 +708,7 @@ pub const Ebur128Summary = struct {
 /// Independently measures Integrated LUFS, LRA, and True Peak (`dBTP`) on any delivered
 /// media or WAV file via FFmpeg's `ebur128=peak=true` filter.
 pub fn probeLoudnessEbur128(allocator: std.mem.Allocator, media_path: []const u8) !Ebur128Summary {
-    const res = try std.process.Child.run(.{
-        .allocator = allocator,
+    const res = try std.process.run(allocator, safe_fs.defaultIo(), .{
         .argv = &.{
             "ffmpeg",
             "-nostats",
@@ -721,18 +723,19 @@ pub fn probeLoudnessEbur128(allocator: std.mem.Allocator, media_path: []const u8
             "null",
             "-",
         },
-        .max_output_bytes = 2 * 1024 * 1024,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(2 * 1024 * 1024),
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
-    if (res.term != .Exited or res.term.Exited != 0) return error.FfmpegEbur128Failed;
+    if (res.term != .exited or res.term.exited != 0) return error.FfmpegEbur128Failed;
 
     return parseEbur128Summary(res.stderr);
 }
 
 pub fn parseEbur128Summary(stderr_text: []const u8) !Ebur128Summary {
-    const summary_idx = std.mem.lastIndexOf(u8, stderr_text, "Summary:") orelse return error.MissingEbur128Summary;
+    const summary_idx = std.mem.findLast(u8, stderr_text, "Summary:") orelse return error.MissingEbur128Summary;
     const tail = stderr_text[summary_idx..];
 
     var out = Ebur128Summary{};
@@ -767,7 +770,7 @@ pub fn parseEbur128Summary(stderr_text: []const u8) !Ebur128Summary {
 }
 
 fn parseFirstFloat(s: []const u8) ?f64 {
-    const trimmed = std.mem.trimLeft(u8, s, " \t");
+    const trimmed = std.mem.trimStart(u8, s, " \t");
     var end: usize = 0;
     while (end < trimmed.len) : (end += 1) {
         const ch = trimmed[end];

@@ -13,7 +13,7 @@ Running on any `v*` tag push (or manual `workflow_dispatch`):
 | `dolly-<tag>-linux-aarch64.tar.gz` | Linux arm64 (glibc 2.39+) | `libSDL3.so.0` (`$ORIGIN/../lib`) | `ffmpeg`, `libpng16`, `zlib`, Mesa EGL/GLES3 |
 | `SHA256SUMS.txt` | All archives | — | — |
 | `dolly.rb` | Homebrew formula | Rendered with exact release SHA-256s | — |
-| `PKGBUILD`, `.SRCINFO` | Arch AUR `dolly-bin` | Rendered with exact release SHA-256s | — |
+| `PKGBUILD`, `SRCINFO` | Arch AUR `dolly-bin` | Rendered with exact release SHA-256s (save `SRCINFO` as `.SRCINFO` in the AUR repo) | — |
 
 Every archive also includes `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/` (OFL font licenses), `README.md`, and `skills/dolly/SKILL.md`.
 
@@ -39,7 +39,7 @@ brew install 0xBreadguy/tap/dolly
 
 1. Ensure your AUR SSH key is configured (`aur@aur.archlinux.org`).
 2. Clone the AUR package repo: `git clone ssh://aur@aur.archlinux.org/dolly-bin.git`.
-3. Copy the release's `PKGBUILD` and `.SRCINFO` assets into that checkout (or regenerate with `packaging/scripts/render-packages.sh`).
+3. Copy the release's `PKGBUILD` and `SRCINFO` (renamed to `.SRCINFO`) assets into that checkout (or regenerate with `packaging/scripts/render-packages.sh`).
 4. Verify locally with `makepkg -si` and push to `aur.archlinux.org`.
 
 Once published, Arch/Omarchy users install with:
@@ -52,7 +52,7 @@ yay -S dolly-bin
 ## Local packaging & verification
 
 ```bash
-zig build -Doptimize=ReleaseFast -Drelocatable=true
+zig build -Doptimize=ReleaseFast -Drelocatable=true -Dcpu=baseline
 packaging/scripts/package-release.sh \
   --tag v0.3.0 \
   --platform linux-x86_64 \

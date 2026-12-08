@@ -150,7 +150,7 @@ jobs:
         run: zig fmt --check build.zig build.zig.zon src
 
       - name: Build relocatable ReleaseFast binary
-        run: zig build -Doptimize=ReleaseFast -Drelocatable=true
+        run: zig build -Doptimize=ReleaseFast -Drelocatable=true -Dcpu=baseline
 
       - name: Package tarball
         run: |
@@ -201,7 +201,7 @@ jobs:
         run: brew install libpng sdl3 ffmpeg
 
       - name: Build ReleaseFast binary
-        run: zig build -Doptimize=ReleaseFast -Drelocatable=true
+        run: zig build -Doptimize=ReleaseFast -Drelocatable=true -Dcpu=baseline
 
       - name: Package tarball
         run: |
@@ -268,7 +268,9 @@ jobs:
 
           cp dist/packaging/homebrew/dolly.rb dist/dolly.rb
           cp dist/packaging/aur/dolly-bin/PKGBUILD dist/PKGBUILD
-          cp dist/packaging/aur/dolly-bin/.SRCINFO dist/.SRCINFO
+          # GitHub Releases rewrites leading-dot filenames (".SRCINFO" -> "default.SRCINFO"),
+          # so publish as SRCINFO for clean downloads.
+          cp dist/packaging/aur/dolly-bin/.SRCINFO dist/SRCINFO
 
       - name: Upload full release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -279,7 +281,7 @@ jobs:
             dist/SHA256SUMS.txt
             dist/dolly.rb
             dist/PKGBUILD
-            dist/.SRCINFO
+            dist/SRCINFO
           if-no-files-found: error
           retention-days: 14
 
@@ -296,7 +298,7 @@ jobs:
             dist/SHA256SUMS.txt
             dist/dolly.rb
             dist/PKGBUILD
-            dist/.SRCINFO
+            dist/SRCINFO
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber

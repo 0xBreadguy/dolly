@@ -2,6 +2,8 @@
 
 Independent review and empirical validation of the integrated Dolly issue #17 production fix at `312e985` (`fix(render): clip the UI plane to the full frustum on the CPU (#17)`).
 
+**Follow-up:** the parent reproduced F1/F2 with production regression tests and addressed F1–F3; see [Review follow-up](../issue-17-investigation.md#review-follow-up) for the corrected algorithm and final checks. The review below remains the historical assessment of `312e985`.
+
 - **Reviewed HEAD:** `312e985e643e3bf91884fd4096c449cb32b279d5`
 - **Host environment:** Apple M4 Pro (macOS), Zig `0.17.1`, Kiln `v1.1.0`
 - **Verified renderers:**

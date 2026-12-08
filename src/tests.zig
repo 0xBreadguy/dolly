@@ -1834,6 +1834,64 @@ test "issue #17: clipPlaneQuadToFrustum keeps the exact quad inside, clips all s
     try std.testing.expect(stats.max_count > 12);
 }
 
+test "issue #17: rounding correction keeps telephoto and large-plane vertices inside the clip volume" {
+    const aspect: f32 = 16.0 / 9.0;
+    var stats: ClipSweepStats = .{};
+    var visible_telephoto: usize = 0;
+    // Independent review seed: one-ULP steps in both axes walk off the centroid ray
+    // when x/y have different float spacing, sometimes breaking an initially safe vertex.
+    var prng = std.Random.DefaultPrng.init(0x9999);
+    const rnd = prng.random();
+    for (0..50_000) |i| {
+        const pw: f32 = if (i % 2 == 0) 1.6 else 10.0 + rnd.float(f32) * 2000.0;
+        const ph = pw / aspect;
+        const focal: f32 = if (i % 2 == 0) 400.0 + rnd.float(f32) * 2600.0 else 50.0 + rnd.float(f32) * 500.0;
+        const z = 0.0202 + rnd.float(f32) * 0.04;
+        const eye = cam_mod.Vec3{ (rnd.float(f32) - 0.5) * pw * 0.8, (rnd.float(f32) - 0.5) * ph * 0.8, z };
+        const target = cam_mod.Vec3{ eye[0] + (rnd.float(f32) - 0.5) * 0.2, eye[1] + (rnd.float(f32) - 0.5) * 0.2, 0.0 };
+        const roll = (rnd.float(f32) - 0.5) * 90.0;
+        const view = cam_mod.lookAtWithRoll(eye, target, roll);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(focal), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        try expectFrustumClipInvariants(pw, ph, &view, &proj, z, false, &stats);
+        const out = pipe_mod.clipPlaneQuadToFrustum(pw, ph, &view, &proj);
+        if (i % 2 == 0 and out.count >= 3) visible_telephoto += 1;
+        var k: usize = 0;
+        while (k < out.count) : (k += 3) {
+            const a = out.verts[k];
+            const b = out.verts[k + 1];
+            const c = out.verts[k + 2];
+            const area = (@as(f64, b.x) - a.x) * (@as(f64, c.y) - a.y) - (@as(f64, b.y) - a.y) * (@as(f64, c.x) - a.x);
+            try std.testing.expect(area > 0.0);
+        }
+    }
+    try std.testing.expect(stats.clipped > 20_000);
+    try std.testing.expect(visible_telephoto > 20_000);
+}
+
+test "issue #17: panned close-macro shots cover real 16:9 border pixel centres" {
+    const aspect: f32 = 16.0 / 9.0;
+    const Case = struct { width: u32, height: u32, focal: f32, z: f32 };
+    for ([_]Case{
+        .{ .width = 7680, .height = 4320, .focal = 85.0, .z = 0.05 },
+        .{ .width = 7680, .height = 4320, .focal = 200.0, .z = 0.05 },
+        .{ .width = 3840, .height = 2160, .focal = 200.0, .z = 0.05 },
+        .{ .width = 3840, .height = 2160, .focal = 200.0, .z = 0.025 },
+        .{ .width = 1920, .height = 1080, .focal = 200.0, .z = 0.025 },
+    }) |c| {
+        const view = cam_mod.lookAtWithRoll(.{ 0.6, 0.3, c.z }, .{ 0.6, 0.3, 0.0 }, 0.0);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(c.focal), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        const out = pipe_mod.clipPlaneQuadToFrustum(1.6, 0.9, &view, &proj);
+        try std.testing.expect(out.count >= 6);
+        // The real projection aspect matters: a 7680x64 strip would reduce horizontal
+        // projection error by 67.5x and conceal uncovered full-resolution columns.
+        const x = 1.0 - 1.0 / @as(f64, @floatFromInt(c.width));
+        const y = 1.0 - 1.0 / @as(f64, @floatFromInt(c.height));
+        for ([_][2]f64{ .{ -x, -y }, .{ x, -y }, .{ x, y }, .{ -x, y } }) |p| {
+            try std.testing.expect(clippedTrisCover(&out, p, 1.6, 0.9, &view, &proj));
+        }
+    }
+}
+
 test "issue #17: a moving full-frame solid UI plane covers every pixel of every Pass 1 frame" {
     const allocator = std.testing.allocator;
     var egl = try initEglOrSkip();
@@ -1931,21 +1989,25 @@ test "issue #17: a frame-filling UI plane still covers the outermost pixels at t
     // small while the frame edge sits exactly where it does in an 8K render. The camera is
     // close enough that the plane overfills the frame, so every pixel must be covered;
     // too wide an inward clip margin loses the outermost pixel centres first.
-    const Strip = struct { w: u32, h: u32, plane_w: f32, cam_z: f32 };
+    const Strip = struct { w: u32, h: u32, plane_w: f32, cam_z: f32, focal: f32 = 50.0, pan: [2]f32 = .{ 0.01, -0.01 } };
     for ([_]Strip{
         .{ .w = 7680, .h = 64, .plane_w = 8.0, .cam_z = 0.1 },
         .{ .w = 64, .h = 4320, .plane_w = 1.6, .cam_z = 1.0 },
+        // Real 16:9 projection and off-centre close macro: this lost both outermost
+        // columns with the previous over-conservative float32 error bound.
+        .{ .w = 1920, .h = 1080, .plane_w = 1.6, .cam_z = 0.025, .focal = 200.0, .pan = .{ 0.6, 0.3 } },
     }) |strip| {
         var pipeline = try pipe_mod.Pipeline.init(caps, strip.w, strip.h);
         defer pipeline.deinit();
 
         var s = stage_mod.makePreset("issue17-8k-border", .macro_reveal);
         s.stage.plane_width_m = strip.plane_w;
-        s.lens.focal_length_mm = 50.0;
+        s.lens.focal_length_mm = strip.focal;
+        s.lens.max_coc_px = 0.0;
         var kfs = [_]stage_mod.Keyframe{.{
             .id = "k0",
             .t_sec = 0.0,
-            .camera = .{ .position = .{ 0.01, -0.01, strip.cam_z }, .target = .{ 0.01, -0.01, 0.0 } },
+            .camera = .{ .position = .{ strip.pan[0], strip.pan[1], strip.cam_z }, .target = .{ strip.pan[0], strip.pan[1], 0.0 } },
         }};
         s.keyframes = &kfs;
         const aspect = @as(f32, @floatFromInt(strip.w)) / @as(f32, @floatFromInt(strip.h));

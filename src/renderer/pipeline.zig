@@ -117,20 +117,28 @@ const ClipPlane = struct {
     }
 };
 
-/// Bound on the float32 error of row `r` of `WINDOW_VERT`'s `uProj * (uView * world)` over
-/// the inflated quad: two chained 4-term dot products (plus the `aPos * uPlaneSize`
-/// rounding) err by at most ~(5 + 4) * 2^-24 of the sum of absolute products; 16 * 2^-24
-/// adds headroom and covers fused or unfused multiply-adds.
+/// Float32 error bound for `WINDOW_VERT` over the inflated quad. With world.z = 0
+/// and world.w = 1, a perspective side/w row contains two rounded position products
+/// and an exact translation. A sparse projection row adds one multiply: at most five
+/// roundings affect each position term and three affect translation, including either
+/// view-dot association. Gamma_n = n*u/(1-n*u) covers fused or separate operations.
+/// Keeping those weights separate avoids unnecessarily clipping border pixel centres
+/// in panned close-ups. Dense custom projection rows retain the conservative bound.
 fn clipRowF32ErrorBound(r: usize, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) f64 {
     const reach: f64 = 0.5 + 0.015; // max |x|, |y| of BASE_PLANE_QUAD
-    var sum: f64 = 0;
+    var axes: f64 = 0;
+    var translation: f64 = 0;
+    var nonzero_entries: usize = 0;
     for (0..4) |k| {
-        const eye_mag = @abs(@as(f64, view[k])) * @abs(@as(f64, plane_w)) * reach +
-            @abs(@as(f64, view[4 + k])) * @abs(@as(f64, plane_h)) * reach +
-            @abs(@as(f64, view[12 + k]));
-        sum += @abs(@as(f64, proj[k * 4 + r])) * eye_mag;
+        const p = @abs(@as(f64, proj[k * 4 + r]));
+        if (p != 0.0) nonzero_entries += 1;
+        axes += p * (@abs(@as(f64, view[k])) * @abs(@as(f64, plane_w)) * reach +
+            @abs(@as(f64, view[4 + k])) * @abs(@as(f64, plane_h)) * reach);
+        translation += p * @abs(@as(f64, view[12 + k]));
     }
-    return sum * (16.0 / 16777216.0);
+    const u: f64 = 1.0 / 16777216.0;
+    if (nonzero_entries <= 1) return axes * (5.0 * u / (1.0 - 5.0 * u)) + translation * (3.0 * u / (1.0 - 3.0 * u));
+    return (axes + translation) * (16.0 * u);
 }
 
 /// Row `r` of `proj * view * (x * plane_w, y * plane_h, 0, 1)` as an affine function of (x, y).
@@ -242,9 +250,10 @@ const ClipPoint = struct {
 /// fan with the quad's winding (0..8 triangles for a convex result). Sutherland-Hodgman
 /// in float64 against `view_depth >= NEAR_CLIP_DEPTH_M`, `view_depth <= FAR_CLIP_DEPTH_M`
 /// and the side planes inset by `FRUSTUM_GUARD_REL`. Surviving corners are emitted
-/// exactly; new vertices are cast to float32 once and, if rounding moved one outside half
-/// the margin (very long lenses close to the near plane), stepped inward one ulp at a
-/// time. Coincident vertices and zero-area triangles are dropped. When every corner is
+/// exactly; if casting a new vertex moves it outside half the margin, a bounded search
+/// along the ray toward the centroid finds a safe representable point. Moving each axis
+/// independently by one ulp would leave that ray and can cross another clip plane.
+/// Coincident vertices and non-positive-area triangles are dropped. When every corner is
 /// already inside, emits the exact unclipped 2-triangle quad. Non-finite cameras or
 /// overflowing scratch (impossible for consistent float signs) emit nothing.
 pub fn clipPlaneQuadToFrustum(
@@ -328,6 +337,7 @@ pub fn clipPlaneQuadToFrustum(
     cy /= @floatFromInt(poly_len);
     const cx32: f32 = @floatCast(cx);
     const cy32: f32 = @floatCast(cy);
+    if (!insideAll(&safety, cx32, cy32)) return out;
 
     var emit: [MAX_CLIPPED_PLANE_POLY]PlaneVert = undefined;
     var emit_len: usize = 0;
@@ -338,15 +348,31 @@ pub fn clipPlaneQuadToFrustum(
         } else {
             var x: f32 = @floatCast(p.x);
             var y: f32 = @floatCast(p.y);
-            var steps: usize = 0;
-            while (steps < 64 and !insideAll(&safety, x, y)) : (steps += 1) {
-                x = std.math.nextAfter(f32, x, cx32);
-                y = std.math.nextAfter(f32, y, cy32);
+            if (!insideAll(&safety, x, y)) {
+                var lo: f64 = 0.0;
+                var hi: f64 = 1.0;
+                // Keep a tested-safe endpoint throughout; float32 quantization need
+                // not make the inside predicate monotone at the boundary.
+                x = cx32;
+                y = cy32;
+                for (0..32) |_| {
+                    const mid = 0.5 * (lo + hi);
+                    const mx: f32 = @floatCast(p.x + (@as(f64, cx32) - p.x) * mid);
+                    const my: f32 = @floatCast(p.y + (@as(f64, cy32) - p.y) * mid);
+                    if (insideAll(&safety, mx, my)) {
+                        hi = mid;
+                        x = mx;
+                        y = my;
+                    } else {
+                        lo = mid;
+                    }
+                }
             }
             const uv = PLANE_UV_MAP.uv(x, y);
             v = .{ .x = x, .y = y, .u = uv[0], .v = uv[1] };
         }
         if (!std.math.isFinite(v.x) or !std.math.isFinite(v.y) or !std.math.isFinite(v.u) or !std.math.isFinite(v.v)) return out;
+        if (!insideAll(&safety, v.x, v.y)) return out;
         if (emit_len > 0 and emit[emit_len - 1].x == v.x and emit[emit_len - 1].y == v.y) continue;
         emit[emit_len] = v;
         emit_len += 1;
@@ -360,7 +386,7 @@ pub fn clipPlaneQuadToFrustum(
         const b = emit[i];
         const c = emit[i + 1];
         const area = (@as(f64, b.x) - a.x) * (@as(f64, c.y) - a.y) - (@as(f64, b.y) - a.y) * (@as(f64, c.x) - a.x);
-        if (area == 0.0) continue;
+        if (area <= 0.0) continue;
         out.verts[out.count + 0] = a;
         out.verts[out.count + 1] = b;
         out.verts[out.count + 2] = c;

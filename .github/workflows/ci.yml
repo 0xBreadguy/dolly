@@ -160,7 +160,8 @@ jobs:
   macos:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15
-    timeout-minutes: 25
+    # The full software-GL suite plus Studio/recording smoke can exceed 25 minutes.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 

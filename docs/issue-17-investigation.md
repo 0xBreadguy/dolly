@@ -115,3 +115,18 @@ Validation, without `ISSUE17_CLIP` (forced software here means only `DYLD_INSERT
 With the fix in place, leave `ISSUE17_CLIP` unset: the probe still forces the software renderer, and its experimental clipping is no longer needed.
 
 Not covered: GitHub's macOS-15 runner, Linux/Mesa, Intel or AMD Macs. Stage-mode gizmo `GL_LINES` are not clipped by this fix and may still drop on Apple's software renderer.
+
+### Parent integration checks
+
+The implementation was integrated as `312e985` from `42971b2`; comparison of the renderer, export, tests, and AGENTS files showed identical source, so the implementation lane's full-suite results above remain applicable. The parent also independently rebuilt and checked the integrated source on the same Mac:
+
+- `zig fmt --check build.zig build.zig.zon src`: exit `0`.
+- `zig build -Doptimize=ReleaseFast --summary all`: exit `0`.
+- `DOLLY_TEST_STRICT=1 zig build test -Dtest-filter='issue #17:' --summary all`: `3/3`, exit `0` on hardware.
+- The same focused test binary, run directly under the software-forcing probe with `ISSUE17_CLIP` explicitly unset: `3/3`, exit `0`.
+- Fresh scored 6 s / 24 fps export at 320×180, 8 DoF taps, forced `Apple Software Renderer`, `ISSUE17_CLIP` explicitly unset: `144` frames, all `3/3` cues pass, maximum timing delta `9.829 ms`, exit `0`. The delivered file also reports valid timing and a passing loudness check (`−16 LUFS`, `−2.3 dBTP`).
+- Repeating that production export also exits `0`; both films decode to identical RGB frames, SHA-256 `17e96d801ed0be125817f73d635d5f77a39838d18e0389c3ecece97d4574eea4`.
+
+The implementation's [before](images/issue-17-film-before.png) and [after](images/issue-17-film-after.png) contact sheets retain all 144 frames, and the [production pass breakdown](images/issue-17-production-passes.png) is retained for visual review. The parent inspected these plus the software Studio Film and Stage screenshots; the film's diagonal gaps are gone. The separate Stage gizmo-line limitation remains visible and is outside this film fix.
+
+Numerical tradeoffs: the conservative far-depth guard culls geometry beyond `99.5 m` rather than the projection's nominal `100 m`. With extreme long lenses very close to the near plane, the adaptive error guard can inset the frame by more than a pixel. These are documented limits, not claims of coverage over arbitrary camera parameters.

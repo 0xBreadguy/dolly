@@ -103,3 +103,18 @@ All scratch binaries were compiled and executed under `.zig-cache/audit/` (remov
 - GitHub's `macos-15` CI host (`Apple Software Renderer` build version may differ from local macOS `4.1 APPLE-24.0.2`), Linux Mesa/llvmpipe, and Intel/AMD Macs have not been tested in this audit.
 - Extreme unvalidated parameters (`focal_length_mm > 350 mm` at `depth ≈ 0.0201 m`, where `PlaneVert` half-ULP quantization can exceed `5e-5` NDC) are theoretically possible because `stage.validate()` has no upper bound on `focal_length_mm` or `plane_width_m`; if needed, an optional post-cast `f32` check or capping `focal_length_mm` in validation would close that tail.
 - `dolly open --verify-studio` under forced software renderer was not re-run here and should be part of the production fix's verification pass.
+
+## Retained standalone reproducer and parent verification
+
+The reduced [driver-only reproducer](issue-17-driver-repro.c) is retained from this audit's recorded source. It creates one RGBA8 FBO, uses constant-white fragment output, and moves a screen-filling quad through the 48-frame camera trajectory. It has no Dolly or Kiln dependency. The retained version adds setup/GL error checks, an accelerated-renderer control, and meaningful exit codes: `0` means every frame covered the viewport, `1` means missing pixels were observed, and `2` means setup or GL execution failed.
+
+```sh
+mkdir -p .zig-cache/issue17-driver-repro
+clang -Wall -Wextra -Werror -Wno-deprecated-declarations \
+  docs/diagnostics/issue-17-driver-repro.c -framework OpenGL -lm \
+  -o .zig-cache/issue17-driver-repro/repro
+./.zig-cache/issue17-driver-repro/repro
+./.zig-cache/issue17-driver-repro/repro --hardware
+```
+
+Parent recheck on 2026-12-08: compilation exited `0`; `Apple Software Renderer / 4.1 APPLE-24.0.2` lost triangles in `18/48` frames and exited `1`; the identical program on `Apple M4 Pro / 4.1 Metal - 91.7` had `0/48` bad frames and exited `0`. No GL errors occurred. This reproduces the underlying driver failure; it does not validate the forthcoming production clipper.

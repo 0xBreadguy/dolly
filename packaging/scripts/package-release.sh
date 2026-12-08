@@ -63,17 +63,6 @@ install -m 0644 "${REPO_ROOT}/licenses/OFL-JetBrainsMono.txt" "${STAGE_DIR}/lice
 
 case "$PLATFORM" in
   linux-*)
-    # shellcheck disable=SC2016
-    if ! readelf -d "${STAGE_DIR}/bin/dolly" | grep -q '\$ORIGIN/../lib'; then
-      if command -v patchelf >/dev/null 2>&1; then
-        # shellcheck disable=SC2016
-        patchelf --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}/bin/dolly"
-      else
-        echo "ERROR: bin/dolly is missing RUNPATH '\$ORIGIN/../lib' (build with -Drelocatable=true or install patchelf)." >&2
-        exit 1
-      fi
-    fi
-
     if [[ -z "$SDL3_LIB" ]]; then
       SDL3_LIB="$(ldd "${STAGE_DIR}/bin/dolly" | awk '/libSDL3\.so\.0/ { print $3; exit }')"
     fi
@@ -84,8 +73,28 @@ case "$PLATFORM" in
     SDL3_REAL="$(readlink -f "$SDL3_LIB")"
     install -m 0755 "$SDL3_REAL" "${STAGE_DIR}/lib/libSDL3.so.0"
 
+    # Strip any build-host RPATH entries (e.g. /usr/local/lib from pkg-config) so
+    # RUNPATH is strictly $ORIGIN/../lib and always prefers the bundled libSDL3.so.0.
+    CURRENT_RPATH="$(readelf -d "${STAGE_DIR}/bin/dolly" | sed -nE 's/.*\((RUNPATH|RPATH)\)[[:space:]]+Library (runpath|rpath): \[(.*)\]/\3/p' | head -n 1)"
+    # shellcheck disable=SC2016
+    if [[ "$CURRENT_RPATH" != '$ORIGIN/../lib' ]]; then
+      if command -v patchelf >/dev/null 2>&1; then
+        # shellcheck disable=SC2016
+        patchelf --set-rpath '$ORIGIN/../lib' "${STAGE_DIR}/bin/dolly"
+      else
+        echo "ERROR: bin/dolly RUNPATH is '${CURRENT_RPATH:-<none>}', expected '\$ORIGIN/../lib' (build with -Drelocatable=true or install patchelf)." >&2
+        exit 1
+      fi
+    fi
+
     echo "==> Verifying Linux RUNPATH and bundled libSDL3.so.0"
     readelf -d "${STAGE_DIR}/bin/dolly" | grep -E 'RUNPATH|RPATH'
+    FINAL_RPATH="$(readelf -d "${STAGE_DIR}/bin/dolly" | sed -nE 's/.*\((RUNPATH|RPATH)\)[[:space:]]+Library (runpath|rpath): \[(.*)\]/\3/p' | head -n 1)"
+    # shellcheck disable=SC2016
+    if [[ "$FINAL_RPATH" != '$ORIGIN/../lib' ]]; then
+      echo "ERROR: expected RUNPATH '\$ORIGIN/../lib', got '${FINAL_RPATH:-<none>}'." >&2
+      exit 1
+    fi
     RESOLVED_SDL="$(ldd "${STAGE_DIR}/bin/dolly" | awk '/libSDL3\.so\.0/ { print $3; exit }')"
     RESOLVED_SDL_REAL="$(readlink -f "$RESOLVED_SDL")"
     EXPECTED_SDL_REAL="$(readlink -f "${STAGE_DIR}/lib/libSDL3.so.0")"

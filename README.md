@@ -51,6 +51,21 @@ Direct shots in the native desktop studio or let an AI agent frame, render, and 
 
 Dolly runs natively on **Linux** (EGL + GLES 3.x) and **macOS** (OpenGL 4.1 Core + CGL; tested on Apple Silicon in CI, with `/usr/local` Homebrew paths wired for Intel).
 
+### Option 1: Prebuilt binary (no Zig required)
+
+Download the archive for your platform (`macos-arm64`, `linux-x86_64`, or `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases). Archives bundle `SDL3` (and `libpng` on macOS), so you only need `ffmpeg` on your `PATH` (plus standard Mesa EGL/GLES3 and `libpng16` on Linux):
+
+```bash
+# Example (macOS Apple Silicon — swap the archive name for linux-x86_64 / linux-aarch64)
+tar -xzf dolly-v0.3.0-macos-arm64.tar.gz
+cd dolly-v0.3.0-macos-arm64
+./bin/dolly --version
+```
+
+Each release also generates a Homebrew formula (`dolly.rb`) and Arch AUR `dolly-bin` `PKGBUILD`/`.SRCINFO`; see [`packaging/README.md`](packaging/README.md).
+
+### Option 2: Build from source
+
 You'll need:
 
 - Zig `0.17.1` from [ziglang.org/download](https://ziglang.org/download/), or run `mise install` (the repo has a `mise.toml`)
@@ -62,7 +77,7 @@ You'll need:
 [Kiln](https://github.com/0xBreadguy/kiln) (the UI and GPU host) is pinned in `build.zig.zon`, so Zig fetches it on the first build.
 
 ```bash
-# Build
+# Build from source (skip if using a prebuilt binary above)
 zig build -Doptimize=ReleaseFast
 
 # Scaffold a project with built-in @4x sample frames and a starter score
@@ -149,6 +164,12 @@ The recording runs on a private copy, so your `stage.json` is never written. It 
 ## Using Dolly from an agent
 
 `dolly mcp <dir> [--attach | --headless] [--gpu]` gives an agent the whole loop: inspect the shot, change it live inside an open Studio window (or headlessly with no display — add `--gpu` for offscreen GPU Studio PNG captures), render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
+
+For Claude Code, Codex, Cursor, or any Agent Skills client, install the bundled skill from [`skills/dolly/SKILL.md`](skills/dolly/SKILL.md):
+
+```bash
+npx skills add 0xBreadguy/dolly
+```
 
 ## Contributing
 

@@ -1,0 +1,333 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (defaults to v<build.zig.zon version>)"
+        required: false
+        type: string
+      publish_release:
+        description: "Upload built archives and packaging files to the GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: 0.17.1
+  SDL3_TAG: release-3.4.18
+  SDL3_SHA: 829a65d769d935c4852f8159e964312c0957260a
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  EGL_PLATFORM: surfaceless
+
+jobs:
+  prepare:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate tag against build.zig.zon
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          zon_version="$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' build.zig.zon | head -n 1)"
+          if [[ -z "$zon_version" ]]; then
+            echo "ERROR: could not read .version from build.zig.zon" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            publish="true"
+          else
+            tag="${INPUT_TAG:-v${zon_version}}"
+            publish="${INPUT_PUBLISH:-true}"
+          fi
+
+          if [[ "$tag" != "v${zon_version}" ]]; then
+            echo "ERROR: release tag '${tag}' does not match build.zig.zon version 'v${zon_version}'." >&2
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${zon_version}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: ${tag} (publish=${publish})"
+
+  build-linux:
+    name: Package Linux (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install EGL / GLES3, libpng and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libpng-dev zlib1g-dev ffmpeg pkg-config
+
+      - name: Set SDL3 staging dir
+        run: echo "SDL3_STAGE=$HOME/sdl3-stage" >> "$GITHUB_ENV"
+
+      - name: Restore SDL3 build
+        id: sdl3-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/sdl3-stage
+          key: sdl3-${{ env.SDL3_TAG }}-${{ env.SDL3_SHA }}-${{ runner.os }}-ubuntu-24.04-${{ matrix.arch }}-usrlocal-v1
+
+      - name: Install SDL3 build deps
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            libasound2-dev libpulse-dev libaudio-dev libfribidi-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libusb-1.0-0-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Build SDL3 from source
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" init
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_SHA"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_SHA"
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF
+          cmake --build "$RUNNER_TEMP/SDL/build"
+          DESTDIR="$SDL3_STAGE" cmake --install "$RUNNER_TEMP/SDL/build"
+
+      - name: Install SDL3 into /usr/local
+        run: |
+          sudo cp -a "$SDL3_STAGE/usr/local/." /usr/local/
+          sudo ldconfig
+          pkg-config --modversion sdl3
+
+      - name: zig fmt --check
+        run: zig fmt --check build.zig build.zig.zon src
+
+      - name: Build relocatable ReleaseFast binary
+        run: zig build -Doptimize=ReleaseFast -Drelocatable=true
+
+      - name: Package tarball
+        run: |
+          packaging/scripts/package-release.sh \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --platform "${{ matrix.platform }}" \
+            --binary zig-out/bin/dolly \
+            --out-dir dist
+
+      - name: Verify standalone archive without system SDL3
+        run: |
+          # Remove /usr/local SDL3 so smoke test proves bundled lib/libSDL3.so.0 works standalone.
+          sudo rm -f /usr/local/lib/libSDL3*
+          sudo ldconfig
+
+          extract_dir="$RUNNER_TEMP/verify-linux"
+          mkdir -p "$extract_dir"
+          tar -C "$extract_dir" -xzf "dist/dolly-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.tar.gz"
+          bin="$extract_dir/dolly-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}/bin/dolly"
+
+          ldd "$bin"
+          "$bin" --version | grep -Fx "dolly ${{ needs.prepare.outputs.version }}"
+          "$bin" init "$RUNNER_TEMP/smoke-stage" --scored
+          "$bin" bounce "$RUNNER_TEMP/smoke-stage" --sound-sheet "$RUNNER_TEMP/smoke-stage/out/sound-sheet.png"
+          "$bin" render "$RUNNER_TEMP/smoke-stage" --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/smoke-stage/out/still.png"
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/dolly-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: Package macOS (arm64)
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install libpng, SDL3, and ffmpeg via Homebrew
+        run: brew install libpng sdl3 ffmpeg
+
+      - name: Build ReleaseFast binary
+        run: zig build -Doptimize=ReleaseFast -Drelocatable=true
+
+      - name: Package tarball
+        run: |
+          packaging/scripts/package-release.sh \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --platform macos-arm64 \
+            --binary zig-out/bin/dolly \
+            --out-dir dist
+
+      - name: Verify standalone archive
+        run: |
+          extract_dir="$RUNNER_TEMP/verify-macos"
+          mkdir -p "$extract_dir"
+          tar -C "$extract_dir" -xzf "dist/dolly-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz"
+          bin="$extract_dir/dolly-${{ needs.prepare.outputs.tag }}-macos-arm64/bin/dolly"
+
+          "$bin" --version | grep -Fx "dolly ${{ needs.prepare.outputs.version }}"
+          "$bin" init "$RUNNER_TEMP/smoke-stage" --scored
+          "$bin" bounce "$RUNNER_TEMP/smoke-stage" --sound-sheet "$RUNNER_TEMP/smoke-stage/out/sound-sheet.png"
+          "$bin" render "$RUNNER_TEMP/smoke-stage" --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/smoke-stage/out/still.png"
+          "$bin" open "$RUNNER_TEMP/smoke-stage" --verify-studio "$RUNNER_TEMP/smoke-stage/out/studio"
+
+      - name: Upload macOS archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-arm64
+          path: dist/dolly-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Checksums, packaging & GitHub Release
+    needs: [prepare, build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download release archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and packaging manifests
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          (cd dist && LC_ALL=C sha256sum dolly-"${TAG}"-*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          packaging/scripts/render-packages.sh \
+            --tag "$TAG" \
+            --checksums dist/SHA256SUMS.txt \
+            --repo "$REPO" \
+            --out-dir dist/packaging
+
+          ruby -c dist/packaging/homebrew/dolly.rb
+          bash -n dist/packaging/aur/dolly-bin/PKGBUILD
+
+          cp dist/packaging/homebrew/dolly.rb dist/dolly.rb
+          cp dist/packaging/aur/dolly-bin/PKGBUILD dist/PKGBUILD
+          cp dist/packaging/aur/dolly-bin/.SRCINFO dist/.SRCINFO
+
+      - name: Upload full release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: |
+            dist/dolly-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/dolly.rb
+            dist/PKGBUILD
+            dist/.SRCINFO
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish assets to GitHub Release
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          assets=(
+            dist/dolly-"${TAG}"-linux-x86_64.tar.gz
+            dist/dolly-"${TAG}"-linux-aarch64.tar.gz
+            dist/dolly-"${TAG}"-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt
+            dist/dolly.rb
+            dist/PKGBUILD
+            dist/.SRCINFO
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "Dolly ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew tap (optional)
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || '0xBreadguy/homebrew-tap' }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic Homebrew tap push."
+            exit 0
+          fi
+          tap_dir="$RUNNER_TEMP/homebrew-tap"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "$tap_dir"
+          mkdir -p "${tap_dir}/Formula"
+          cp dist/dolly.rb "${tap_dir}/Formula/dolly.rb"
+          cd "$tap_dir"
+          if git diff --quiet -- Formula/dolly.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/dolly.rb)" ]]; then
+            echo "Formula/dolly.rb already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/dolly.rb
+          git commit -m "dolly ${TAG}"
+          git push origin HEAD

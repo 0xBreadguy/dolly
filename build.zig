@@ -4,6 +4,7 @@ const kiln_build = @import("kiln");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const relocatable = b.option(bool, "relocatable", "Embed relocatable RPATH ($ORIGIN/../lib on Linux) for packaged release archives") orelse false;
 
     const manifest = @import("build.zig.zon");
 
@@ -42,6 +43,9 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("kiln-agent", kiln_agent_mod);
     exe_mod.addOptions("build_options", build_options);
     exe_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
+    if (relocatable and target.result.os.tag == .linux) {
+        exe_mod.addRPathSpecial("$ORIGIN/../lib");
+    }
 
     const exe = b.addExecutable(.{
         .name = "dolly",

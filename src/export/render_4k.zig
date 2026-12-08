@@ -1438,7 +1438,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v2");
+    h.putStr("dolly-seg-cache-v3"); // v3: full-frustum CPU UI clipping (issue #17)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.

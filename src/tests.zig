@@ -62,16 +62,6 @@ fn isAppleSoftwareRenderer(renderer: []const u8) bool {
     return gl_mod.is_macos and std.mem.find(u8, renderer, "Software") != null;
 }
 
-/// Whether a film's frame checks (a verify-cues report and its cue deltas) must pass.
-/// Films rendered by Apple's Software Renderer have intermittent stale frames that GPU
-/// Macs don't produce (issue #17). On that renderer a failed check is logged instead of
-/// failing the test; frame count, fps and duration checks still apply everywhere.
-fn filmFramesMustPass(sum: *const render_4k.RenderSummary, label: []const u8, frames_ok: bool) bool {
-    if (frames_ok or !isAppleSoftwareRenderer(sum.gpuRenderer())) return true;
-    std.debug.print("{s}: frame checks not enforced on {s} (stale frames, issue #17)\n", .{ label, sum.gpuRenderer() });
-    return false;
-}
-
 /// Map "ffmpeg/ffprobe not on PATH" (`error.FileNotFound` from `Child.run`) to a skip.
 fn skipIfToolMissing(err: anyerror) anyerror {
     if (err == error.FileNotFound and !strictIntegration()) return error.SkipZigTest;
@@ -1521,40 +1511,530 @@ test "security hardening: symlink overwrites, PNG dimension cap, non-finite floa
     try std.testing.expectError(error.AudioMemoryBudgetExceeded, audio_mixer.bounce(allocator, &big_stage, proj.dir_path, null, null));
 }
 
-test "pipeline clipQuadToNearPlane preserves unclipped quad, clips grazing corners, and culls behind-camera plane" {
-    const plane_w: f32 = 1.6;
-    const plane_h: f32 = 0.9;
+/// `gl_Position` as `WINDOW_VERT` computes it in float32, with separate multiply-adds or
+/// fused ones (drivers may contract either way).
+fn windowVertClipF32(v: pipe_mod.PlaneVert, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4, fused: bool) [4]f32 {
+    const world = [4]f32{ v.x * plane_w, v.y * plane_h, 0.0, 1.0 };
+    var eye: [4]f32 = @splat(0);
+    for (0..4) |r| {
+        for (0..4) |k| eye[r] = if (fused) @mulAdd(f32, view[k * 4 + r], world[k], eye[r]) else eye[r] + view[k * 4 + r] * world[k];
+    }
+    var clip: [4]f32 = @splat(0);
+    for (0..4) |r| {
+        for (0..4) |k| clip[r] = if (fused) @mulAdd(f32, proj[k * 4 + r], eye[k], clip[r]) else clip[r] + proj[k * 4 + r] * eye[k];
+    }
+    return clip;
+}
 
-    // 1. Unclipped front-facing view: exact 6 vertices matching BASE_PLANE_QUAD fan
-    const front_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 0 }, 0.0);
-    const unclipped = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &front_view);
-    try std.testing.expectEqual(@as(usize, 6), unclipped.count);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[0]);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[1], unclipped.verts[1]);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[2]);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[0], unclipped.verts[3]);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[2], unclipped.verts[4]);
-    try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[3], unclipped.verts[5]);
+/// The same transform in float64, for margin and coverage checks.
+fn windowVertClipF64(x: f64, y: f64, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) [4]f64 {
+    const world = [4]f64{ x * plane_w, y * plane_h, 0.0, 1.0 };
+    var eye: [4]f64 = @splat(0);
+    for (0..4) |r| {
+        for (0..4) |k| eye[r] += @as(f64, view[k * 4 + r]) * world[k];
+    }
+    var clip: [4]f64 = @splat(0);
+    for (0..4) |r| {
+        for (0..4) |k| clip[r] += @as(f64, proj[k * 4 + r]) * eye[k];
+    }
+    return clip;
+}
 
-    // 2. Grazing macro_reveal t=0 camera (one corner sits behind near plane -> 5-gon -> 3 tris = 9 verts)
-    const s = stage_mod.makePreset("clip-test", .macro_reveal);
-    const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
-    const grazing_view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
-    const clipped = pipe_mod.clipQuadToNearPlane(s.stage.plane_width_m, s.stage.plane_width_m / (16.0 / 9.0), &grazing_view);
-    try std.testing.expectEqual(@as(usize, 9), clipped.count);
-    for (clipped.verts[0..clipped.count]) |v| {
-        const wx = v.x * s.stage.plane_width_m;
-        const wy = v.y * (s.stage.plane_width_m / (16.0 / 9.0));
-        const depth = -(grazing_view[2] * wx + grazing_view[6] * wy + grazing_view[14]);
-        try std.testing.expect(depth >= pipe_mod.NEAR_PLANE_M);
-        try std.testing.expectApproxEqAbs(v.x + 0.5, v.u, 1e-5);
-        try std.testing.expectApproxEqAbs(0.5 - v.y, v.v, 1e-5);
+fn planeVertNdc(v: pipe_mod.PlaneVert, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) [2]f64 {
+    const c = windowVertClipF64(v.x, v.y, plane_w, plane_h, view, proj);
+    return .{ c[0] / c[3], c[1] / c[3] };
+}
+
+fn cross2(o: [2]f64, a: [2]f64, b: [2]f64) f64 {
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+}
+
+fn pointInTri(p: [2]f64, a: [2]f64, b: [2]f64, c: [2]f64) bool {
+    const d1 = cross2(a, b, p);
+    const d2 = cross2(b, c, p);
+    const d3 = cross2(c, a, p);
+    const has_neg = d1 < 0 or d2 < 0 or d3 < 0;
+    const has_pos = d1 > 0 or d2 > 0 or d3 > 0;
+    return !(has_neg and has_pos);
+}
+
+fn clippedTrisCover(out: *const pipe_mod.ClippedPlaneTris, p: [2]f64, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) bool {
+    var k: usize = 0;
+    while (k < out.count) : (k += 3) {
+        if (pointInTri(
+            p,
+            planeVertNdc(out.verts[k], plane_w, plane_h, view, proj),
+            planeVertNdc(out.verts[k + 1], plane_w, plane_h, view, proj),
+            planeVertNdc(out.verts[k + 2], plane_w, plane_h, view, proj),
+        )) return true;
+    }
+    return false;
+}
+
+const ClipSweepStats = struct {
+    cases: usize = 0,
+    clipped: usize = 0,
+    culled: usize = 0,
+    coverage_checked: usize = 0,
+    max_count: usize = 0,
+};
+
+/// Every invariant the frustum clipper promises for one camera. `cam_z` is the camera's
+/// world z: the base quad is CCW seen from +Z, so its sign fixes the expected winding.
+/// `coverage` samples the frame up to `1 - 3 * FRUSTUM_GUARD_REL`; very long lenses near
+/// the near plane legitimately inset further (float32 error slack), so they skip it.
+fn expectFrustumClipInvariants(
+    plane_w: f32,
+    plane_h: f32,
+    view: *const cam_mod.Mat4,
+    proj: *const cam_mod.Mat4,
+    cam_z: f32,
+    coverage: bool,
+    stats: *ClipSweepStats,
+) !void {
+    stats.cases += 1;
+    const out = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, view, proj);
+    const again = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, view, proj);
+    try std.testing.expectEqual(out.count, again.count);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out.verts[0..out.count]), std.mem.sliceAsBytes(again.verts[0..again.count]));
+
+    // A convex quad clipped by six planes is at most a 10-gon: 24 fan vertices.
+    try std.testing.expect(out.count % 3 == 0);
+    try std.testing.expect(out.count <= (pipe_mod.CONVEX_CLIP_POLY_BOUND - 2) * 3);
+    stats.max_count = @max(stats.max_count, out.count);
+    if (out.count == 0) {
+        stats.culled += 1;
+        return;
+    }
+    const unclipped = out.count == 6 and std.meta.eql(out.verts[1], pipe_mod.BASE_PLANE_QUAD[1]) and
+        std.meta.eql(out.verts[2], pipe_mod.BASE_PLANE_QUAD[2]) and std.meta.eql(out.verts[5], pipe_mod.BASE_PLANE_QUAD[3]);
+    if (!unclipped) stats.clipped += 1;
+
+    const eps = pipe_mod.FRUSTUM_GUARD_REL;
+    for (out.verts[0..out.count]) |v| {
+        try std.testing.expect(std.math.isFinite(v.x) and std.math.isFinite(v.y) and std.math.isFinite(v.u) and std.math.isFinite(v.v));
+        // UV stays bound to local position (BASE_PLANE_QUAD maps u = x + 0.5, v = 0.5 - y).
+        try std.testing.expectApproxEqAbs(@as(f64, v.x) + 0.5, v.u, 1.2e-7);
+        try std.testing.expectApproxEqAbs(0.5 - @as(f64, v.y), v.v, 1.2e-7);
+        // After WINDOW_VERT's float32 math (fused or not) the vertex is strictly inside the
+        // GL clip volume, so the driver never has to clip the UI plane itself.
+        for ([_]bool{ false, true }) |fused| {
+            const c32 = windowVertClipF32(v, plane_w, plane_h, view, proj, fused);
+            try std.testing.expect(c32[3] > 0);
+            try std.testing.expect(@abs(c32[0]) < c32[3]);
+            try std.testing.expect(@abs(c32[1]) < c32[3]);
+            try std.testing.expect(c32[2] > -c32[3] and c32[2] < c32[3]);
+        }
+        // At least half of every inset survives float32 rounding of the local coordinates.
+        const c64 = windowVertClipF64(v.x, v.y, plane_w, plane_h, view, proj);
+        try std.testing.expect(@abs(c64[0]) <= (1.0 - 0.5 * eps) * c64[3]);
+        try std.testing.expect(@abs(c64[1]) <= (1.0 - 0.5 * eps) * c64[3]);
+        try std.testing.expect(c64[3] >= pipe_mod.NEAR_PLANE_M + 0.5e-4);
+        try std.testing.expect(c64[3] <= pipe_mod.FAR_PLANE_M - 0.25);
     }
 
-    // 3. Camera looking away from the plane: all 4 corners behind near plane -> 0 verts
-    const away_view = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 3.0 }, 0.0);
-    const culled = pipe_mod.clipQuadToNearPlane(plane_w, plane_h, &away_view);
-    try std.testing.expectEqual(@as(usize, 0), culled.count);
+    // Winding matches the original quad as seen by this camera.
+    const sign: f64 = if (cam_z >= 0) 1.0 else -1.0;
+    var t: usize = 0;
+    while (t < out.count) : (t += 3) {
+        const a = planeVertNdc(out.verts[t], plane_w, plane_h, view, proj);
+        const b = planeVertNdc(out.verts[t + 1], plane_w, plane_h, view, proj);
+        const c = planeVertNdc(out.verts[t + 2], plane_w, plane_h, view, proj);
+        try std.testing.expect(cross2(a, b, c) * sign >= -1e-9);
+    }
+
+    // No missing regions: when the whole quad lies between the near and far bounds, every
+    // NDC sample robustly inside its projection (and inside the inset frame) is covered by
+    // an output triangle, and no covered sample lies robustly outside it.
+    if (!coverage) return;
+    for (pipe_mod.BASE_PLANE_QUAD) |corner| {
+        const c = windowVertClipF64(corner.x, corner.y, plane_w, plane_h, view, proj);
+        if (c[3] < 0.05 or c[3] > pipe_mod.FAR_CLIP_DEPTH_M) return;
+    }
+    var quad_ndc: [4][2]f64 = undefined;
+    for (pipe_mod.BASE_PLANE_QUAD, 0..) |corner, i| quad_ndc[i] = planeVertNdc(corner, plane_w, plane_h, view, proj);
+    for (0..4) |e| {
+        const a = quad_ndc[e];
+        const b = quad_ndc[(e + 1) % 4];
+        if (@sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])) < 1e-9) return;
+    }
+    stats.coverage_checked += 1;
+    const n_grid: usize = 33;
+    const lim: f64 = 1.0 - 3.0 * eps;
+    for (0..n_grid) |gy| {
+        for (0..n_grid) |gx| {
+            const p = [2]f64{
+                -lim + 2.0 * lim * @as(f64, @floatFromInt(gx)) / @as(f64, @floatFromInt(n_grid - 1)),
+                -lim + 2.0 * lim * @as(f64, @floatFromInt(gy)) / @as(f64, @floatFromInt(n_grid - 1)),
+            };
+            var min_edge: f64 = std.math.inf(f64);
+            for (0..4) |e| {
+                const a = quad_ndc[e];
+                const b = quad_ndc[(e + 1) % 4];
+                const len = @sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+                min_edge = @min(min_edge, sign * cross2(a, b, p) / len);
+            }
+            const covered = clippedTrisCover(&out, p, plane_w, plane_h, view, proj);
+            if (min_edge > 1e-6) try std.testing.expect(covered);
+            if (min_edge < -1e-6) try std.testing.expect(!covered);
+        }
+    }
+}
+
+test "issue #17: clipPlaneQuadToFrustum keeps the exact quad inside, clips all six planes, and culls outside planes" {
+    const plane_w: f32 = 1.6;
+    const plane_h: f32 = 0.9;
+    const aspect: f32 = 16.0 / 9.0;
+    const proj50 = cam_mod.perspective(cam_mod.verticalFovRad(50.0), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+    var stats: ClipSweepStats = .{};
+
+    // The frame-edge inset stays under the half pixel that keeps edge pixel centres
+    // covered, up to the 7680 px export width limit.
+    try std.testing.expect(pipe_mod.FRUSTUM_GUARD_REL * 7680.0 / 2.0 <= 0.2);
+    try std.testing.expectEqual(@as(usize, 24), (pipe_mod.CONVEX_CLIP_POLY_BOUND - 2) * 3);
+    try std.testing.expect(pipe_mod.MAX_CLIPPED_PLANE_VERTS >= 24);
+
+    // 1. Wholly inside: the exact original 2-triangle quad, bit for bit.
+    {
+        const view = cam_mod.lookAtWithRoll(.{ 0, 0, 4.0 }, .{ 0, 0, 0 }, 0.0);
+        const out = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj50);
+        try std.testing.expectEqual(@as(usize, 6), out.count);
+        for ([_]usize{ 0, 1, 2, 0, 2, 3 }, 0..) |bi, i| {
+            try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[bi], out.verts[i]);
+        }
+        try expectFrustumClipInvariants(plane_w, plane_h, &view, &proj50, 4.0, true, &stats);
+    }
+
+    // 2. Close head-on: the plane overfills the frame on all four sides. The result is the
+    //    inset frame rectangle (a 4-gon), and the inset frame corners are covered.
+    {
+        const view = cam_mod.lookAtWithRoll(.{ 0.03, -0.02, 0.3 }, .{ 0.03, -0.02, 0 }, 7.0);
+        const out = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj50);
+        try std.testing.expectEqual(@as(usize, 6), out.count);
+        try std.testing.expect(!std.meta.eql(out.verts[0], pipe_mod.BASE_PLANE_QUAD[0]));
+        try expectFrustumClipInvariants(plane_w, plane_h, &view, &proj50, 0.3, true, &stats);
+        const lim = 1.0 - 2.0 * pipe_mod.FRUSTUM_GUARD_REL;
+        for ([_][2]f64{ .{ -lim, -lim }, .{ lim, -lim }, .{ lim, lim }, .{ -lim, lim } }) |p| {
+            try std.testing.expect(clippedTrisCover(&out, p, plane_w, plane_h, &view, &proj50));
+        }
+    }
+
+    // 3. Grazing macro_reveal t=0: one corner behind the near plane, others past the sides.
+    {
+        const s = stage_mod.makePreset("clip-test", .macro_reveal);
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, aspect);
+        const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(eval.focal_length_mm), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        const pw = s.stage.plane_width_m;
+        const before = stats.clipped;
+        try expectFrustumClipInvariants(pw, pw / aspect, &view, &proj, eval.camera_pos[2], true, &stats);
+        try std.testing.expectEqual(before + 1, stats.clipped);
+    }
+
+    // 4. Wholly outside: behind the camera, off to one side, above, and just past the
+    //    bottom edge. A non-finite camera draws nothing rather than NaN vertices.
+    {
+        const away = cam_mod.lookAtWithRoll(.{ 0, 0, 2.0 }, .{ 0, 0, 3.0 }, 0.0);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &away, &proj50).count);
+        const sideways = cam_mod.lookAtWithRoll(.{ 0, 0, 1.0 }, .{ 5.0, 0, 1.0 }, 0.0);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &sideways, &proj50).count);
+        const above = cam_mod.lookAtWithRoll(.{ 0, 2.0, 1.0 }, .{ 0, 2.0, 0.0 }, 0.0);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &above, &proj50).count);
+        // Grazing: the inflated quad's top edge sits 0.1% of the half-height below the frame.
+        const half_tan = @tan(cam_mod.verticalFovRad(50.0) * 0.5);
+        const top_edge = (0.5 + 0.015) * plane_h;
+        const graze_y: f32 = top_edge + 2.0 * half_tan * 1.001;
+        const graze = cam_mod.lookAtWithRoll(.{ 0, graze_y, 2.0 }, .{ 0, graze_y, 0.0 }, 0.0);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &graze, &proj50).count);
+        // ...and 0.1% inside it: a thin, finite, correctly wound sliver.
+        const graze_in_y: f32 = top_edge + 2.0 * half_tan * 0.999;
+        const graze_in = cam_mod.lookAtWithRoll(.{ 0, graze_in_y, 2.0 }, .{ 0, graze_in_y, 0.0 }, 0.0);
+        try std.testing.expect(pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &graze_in, &proj50).count >= 3);
+        try expectFrustumClipInvariants(plane_w, plane_h, &graze_in, &proj50, 2.0, true, &stats);
+        var bad = away;
+        bad[12] = std.math.nan(f32);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &bad, &proj50).count);
+    }
+
+    // 5. Far bound: a plane at 85 m is drawn whole (a uniform `0.9999 * w - z` far test
+    //    would cull everything past ~80 m), one past FAR_CLIP_DEPTH_M is culled, and a
+    //    tilted plane straddling it is clipped to it.
+    {
+        const far85 = cam_mod.lookAtWithRoll(.{ 0, 0, 85.0 }, .{ 0, 0, 0 }, 0.0);
+        const out85 = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &far85, &proj50);
+        try std.testing.expectEqual(@as(usize, 6), out85.count);
+        try std.testing.expectEqual(pipe_mod.BASE_PLANE_QUAD[1], out85.verts[1]);
+        try expectFrustumClipInvariants(plane_w, plane_h, &far85, &proj50, 85.0, true, &stats);
+        const past = cam_mod.lookAtWithRoll(.{ 0, 0, 99.6 }, .{ 0, 0, 0 }, 0.0);
+        try std.testing.expectEqual(@as(usize, 0), pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &past, &proj50).count);
+        // Depth along the view ray is ~99.48 + 0.503 * world_y: the top part is past 99.5 m.
+        const tilted = cam_mod.lookAtWithRoll(.{ 0, -50.0, 86.0 }, .{ 0, 0, 0 }, 0.0);
+        const before = stats.clipped;
+        try expectFrustumClipInvariants(plane_w, plane_h, &tilted, &proj50, 86.0, true, &stats);
+        try std.testing.expectEqual(before + 1, stats.clipped);
+        const out_t = pipe_mod.clipPlaneQuadToFrustum(plane_w, plane_h, &tilted, &proj50);
+        try std.testing.expect(out_t.count >= 6);
+        var max_depth: f64 = 0;
+        for (out_t.verts[0..out_t.count]) |v| max_depth = @max(max_depth, windowVertClipF64(v.x, v.y, plane_w, plane_h, &tilted, &proj50)[3]);
+        try std.testing.expectApproxEqAbs(pipe_mod.FAR_CLIP_DEPTH_M, max_depth, 1e-3);
+    }
+
+    // 6. Very long lenses right at the near plane, where float32 rounding of the clipped
+    //    local coordinates is amplified most (stage validation has no focal-length cap).
+    {
+        var prng = std.Random.DefaultPrng.init(0x17f0ca1);
+        const rnd = prng.random();
+        var i: usize = 0;
+        while (i < 1500) : (i += 1) {
+            const eye_z = 0.0202 + rnd.float(f32) * 0.03;
+            const eye = cam_mod.Vec3{ (rnd.float(f32) - 0.5) * 1.4, (rnd.float(f32) - 0.5) * 0.8, eye_z };
+            const target = cam_mod.Vec3{ eye[0] + (rnd.float(f32) - 0.5) * 0.4, eye[1] + (rnd.float(f32) - 0.5) * 0.4, 0.0 };
+            const focal = 200.0 + rnd.float(f32) * 800.0;
+            const pw = 0.5 + rnd.float(f32) * 3.0;
+            const view = cam_mod.lookAtWithRoll(eye, target, (rnd.float(f32) - 0.5) * 90.0);
+            const proj = cam_mod.perspective(cam_mod.verticalFovRad(focal), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+            try expectFrustumClipInvariants(pw, pw / aspect, &view, &proj, eye_z, false, &stats);
+        }
+    }
+
+    // 7. Edge-on plane, back face, and a deterministic random sweep of cameras, lenses,
+    //    rolls, aspects and plane sizes.
+    {
+        const edge_on = cam_mod.lookAtWithRoll(.{ 2.0, 0.1, 0.0 }, .{ 0, 0.1, 0.0 }, 0.0);
+        try expectFrustumClipInvariants(plane_w, plane_h, &edge_on, &proj50, 0.0, true, &stats);
+        const back = cam_mod.lookAtWithRoll(.{ 0.2, 0.1, -0.5 }, .{ 0, 0, 0 }, 12.0);
+        try expectFrustumClipInvariants(plane_w, plane_h, &back, &proj50, -0.5, true, &stats);
+
+        var prng = std.Random.DefaultPrng.init(0x17c11b);
+        const rnd = prng.random();
+        const aspects = [_]f32{ 16.0 / 9.0, 9.0 / 16.0, 1.0, 2.39 };
+        var i: usize = 0;
+        while (i < 3000) : (i += 1) {
+            const eye = cam_mod.Vec3{
+                (rnd.float(f32) - 0.5) * 2.4,
+                (rnd.float(f32) - 0.5) * 2.4,
+                if (rnd.float(f32) < 0.9) 0.03 + rnd.float(f32) * 2.5 else -(0.03 + rnd.float(f32) * 1.5),
+            };
+            const target = cam_mod.Vec3{ (rnd.float(f32) - 0.5) * 1.2, (rnd.float(f32) - 0.5) * 1.2, (rnd.float(f32) - 0.5) * 0.6 };
+            const roll = (rnd.float(f32) - 0.5) * 60.0;
+            const focal = 12.0 + rnd.float(f32) * 188.0;
+            const a = aspects[rnd.uintLessThan(usize, aspects.len)];
+            const pw = 0.3 + rnd.float(f32) * 1.7;
+            const ph = pw / aspects[rnd.uintLessThan(usize, aspects.len)];
+            const view = cam_mod.lookAtWithRoll(eye, target, roll);
+            const proj = cam_mod.perspective(cam_mod.verticalFovRad(focal), a, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+            try expectFrustumClipInvariants(pw, ph, &view, &proj, eye[2], true, &stats);
+        }
+    }
+
+    // The sweep exercised every regime it claims to cover.
+    try std.testing.expect(stats.clipped > 500);
+    try std.testing.expect(stats.culled > 100);
+    try std.testing.expect(stats.coverage_checked > 500);
+    try std.testing.expect(stats.max_count > 12);
+}
+
+test "issue #17: rounding correction keeps telephoto and large-plane vertices inside the clip volume" {
+    const aspect: f32 = 16.0 / 9.0;
+    var stats: ClipSweepStats = .{};
+    var visible_telephoto: usize = 0;
+    // Independent review seed: one-ULP steps in both axes walk off the centroid ray
+    // when x/y have different float spacing, sometimes breaking an initially safe vertex.
+    var prng = std.Random.DefaultPrng.init(0x9999);
+    const rnd = prng.random();
+    for (0..50_000) |i| {
+        const pw: f32 = if (i % 2 == 0) 1.6 else 10.0 + rnd.float(f32) * 2000.0;
+        const ph = pw / aspect;
+        const focal: f32 = if (i % 2 == 0) 400.0 + rnd.float(f32) * 2600.0 else 50.0 + rnd.float(f32) * 500.0;
+        const z = 0.0202 + rnd.float(f32) * 0.04;
+        const eye = cam_mod.Vec3{ (rnd.float(f32) - 0.5) * pw * 0.8, (rnd.float(f32) - 0.5) * ph * 0.8, z };
+        const target = cam_mod.Vec3{ eye[0] + (rnd.float(f32) - 0.5) * 0.2, eye[1] + (rnd.float(f32) - 0.5) * 0.2, 0.0 };
+        const roll = (rnd.float(f32) - 0.5) * 90.0;
+        const view = cam_mod.lookAtWithRoll(eye, target, roll);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(focal), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        try expectFrustumClipInvariants(pw, ph, &view, &proj, z, false, &stats);
+        const out = pipe_mod.clipPlaneQuadToFrustum(pw, ph, &view, &proj);
+        if (i % 2 == 0 and out.count >= 3) visible_telephoto += 1;
+        var k: usize = 0;
+        while (k < out.count) : (k += 3) {
+            const a = out.verts[k];
+            const b = out.verts[k + 1];
+            const c = out.verts[k + 2];
+            const area = (@as(f64, b.x) - a.x) * (@as(f64, c.y) - a.y) - (@as(f64, b.y) - a.y) * (@as(f64, c.x) - a.x);
+            try std.testing.expect(area > 0.0);
+        }
+    }
+    try std.testing.expect(stats.clipped > 20_000);
+    try std.testing.expect(visible_telephoto > 20_000);
+}
+
+test "issue #17: panned close-macro shots cover real 16:9 border pixel centres" {
+    const aspect: f32 = 16.0 / 9.0;
+    const Case = struct { width: u32, height: u32, focal: f32, z: f32 };
+    for ([_]Case{
+        .{ .width = 7680, .height = 4320, .focal = 85.0, .z = 0.05 },
+        .{ .width = 7680, .height = 4320, .focal = 200.0, .z = 0.05 },
+        .{ .width = 3840, .height = 2160, .focal = 200.0, .z = 0.05 },
+        .{ .width = 3840, .height = 2160, .focal = 200.0, .z = 0.025 },
+        .{ .width = 1920, .height = 1080, .focal = 200.0, .z = 0.025 },
+    }) |c| {
+        const view = cam_mod.lookAtWithRoll(.{ 0.6, 0.3, c.z }, .{ 0.6, 0.3, 0.0 }, 0.0);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(c.focal), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        const out = pipe_mod.clipPlaneQuadToFrustum(1.6, 0.9, &view, &proj);
+        try std.testing.expect(out.count >= 6);
+        // The real projection aspect matters: a 7680x64 strip would reduce horizontal
+        // projection error by 67.5x and conceal uncovered full-resolution columns.
+        const x = 1.0 - 1.0 / @as(f64, @floatFromInt(c.width));
+        const y = 1.0 - 1.0 / @as(f64, @floatFromInt(c.height));
+        for ([_][2]f64{ .{ -x, -y }, .{ x, -y }, .{ x, y }, .{ -x, y } }) |p| {
+            try std.testing.expect(clippedTrisCover(&out, p, 1.6, 0.9, &view, &proj));
+        }
+    }
+}
+
+test "issue #17: a moving full-frame solid UI plane covers every pixel of every Pass 1 frame" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+
+    // The segment-cache fixture that exposed the bug: three camera keys close enough that
+    // the inflated UI plane overfills the frame on every frame, crossing the side planes.
+    var s = stage_mod.makeScoredPreset("issue17-coverage", .macro_reveal);
+    s.meta.fps = 24;
+    s.meta.duration_sec = 2.0;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "idle", .label = "Idle", .t_sec = 0.0, .source = "frames/01.png" },
+        .{ .id = "palette", .label = "Palette", .t_sec = 0.5, .source = "frames/02.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+    };
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ -0.1, 0.0, 1.3 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k1", .t_sec = 1.0, .camera = .{ .position = .{ 0.0, 0.0, 1.4 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "k2", .t_sec = 2.0, .camera = .{ .position = .{ 0.15, 0.04, 1.55 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    s.states = &states;
+    s.keyframes = &kfs;
+    s.cues = &.{};
+
+    const w: u32 = 256;
+    const h: u32 = 144;
+    var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+    defer pipeline.deinit();
+
+    const tw: u32 = 256;
+    const th: u32 = 144;
+    const px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(px);
+    var textures: [2]tex_mod.UiTexture = undefined;
+    for ([_][4]u8{ .{ 20, 26, 36, 255 }, .{ 232, 238, 248, 255 } }, 0..) |rgba, i| {
+        for (0..tw * th) |p| @memcpy(px[p * 4 ..][0..4], &rgba);
+        textures[i] = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, px, caps);
+    }
+    defer for (&textures) |*t| t.deinit();
+
+    const buf = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf);
+    const aspect: f32 = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+    var failures: usize = 0;
+    for (0..48) |f| {
+        const t_sec = @as(f64, @floatFromInt(f)) / 24.0;
+        const eval = timeline_mod.evaluate(&s, t_sec, f, aspect);
+        const out = pipeline.renderFrame(&s, &eval, &textures, .film, .{ .dof_taps = 16 }, false);
+
+        // Pass 1 coverage MRT, read straight from the scene FBO: the UI plane writes its
+        // edge alpha, the backdrop writes 0. A dropped triangle shows up as 0 here.
+        gl_mod.c.glBindFramebuffer(gl_mod.c.GL_FRAMEBUFFER, pipeline.scene_fbo);
+        gl_mod.c.glReadBuffer(gl_mod.c.GL_COLOR_ATTACHMENT1);
+        gl_mod.c.glPixelStorei(gl_mod.c.GL_PACK_ALIGNMENT, 1);
+        gl_mod.c.glReadPixels(0, 0, @intCast(w), @intCast(h), gl_mod.c.GL_RGBA, gl_mod.c.GL_UNSIGNED_BYTE, buf.ptr);
+        gl_mod.c.glReadBuffer(gl_mod.c.GL_COLOR_ATTACHMENT0);
+        var uncovered: usize = 0;
+        for (0..w * h) |p| {
+            if (buf[p * 4] < 250) uncovered += 1;
+        }
+
+        // The graded film frame: after the cut the whole frame is the bright UI, so no
+        // pixel may fall to the dark backdrop.
+        pipeline.readbackRgba8(out.fbo, buf);
+        var dark: usize = 0;
+        if (eval.curr_state_idx == 1) {
+            for (0..w * h) |p| {
+                if (buf[p * 4] < 120 or buf[p * 4 + 1] < 120 or buf[p * 4 + 2] < 120) dark += 1;
+            }
+        }
+        if (uncovered != 0 or dark != 0) {
+            std.debug.print("issue #17 coverage: frame {d} uncovered={d} dark={d} on {s}\n", .{ f, uncovered, dark, caps.renderer });
+            failures += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "issue #17: a frame-filling UI plane still covers the outermost pixels at the 7680x4320 export limit" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+
+    const tw: u32 = 64;
+    const th: u32 = 36;
+    const px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(px);
+    @memset(px, 255);
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, px, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ ui_tex, ui_tex };
+
+    // Thin strips with the export limit's full width (and full height) keep the buffers
+    // small while the frame edge sits exactly where it does in an 8K render. The camera is
+    // close enough that the plane overfills the frame, so every pixel must be covered;
+    // too wide an inward clip margin loses the outermost pixel centres first.
+    const Strip = struct { w: u32, h: u32, plane_w: f32, cam_z: f32, focal: f32 = 50.0, pan: [2]f32 = .{ 0.01, -0.01 } };
+    for ([_]Strip{
+        .{ .w = 7680, .h = 64, .plane_w = 8.0, .cam_z = 0.1 },
+        .{ .w = 64, .h = 4320, .plane_w = 1.6, .cam_z = 1.0 },
+        // Real 16:9 projection and off-centre close macro: this lost both outermost
+        // columns with the previous over-conservative float32 error bound.
+        .{ .w = 1920, .h = 1080, .plane_w = 1.6, .cam_z = 0.025, .focal = 200.0, .pan = .{ 0.6, 0.3 } },
+    }) |strip| {
+        var pipeline = try pipe_mod.Pipeline.init(caps, strip.w, strip.h);
+        defer pipeline.deinit();
+
+        var s = stage_mod.makePreset("issue17-8k-border", .macro_reveal);
+        s.stage.plane_width_m = strip.plane_w;
+        s.lens.focal_length_mm = strip.focal;
+        s.lens.max_coc_px = 0.0;
+        var kfs = [_]stage_mod.Keyframe{.{
+            .id = "k0",
+            .t_sec = 0.0,
+            .camera = .{ .position = .{ strip.pan[0], strip.pan[1], strip.cam_z }, .target = .{ strip.pan[0], strip.pan[1], 0.0 } },
+        }};
+        s.keyframes = &kfs;
+        const aspect = @as(f32, @floatFromInt(strip.w)) / @as(f32, @floatFromInt(strip.h));
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, aspect);
+
+        // The plane really does cross the side planes (this is the clipped path).
+        const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+        const proj = cam_mod.perspective(cam_mod.verticalFovRad(eval.focal_length_mm), aspect, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        const clipped = pipe_mod.clipPlaneQuadToFrustum(strip.plane_w, strip.plane_w * th / tw, &view, &proj);
+        try std.testing.expect(clipped.count >= 6);
+        try std.testing.expect(!std.meta.eql(clipped.verts[0], pipe_mod.BASE_PLANE_QUAD[0]));
+
+        _ = pipeline.renderFrame(&s, &eval, &state_textures, .film, .{ .dof_taps = 8 }, false);
+        const buf = try allocator.alloc(u8, @as(usize, strip.w) * strip.h * 4);
+        defer allocator.free(buf);
+        gl_mod.c.glBindFramebuffer(gl_mod.c.GL_FRAMEBUFFER, pipeline.scene_fbo);
+        gl_mod.c.glReadBuffer(gl_mod.c.GL_COLOR_ATTACHMENT1);
+        gl_mod.c.glPixelStorei(gl_mod.c.GL_PACK_ALIGNMENT, 1);
+        gl_mod.c.glReadPixels(0, 0, @intCast(strip.w), @intCast(strip.h), gl_mod.c.GL_RGBA, gl_mod.c.GL_UNSIGNED_BYTE, buf.ptr);
+        gl_mod.c.glReadBuffer(gl_mod.c.GL_COLOR_ATTACHMENT0);
+        var uncovered: usize = 0;
+        for (0..@as(usize, strip.w) * strip.h) |p| {
+            if (buf[p * 4] < 250) uncovered += 1;
+        }
+        if (uncovered != 0) std.debug.print("issue #17 8K border: {d}x{d} uncovered={d} on {s}\n", .{ strip.w, strip.h, uncovered, caps.renderer });
+        try std.testing.expectEqual(@as(usize, 0), uncovered);
+    }
 }
 
 test "Kiln 1.0 parity: StudioApp Notice expiration, text_input/paste, and modal occlusion under CpuDriver" {
@@ -2319,7 +2799,7 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
             printVerifyReport(allocator, "segment cache (cold)", &rep1);
             printBlockDeltas(allocator, "segment cache (cold)", out1, 0, 47);
         }
-        if (filmFramesMustPass(&sum1, "segment cache (cold)", rep1.ok)) try std.testing.expect(rep1.ok);
+        try std.testing.expect(rep1.ok);
         try std.testing.expectEqual(@as(u64, 48), rep1.stream.nb_frames);
         try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep1.stream.fps, 0.1);
         try std.testing.expectApproxEqAbs(@as(f64, 2.0), rep1.stream.duration_sec, 0.06);
@@ -2366,7 +2846,7 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         var rep2 = try verify_cues.verifyMedia(allocator, &s, out2);
         defer rep2.deinit(allocator);
         if (!rep2.ok) printVerifyReport(allocator, "segment cache (warm)", &rep2);
-        if (filmFramesMustPass(&sum2, "segment cache (warm)", rep2.ok)) try std.testing.expect(rep2.ok);
+        try std.testing.expect(rep2.ok);
         try std.testing.expectEqual(@as(u64, 48), rep2.stream.nb_frames);
         try std.testing.expectApproxEqAbs(@as(f64, 24.0), rep2.stream.fps, 0.1);
         try std.testing.expectApproxEqAbs(@as(f64, 2.0), rep2.stream.duration_sec, 0.06);
@@ -2431,7 +2911,7 @@ test "Phase 3: 1-second closed-GOP segment cache (--cache) hits prefix on tail e
         var rep4 = try verify_cues.verifyMedia(allocator, &s, out4);
         defer rep4.deinit(allocator);
         if (!rep4.ok) printVerifyReport(allocator, "segment cache (recovered)", &rep4);
-        if (filmFramesMustPass(&sum4, "segment cache (recovered)", rep4.ok)) try std.testing.expect(rep4.ok);
+        try std.testing.expect(rep4.ok);
         try std.testing.expectEqual(@as(u64, 48), rep4.stream.nb_frames);
     }
 }
@@ -8385,7 +8865,7 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
         try writeSolidTestPng(allocator, f2, 256, 144, .{ 232, 238, 248, 255 });
         const out = try proj.path(&.{ "out", "cut.mp4" });
         defer allocator.free(out);
-        const sum = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 256, .height = 144, .dof_taps = 8, .codec = .h264 });
+        _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 256, .height = 144, .dof_taps = 8, .codec = .h264 });
         var rep = try verify_cues.verifyMedia(allocator, &s, out);
         defer rep.deinit(allocator);
         for (rep.cues) |cr| {
@@ -8396,10 +8876,8 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
             if (!l.passed) std.debug.print("WS-C cut: loudness {s}\n", .{l.reason});
         }
         const on_frame = if (rep.cues[0].delta_ms) |d| @abs(d) <= 1.0 else false;
-        if (filmFramesMustPass(&sum, "WS-C cut", rep.ok and on_frame)) {
-            try std.testing.expect(rep.ok);
-            try std.testing.expectApproxEqAbs(@as(f64, 0.0), rep.cues[0].delta_ms.?, 1.0);
-        }
+        try std.testing.expect(rep.ok);
+        try std.testing.expect(on_frame);
     }
 
     // 2. Reduced sweep of the headline bug: scaled starters (6 s scored was 48-144 ms off and failed
@@ -8423,7 +8901,7 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
             try stage_mod.saveAtomic(allocator, proj.stage_path, &built.stage);
             const out = try proj.path(&.{ "out", "sweep.mp4" });
             defer allocator.free(out);
-            const sum = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 320, .height = 180, .dof_taps = 8, .codec = .h264 });
+            _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out, .width = 320, .height = 180, .dof_taps = 8, .codec = .h264 });
             var rep = try verify_cues.verifyMedia(allocator, &built.stage, out);
             defer rep.deinit(allocator);
             for (rep.cues) |cr| {
@@ -8440,10 +8918,8 @@ test "WS-C: hard cuts land on the frame and scaled starters pass verify-cues" {
                     printBlockDeltas(allocator, cr.id, out, k0, k0 + @as(usize, @intFromFloat(1.5 * fps_f)));
                 }
             }
-            if (filmFramesMustPass(&sum, @tagName(c[0]), rep.ok and rep.max_abs_delta_ms <= 25.0)) {
-                try std.testing.expect(rep.ok);
-                try std.testing.expect(rep.max_abs_delta_ms <= 25.0);
-            }
+            try std.testing.expect(rep.ok);
+            try std.testing.expect(rep.max_abs_delta_ms <= 25.0);
         }
     }
 }

@@ -290,8 +290,10 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    // View-dependent studio softbox reflection + Schlick Fresnel glass sheen
     \\    vec3 N = vec3(0.0, 0.0, 1.0);
     \\    vec3 V = normalize(uCamPos - vWorldPos);
-    \\    float ndotv = max(dot(N, V), 0.0);
-    \\    float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+    \\    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    \\    float om = 1.0 - ndotv;
+    \\    float om2 = om * om;
+    \\    float fresnel = 0.04 + 0.96 * (om2 * om2 * om);
     \\    vec3 R = reflect(-V, N);
     \\
     \\    vec2 poolDelta = (vWorldPos.xy - uLightPoolPos.xy) / max(vec2(0.05), uLightPoolSpread);
@@ -513,6 +515,14 @@ pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\
     \\float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
     \\
+    \\float safeFinite1(float x) {
+    \\    return (isnan(x) || isinf(x)) ? 0.0 : x;
+    \\}
+    \\
+    \\vec3 safeFinite(vec3 c) {
+    \\    return vec3(safeFinite1(c.x), safeFinite1(c.y), safeFinite1(c.z));
+    \\}
+    \\
     \\vec3 softThreshold(vec3 c, float thresh) {
     \\    float br = max(c.r, max(c.g, c.b));
     \\    float knee = max(0.001, thresh * 0.38);
@@ -524,10 +534,10 @@ pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\
     \\void main() {
     \\    vec2 o = uSrcTexelSize;
-    \\    vec3 c0 = texture(uDofTex, vUv + vec2(-o.x, -o.y)).rgb;
-    \\    vec3 c1 = texture(uDofTex, vUv + vec2( o.x, -o.y)).rgb;
-    \\    vec3 c2 = texture(uDofTex, vUv + vec2(-o.x,  o.y)).rgb;
-    \\    vec3 c3 = texture(uDofTex, vUv + vec2( o.x,  o.y)).rgb;
+    \\    vec3 c0 = max(safeFinite(texture(uDofTex, vUv + vec2(-o.x, -o.y)).rgb), vec3(0.0));
+    \\    vec3 c1 = max(safeFinite(texture(uDofTex, vUv + vec2( o.x, -o.y)).rgb), vec3(0.0));
+    \\    vec3 c2 = max(safeFinite(texture(uDofTex, vUv + vec2(-o.x,  o.y)).rgb), vec3(0.0));
+    \\    vec3 c3 = max(safeFinite(texture(uDofTex, vUv + vec2( o.x,  o.y)).rgb), vec3(0.0));
     \\
     \\    float w0 = 1.0 / (1.0 + luma(c0));
     \\    float w1 = 1.0 / (1.0 + luma(c1));
@@ -603,7 +613,7 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\vec3 linearToSrgb(vec3 lin) {
     \\    vec3 c = clamp(lin, 0.0, 1.0);
     \\    vec3 lo = c * 12.92;
-    \\    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
     \\    return mix(lo, hi, step(vec3(0.0031308), c));
     \\}
     \\
@@ -643,9 +653,12 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\        dof = texture(uDofTex, vUv).rgb;
     \\    }
     \\
-    \\    vec3 bloomTight = texture(uBloomTightTex, vUv).rgb;
-    \\    vec3 bloomWide = texture(uBloomWideTex, vUv).rgb;
-    \\    vec3 bloom = (bloomTight * 0.65 + bloomWide * 0.55) * uBloomIntensity;
+    \\    vec3 bloom = vec3(0.0);
+    \\    if (uBloomIntensity > 0.0001) {
+    \\        vec3 bloomTight = texture(uBloomTightTex, vUv).rgb;
+    \\        vec3 bloomWide = texture(uBloomWideTex, vUv).rgb;
+    \\        bloom = (bloomTight * 0.65 + bloomWide * 0.55) * uBloomIntensity;
+    \\    }
     \\
     \\    float alpha = 1.0;
     \\    vec3 hdr;
@@ -696,7 +709,7 @@ pub const PASSES_FRAG = GLSL_HEADER ++
     \\vec3 linearToSrgb(vec3 lin) {
     \\    vec3 c = clamp(lin, 0.0, 1.0);
     \\    vec3 lo = c * 12.92;
-    \\    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
     \\    return mix(lo, hi, step(vec3(0.0031308), c));
     \\}
     \\

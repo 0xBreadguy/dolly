@@ -8719,3 +8719,76 @@ test "WS-C follow-up: set_meta rejects wrong JSON types and fractional fps witho
         try std.testing.expectEqualStrings("0.1", after.stage().schema_version);
     }
 }
+
+test "pipeline normal-incidence Schlick Fresnel produces no NaN black-square bloom artifact (#23)" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+
+    const w: u32 = 1920;
+    const h: u32 = 1080;
+    var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+    defer pipeline.deinit();
+
+    const tw: u32 = 256;
+    const th: u32 = 144;
+    const tex_px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(tex_px);
+    for (0..tw * th) |i| {
+        tex_px[i * 4 + 0] = 240;
+        tex_px[i * 4 + 1] = 240;
+        tex_px[i * 4 + 2] = 240;
+        tex_px[i * 4 + 3] = 255;
+    }
+
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, tex_px, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ ui_tex, ui_tex };
+
+    var s = stage_mod.makePreset("fresnel-nan-repro", .macro_reveal);
+    s.surface.virtual_resolution = .{ 1440, 810 };
+    s.surface.subpixel_layout = "oled_stripe";
+    s.lens.focal_length_mm = 85.0;
+    // Place camera perpendicularly facing the center of the UI plane so
+    // normalize(uCamPos - vWorldPos) hits exact (0, 0, 1) on the plane.
+    var kfs = [_]stage_mod.Keyframe{.{
+        .id = "normal_incidence",
+        .t_sec = 0.0,
+        .easing = "linear",
+        .camera = .{
+            .position = .{ 0.0, 0.01, 3.15 },
+            .target = .{ 0.0, 0.0, 0.0 },
+            .roll_deg = 0.0,
+        },
+        .overrides = .{
+            .focus_point_uv = .{ 0.48, 0.46 },
+            .aperture_fstop = 3.4,
+        },
+    }};
+    s.keyframes = &kfs;
+
+    const buf = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf);
+
+    for ([_]f32{ 0.22, 0.0 }) |bloom_intensity| {
+        s.film.bloom_intensity = bloom_intensity;
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+        const out = pipeline.renderFrame(&s, &eval, &state_textures, .film, .{ .dof_taps = 32 }, false);
+        pipeline.readbackRgba8(out.fbo, buf);
+
+        // Every pixel inside the central 50% of the frame lies well inside the uniform bright UI plane.
+        var dark_count: usize = 0;
+        var y: u32 = h / 4;
+        while (y < (h * 3) / 4) : (y += 1) {
+            var x: u32 = w / 4;
+            while (x < (w * 3) / 4) : (x += 1) {
+                const idx = (@as(usize, y) * w + x) * 4;
+                if (buf[idx + 0] < 120 or buf[idx + 1] < 120 or buf[idx + 2] < 120) {
+                    dark_count += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), dark_count);
+    }
+}

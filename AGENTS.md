@@ -6,7 +6,7 @@ If you want to *use* Dolly to make a film from an agent rather than change its c
 
 ## What this is
 
-Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln) (`v1.0.0`), a separate repo pinned in `build.zig.zon`.
+Dolly turns UI screenshots into macro 3D product films. It's a Zig CLI plus a native studio app. It renders with a fixed GLES 3.x / OpenGL 4.1 Core HDR pipeline, mixes audio with a deterministic pure-CPU 48 kHz engine, and hands encoding to an external `ffmpeg`. The UI and GPU host is [Kiln](https://github.com/0xBreadguy/kiln) (`v1.1.0`), a separate repo pinned in `build.zig.zon`.
 
 Supports **Linux** (EGL + GLES 3.x) and **macOS** (CGL + OpenGL 4.1 Core; tested on Apple Silicon arm64 in CI).
 
@@ -95,6 +95,6 @@ Add a test in `src/tests.zig` for behaviour you change. Name it after the area o
 - GPU and ffmpeg tests **skip** when a headless EGL/CGL context or `ffmpeg` is missing, so a green local run can hide them. Run with `DOLLY_TEST_STRICT=1` and `--summary all` before claiming a render or audio change passes.
 - GitHub's macOS runners have no GPU, so CI renders with Apple's Software Renderer, which exports films with intermittent stale frames that GPU Macs don't produce ([#17](https://github.com/0xBreadguy/dolly/issues/17)). Film frame checks guarded by `filmFramesMustPass` in `src/tests.zig` log their report on that renderer instead of failing. Check film output on a real GPU, and don't widen that exception to make other tests pass.
 - On macOS, OpenGL 4.1 Core shaders use `#version 410 core` (via `shaders.GLSL_HEADER`), and `textures.zig` allocates mip chains with `glTexImage2D` instead of `glTexStorage2D` (OpenGL 4.2). Keep every fullscreen draw bound to a VAO, and avoid duplicate `LC_RPATH` entries in `build.zig` (macOS `dyld` aborts on duplicates).
-- The first build fetches Kiln (`v1.0.0`) and bakes the studio font atlas. The `[kiln-bake-atlas]` summary line on stdout (from Kiln `v0.5.0+`) is normal output, not an error.
+- The first build fetches Kiln (`v1.1.0`) and bakes the studio font atlas. The `[kiln-bake-atlas]` summary line on stdout (from Kiln `v0.5.0+`) is normal output, not an error.
 - MCP tool paths (`png_path`, `out_path`, `report_path`) resolve against the server's working directory, not the project folder.
 - `dolly capture` adds `--no-sandbox` only when running as root or when `DOLLY_NO_SANDBOX=1` is set; set `DOLLY_BROWSER` if Chromium isn't on `PATH`.

@@ -141,3 +141,16 @@ The [independent production review](diagnostics/issue-17-production-review.md) c
 - **Regression coverage:** added a deterministic 50,000-camera telephoto/large-plane sweep against both fused and unfused shader arithmetic, real 16:9 border-centre assertions at 8K/4K/1080p, and a panned 200 mm / 2.5 cm full 1080p GPU coverage case. The thin-strip tests remain, with the real-projection cases closing their aspect-ratio blind spot.
 
 After these corrections, all five focused issue #17 tests pass on hardware and forced software, and the expanded strict hardware suite passes `118/118` (exit `0`). Format checking and the ReleaseFast build also exit `0`. Real 16:9 transparent exports on the M4 Pro at 4K (`200 mm`, depth `0.05 m`, pan `0.6, 0.3`) and 8K (`85 mm`, same depth/pan) have alpha `255` on every pixel, including all four outer borders.
+
+Final source validation for `e323c80` (subsequent changes are documentation only):
+
+| Check | Final result |
+| --- | --- |
+| Full strict hardware suite | `118/118`, no skips, exit `0` |
+| Same compiled full test binary under forced Apple Software Renderer, `ISSUE17_CLIP` explicitly unset | `118/118`, no skips, exit `0` |
+| Focused geometry/border tests on both renderers | `5/5` each, exit `0` |
+| Format check and ReleaseFast build | Exit `0` each |
+| Full-size 4K close-macro transparent export on Apple Software Renderer | Exit `0`; alpha `255` everywhere, no uncovered border pixels |
+| Full-size 4K and 8K close-macro transparent exports on M4 Pro | Exit `0`; alpha `255` everywhere, no uncovered border pixels |
+
+The full suite includes export cue verification, audio and film determinism, shared Studio consumers, and the new rounding/coverage regressions. The provider review is preserved as a historical assessment of its reviewed source; F1–F3 were resolved by the parent and verified against the actual production renderer. No branch was pushed or PR opened. The previously listed platform gaps and far-plane/Stage-gizmo limits remain.

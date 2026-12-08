@@ -5,6 +5,8 @@ Source revision: `2afd4b831db1ddd33a8df25f56eb5b2aad77031c` (v0.3.1).
 
 **Recommendation:** extend Dolly's CPU geometry clipping from the near plane to the full camera frustum. A diagnostic prototype fixes both affected film tests on the locally forced Apple Software Renderer. This document and its probe are investigation artifacts; the production renderer and test exceptions are unchanged.
 
+**Status:** fixed by full-frustum CPU clipping in `renderer/pipeline.zig`; see [Production fix validation](#production-fix-validation) at the end. The sections up to it are the original investigation record.
+
 ## Finding
 
 The observed corruption starts in Pass 1: a UI triangle disappears and exposes the backdrop. It is already visible in a synchronous CPU `glReadPixels` capture immediately after the UI draw, before DoF, bloom, film grading, PBO readback, or ffmpeg. The apparent stale frames are therefore not solely an export/readback problem.
@@ -87,3 +89,29 @@ For focused tests, build each filter normally and run the resulting compiled `te
 ## Limits
 
 This proves a local workaround on Apple's software renderer and narrows the failure to scene geometry. It is not a shipped fix. The prototype has not been run on the original macOS-15 CI host, Linux, Intel/AMD Macs, or the full Studio/render suite. The production clipper's exact margin, pixel parity at frame edges, capacity bounds, and compatibility with all grazing-camera cases still need validation. No full-suite claim is made for this investigation.
+
+## Production fix validation
+
+Added after the fix, 2026-12-08. The production clipper differs from the probe on purpose, following an independent geometry audit:
+
+- `clipPlaneQuadToFrustum` clips the 4-vertex quad (not individual triangles) in float64: near view depth first (`NEAR_CLIP_DEPTH_M`, unchanged), then far view depth `FAR_CLIP_DEPTH_M = FAR_PLANE_M - 0.5`, then the four side planes. The probe's uniform `0.9999 * w ± z` would have culled every plane farther than about 80 m and thinned the near margin 100x.
+- Side planes use `|x|, |y| <= (1 - 5e-5) * w - slack`. The 5e-5 inset is 0.19 px at the 7680 px export limit. `slack` bounds the shader's own float32 error, computed per camera; on the starter presets the total edge inset stays at or below 6.1e-5 NDC (0.23 px at 7680 px). It only grows for very long lenses within a few centimetres of the near plane.
+- Surviving corners are emitted bit-exact, and the wholly-inside case emits the original quad. UVs come from the quad's exact affine map. A new vertex that float32 rounding pushes outside half the margin is stepped inward one ulp at a time. Coincident vertices and zero-area triangles are dropped. Scratch holds 16 vertices (theoretical maximum 10, so 24 fan vertices), and overflow is guarded.
+- The segment-cache epoch is now `dolly-seg-cache-v3`, so segments rendered before the fix are never reused.
+
+Validation, without `ISSUE17_CLIP` (forced software here means only `DYLD_INSERT_LIBRARIES` pointed at the probe, with the compiled test binary run directly):
+
+| Check | Result |
+| --- | --- |
+| New CPU test (3000-camera sweep, long lenses, far, grazing and outside cases; float32 shader emulation with and without FMA) | Pass |
+| New GPU test: moving full-frame solid UI, coverage MRT read after Pass 1 on all 48 frames | Pass on M4 Pro and on forced software. With near-only clipping restored as a mutation, it fails on software (19/48 frames lose one or both triangles) and passes on hardware |
+| New GPU test: outermost pixel columns and rows at 7680 and 4320 px | Pass. A 2e-4 inset mutation leaves both 8K border columns uncovered |
+| Segment cache and WS-C film tests with `filmFramesMustPass` removed | Pass on forced software |
+| `DOLLY_TEST_STRICT=1 zig build test --summary all` | 116/116 on M4 Pro; same binary 116/116 on forced software |
+| `--verify-studio` on forced software | PASS, 10 states |
+| `dolly render` of the repro above, forced software | Old binary: cues FAIL (2/3, 196.7 ms), min frame PSNR 18.7 dB against hardware. Fixed: cues PASS (3/3), min 41.1 dB (hardware re-render: 42.2 dB) |
+| 4K hardware stills, old vs fixed, `macro_reveal` t = 0, 1, 2 s | Mean abs RGB8 difference 0.004 to 0.006, border max 8, a handful of isolated subpixel-emitter pixels; t = 4 s (wholly inside) bit-identical |
+
+With the fix in place, leave `ISSUE17_CLIP` unset: the probe still forces the software renderer, and its experimental clipping is no longer needed.
+
+Not covered: GitHub's macOS-15 runner, Linux/Mesa, Intel or AMD Macs. Stage-mode gizmo `GL_LINES` are not clipped by this fix and may still drop on Apple's software renderer.

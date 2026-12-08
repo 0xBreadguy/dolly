@@ -47,7 +47,7 @@ pub const NEAR_PLANE_M: f32 = 0.02;
 pub const FAR_PLANE_M: f32 = 100.0;
 /// Slight inward margin past `NEAR_PLANE_M` so CPU-clipped UI quad vertices stay
 /// strictly inside `gl_Position.z >= -gl_Position.w` after float32 vertex math
-/// (prevents Apple's OpenGL Software Renderer from dropping subsequent draws).
+/// (Apple's OpenGL Software Renderer mishandles UI triangles crossing the clip volume; #17).
 const NEAR_CLIP_DEPTH_M: f32 = NEAR_PLANE_M + 1e-4;
 
 pub const PlaneVert = extern struct {
@@ -73,66 +73,297 @@ pub const BASE_PLANE_QUAD = blk: {
     };
 };
 
+/// Relative inset for the left/right/bottom/top planes: CPU-clipped vertices satisfy
+/// `|clip.x|, |clip.y| <= (1 - FRUSTUM_GUARD_REL) * clip.w`, so after `WINDOW_VERT`
+/// recomputes `gl_Position` in float32 (with or without FMA) they stay strictly inside
+/// the GL clip volume and the driver never clips the UI plane itself (issue #17: Apple's
+/// OpenGL Software Renderer can drop perspective UI triangles that cross the clip
+/// volume). Lower bound: float32 rounding of the clipped local coordinates; 5e-5 leaves
+/// headroom where 1e-5..2e-5 still spilled in a 100k-camera audit (the side planes also
+/// subtract a per-camera float32 error bound; see `frustumClipPlanes`). Upper bound: the
+/// inset is `FRUSTUM_GUARD_REL * width / 2` px, 0.19 px at the 7680 px export limit,
+/// well inside the 0.5 px that keeps the outermost pixel centres covered.
+pub const FRUSTUM_GUARD_REL: f64 = 5e-5;
+/// Far bound for CPU clipping, in view depth. Float32 `w - z` near the far plane has
+/// ~7.6e-6 ulps, so a bound just under `FAR_PLANE_M` could still round past
+/// `gl_Position.z > gl_Position.w`; 0.5 m keeps ~13 ulps while losing 0.5% of the range.
+pub const FAR_CLIP_DEPTH_M: f64 = FAR_PLANE_M - 0.5;
+
+/// A convex quad clipped by six half-spaces gains at most one vertex per plane: a 10-gon,
+/// or 24 vertices once fan-triangulated.
+pub const CONVEX_CLIP_POLY_BOUND: usize = 4 + 6;
+/// Clip scratch capacity. Rounding can make a polygon very slightly non-convex, so a
+/// plane nearly aligned with an edge may add a second crossing pair; the headroom
+/// absorbs that instead of dropping the plane. Overflow still emits nothing.
+pub const MAX_CLIPPED_PLANE_POLY: usize = 16;
+/// Fan triangulation of a `MAX_CLIPPED_PLANE_POLY`-gon; also the plane VBO capacity.
+pub const MAX_CLIPPED_PLANE_VERTS: usize = (MAX_CLIPPED_PLANE_POLY - 2) * 3;
+
 pub const ClippedPlaneTris = struct {
-    verts: [9]PlaneVert = undefined,
+    verts: [MAX_CLIPPED_PLANE_VERTS]PlaneVert = undefined,
     count: usize = 0,
 };
 
-fn planeVertViewDepth(v: PlaneVert, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4) f32 {
-    const wx = v.x * plane_w;
-    const wy = v.y * plane_h;
-    const view_z = view[2] * wx + view[6] * wy + view[14];
-    return -view_z;
+/// Signed distance `a*x + b*y + c` of a UI-plane point (local quad coordinates) to one
+/// clip half-space; >= 0 is inside. View depth and clip coordinates are affine in local
+/// (x, y) because the plane sits at world z = 0, so linear interpolation is exact.
+const ClipPlane = struct {
+    a: f64,
+    b: f64,
+    c: f64,
+
+    fn at(self: ClipPlane, x: f64, y: f64) f64 {
+        return self.a * x + self.b * y + self.c;
+    }
+};
+
+/// Bound on the float32 error of row `r` of `WINDOW_VERT`'s `uProj * (uView * world)` over
+/// the inflated quad: two chained 4-term dot products (plus the `aPos * uPlaneSize`
+/// rounding) err by at most ~(5 + 4) * 2^-24 of the sum of absolute products; 16 * 2^-24
+/// adds headroom and covers fused or unfused multiply-adds.
+fn clipRowF32ErrorBound(r: usize, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) f64 {
+    const reach: f64 = 0.5 + 0.015; // max |x|, |y| of BASE_PLANE_QUAD
+    var sum: f64 = 0;
+    for (0..4) |k| {
+        const eye_mag = @abs(@as(f64, view[k])) * @abs(@as(f64, plane_w)) * reach +
+            @abs(@as(f64, view[4 + k])) * @abs(@as(f64, plane_h)) * reach +
+            @abs(@as(f64, view[12 + k]));
+        sum += @abs(@as(f64, proj[k * 4 + r])) * eye_mag;
+    }
+    return sum * (16.0 / 16777216.0);
 }
 
-/// Clips the inflated 3D UI quad against `view_depth >= NEAR_CLIP_DEPTH_M` on the CPU
-/// (Sutherland-Hodgman against 1 half-space -> convex 0..5-gon -> fan of 0..3 triangles).
-/// When all 4 corners are in front of the near plane, emits the exact unclipped 2-triangle quad.
-pub fn clipQuadToNearPlane(
+/// Row `r` of `proj * view * (x * plane_w, y * plane_h, 0, 1)` as an affine function of (x, y).
+fn clipRow(r: usize, plane_w: f32, plane_h: f32, view: *const cam_mod.Mat4, proj: *const cam_mod.Mat4) ClipPlane {
+    var out: ClipPlane = .{ .a = 0, .b = 0, .c = 0 };
+    for (0..4) |k| {
+        const p: f64 = proj[k * 4 + r];
+        out.a += p * @as(f64, view[k]) * @as(f64, plane_w);
+        out.b += p * @as(f64, view[4 + k]) * @as(f64, plane_h);
+        out.c += p * @as(f64, view[12 + k]);
+    }
+    return out;
+}
+
+/// Near depth, far depth, then -x, +x, -y, +y. Near goes first so every surviving point
+/// has `clip.w = view depth >= near_m > 0` before the side planes are tested. Side planes
+/// are `(1 - xy_eps) * w -/+ row - slack >= 0`, where `slack` bounds the shader's float32
+/// error in `w` and `row` (~1e-6 NDC in ordinary shots; it only widens the inset for very
+/// long lenses close to the near plane).
+fn frustumClipPlanes(
     plane_w: f32,
     plane_h: f32,
     view: *const cam_mod.Mat4,
+    proj: *const cam_mod.Mat4,
+    near_m: f64,
+    far_m: f64,
+    xy_eps: f64,
+) [6]ClipPlane {
+    const depth: ClipPlane = .{
+        .a = -@as(f64, view[2]) * @as(f64, plane_w),
+        .b = -@as(f64, view[6]) * @as(f64, plane_h),
+        .c = -@as(f64, view[14]),
+    };
+    const w = clipRow(3, plane_w, plane_h, view, proj);
+    const w_err = clipRowF32ErrorBound(3, plane_w, plane_h, view, proj);
+    const k = 1.0 - xy_eps;
+    var planes: [6]ClipPlane = undefined;
+    planes[0] = .{ .a = depth.a, .b = depth.b, .c = depth.c - near_m };
+    planes[1] = .{ .a = -depth.a, .b = -depth.b, .c = far_m - depth.c };
+    for ([_]usize{ 0, 1 }, 0..) |row_i, i| {
+        const row = clipRow(row_i, plane_w, plane_h, view, proj);
+        // Absolute slack so the shader's own float32 error can't push |x| past w.
+        const slack = w_err + clipRowF32ErrorBound(row_i, plane_w, plane_h, view, proj);
+        planes[2 + 2 * i] = .{ .a = k * w.a + row.a, .b = k * w.b + row.b, .c = k * w.c + row.c - slack };
+        planes[3 + 2 * i] = .{ .a = k * w.a - row.a, .b = k * w.b - row.b, .c = k * w.c - row.c - slack };
+    }
+    return planes;
+}
+
+fn insideAll(planes: *const [6]ClipPlane, x: f64, y: f64) bool {
+    for (planes) |pl| {
+        if (!(pl.at(x, y) >= 0.0)) return false;
+    }
+    return true;
+}
+
+/// `BASE_PLANE_QUAD`'s UV is an affine function of local (x, y) (an axis-aligned
+/// rectangle), so clipped vertices take their UV from their final position: exact,
+/// perspective-correct, and immune to drift from repeated interpolation.
+const PlaneUvMap = struct {
+    du_dx: f64,
+    du_dy: f64,
+    u0: f64,
+    dv_dx: f64,
+    dv_dy: f64,
+    v0: f64,
+
+    fn uv(self: PlaneUvMap, x: f64, y: f64) [2]f32 {
+        return .{
+            @floatCast(self.u0 + self.du_dx * x + self.du_dy * y),
+            @floatCast(self.v0 + self.dv_dx * x + self.dv_dy * y),
+        };
+    }
+};
+
+const PLANE_UV_MAP: PlaneUvMap = blk: {
+    const q = BASE_PLANE_QUAD;
+    if (q[0].y != q[1].y or q[0].x != q[3].x or q[2].x != q[1].x or q[2].y != q[3].y) {
+        @compileError("BASE_PLANE_QUAD must be an axis-aligned rectangle");
+    }
+    const x0: f64 = q[0].x;
+    const y0: f64 = q[0].y;
+    const dx: f64 = @as(f64, q[1].x) - x0;
+    const dy: f64 = @as(f64, q[3].y) - y0;
+    const du_dx = (@as(f64, q[1].u) - q[0].u) / dx;
+    const du_dy = (@as(f64, q[3].u) - q[0].u) / dy;
+    const dv_dx = (@as(f64, q[1].v) - q[0].v) / dx;
+    const dv_dy = (@as(f64, q[3].v) - q[0].v) / dy;
+    break :blk .{
+        .du_dx = du_dx,
+        .du_dy = du_dy,
+        .u0 = @as(f64, q[0].u) - du_dx * x0 - du_dy * y0,
+        .dv_dx = dv_dx,
+        .dv_dy = dv_dy,
+        .v0 = @as(f64, q[0].v) - dv_dx * x0 - dv_dy * y0,
+    };
+};
+
+const NO_CORNER: u8 = 0xff;
+
+const ClipPoint = struct {
+    x: f64,
+    y: f64,
+    /// Index into `BASE_PLANE_QUAD` for an original corner (emitted bit-exact), else `NO_CORNER`.
+    corner: u8,
+};
+
+/// Clips the inflated 3D UI quad to the camera frustum on the CPU and returns a triangle
+/// fan with the quad's winding (0..8 triangles for a convex result). Sutherland-Hodgman
+/// in float64 against `view_depth >= NEAR_CLIP_DEPTH_M`, `view_depth <= FAR_CLIP_DEPTH_M`
+/// and the side planes inset by `FRUSTUM_GUARD_REL`. Surviving corners are emitted
+/// exactly; new vertices are cast to float32 once and, if rounding moved one outside half
+/// the margin (very long lenses close to the near plane), stepped inward one ulp at a
+/// time. Coincident vertices and zero-area triangles are dropped. When every corner is
+/// already inside, emits the exact unclipped 2-triangle quad. Non-finite cameras or
+/// overflowing scratch (impossible for consistent float signs) emit nothing.
+pub fn clipPlaneQuadToFrustum(
+    plane_w: f32,
+    plane_h: f32,
+    view: *const cam_mod.Mat4,
+    proj: *const cam_mod.Mat4,
 ) ClippedPlaneTris {
-    var poly: [5]PlaneVert = undefined;
-    var poly_len: usize = 0;
-
-    var depths: [4]f32 = undefined;
-    for (BASE_PLANE_QUAD, 0..) |v, i| {
-        depths[i] = planeVertViewDepth(v, plane_w, plane_h, view) - NEAR_CLIP_DEPTH_M;
-    }
-
-    for (0..4) |i| {
-        const curr = BASE_PLANE_QUAD[i];
-        const next = BASE_PLANE_QUAD[(i + 1) % 4];
-        const d_curr = depths[i];
-        const d_next = depths[(i + 1) % 4];
-        const curr_in = d_curr >= 0.0;
-        const next_in = d_next >= 0.0;
-
-        if (curr_in) {
-            poly[poly_len] = curr;
-            poly_len += 1;
-        }
-        if (curr_in != next_in and d_curr != 0.0 and d_next != 0.0) {
-            const denom = d_curr - d_next;
-            const t = if (@abs(denom) > 1e-9) std.math.clamp(d_curr / denom, 0.0, 1.0) else 0.5;
-            poly[poly_len] = .{
-                .x = curr.x + (next.x - curr.x) * t,
-                .y = curr.y + (next.y - curr.y) * t,
-                .u = curr.u + (next.u - curr.u) * t,
-                .v = curr.v + (next.v - curr.v) * t,
-            };
-            poly_len += 1;
-        }
-    }
-
     var out: ClippedPlaneTris = .{};
-    if (poly_len < 3) return out;
+    const planes = frustumClipPlanes(plane_w, plane_h, view, proj, NEAR_CLIP_DEPTH_M, FAR_CLIP_DEPTH_M, FRUSTUM_GUARD_REL);
+    for (planes) |pl| {
+        if (!std.math.isFinite(pl.a) or !std.math.isFinite(pl.b) or !std.math.isFinite(pl.c)) return out;
+    }
+
+    // Fast path, tested against the same inset planes: the exact original quad.
+    var all_inside = true;
+    for (BASE_PLANE_QUAD) |v| {
+        if (!insideAll(&planes, v.x, v.y)) all_inside = false;
+    }
+    if (all_inside) {
+        const fan = [_]usize{ 0, 1, 2, 0, 2, 3 };
+        for (fan, 0..) |vi, i| out.verts[i] = BASE_PLANE_QUAD[vi];
+        out.count = fan.len;
+        return out;
+    }
+
+    var poly: [MAX_CLIPPED_PLANE_POLY]ClipPoint = undefined;
+    var next: [MAX_CLIPPED_PLANE_POLY]ClipPoint = undefined;
+    for (BASE_PLANE_QUAD, 0..) |v, i| poly[i] = .{ .x = v.x, .y = v.y, .corner = @intCast(i) };
+    var poly_len: usize = BASE_PLANE_QUAD.len;
+
+    for (planes) |pl| {
+        var next_len: usize = 0;
+        for (0..poly_len) |i| {
+            const curr = poly[i];
+            const nxt = poly[(i + 1) % poly_len];
+            const d_curr = pl.at(curr.x, curr.y);
+            const d_next = pl.at(nxt.x, nxt.y);
+            const curr_in = d_curr >= 0.0;
+            const next_in = d_next >= 0.0;
+
+            if (curr_in) {
+                if (next_len == next.len) return out;
+                next[next_len] = curr;
+                next_len += 1;
+            }
+            // A vertex exactly on the plane is kept as-is; never emit a duplicate of it.
+            if (curr_in != next_in and d_curr != 0.0 and d_next != 0.0) {
+                if (next_len == next.len) return out;
+                const t = std.math.clamp(d_curr / (d_curr - d_next), 0.0, 1.0);
+                next[next_len] = .{
+                    .x = curr.x + (nxt.x - curr.x) * t,
+                    .y = curr.y + (nxt.y - curr.y) * t,
+                    .corner = NO_CORNER,
+                };
+                next_len += 1;
+            }
+        }
+        if (next_len < 3) return out;
+        @memcpy(poly[0..next_len], next[0..next_len]);
+        poly_len = next_len;
+    }
+
+    // Cast once. Check what the GPU will actually see against half the margins.
+    const safety = frustumClipPlanes(
+        plane_w,
+        plane_h,
+        view,
+        proj,
+        NEAR_PLANE_M + 0.5 * (@as(f64, NEAR_CLIP_DEPTH_M) - NEAR_PLANE_M),
+        FAR_PLANE_M - 0.5 * (FAR_PLANE_M - FAR_CLIP_DEPTH_M),
+        0.5 * FRUSTUM_GUARD_REL,
+    );
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    for (poly[0..poly_len]) |p| {
+        cx += p.x;
+        cy += p.y;
+    }
+    cx /= @floatFromInt(poly_len);
+    cy /= @floatFromInt(poly_len);
+    const cx32: f32 = @floatCast(cx);
+    const cy32: f32 = @floatCast(cy);
+
+    var emit: [MAX_CLIPPED_PLANE_POLY]PlaneVert = undefined;
+    var emit_len: usize = 0;
+    for (poly[0..poly_len]) |p| {
+        var v: PlaneVert = undefined;
+        if (p.corner != NO_CORNER) {
+            v = BASE_PLANE_QUAD[p.corner];
+        } else {
+            var x: f32 = @floatCast(p.x);
+            var y: f32 = @floatCast(p.y);
+            var steps: usize = 0;
+            while (steps < 64 and !insideAll(&safety, x, y)) : (steps += 1) {
+                x = std.math.nextAfter(f32, x, cx32);
+                y = std.math.nextAfter(f32, y, cy32);
+            }
+            const uv = PLANE_UV_MAP.uv(x, y);
+            v = .{ .x = x, .y = y, .u = uv[0], .v = uv[1] };
+        }
+        if (!std.math.isFinite(v.x) or !std.math.isFinite(v.y) or !std.math.isFinite(v.u) or !std.math.isFinite(v.v)) return out;
+        if (emit_len > 0 and emit[emit_len - 1].x == v.x and emit[emit_len - 1].y == v.y) continue;
+        emit[emit_len] = v;
+        emit_len += 1;
+    }
+    while (emit_len > 0 and emit[emit_len - 1].x == emit[0].x and emit[emit_len - 1].y == emit[0].y) emit_len -= 1;
+    if (emit_len < 3) return out;
+
     var i: usize = 1;
-    while (i + 1 < poly_len) : (i += 1) {
-        out.verts[out.count + 0] = poly[0];
-        out.verts[out.count + 1] = poly[i];
-        out.verts[out.count + 2] = poly[i + 1];
+    while (i + 1 < emit_len) : (i += 1) {
+        const a = emit[0];
+        const b = emit[i];
+        const c = emit[i + 1];
+        const area = (@as(f64, b.x) - a.x) * (@as(f64, c.y) - a.y) - (@as(f64, b.y) - a.y) * (@as(f64, c.x) - a.x);
+        if (area == 0.0) continue;
+        out.verts[out.count + 0] = a;
+        out.verts[out.count + 1] = b;
+        out.verts[out.count + 2] = c;
         out.count += 3;
     }
     return out;
@@ -257,7 +488,7 @@ pub const Pipeline = struct {
         gl.glGenBuffers(1, &self.plane_vbo);
         gl.glBindVertexArray(self.plane_vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, 9 * @sizeOf(PlaneVert), null, gl.GL_DYNAMIC_DRAW);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, MAX_CLIPPED_PLANE_VERTS * @sizeOf(PlaneVert), null, gl.GL_DYNAMIC_DRAW);
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, @sizeOf(PlaneVert), null);
         gl.glEnableVertexAttribArray(1);
@@ -778,7 +1009,7 @@ pub const Pipeline = struct {
             setVec3(self.win_prog, "uCycOuter", s.stage.cyclorama_outer);
             setVec2(self.win_prog, "uViewportRes", .{ w_f, h_f });
 
-            const clipped_quad = clipQuadToNearPlane(plane_w, plane_h, &view);
+            const clipped_quad = clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj);
             if (clipped_quad.count >= 3) {
                 gl.glBindVertexArray(self.plane_vao);
                 gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);

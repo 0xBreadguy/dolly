@@ -1,6 +1,7 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
+const sample_assets = @import("../project/sample_assets.zig");
 
 pub const CaptureOptions = struct {
     url: []const u8,
@@ -13,6 +14,36 @@ pub const CaptureOptions = struct {
     state_interval_sec: f64 = 2.0,
     update_stage: bool = true,
     use_gpu: bool = false,
+    /// Keep unmodified starter sample frames even when captured states replace them.
+    keep_starter_frames: bool = false,
+    /// Asked immediately before starter frames are deleted; `true` keeps them. The CLI passes a
+    /// live-Studio probe: a `dolly open` Studio's undo history can restore a stage that still
+    /// references the starter frames, and a Studio may start while the browser capture runs.
+    live_studio_probe: ?LiveStudioProbe = null,
+};
+
+/// Callback that reports whether a live Studio serves `project_dir`. Lets the CLI inject the
+/// agent-bridge socket probe without this module importing the agent or Kiln layers.
+pub const LiveStudioProbe = struct {
+    ctx: ?*const anyopaque = null,
+    func: *const fn (ctx: ?*const anyopaque, allocator: std.mem.Allocator, project_dir: []const u8) bool,
+
+    pub fn serving(self: LiveStudioProbe, allocator: std.mem.Allocator, project_dir: []const u8) bool {
+        return self.func(self.ctx, allocator, project_dir);
+    }
+};
+
+/// When starter sample frames must survive a capture sync.
+pub const StarterFrameGuard = struct {
+    keep: bool = false,
+    live_studio_probe: ?LiveStudioProbe = null,
+
+    /// Evaluated at cleanup time, never cached, so a Studio that started mid-capture still counts.
+    pub fn shouldKeep(self: StarterFrameGuard, allocator: std.mem.Allocator, project_dir: []const u8) bool {
+        if (self.keep) return true;
+        const probe = self.live_studio_probe orelse return false;
+        return probe.serving(allocator, project_dir);
+    }
 };
 
 pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
@@ -21,18 +52,27 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
         .url = args[0],
     };
 
+    const value_flags = [_][]const u8{ "--dir", "--out", "--scale", "--wait-ms", "--script", "--size" };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (i + 1 >= args.len) {
+            for (value_flags) |vf| {
+                if (std.mem.eql(u8, arg, vf)) return error.MissingFlagValue;
+            }
+        }
         if ((std.mem.eql(u8, arg, "--dir") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
             i += 1;
             opts.project_dir = args[i];
         } else if (std.mem.eql(u8, arg, "--scale") and i + 1 < args.len) {
             i += 1;
-            opts.scale = try std.fmt.parseInt(u32, args[i], 10);
+            // Recommended `--scale 3|4` (1280x720 -> 4K or 5K). Any whole number goes to
+            // Chromium's `deviceScaleFactor` as it did in v0.2.0 (0 keeps the browser's own
+            // scale); digits only, like `init`/`meta`.
+            opts.scale = stage_mod.parseStrictUnsigned(u32, args[i]) orelse return error.InvalidScale;
         } else if (std.mem.eql(u8, arg, "--wait-ms") and i + 1 < args.len) {
             i += 1;
-            opts.wait_ms = try std.fmt.parseInt(u32, args[i], 10);
+            opts.wait_ms = stage_mod.parseStrictUnsigned(u32, args[i]) orelse return error.InvalidWaitMs;
         } else if (std.mem.eql(u8, arg, "--script") and i + 1 < args.len) {
             i += 1;
             opts.script_path = args[i];
@@ -40,11 +80,9 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
             opts.use_gpu = true;
         } else if (std.mem.eql(u8, arg, "--size") and i + 1 < args.len) {
             i += 1;
-            var it = std.mem.splitScalar(u8, args[i], 'x');
-            const ws = it.next() orelse return error.InvalidSize;
-            const hs = it.next() orelse return error.InvalidSize;
-            opts.width = try std.fmt.parseInt(u32, ws, 10);
-            opts.height = try std.fmt.parseInt(u32, hs, 10);
+            const size = stage_mod.parseStrictSize(args[i]) orelse return error.InvalidSize;
+            opts.width = size[0];
+            opts.height = size[1];
         } else {
             return error.UnknownFlag;
         }
@@ -467,17 +505,32 @@ pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
     }
 
     if (opts.update_stage) {
-        try syncCapturedStatesIntoStage(allocator, opts.project_dir, opts.width, opts.height, captured);
+        try syncCapturedStatesIntoStageGuarded(allocator, opts.project_dir, opts.width, opts.height, captured, .{
+            .keep = opts.keep_starter_frames,
+            .live_studio_probe = opts.live_studio_probe,
+        });
     }
     return captured.len;
 }
 
-fn syncCapturedStatesIntoStage(
+pub fn syncCapturedStatesIntoStage(
     allocator: std.mem.Allocator,
     project_dir: []const u8,
     logical_w: u32,
     logical_h: u32,
     captured: []const CapturedState,
+    keep_starter_frames: bool,
+) !void {
+    return syncCapturedStatesIntoStageGuarded(allocator, project_dir, logical_w, logical_h, captured, .{ .keep = keep_starter_frames });
+}
+
+pub fn syncCapturedStatesIntoStageGuarded(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    logical_w: u32,
+    logical_h: u32,
+    captured: []const CapturedState,
+    starter_guard: StarterFrameGuard,
 ) !void {
     const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
     defer allocator.free(stage_path);
@@ -494,6 +547,21 @@ fn syncCapturedStatesIntoStage(
     else
         stage_mod.makePreset(std.Io.Dir.path.basename(project_dir), .macro_reveal);
 
+    // Track whether the existing project only contained starter sample states so we can clean out
+    // unused, unmodified starter sample PNGs after updating stage.json (never touching user art).
+    var had_starter_studio = false;
+    var had_starter_palette = false;
+    var all_prior_were_starters = loaded_opt != null and s.states.len > 0;
+    for (s.states) |st| {
+        if (std.mem.eql(u8, st.source, sample_assets.SAMPLE_STUDIO_REL)) {
+            had_starter_studio = true;
+        } else if (std.mem.eql(u8, st.source, sample_assets.SAMPLE_PALETTE_REL)) {
+            had_starter_palette = true;
+        } else {
+            all_prior_were_starters = false;
+        }
+    }
+
     var new_states = try allocator.alloc(stage_mod.UiState, captured.len);
     defer allocator.free(new_states);
     var new_cues: std.ArrayList(stage_mod.Cue) = .empty;
@@ -507,8 +575,12 @@ fn syncCapturedStatesIntoStage(
     }
 
     var max_state_t: f64 = 0.0;
+    var new_uses_studio = false;
+    var new_uses_palette = false;
     for (captured, 0..) |cap, i| {
         max_state_t = @max(max_state_t, cap.t_sec);
+        if (std.mem.eql(u8, cap.rel_path, sample_assets.SAMPLE_STUDIO_REL)) new_uses_studio = true;
+        if (std.mem.eql(u8, cap.rel_path, sample_assets.SAMPLE_PALETTE_REL)) new_uses_palette = true;
         new_states[i] = .{
             .id = cap.id,
             .label = cap.label,
@@ -547,4 +619,17 @@ fn syncCapturedStatesIntoStage(
     s.cues = new_cues.items;
     s.surface.virtual_resolution = .{ logical_w, logical_h };
     try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    // Clean out unused starter sample frames ONLY when replacing starter sample states, ONLY when
+    // the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames, and
+    // never while a live Studio could undo back to a stage that references them (re-checked here,
+    // after the capture, not when it started).
+    if (all_prior_were_starters and !starter_guard.shouldKeep(allocator, project_dir)) {
+        if (had_starter_studio and !new_uses_studio) {
+            _ = sample_assets.removeIfUnmodifiedSampleFrame(allocator, project_dir, sample_assets.SAMPLE_STUDIO_FILE) catch {};
+        }
+        if (had_starter_palette and !new_uses_palette) {
+            _ = sample_assets.removeIfUnmodifiedSampleFrame(allocator, project_dir, sample_assets.SAMPLE_PALETTE_FILE) catch {};
+        }
+    }
 }

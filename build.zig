@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
     });
     kiln_build.linkDesktop(exe, target);
     linkPng(b, exe, target, true);
+    linkMacosObjc(exe, target);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -79,6 +80,7 @@ pub fn build(b: *std.Build) void {
     });
     kiln_build.linkHeadless(unit_tests, target);
     linkPng(b, unit_tests, target, false);
+    linkMacosObjc(unit_tests, target);
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit and headless EGL/CGL/Studio tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -116,6 +118,14 @@ fn addMacosSearchPaths(
         addPrefixPaths(b, mod, "/opt/homebrew");
         addPrefixPaths(b, mod, "/usr/local");
     }
+}
+
+/// `src/studio/macos_activity.zig` (App Nap opt-out) calls the Objective-C runtime and
+/// `NSProcessInfo` directly. Frameworks add no LC_RPATH entries.
+fn linkMacosObjc(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag != .macos) return;
+    step.root_module.linkFramework("Foundation", .{});
+    step.root_module.linkSystemLibrary("objc", .{});
 }
 
 fn linkPng(

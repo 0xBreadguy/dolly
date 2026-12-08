@@ -152,3 +152,53 @@ pub fn raycastUiPlane(
         .inside_plane = u >= 0.0 and u <= 1.0 and v >= 0.0 and v <= 1.0,
     };
 }
+
+/// Projection of a UI-plane point (`plane_uv` in `[0..1]^2`, top-left origin) into camera
+/// view depth and viewport-normalized UV `[u, v]` (top-left origin).
+pub const PlaneProjection = struct {
+    distance_m: f32,
+    viewport_uv: [2]f32,
+    plane_uv: [2]f32,
+    in_viewport: bool,
+};
+
+/// Projects a UI-plane point (`plane_uv` in `[0..1]^2`) on the `z = 0` plane into the active
+/// camera's linear view depth and normalized viewport UV. Returns `null` if the point lies
+/// behind (or too close to) the camera plane.
+pub fn projectPlaneUvToViewport(
+    eye: Vec3,
+    target: Vec3,
+    roll_deg: f32,
+    focal_length_mm: f32,
+    aspect: f32,
+    plane_uv: [2]f32,
+    plane_w: f32,
+    plane_h: f32,
+) ?PlaneProjection {
+    const view = lookAtWithRoll(eye, target, roll_deg);
+    const right = Vec3{ view[0], view[4], view[8] };
+    const up = Vec3{ view[1], view[5], view[9] };
+    const fwd = Vec3{ -view[2], -view[6], -view[10] };
+
+    const world = planePointFromUv(plane_uv, plane_w, plane_h);
+    const delta = sub(world, eye);
+    const cz = dot(delta, fwd);
+    if (!std.math.isFinite(cz) or cz <= 0.01) return null;
+
+    const cx = dot(delta, right);
+    const cy = dot(delta, up);
+    const half_h = @tan(verticalFovRad(focal_length_mm) * 0.5);
+    const half_w = half_h * @max(0.1, aspect);
+    const ndc_x = cx / (cz * half_w);
+    const ndc_y = cy / (cz * half_h);
+    const vp_u = (ndc_x + 1.0) * 0.5;
+    const vp_v = (1.0 - ndc_y) * 0.5;
+    if (!std.math.isFinite(vp_u) or !std.math.isFinite(vp_v)) return null;
+
+    return .{
+        .distance_m = @max(0.05, cz),
+        .viewport_uv = .{ vp_u, vp_v },
+        .plane_uv = plane_uv,
+        .in_viewport = vp_u >= 0.0 and vp_u <= 1.0 and vp_v >= 0.0 and vp_v <= 1.0,
+    };
+}

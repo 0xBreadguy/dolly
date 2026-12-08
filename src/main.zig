@@ -9,8 +9,10 @@ const verify_cues = @import("export/verify_cues.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const gl_mod = @import("renderer/gl.zig");
 const studio_app = @import("studio/app.zig");
+const studio_recorder = @import("studio/recorder.zig");
 const mcp_server = @import("mcp/server.zig");
 const capture_mod = @import("capture/capture.zig");
+const agent_bridge = @import("agent/bridge.zig");
 const audio_mixer = @import("audio/mixer.zig");
 const audio_wav = @import("audio/wav.zig");
 
@@ -19,8 +21,12 @@ const USAGE =
     \\
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
+    \\                   [--duration <sec, 2..600; scored 2..300>] [--fps 24|30|60]
+    \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
     \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
+    \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
+    \\                    [--codec h264|hevc10|prores4444] [--audio | --no-audio] [--log <mcp-log.jsonl>]]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
     \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
@@ -31,7 +37,7 @@ const USAGE =
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
-    \\  dolly mcp <dir> [--attach | --headless]
+    \\  dolly mcp <dir> [--attach | --headless] [--gpu]
     \\  dolly inspect <dir>
     \\  dolly --version
     \\
@@ -72,10 +78,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     } else if (std.mem.eql(u8, cmd, "init")) {
         try cmdInit(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "meta")) {
+        try cmdMeta(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "capture")) {
         try cmdCapture(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "open")) {
-        try cmdOpen(allocator, args[2..], stderr);
+        try cmdOpen(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "bounce")) {
@@ -102,9 +110,10 @@ fn failExit(stderr: *std.Io.Writer, comptime fmt: []const u8, args: anytype) nor
 }
 
 fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) !void {
-    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir> [--attach | --headless]\n", .{});
+    if (args.len < 1) failExit(stderr, "Usage: dolly mcp <dir> [--attach | --headless] [--gpu]\n", .{});
     const dir = args[0];
     var attach_mode: mcp_server.AttachMode = .auto;
+    var headless_gpu = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -114,13 +123,19 @@ fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.I
         } else if (std.mem.eql(u8, args[i], "--headless")) {
             if (attach_mode == .attach) failExit(stderr, "Cannot combine --attach and --headless.\n", .{});
             attach_mode = .headless;
+        } else if (std.mem.eql(u8, args[i], "--gpu")) {
+            headless_gpu = true;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly mcp`.\n", .{args[i]});
         }
     }
+    if (attach_mode == .attach and headless_gpu) {
+        failExit(stderr, "Cannot combine --attach and --gpu (live Studio already uses its GPU).\n", .{});
+    }
 
     var srv = mcp_server.McpServer.initWithOptions(allocator, dir, .{
         .attach_mode = attach_mode,
+        .headless_gpu = headless_gpu,
     }) catch |err| {
         if (err == error.NoLiveStudioSocket) {
             failExit(stderr, "No live `dolly open` Studio window found for '{s}' (--attach requires a running Studio).\n", .{dir});
@@ -135,9 +150,22 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
     if (args.len < 1) {
         failExit(stderr, "Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]\n", .{});
     }
-    const opts = capture_mod.parseCliArgs(args) catch |err| {
+    var opts = capture_mod.parseCliArgs(args) catch |err| {
+        if (err == error.MissingFlagValue) {
+            failExit(stderr, "Missing value for {s} in `dolly capture`.\n", .{args[args.len - 1]});
+        }
+        switch (err) {
+            error.InvalidScale => failExit(stderr, "Invalid --scale: expected a whole number (3 or 4 recommended).\n", .{}),
+            error.InvalidWaitMs => failExit(stderr, "Invalid --wait-ms: expected a whole number of milliseconds (digits only).\n", .{}),
+            error.InvalidSize => failExit(stderr, "Invalid --size: expected WxH with non-zero whole numbers (e.g. 1280x720).\n", .{}),
+            else => {},
+        }
         failExit(stderr, "Invalid `dolly capture` arguments: {s}\n", .{@errorName(err)});
     };
+    // A live Studio's undo history can restore a stage that still references the starter frames,
+    // so leave them on disk while one serves this project. The probe runs right before cleanup,
+    // after the browser capture, so a Studio opened mid-capture counts too.
+    opts.live_studio_probe = .{ .func = agent_bridge.liveStudioServing };
 
     const count = try capture_mod.run(allocator, opts);
     try stdout.print("Captured {d} state(s) from {s} @ {d}x{d} (@{d}x -> {d}x{d}px{s}) into {s}/frames\n", .{
@@ -189,21 +217,118 @@ fn cmdVerifyCues(allocator: std.mem.Allocator, args: []const []const u8, stdout:
     if (!report.ok) std.process.exit(1);
 }
 
-fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) !void {
+fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly open <dir> [--verify-studio <out_dir>]\n", .{});
+        failExit(stderr, "Usage: dolly open <dir> [--verify-studio <out_dir>] [--record <script.json> --out <film.mp4> ...]\n", .{});
     }
     const dir = args[0];
     var verify_out: ?[]const u8 = null;
+    var record_script: ?[]const u8 = null;
+    var record_out: ?[]const u8 = null;
+    var record_log: ?[]const u8 = null;
+    var record_w: ?u32 = null;
+    var record_h: ?u32 = null;
+    var record_dpr: ?f32 = null;
+    var record_fps: ?u32 = null;
+    var record_codec: render_4k.VideoCodec = .h264;
+    var record_audio: ?bool = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--verify-studio") and i + 1 < args.len) {
             i += 1;
             verify_out = args[i];
+        } else if (std.mem.eql(u8, args[i], "--record") and i + 1 < args.len) {
+            i += 1;
+            record_script = args[i];
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            record_out = args[i];
+        } else if (std.mem.eql(u8, args[i], "--log") and i + 1 < args.len) {
+            i += 1;
+            record_log = args[i];
+        } else if (std.mem.eql(u8, args[i], "--size") and i + 1 < args.len) {
+            i += 1;
+            var it = std.mem.splitScalar(u8, args[i], 'x');
+            const ws = it.next() orelse failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            const hs = it.next() orelse failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            record_w = std.fmt.parseInt(u32, ws, 10) catch failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+            record_h = std.fmt.parseInt(u32, hs, 10) catch failExit(stderr, "Invalid --size '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--dpr") and i + 1 < args.len) {
+            i += 1;
+            record_dpr = std.fmt.parseFloat(f32, args[i]) catch failExit(stderr, "Invalid --dpr '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--fps") and i + 1 < args.len) {
+            i += 1;
+            record_fps = std.fmt.parseInt(u32, args[i], 10) catch failExit(stderr, "Invalid --fps '{s}'.\n", .{args[i]});
+        } else if (std.mem.eql(u8, args[i], "--codec") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "h264")) {
+                record_codec = .h264;
+            } else if (std.mem.eql(u8, args[i], "hevc10")) {
+                record_codec = .hevc10;
+            } else if (std.mem.eql(u8, args[i], "prores4444")) {
+                record_codec = .prores4444;
+            } else {
+                failExit(stderr, "Invalid --codec '{s}' for `dolly open --record` (expected h264, hevc10, or prores4444).\n", .{args[i]});
+            }
+        } else if (std.mem.eql(u8, args[i], "--audio")) {
+            record_audio = true;
+        } else if (std.mem.eql(u8, args[i], "--no-audio")) {
+            record_audio = false;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly open`.\n", .{args[i]});
         }
+    }
+
+    if (verify_out != null and record_script != null) {
+        failExit(stderr, "Cannot combine --verify-studio and --record.\n", .{});
+    }
+    // Checked before the desktop window or `--verify-studio` starts (v0.2.0 rejected a stray `--out` too).
+    if (studio_recorder.strayRecordOnlyFlag(args[1..])) |f| {
+        failExit(stderr, "{s} only works with `dolly open <dir> --record <script.json> --out <film.mp4>`.\n", .{f});
+    }
+
+    if (record_script) |script_path| {
+        const out_path = record_out orelse failExit(stderr, "`dolly open --record` requires --out <film.mp4>.\n", .{});
+        var failure: studio_recorder.RecordFailure = .{};
+        const summary = studio_recorder.run(allocator, .{
+            .project_dir = dir,
+            .script_path = script_path,
+            .out_path = out_path,
+            .width = record_w,
+            .height = record_h,
+            .dpr = record_dpr,
+            .fps = record_fps,
+            .codec = record_codec,
+            .audio = record_audio,
+            .log_path = record_log,
+            .failure = &failure,
+        }) catch |err| {
+            // Nothing was published and the project's stage.json was never written.
+            const reason = if (failure.len > 0) failure.message() else @errorName(err);
+            if (err == error.Interrupted) {
+                stderr.print("Recording interrupted; {s} was left untouched.\n", .{out_path}) catch {};
+            } else {
+                stderr.print("Recording failed ({s}): {s}\n", .{ @errorName(err), reason }) catch {};
+            }
+            if (failure.partialLog().len > 0) {
+                stderr.print("The MCP calls made before it stopped are in {s}\n", .{failure.partialLog()}) catch {};
+            }
+            stderr.flush() catch {};
+            std.process.exit(if (err == error.Interrupted) studio_recorder.interruptExitCode() else 1);
+        };
+        try stdout.print("Recorded Studio session -> {s} ({d}x{d} @ {d}fps, {d} frames, {d} MCP call(s), {d} human event(s), {s}, {d:.1} ms)\n", .{
+            out_path,
+            summary.width,
+            summary.height,
+            summary.fps,
+            summary.frames_recorded,
+            summary.mcp_calls,
+            summary.human_events,
+            @tagName(summary.readback_path),
+            summary.elapsed_ms,
+        });
+        return;
     }
 
     if (verify_out) |out_dir| {
@@ -213,24 +338,61 @@ fn cmdOpen(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.
     }
 }
 
+/// Returns the value after a value-taking flag, or exits with "Missing value for --flag" instead of
+/// letting the flag fall through to "Unknown flag".
+fn flagValue(args: []const []const u8, i: *usize, cmd: []const u8, stderr: *std.Io.Writer) []const u8 {
+    if (i.* + 1 >= args.len) failExit(stderr, "Missing value for {s} in `dolly {s}`.\n", .{ args[i.*], cmd });
+    i.* += 1;
+    return args[i.*];
+}
+
+fn parseFpsArg(value: []const u8, stderr: *std.Io.Writer) u32 {
+    const f = stage_mod.parseStrictUnsigned(u32, value) orelse failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+    return stage_mod.validateFps(f) catch failExit(stderr, "Invalid --fps '{s}': must be 24, 30, or 60.\n", .{value});
+}
+
 fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]\n", .{});
+        failExit(stderr, "Usage: dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored] [--duration <sec>] [--fps 24|30|60]\n", .{});
     }
     const dir = args[0];
     var preset: stage_mod.PresetKind = .macro_reveal;
     var scored = false;
+    var duration_sec: ?f64 = null;
+    var fps: ?u32 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--preset") and i + 1 < args.len) {
-            i += 1;
-            preset = try stage_mod.PresetKind.fromString(args[i]);
-        } else if (std.mem.eql(u8, args[i], "--scored")) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--preset")) {
+            const v = flagValue(args, &i, "init", stderr);
+            preset = stage_mod.PresetKind.fromString(v) catch
+                failExit(stderr, "Invalid --preset '{s}' (expected macro_reveal, cinematic_orbit, focus_rack, or hero_tilt).\n", .{v});
+        } else if (std.mem.eql(u8, arg, "--scored")) {
             scored = true;
+        } else if (std.mem.eql(u8, arg, "--duration")) {
+            const v = flagValue(args, &i, "init", stderr);
+            const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
+            duration_sec = d;
+        } else if (std.mem.eql(u8, arg, "--fps")) {
+            fps = parseFpsArg(flagValue(args, &i, "init", stderr), stderr);
         } else {
-            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{args[i]});
+            failExit(stderr, "Unknown flag '{s}' for `dolly init`.\n", .{arg});
         }
+    }
+    // Checked after parsing because `--scored` may come after `--duration`.
+    if (duration_sec) |d| {
+        stage_mod.validateInitDuration(d, scored) catch |err| switch (err) {
+            error.ScoredDurationTooLong => failExit(stderr, "Invalid --duration '{d}': scored starters support up to {d} seconds (the soundtrack is bounced in memory). Use a shorter --duration or drop --scored.\n", .{
+                d,
+                stage_mod.MAX_SCORED_INIT_DURATION_SEC,
+            }),
+            else => failExit(stderr, "Invalid --duration '{d}': must be between {d} and {d} seconds.\n", .{
+                d,
+                stage_mod.MIN_INIT_DURATION_SEC,
+                stage_mod.MAX_DURATION_SEC,
+            }),
+        };
     }
 
     const frames_dir = try std.Io.Dir.path.join(allocator, &.{ dir, "frames" });
@@ -244,13 +406,107 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     try safe_fs.ensureDirPath(out_dir);
 
     const project_name = std.Io.Dir.path.basename(dir);
-    const s = if (scored) stage_mod.makeScoredPreset(project_name, preset) else stage_mod.makePreset(project_name, preset);
-    try stage_mod.saveAtomic(allocator, stage_path, &s);
+    var built = try stage_mod.makePresetWithOptions(allocator, project_name, preset, scored, duration_sec, fps);
+    defer built.deinit();
+    try stage_mod.saveAtomic(allocator, stage_path, &built.stage);
     try sample_assets.generateSampleFrames(allocator, frames_dir);
 
     try stdout.print("Initialized Dolly project in {s}\n", .{dir});
-    try stdout.print("  stage:  {s} (preset={s}, schema=v{s}{s})\n", .{ stage_path, @tagName(preset), s.schema_version, if (scored) ", scored" else "" });
+    try stdout.print("  stage:  {s} (preset={s}, duration={d:.2}s @ {d}fps, schema=v{s}{s})\n", .{
+        stage_path,
+        @tagName(preset),
+        built.stage.meta.duration_sec,
+        built.stage.meta.fps,
+        built.stage.schema_version,
+        if (scored) ", scored" else "",
+    });
     try stdout.print("  frames: {s}/01-studio.png, 02-command-palette.png (3840x2160 @4x)\n", .{frames_dir});
+}
+
+fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]\n", .{});
+    }
+    const dir = args[0];
+    var duration_sec: ?f64 = null;
+    var fps: ?u32 = null;
+    var seed: ?u32 = null;
+    var name: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--duration")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            const d = stage_mod.parseStrictDecimal(v) orelse failExit(stderr, "Invalid --duration '{s}': expected seconds as a plain decimal (e.g. 6 or 7.5).\n", .{v});
+            stage_mod.validateDuration(d) catch failExit(stderr, "Invalid --duration '{s}': must be in (0, {d}] seconds.\n", .{ v, stage_mod.MAX_DURATION_SEC });
+            duration_sec = d;
+        } else if (std.mem.eql(u8, arg, "--fps")) {
+            fps = parseFpsArg(flagValue(args, &i, "meta", stderr), stderr);
+        } else if (std.mem.eql(u8, arg, "--seed")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            seed = stage_mod.parseStrictUnsigned(u32, v) orelse failExit(stderr, "Invalid --seed '{s}': expected a whole number from 0 to 4294967295.\n", .{v});
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            const v = flagValue(args, &i, "meta", stderr);
+            if (v.len == 0) failExit(stderr, "Invalid --name: must be non-empty.\n", .{});
+            name = v;
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly meta`.\n", .{arg});
+        }
+    }
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
+    defer allocator.free(stage_path);
+    var loaded = stage_mod.loadFromFile(allocator, stage_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => failExit(stderr, "No Dolly project at '{s}' ({s} not found). Run `dolly init {s}` first.\n", .{ dir, stage_path, dir }),
+        else => return err,
+    };
+    defer loaded.deinit();
+
+    // Only write when a value actually changes, so a no-op leaves stage.json byte-identical (and an
+    // older schema version untouched).
+    var s = loaded.stage().*;
+    const changed = stage_mod.applyMetaEdit(&s, .{ .duration_sec = duration_sec, .fps = fps, .seed = seed, .name = name });
+    if (changed) {
+        try stage_mod.saveAtomic(allocator, stage_path, &s);
+    }
+
+    // A new fps moves the frame grid too, so it can strand items just like a new duration.
+    if (duration_sec != null or fps != null) {
+        const past = stage_mod.pastEnd(&s, s.meta.duration_sec, s.meta.fps);
+        if (past.any()) {
+            try stderr.print("warning: duration {d:.2}s at {d} fps leaves", .{ s.meta.duration_sec, s.meta.fps });
+            var sep: []const u8 = " ";
+            if (past.keyframes > 0) {
+                try stderr.print("{s}{d} keyframe(s)", .{ sep, past.keyframes });
+                sep = ", ";
+            }
+            if (past.states > 0) {
+                try stderr.print("{s}{d} state(s)", .{ sep, past.states });
+                sep = ", ";
+            }
+            if (past.cues > 0) {
+                try stderr.print("{s}{d} cue(s)", .{ sep, past.cues });
+                sep = ", ";
+            }
+            if (past.stem_ends > 0) {
+                try stderr.print("{s}{d} stem envelope(s)", .{ sep, past.stem_ends });
+            }
+            try stderr.writeAll(" past the end. They are kept but will not play; retime them or extend --duration.\n");
+            try stderr.flush();
+        }
+    }
+
+    try stdout.print("Meta ({s}): name={s} duration={d:.2}s fps={d} resolution={d}x{d} seed={d}{s}\n", .{
+        stage_path,
+        s.meta.name,
+        s.meta.duration_sec,
+        s.meta.fps,
+        s.meta.resolution[0],
+        s.meta.resolution[1],
+        s.meta.seed,
+        if (changed) "" else " (unchanged)",
+    });
 }
 
 fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {

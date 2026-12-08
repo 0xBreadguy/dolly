@@ -28,12 +28,14 @@ const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
 const vp_bridge = @import("viewport_bridge.zig");
+const cam_mod = @import("../renderer/camera.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gl_mod = @import("../renderer/gl.zig");
 const wav_mod = @import("../audio/wav.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
 const export_job_mod = @import("export_job.zig");
+const macos_activity = @import("macos_activity.zig");
 const params = @import("params.zig");
 const passes_mod = @import("passes.zig");
 const ui_mod = @import("ui.zig");
@@ -58,7 +60,7 @@ pub const GUT: f32 = 224;
 pub const INSET: f32 = 14;
 pub const EXPORT_FILE = "film-4k.mp4";
 
-const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
+pub const CLEAR_COLOR: [4]f32 = .{ 11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0 };
 
 pub const Menu = enum { none, presets, easing };
 
@@ -213,6 +215,13 @@ pub const StudioApp = struct {
     /// When true (headless `--verify-studio` / pure-CPU MCP), disables wall-clock watcher
     /// debounce and async background bounces so every virtual frame is 100% deterministic.
     deterministic_headless: bool = false,
+    /// Set by the headless MCP server (`dolly mcp --headless`), whose loupe telemetry measures
+    /// `uv` in the film's aspect rather than Studio's picture. The Studio `set_loupe virtual_px`
+    /// action aims in the same aspect so its result matches that telemetry.
+    loupe_in_film_aspect: bool = false,
+    /// True only under `dolly open --record`: exports are refused (button, Enter, `export_start`,
+    /// agent clicks on `export.render` / `export.retry`) so a scripted film never writes to the project.
+    recording: bool = false,
 
     // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
@@ -247,10 +256,23 @@ pub const StudioApp = struct {
     ui_dirty: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, null);
+    }
+
+    /// `dolly open --record`: runs Studio on a private `stage.json` copy at `stage_path` so saves
+    /// never touch `<project_dir>/stage.json`. Assets still resolve against `project_dir`.
+    pub fn initWithStagePath(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, stage_path);
+    }
+
+    fn initInner(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: ?[]const u8) !*StudioApp {
         const self = try allocator.create(StudioApp);
         errdefer allocator.destroy(self);
 
-        const session = try watcher_mod.StageSession.init(allocator, project_dir);
+        const session = if (stage_path) |sp|
+            try watcher_mod.StageSession.initWithStagePath(allocator, project_dir, sp)
+        else
+            try watcher_mod.StageSession.init(allocator, project_dir);
         self.* = .{
             .allocator = allocator,
             .session = session,
@@ -340,7 +362,7 @@ pub const StudioApp = struct {
         if (self.agent_policy == .inspect) return false;
         if ((std.mem.eql(u8, act_in.action, "export_start") or
             std.mem.eql(u8, act_in.target_id, "export.render") or
-            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.isAnyExportRunning())
+            std.mem.eql(u8, act_in.target_id, "export.retry")) and (self.recording or self.isAnyExportRunning()))
         {
             return false;
         }
@@ -370,15 +392,48 @@ pub const StudioApp = struct {
     fn ensureFocusedVisible(self: *StudioApp) void {
         const fid = self.focusedId() orelse return;
         const sem = self.sem_ptr orelse return;
-        const layout = self.layout_ptr orelse return;
-        const node = sem.find(fid) orelse return;
-        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return;
-        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return;
-        // Only auto-scroll if the focused node lies inside the inspector's horizontal column.
-        if (node.bounds.x + node.bounds.w < panel.x or node.bounds.x > panel.x + panel.w) return;
+        _ = self.scrollInspectorTargetIntoView(sem, fid);
+    }
+
+    /// If `target_id` resolves to a non-occluded, non-disabled node inside the scrollable
+    /// inspector that is clipped outside the visible viewport rect, scrolls it cleanly into view
+    /// and returns `true` so callers can re-layout before dispatching `kiln_act`.
+    pub fn viewportLogicalRect(self: *const StudioApp) kiln.gfx.viewport.LogicalRect {
+        if (self.layout_ptr) |layout| {
+            if (ui_mod.rectOf(layout, clay_mod.id("stage.viewport"))) |r| {
+                return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+            }
+        }
+        return .{
+            .x = self.metrics.pic_x,
+            .y = TOPBAR_H + 1.0 + self.metrics.pic_y,
+            .w = self.metrics.pic_w,
+            .h = self.metrics.pic_h,
+        };
+    }
+
+    pub fn scrollInspectorTargetIntoView(
+        self: *StudioApp,
+        sem: *const semantics_mod.SemanticTree,
+        target_id: []const u8,
+    ) bool {
+        const layout = self.layout_ptr orelse return false;
+        const node = switch (sem.resolveTarget(target_id)) {
+            .found => |n| n,
+            .not_found, .ambiguous => return false,
+        };
+        if (node.visible or node.occluded or node.disabled) return false;
+        const panel = ui_mod.rectOf(layout, clay_mod.id("inspector")) orelse return false;
+        const content = ui_mod.rectOf(layout, clay_mod.id("inspector.content")) orelse return false;
+        // Only auto-scroll if the target node lies inside the inspector's horizontal column.
+        if (node.bounds.x + node.bounds.w < panel.x or node.bounds.x > panel.x + panel.w) return false;
         self.inspector_scroll.setExtents(panel.w, panel.h, content.w, content.h);
+        if (!self.inspector_scroll.canScrollY()) return false;
         const rel_y = node.bounds.y - content.y;
-        _ = self.inspector_scroll.ensureVisibleY(rel_y, node.bounds.h, 16.0);
+        const changed = self.inspector_scroll.ensureVisibleY(rel_y, node.bounds.h, 16.0);
+        self.inspector_scroll.velocity = .{ 0.0, 0.0 };
+        if (changed) self.ui_dirty = true;
+        return changed;
     }
 
     pub fn cachedCurves(self: *StudioApp, lane_w: f32) *const CurveCache {
@@ -698,6 +753,10 @@ pub const StudioApp = struct {
     }
 
     fn startExport(self: *StudioApp) void {
+        if (self.recording) {
+            self.setNotice(false, "Exports are off while recording a script.", .{});
+            return;
+        }
         if (self.isAnyExportRunning()) {
             self.setNotice(false, "An export is already running.", .{});
             return;
@@ -2102,26 +2161,56 @@ pub const StudioApp = struct {
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "set_loupe")) {
-            self.vp.loupe_enabled = true;
-            self.vp.mode = .film;
-            if (act_in.args.len >= 2) {
-                const u = std.fmt.parseFloat(f32, act_in.args[0]) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
+            if (act_in.value) |txt| {
+                const trimmed = std.mem.trim(u8, txt, " \t");
+                if (std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) {
+                    self.vp.loupe_enabled = false;
+                    return .ok;
+                }
+                if (std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) {
+                    self.vp.loupe_enabled = true;
+                    self.vp.mode = .film;
+                    return .ok;
+                }
+            }
+            // Validate the whole request before committing anything: agent-batch rollback restores
+            // the stage, not `vp.loupe_enabled` / `vp.mode`, so a refused aim must change nothing.
+            var next_uv: ?[2]f32 = null;
+            if (act_in.args.len >= 3 and std.mem.eql(u8, act_in.args[0], "virtual_px")) {
+                const vx = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_virtual_px" };
+                const vy = std.fmt.parseFloat(f32, act_in.args[2]) catch return .{ .err = "invalid_virtual_px" };
+                const eval = self.vp.currentEval();
+                // Aim in the aspect the loupe telemetry measures: Studio's picture live (and in
+                // `--record`), the film's `meta.resolution` under `dolly mcp --headless`.
+                const aim_aspect = if (self.loupe_in_film_aspect) vp_bridge.filmAspect(&self.session.current) else self.vp.last_vp_aspect;
+                const proj = vp_bridge.projectVirtualPx(
+                    &self.session.current,
+                    &eval,
+                    self.vp.plane_aspect,
+                    aim_aspect,
+                    .{ vx, vy },
+                ) catch |err| return .{ .err = switch (err) {
+                    error.InvalidVirtualPx => "invalid_virtual_px",
+                    error.VirtualPxOutOfBounds => "virtual_px_out_of_bounds",
+                    error.TargetBehindCamera => "target_behind_camera",
+                } };
+                if (!proj.in_viewport) return .{ .err = "target_out_of_frame" };
+                next_uv = proj.viewport_uv;
+            } else if (act_in.args.len >= 2) {
+                next_uv = parseLoupeUv(act_in.args[0], act_in.args[1]) catch |err| return .{ .err = loupeUvErrCode(err) };
             } else if (act_in.value) |txt| {
                 var it = std.mem.splitScalar(u8, txt, ',');
-                const us = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const vs = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const u = std.fmt.parseFloat(f32, us) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, vs) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
+                const us = it.next() orelse return .{ .err = "invalid_uv" };
+                const vs = it.next() orelse return .{ .err = "invalid_uv" };
+                next_uv = parseLoupeUv(us, vs) catch |err| return .{ .err = loupeUvErrCode(err) };
             }
+            self.vp.loupe_enabled = true;
+            self.vp.mode = .film;
+            if (next_uv) |uv| self.vp.loupe_uv = uv;
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
-            if (self.isAnyExportRunning()) return .{ .err = "action_refused" };
+            if (self.recording or self.isAnyExportRunning()) return .{ .err = "action_refused" };
             self.perform(.export_start);
             return .ok;
         }
@@ -2131,6 +2220,22 @@ pub const StudioApp = struct {
         }
 
         return .{ .err = "action_not_handled" };
+    }
+
+    /// Parses a `set_loupe` viewport UV. Out-of-range values are an error, never clamped.
+    fn parseLoupeUv(us: []const u8, vs: []const u8) error{ InvalidUv, UvOutOfBounds }![2]f32 {
+        const u = std.fmt.parseFloat(f32, std.mem.trim(u8, us, " ")) catch return error.InvalidUv;
+        const v = std.fmt.parseFloat(f32, std.mem.trim(u8, vs, " ")) catch return error.InvalidUv;
+        if (!std.math.isFinite(u) or !std.math.isFinite(v)) return error.InvalidUv;
+        if (u < 0.0 or u > 1.0 or v < 0.0 or v > 1.0) return error.UvOutOfBounds;
+        return .{ u, v };
+    }
+
+    fn loupeUvErrCode(err: error{ InvalidUv, UvOutOfBounds }) []const u8 {
+        return switch (err) {
+            error.InvalidUv => "invalid_uv",
+            error.UvOutOfBounds => "uv_out_of_bounds",
+        };
     }
 
     fn eventSource(ev: host_types.Event) host_types.InputSource {
@@ -2186,7 +2291,7 @@ pub const StudioApp = struct {
     // Per-frame update
     // -----------------------------------------------------------------------
 
-    fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
+    pub fn updateCb(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.clock_sec = time_secs;
         const reloaded = if (self.deterministic_headless) false else self.session.tick(false);
@@ -2447,7 +2552,7 @@ pub const StudioApp = struct {
         ui_mod.close();
     }
 
-    fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+    pub fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
         const self: *StudioApp = @ptrCast(@alignCast(raw));
         self.layout_ptr = layout;
         self.sem_ptr = sem;
@@ -2547,13 +2652,187 @@ pub const StudioApp = struct {
     }
 };
 
+/// Shared human/scripted input router bridging `kiln.host.types.Event` into Clay pointer state,
+/// `Renderer.routeViewportInputCheckedWithSource`, Glass Witness loupe tracking, and `StudioApp`.
+/// Used identically by interactive `dolly open` and headless scripted `dolly open --record`.
+pub const StudioInputRouter = struct {
+    picture_drag: bool = false,
+    last_mouse_x: f32 = 0.0,
+    last_mouse_y: f32 = 0.0,
+
+    pub fn dispatch(
+        self: *StudioInputRouter,
+        app: *StudioApp,
+        layout: *clay_mod.LayoutContext,
+        sem: *const semantics_mod.SemanticTree,
+        renderer: *kiln.gfx.renderer.Renderer,
+        ev: host_types.Event,
+    ) void {
+        switch (ev) {
+            .quit => {},
+            .resize => |r| {
+                layout.setDimensions(r.logical_w, r.logical_h);
+                app.ui_dirty = true;
+            },
+            .window_focus => |wf| {
+                if (!wf.focused) {
+                    self.picture_drag = false;
+                    app.picture_drag = false;
+                }
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+            .pointer_move => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, app.isDragging() or self.picture_drag);
+                if (app.isDragging()) {
+                    StudioApp.onEventCb(app, ev);
+                    app.ui_dirty = true;
+                } else if (renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0, p.source)) {
+                    app.ui_dirty = true;
+                } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
+                    if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
+                        app.vp.loupe_uv = uv;
+                        app.ui_dirty = true;
+                    }
+                }
+            },
+            .pointer_down => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, true);
+                if (app.wantsPointer(p.x, p.y)) {
+                    StudioApp.onEventCb(app, ev);
+                } else {
+                    StudioApp.onEventCb(app, ev);
+                    if (renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods), p.source)) {
+                        self.picture_drag = true;
+                        app.picture_drag = true;
+                    }
+                }
+                app.ui_dirty = true;
+            },
+            .pointer_up => |p| {
+                self.last_mouse_x = p.x;
+                self.last_mouse_y = p.y;
+                layout.setPointerState(p.x, p.y, false);
+                if (self.picture_drag) {
+                    _ = renderer.routeViewportInputCheckedWithSource(layout, sem, .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods), p.source);
+                    self.picture_drag = false;
+                    app.picture_drag = false;
+                }
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+            .wheel => |w| {
+                if (!app.wheel(w.x, w.y, w.dy)) {
+                    _ = renderer.routeViewportInputCheckedWithSource(layout, sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods), w.source);
+                }
+                app.ui_dirty = true;
+            },
+            .key_down, .key_up, .text_input, .paste, .file_drop => {
+                StudioApp.onEventCb(app, ev);
+                app.ui_dirty = true;
+            },
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
-// Desktop window (`dolly open <dir>`)
+// Desktop window (`dolly open <dir>`) + occlusion-resilient loop policy
 // ---------------------------------------------------------------------------
+
+pub const SDL_WINDOW_OCCLUDED: u64 = 0x0000000000000004;
+pub const SDL_WINDOW_HIDDEN: u64 = 0x0000000000000008;
+pub const SDL_WINDOW_MINIMIZED: u64 = 0x0000000000000040;
+
+/// Pure state machine governing `dolly open`'s frame pacing and swap suppression while the
+/// window is occluded, minimized, hidden, or behind a locked screen. Skipping `swapBuffers()`
+/// while occluded prevents macOS/Wayland vsync stalls from starving `LiveStudioHost.pollDrain()`.
+pub const WindowLoopPolicy = struct {
+    occluded: bool = false,
+    last_present_sec: f64 = -1.0,
+    /// When visible and idle, refresh at 4 Hz so exposed window regions never stay stale.
+    idle_heartbeat_sec: f64 = 0.25,
+
+    pub const OcclusionTransition = enum {
+        unchanged,
+        entered_occluded,
+        became_visible,
+    };
+
+    pub fn isFlagsOccluded(flags: u64) bool {
+        return (flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0;
+    }
+
+    pub fn updateOcclusion(self: *WindowLoopPolicy, next_occluded: bool) OcclusionTransition {
+        if (next_occluded == self.occluded) return .unchanged;
+        self.occluded = next_occluded;
+        return if (next_occluded) .entered_occluded else .became_visible;
+    }
+
+    /// The pacer's wait, except that a visible window with a paint pending (the first frame,
+    /// or just made visible again) never waits. The pacer's status can still be the settled
+    /// `-1` from an occluded iteration, which would otherwise block in `SDL_WaitEvent` (no
+    /// socket) or delay the paint by the 50 ms socket cap. A visible iteration with
+    /// `!has_rendered or ui_dirty` always does a full render and clears both, so this can't spin.
+    pub fn pacerWaitMs(self: *const WindowLoopPolicy, pacer_wait_ms: i32, has_rendered: bool, ui_dirty: bool) i32 {
+        if (!self.occluded and (!has_rendered or ui_dirty)) return 0;
+        return pacer_wait_ms;
+    }
+
+    pub fn waitTimeoutMs(
+        self: *const WindowLoopPolicy,
+        has_server: bool,
+        has_clients: bool,
+        has_pending_writes: bool,
+        raw_wait_ms: i32,
+    ) i32 {
+        if (has_pending_writes) return 1;
+        if (self.occluded) {
+            if (has_clients) return 4;
+            // While the pacer still reports motion (`raw_wait_ms == 0`: playback, springs,
+            // scroll momentum) keep a 16 ms cadence; once settled, wake no more often than a
+            // visible idle Studio does.
+            if (has_server) return if (raw_wait_ms == 0) 16 else 50;
+            return 50;
+        }
+        if (!has_server) return raw_wait_ms;
+        const socket_cap_ms: i32 = if (has_clients) 8 else 50;
+        return if (raw_wait_ms < 0) socket_cap_ms else @min(raw_wait_ms, socket_cap_ms);
+    }
+
+    pub fn shouldPresent(
+        self: *const WindowLoopPolicy,
+        has_rendered: bool,
+        ui_dirty: bool,
+        moving: bool,
+        saw_event: bool,
+        agent_cmds: usize,
+        elapsed_sec: f64,
+    ) bool {
+        if (self.occluded) return false;
+        if (!has_rendered or ui_dirty or moving or saw_event or agent_cmds > 0) return true;
+        return (elapsed_sec - self.last_present_sec) >= self.idle_heartbeat_sec;
+    }
+
+    /// Settles the frame pacer at the end of EVERY loop iteration, presented or not. Skipping
+    /// this on a visible, non-presented iteration leaves `pacer.status.moving` latched from the
+    /// last animated frame, so `waitTimeoutMs()` keeps returning 0 and the loop busy-polls a
+    /// core until the idle heartbeat presents. Visible frames ask for the low-rate (4 Hz) idle
+    /// cadence; occluded frames don't (their wait is governed by `waitTimeoutMs`).
+    pub fn finishIteration(self: *const WindowLoopPolicy, pacer: *kiln.loop.FramePacer, moving: bool) kiln.loop.FrameStatus {
+        return pacer.finishFrame(false, null, moving, !self.occluded, false, false);
+    }
+};
 
 const sdl = kiln.host.sdl3.sdl;
 
 pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !void {
+    const SdlWindowExt = struct {
+        extern "c" fn SDL_GetWindowFlags(window: ?*sdl.SDL_Window) sdl.SDL_WindowFlags;
+    };
     const app = try StudioApp.init(allocator, project_dir);
     defer app.deinit();
     // Interactive Studio runs audio bounces off-thread so dragging never drops frames.
@@ -2616,99 +2895,61 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer live_host.deinit();
     // Release offscreen capture FBO before SDL3 destroys the GL context.
     defer live_host.releaseGl(true);
+    // macOS: keep App Nap from stretching socket wakeups while the window is hidden, occluded, or
+    // behind a locked screen. Held from listener bind to teardown; a no-op elsewhere.
+    var app_nap_guard = if (live_host.hasServer())
+        macos_activity.Activity.begin("Dolly Studio live co-director socket")
+    else
+        macos_activity.Activity{};
+    defer app_nap_guard.end();
 
     var running = true;
     var timer = safe_fs.Timer.start();
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
-    var picture_drag = false;
+    var input_router = StudioInputRouter{};
     var text_input_active = false;
-    var last_mouse_x: f32 = 0.0;
-    var last_mouse_y: f32 = 0.0;
     var last_hover_hash: u64 = 0;
     var last_export_pct: u32 = 999;
     var has_rendered = false;
+    var loop_policy = WindowLoopPolicy{};
 
     while (running) {
-        const raw_wait_ms = pacer.status.waitTimeoutMs();
-        const socket_cap_ms: i32 = if (live_host.hasClients()) 8 else 50;
-        const wait_ms: i32 = if (live_host.hasServer())
-            (if (raw_wait_ms < 0) socket_cap_ms else @min(raw_wait_ms, socket_cap_ms))
-        else
-            raw_wait_ms;
+        // Check occlusion/minimized/hidden flags before waiting so entering occlusion drops
+        // vsync and uses a timer-driven socket cadence without blocking in `swapBuffers()`.
+        const pre_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
+        applyOcclusionTransition(loop_policy.updateOcclusion(pre_occluded), &win, layout, renderer, app, &pacer);
+
+        const raw_wait_ms = loop_policy.pacerWaitMs(pacer.status.waitTimeoutMs(), has_rendered, app.ui_dirty);
+        const wait_ms = loop_policy.waitTimeoutMs(
+            live_host.hasServer(),
+            live_host.hasClients(),
+            live_host.hasPendingWrites(),
+            raw_wait_ms,
+        );
         var pointer_moved = false;
+        var saw_event = false;
         if (win.nextEvent(wait_ms)) |first_ev| {
+            saw_event = true;
             var ev: ?host_types.Event = first_ev;
             while (ev) |cur| : (ev = win.pollEvent()) {
                 app.clock_sec = elapsed + @as(f64, @floatFromInt(timer.readNs())) / 1_000_000_000.0;
                 pacer.invalidate();
                 switch (cur) {
                     .quit => running = false,
-                    .resize => |r| {
-                        layout.setDimensions(r.logical_w, r.logical_h);
-                        app.ui_dirty = true;
-                    },
-                    .window_focus => |wf| {
-                        if (!wf.focused) {
-                            picture_drag = false;
-                            app.picture_drag = false;
-                        }
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
-                    },
                     .pointer_move => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
                         pointer_moved = true;
                         app.shift_down = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
-                        layout.setPointerState(p.x, p.y, app.isDragging() or picture_drag);
-                        if (app.isDragging()) {
-                            StudioApp.onEventCb(app, cur);
-                            app.ui_dirty = true;
-                        } else if (renderer.routeViewportInputChecked(layout, &sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0)) {
-                            app.ui_dirty = true;
-                        } else if (app.vp.loupe_enabled and app.vp.mode == .film) {
-                            if (kiln.gfx.viewport.mapPointerToViewport(app.vp.last_logical, p.x, p.y)) |uv| {
-                                app.vp.loupe_uv = uv;
-                                app.ui_dirty = true;
-                            }
-                        }
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_down => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
-                        layout.setPointerState(p.x, p.y, true);
-                        if (app.wantsPointer(p.x, p.y)) {
-                            StudioApp.onEventCb(app, cur);
-                        } else {
-                            StudioApp.onEventCb(app, cur);
-                            if (renderer.routeViewportInputChecked(layout, &sem, .pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods))) {
-                                picture_drag = true;
-                                app.picture_drag = true;
-                            }
-                        }
-                        app.ui_dirty = true;
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
                     },
                     .pointer_up => |p| {
-                        last_mouse_x = p.x;
-                        last_mouse_y = p.y;
-                        layout.setPointerState(p.x, p.y, false);
-                        if (picture_drag) {
-                            _ = renderer.routeViewportInputChecked(layout, &sem, .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @bitCast(p.mods));
-                            picture_drag = false;
-                            app.picture_drag = false;
-                        }
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
+                        input_router.dispatch(app, layout, &sem, renderer, cur);
                         win.setCursor(app.desiredCursor(p.x, p.y));
-                    },
-                    .wheel => |w| {
-                        if (!app.wheel(w.x, w.y, w.dy)) {
-                            _ = renderer.routeViewportInputChecked(layout, &sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
-                        }
-                        app.ui_dirty = true;
                     },
                     .key_down => |k| {
                         if (k.key == .q and (k.mods.ctrl or k.mods.super)) {
@@ -2721,28 +2962,29 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
                                 defer allocator.free(json);
                                 _ = win.setClipboardText(allocator, json) catch {};
                             }
+                            app.ui_dirty = true;
                         } else if ((k.mods.ctrl or k.mods.super) and k.key == .v) {
                             if (win.getClipboardText(allocator) catch null) |clip| {
                                 defer allocator.free(clip);
-                                StudioApp.onEventCb(app, .{ .paste = .{ .text = clip, .source = .user } });
+                                input_router.dispatch(app, layout, &sem, renderer, .{ .paste = .{ .text = clip, .source = .user } });
                             } else {
-                                StudioApp.onEventCb(app, cur);
+                                input_router.dispatch(app, layout, &sem, renderer, cur);
                             }
                         } else {
-                            StudioApp.onEventCb(app, cur);
+                            input_router.dispatch(app, layout, &sem, renderer, cur);
                         }
-                        app.ui_dirty = true;
-                        win.setCursor(app.desiredCursor(last_mouse_x, last_mouse_y));
+                        win.setCursor(app.desiredCursor(input_router.last_mouse_x, input_router.last_mouse_y));
                     },
-                    .key_up => StudioApp.onEventCb(app, cur),
-                    .text_input, .paste, .file_drop => {
-                        StudioApp.onEventCb(app, cur);
-                        app.ui_dirty = true;
-                    },
+                    else => input_router.dispatch(app, layout, &sem, renderer, cur),
                 }
             }
         }
         if (!running) break;
+
+        // Re-check occlusion flags right after draining SDL events so a just-arrived
+        // occlusion/minimize/screen-lock transition skips `swapBuffers()` on this very frame.
+        const post_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
+        applyOcclusionTransition(loop_policy.updateOcclusion(post_occluded), &win, layout, renderer, app, &pacer);
 
         // Sync SDL3 IME / text input lifecycle with `kiln-behaviors.TextEdit`.
         const want_text = app.edit != null;
@@ -2755,9 +2997,10 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
 
-        // Pump the live agent Unix socket once per frame between input and render.
+        // Pump the live agent Unix socket and drain buffered outbound bytes (e.g. large snapshots
+        // over macOS's 8 KiB `SO_SNDBUF`), running identically whether visible or occluded.
         live_host.syncFrame(win.fb_w, win.fb_h, win.logical_w, win.logical_h, win.dpr, elapsed, frame_idx);
-        const agent_cmds = live_host.pollOnce();
+        const agent_cmds = live_host.pollDrain(if (loop_policy.occluded) 16.0 else 8.0);
         if (agent_cmds > 0) {
             elapsed = @max(elapsed, live_host.sessionTimeSecs());
             pacer.invalidate();
@@ -2793,7 +3036,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
 
         // Check whether hover target or integer export percentage changed since the last full frame.
         if (pointer_moved) {
-            const cur_hover_hash: u64 = if (app.hitInteractiveNode(last_mouse_x, last_mouse_y)) |n|
+            const cur_hover_hash: u64 = if (app.hitInteractiveNode(input_router.last_mouse_x, input_router.last_mouse_y)) |n|
                 std.hash.Wyhash.hash(0, n.id)
             else
                 0;
@@ -2819,41 +3062,75 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             app.ui_dirty = true;
         }
 
-        // Retained fast paths: skip Clay layout & VBO rebuild when frame geometry is stable.
-        const can_replay = has_rendered and !app.ui_dirty and renderer.retainedFrameValid();
-        if (can_replay) {
-            if (app.export_job.isRunning() and app.patchLiveProgressMeters(renderer)) {
-                renderer.replayPatched(CLEAR_COLOR);
+        // Never call `swapBuffers()` while occluded/minimized/hidden (or on idle socket-poll wakeups
+        // with no visual change): live MCP commands continue executing via `LiveStudioHost`'s
+        // offscreen capture FBO without stalling on display vsync.
+        if (loop_policy.shouldPresent(has_rendered, app.ui_dirty, moving, saw_event, agent_cmds, elapsed)) {
+            // Retained fast paths: skip Clay layout & VBO rebuild when frame geometry is stable.
+            const can_replay = has_rendered and !app.ui_dirty and renderer.retainedFrameValid();
+            if (can_replay) {
+                if (app.export_job.isRunning() and app.patchLiveProgressMeters(renderer)) {
+                    renderer.replayPatched(CLEAR_COLOR);
+                } else {
+                    renderer.replayStable(CLEAR_COLOR);
+                }
             } else {
-                renderer.replayStable(CLEAR_COLOR);
+                layout.beginLayout();
+                sem.reset();
+                StudioApp.layoutCb(app, layout, &sem);
+                const cmds = layout.endLayout();
+                sem.resolve(layout);
+
+                renderer.render(cmds, .{
+                    .logical_w = win.logical_w,
+                    .logical_h = win.logical_h,
+                    .fb_w = win.fb_w,
+                    .fb_h = win.fb_h,
+                    .dpr = win.dpr,
+                    .clear_color = CLEAR_COLOR,
+                    .time_secs = elapsed,
+                    .dt_secs = dt,
+                    .frame_index = frame_idx,
+                    .headless = false,
+                    .semantics = &sem,
+                });
+                app.ui_dirty = false;
+                has_rendered = true;
             }
-        } else {
-            layout.beginLayout();
-            sem.reset();
-            StudioApp.layoutCb(app, layout, &sem);
-            const cmds = layout.endLayout();
-            sem.resolve(layout);
 
-            renderer.render(cmds, .{
-                .logical_w = win.logical_w,
-                .logical_h = win.logical_h,
-                .fb_w = win.fb_w,
-                .fb_h = win.fb_h,
-                .dpr = win.dpr,
-                .clear_color = CLEAR_COLOR,
-                .time_secs = elapsed,
-                .dt_secs = dt,
-                .frame_index = frame_idx,
-                .headless = false,
-                .semantics = &sem,
-            });
-            app.ui_dirty = false;
-            has_rendered = true;
+            win.swapBuffers();
+            loop_policy.last_present_sec = elapsed;
+            frame_idx += 1;
         }
+        // Settle pacing on every iteration (presented, idle-skipped, or occluded).
+        _ = loop_policy.finishIteration(&pacer, moving);
+    }
+}
 
-        win.swapBuffers();
-        frame_idx += 1;
-        _ = pacer.finishFrame(false, null, moving, true, false, false);
+/// Side effects of an occlusion transition: drop vsync while hidden so `swapBuffers()` can never
+/// block the socket-pumping thread, and on becoming visible restore vsync, pick up any resize or
+/// DPI change that happened while hidden, and force a full redraw.
+fn applyOcclusionTransition(
+    transition: WindowLoopPolicy.OcclusionTransition,
+    win: *kiln.host.sdl3.DesktopWindow,
+    layout: anytype,
+    renderer: anytype,
+    app: *StudioApp,
+    pacer: *kiln.loop.FramePacer,
+) void {
+    switch (transition) {
+        .unchanged => {},
+        .entered_occluded => {
+            _ = sdl.SDL_GL_SetSwapInterval(0);
+        },
+        .became_visible => {
+            _ = sdl.SDL_GL_SetSwapInterval(1);
+            win.refreshSizes();
+            layout.setDimensions(win.logical_w, win.logical_h);
+            renderer.invalidateRetained();
+            app.ui_dirty = true;
+            pacer.invalidate();
+        },
     }
 }
 

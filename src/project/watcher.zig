@@ -50,6 +50,11 @@ pub const StageSession = struct {
     agent_batch_mutated: bool = false,
     agent_batch_label_buf: [96]u8 = undefined,
     agent_batch_label_len: usize = 0,
+    /// History the batch's checkpoint set aside: the user's redo entries, and the oldest undo
+    /// entry if the checkpoint pushed it past `HISTORY_MAX`. A rolled-back or no-op batch puts
+    /// them back; a committed batch frees them.
+    agent_batch_saved_redo: std.ArrayList(HistoryEntry) = .empty,
+    agent_batch_trimmed_undo: ?HistoryEntry = null,
 
     pub const HISTORY_MAX: usize = 64;
 
@@ -76,9 +81,18 @@ pub const StageSession = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !StageSession {
+        const default_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
+        defer allocator.free(default_path);
+        return initWithStagePath(allocator, project_dir, default_path);
+    }
+
+    /// Like `init`, but loads, saves, reloads and fingerprints `stage_path_in` instead of
+    /// `<project_dir>/stage.json`. Assets (frames, audio) still resolve against `project_dir`.
+    /// `dolly open --record` uses this to run Studio on a private copy of the stage.
+    pub fn initWithStagePath(allocator: std.mem.Allocator, project_dir: []const u8, stage_path_in: []const u8) !StageSession {
         const dir_copy = try allocator.dupe(u8, project_dir);
         errdefer allocator.free(dir_copy);
-        const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
+        const stage_path = try allocator.dupe(u8, stage_path_in);
         errdefer allocator.free(stage_path);
 
         var loaded = try stage_mod.loadFromFile(allocator, stage_path);
@@ -102,10 +116,12 @@ pub const StageSession = struct {
         if (self.dirty) {
             self.flushSave() catch {};
         }
+        self.dropAgentBatchHistory();
         self.clearHistory(&self.undo_stack);
         self.clearHistory(&self.redo_stack);
         self.undo_stack.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
+        self.agent_batch_saved_redo.deinit(self.allocator);
         self.loaded.deinit();
         self.allocator.free(self.stage_path);
         self.allocator.free(self.project_dir);
@@ -114,6 +130,33 @@ pub const StageSession = struct {
     fn clearHistory(self: *StageSession, stack: *std.ArrayList(HistoryEntry)) void {
         for (stack.items) |e| self.allocator.free(e.bytes);
         stack.clearRetainingCapacity();
+    }
+
+    /// Puts back the history an agent batch's checkpoint set aside (the batch was rolled back
+    /// or changed nothing), so a failed agent call can't cost the user their redo entries.
+    fn restoreAgentBatchHistory(self: *StageSession) void {
+        if (self.redo_stack.items.len == 0) {
+            std.mem.swap(std.ArrayList(HistoryEntry), &self.redo_stack, &self.agent_batch_saved_redo);
+        } else {
+            self.clearHistory(&self.agent_batch_saved_redo);
+        }
+        if (self.agent_batch_trimmed_undo) |e| {
+            self.agent_batch_trimmed_undo = null;
+            if (self.undo_stack.items.len < HISTORY_MAX) {
+                self.undo_stack.insert(self.allocator, 0, e) catch self.allocator.free(e.bytes);
+            } else {
+                self.allocator.free(e.bytes);
+            }
+        }
+    }
+
+    /// Frees the history an agent batch's checkpoint set aside (the checkpoint stands).
+    fn dropAgentBatchHistory(self: *StageSession) void {
+        self.clearHistory(&self.agent_batch_saved_redo);
+        if (self.agent_batch_trimmed_undo) |e| {
+            self.agent_batch_trimmed_undo = null;
+            self.allocator.free(e.bytes);
+        }
     }
 
     /// Begins an agent batch so multiple mutations coalesce into a single `InputSource.agent`
@@ -142,10 +185,16 @@ pub const StageSession = struct {
         if (!self.agent_batch_checkpointed) return null;
         self.agent_batch_checkpointed = false;
         if (!self.agent_batch_mutated) {
-            if (self.lastUndoSource() == .agent) self.discardCheckpoint();
+            if (self.lastUndoSource() == .agent) {
+                self.discardCheckpoint();
+                self.restoreAgentBatchHistory();
+            } else {
+                self.dropAgentBatchHistory();
+            }
             return null;
         }
         self.agent_batch_mutated = false;
+        self.dropAgentBatchHistory();
         if (self.lastUndoSource() != .agent) return null;
         return self.agent_batch_label_buf[0..self.agent_batch_label_len];
     }
@@ -162,16 +211,22 @@ pub const StageSession = struct {
         self.agent_batch_checkpointed = false;
         self.agent_batch_mutated = false;
 
-        if (!had_checkpoint or self.lastUndoSource() != .agent) return false;
+        if (!had_checkpoint or self.lastUndoSource() != .agent) {
+            self.dropAgentBatchHistory();
+            return false;
+        }
         if (!had_mutation) {
             self.discardCheckpoint();
+            self.restoreAgentBatchHistory();
             return false;
         }
         if (self.undo() != null) {
             if (self.redo_stack.pop()) |e| self.allocator.free(e.bytes);
+            self.restoreAgentBatchHistory();
             self.flushSave() catch {};
             return true;
         }
+        self.dropAgentBatchHistory();
         return false;
     }
 
@@ -196,16 +251,30 @@ pub const StageSession = struct {
             if (self.agent_batch_depth > 0) self.agent_batch_checkpointed = false;
             return;
         };
+        const in_batch = self.agent_batch_depth > 0;
         if (self.undo_stack.items.len >= HISTORY_MAX) {
             const oldest = self.undo_stack.orderedRemove(0);
-            self.allocator.free(oldest.bytes);
+            if (in_batch and self.agent_batch_trimmed_undo == null) {
+                self.agent_batch_trimmed_undo = oldest;
+            } else {
+                self.allocator.free(oldest.bytes);
+            }
         }
         self.undo_stack.append(self.allocator, HistoryEntry.init(bytes, effective_label, effective_source)) catch {
             self.allocator.free(bytes);
-            if (self.agent_batch_depth > 0) self.agent_batch_checkpointed = false;
+            if (in_batch) {
+                self.agent_batch_checkpointed = false;
+                self.restoreAgentBatchHistory();
+            }
             return;
         };
-        self.clearHistory(&self.redo_stack);
+        if (in_batch and self.agent_batch_saved_redo.items.len == 0) {
+            // Set the user's redo entries aside rather than freeing them: if the batch fails or
+            // changes nothing, `restoreAgentBatchHistory` puts them back.
+            std.mem.swap(std.ArrayList(HistoryEntry), &self.redo_stack, &self.agent_batch_saved_redo);
+        } else {
+            self.clearHistory(&self.redo_stack);
+        }
     }
 
     /// Drops the newest checkpoint without restoring it (the action turned out to change nothing).

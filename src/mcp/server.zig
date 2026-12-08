@@ -38,10 +38,18 @@ pub const AttachMode = enum {
 
 pub const InitOptions = struct {
     attach_mode: AttachMode = .auto,
+    /// When true, headless `kiln_*` tools run on Kiln's GPU-backed `HeadlessDriver` (offscreen
+    /// EGL/CGL) so `kiln_export_frame` and PNG `kiln_snapshot` work without an interactive window.
+    headless_gpu: bool = false,
     /// Optional socket directory override (used by isolated tests).
     socket_dir_override: ?[]const u8 = null,
     /// Timeout (ms) for live socket round-trips.
     socket_timeout_ms: i32 = agent_bridge.DEFAULT_SOCKET_TIMEOUT_MS,
+    /// Test hook: make the `--gpu` headless driver's init fail as if EGL/CGL were unavailable.
+    test_fail_gpu_init: bool = false,
+    /// Optional private `stage.json` path (`dolly open --record`) so this server never opens the
+    /// project's real stage file; assets still resolve against `project_dir`.
+    stage_path: ?[]const u8 = null,
 };
 
 pub const McpServer = struct {
@@ -50,10 +58,12 @@ pub const McpServer = struct {
     playhead_sec: f64 = 0.0,
     mode: pipe_mod.RenderMode = .film,
     stage_cam: gizmos_mod.StageCamera = .{},
+    loupe: domain.LoupeState = .{},
 
     /// Non-null when attached to a live `dolly open` Studio Unix-domain socket.
     live_socket_path: ?[]u8 = null,
     attach_mode: AttachMode = .auto,
+    headless_gpu: bool = false,
     socket_dir_override: ?[]u8 = null,
     socket_timeout_ms: i32 = agent_bridge.DEFAULT_SOCKET_TIMEOUT_MS,
 
@@ -67,9 +77,24 @@ pub const McpServer = struct {
     media: ?video_source.StateMediaSet = null,
     tex_sources_hash: u64 = 0,
 
-    // Lazy pure-CPU StudioApp + CpuDriver for headless `kiln_*` built-in semantic tools (zero EGL).
+    // Lazy headless StudioApp + driver for headless `kiln_*` built-in semantic tools:
+    // - default (`headless_gpu == false`): pure-CPU `CpuDriver` (zero EGL, semantics-only).
+    // - `--gpu` (`headless_gpu == true`): GPU-backed `HeadlessDriver` (offscreen EGL/CGL PNGs).
     cpu_app: ?*studio_app.StudioApp = null,
     cpu_driver: ?kiln.headless.cpu_driver.CpuDriver = null,
+    gpu_driver: ?kiln.headless.driver.HeadlessDriver = null,
+    gpu_driver_w: i32 = 1600,
+    gpu_driver_h: i32 = 960,
+    gpu_driver_dpr: f32 = 1.0,
+    /// Latched `--gpu` driver init failure: logged once, never retried. Semantic `kiln_*` ops then
+    /// run on the CPU driver and PNG ops answer `capture_unsupported` / `gpu_init_failed:<err>`.
+    gpu_init_error: ?anyerror = null,
+    /// The `--gpu` driver started at least once this session. A later re-init failure (after
+    /// `render` released it) then falls back for that call only and is retried next call.
+    gpu_driver_started: bool = false,
+    /// The current streak's re-init failure after `gpu_driver_started` (cleared on success).
+    gpu_retry_error: ?anyerror = null,
+    test_fail_gpu_init: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !McpServer {
         return initWithOptions(allocator, project_dir, .{});
@@ -91,21 +116,26 @@ pub const McpServer = struct {
             }
         }
 
-        const sess = try watcher_mod.StageSession.init(allocator, project_dir);
+        const sess = if (opts.stage_path) |sp|
+            try watcher_mod.StageSession.initWithStagePath(allocator, project_dir, sp)
+        else
+            try watcher_mod.StageSession.init(allocator, project_dir);
         return .{
             .allocator = allocator,
             .session = sess,
             .live_socket_path = live_sock,
             .attach_mode = opts.attach_mode,
+            .headless_gpu = opts.headless_gpu,
             .socket_dir_override = dir_ovr,
             .socket_timeout_ms = opts.socket_timeout_ms,
+            .test_fail_gpu_init = opts.test_fail_gpu_init,
         };
     }
 
     pub fn deinit(self: *McpServer) void {
+        self.releaseGpu();
         if (self.cpu_driver) |*drv| drv.deinit();
         if (self.cpu_app) |app| app.deinit();
-        self.releaseGpu();
         if (self.live_socket_path) |p| self.allocator.free(p);
         if (self.socket_dir_override) |d| self.allocator.free(d);
         self.session.deinit();
@@ -145,9 +175,7 @@ pub const McpServer = struct {
         return false;
     }
 
-    /// Cleanly tears down lazy EGL/GL resources so `render_4k.run()` (which calls `eglTerminate`
-    /// on the shared default surfaceless EGLDisplay) never invalidates live server handles.
-    fn releaseGpu(self: *McpServer) void {
+    fn releaseStandaloneGpu(self: *McpServer) void {
         if (self.pipeline_ready) {
             self.pipeline.deinit();
             self.pipeline_ready = false;
@@ -161,6 +189,23 @@ pub const McpServer = struct {
             self.egl.deinit();
             self.egl_ready = false;
             self.tex_sources_hash = 0;
+        }
+    }
+
+    /// Cleanly tears down lazy EGL/GL resources (including GPU `HeadlessDriver`) so `render_4k.run()`
+    /// (which calls `eglTerminate` on the shared default surfaceless EGLDisplay) never invalidates
+    /// live server handles. Preserves `cpu_app` and desired GPU driver dimensions for lazy re-init.
+    fn releaseGpu(self: *McpServer) void {
+        self.releaseStandaloneGpu();
+        if (self.gpu_driver) |*drv| {
+            self.gpu_driver_w = drv.egl.width;
+            self.gpu_driver_h = drv.egl.height;
+            self.gpu_driver_dpr = drv.dpr;
+            if (self.cpu_app) |app| {
+                app.passes.releaseGl(true);
+            }
+            drv.deinit();
+            self.gpu_driver = null;
         }
     }
 
@@ -291,13 +336,25 @@ pub const McpServer = struct {
     // Headless `in_process` handler for Kiln's built-in `kiln_*` tools
     // -----------------------------------------------------------------------
 
-    fn ensureCpuDriver(self: *McpServer) !*kiln.headless.cpu_driver.CpuDriver {
-        if (self.cpu_driver == null) {
+    fn ensureHeadlessApp(self: *McpServer) !*studio_app.StudioApp {
+        if (self.cpu_app == null) {
             try self.session.flushSave();
-            const app = try studio_app.StudioApp.init(self.allocator, self.session.project_dir);
-            errdefer app.deinit();
+            // Same stage file as the session (a private copy under `--record`), never a fresh
+            // `<project_dir>/stage.json`.
+            const app = try studio_app.StudioApp.initWithStagePath(self.allocator, self.session.project_dir, self.session.stage_path);
             app.deterministic_headless = true;
+            app.loupe_in_film_aspect = true;
             app.live_mix.async_enabled = false;
+            self.cpu_app = app;
+        }
+        return self.cpu_app.?;
+    }
+
+    /// Returns the plain `--headless` driver: Kiln's `CpuDriver` wrapped so every semantic rebuild
+    /// re-emits `stage.camera_focus` / `stage.loupe` (see `agent_bridge.CpuStudioDriver`).
+    fn ensureCpuDriver(self: *McpServer) !agent_bridge.CpuStudioDriver {
+        if (self.cpu_driver == null) {
+            const app = try self.ensureHeadlessApp();
             // Construct `cpu_driver` in its final field storage BEFORE `stepOne()` so
             // `app.sem_ptr` (captured in `layoutCb`) never dangles into a returned stack frame!
             self.cpu_driver = try kiln.headless.cpu_driver.CpuDriver.init(self.allocator, .{
@@ -309,11 +366,72 @@ pub const McpServer = struct {
                 self.cpu_driver.?.deinit();
                 self.cpu_driver = null;
             }
-            self.cpu_app = app;
             self.cpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
-            self.cpu_driver.?.stepOne();
+            var first = agent_bridge.CpuStudioDriver.init(&self.cpu_driver.?, app);
+            first.stepOne();
         }
-        return &self.cpu_driver.?;
+        return agent_bridge.CpuStudioDriver.init(&self.cpu_driver.?, self.cpu_app.?);
+    }
+
+    /// Records a `--gpu` driver init failure and says so on stderr. Latched (never retried) only
+    /// when the driver has never started; after a successful start, the failure covers this
+    /// call and the next call retries.
+    fn latchGpuInitFailure(self: *McpServer, err: anyerror) void {
+        if (self.gpu_driver_started) {
+            if (self.gpu_retry_error == null) std.log.warn(
+                "dolly mcp --headless --gpu: GPU driver re-init failed ({s}); falling back to the CPU driver for this call and retrying on the next one.",
+                .{@errorName(err)},
+            );
+            self.gpu_retry_error = err;
+            return;
+        }
+        if (self.gpu_init_error != null) return;
+        self.gpu_init_error = err;
+        std.log.warn(
+            "dolly mcp --headless --gpu: GPU driver init failed ({s}); kiln_* semantic tools continue on the CPU driver and PNG capture answers capture_unsupported.",
+            .{@errorName(err)},
+        );
+    }
+
+    fn ensureGpuDriver(self: *McpServer) !*kiln.headless.driver.HeadlessDriver {
+        if (self.gpu_driver == null) {
+            if (self.gpu_init_error != null) return error.HeadlessGpuInitFailed;
+            // Release any standalone EGL context before HeadlessDriver creates its own EGL/CGL context.
+            if (self.egl_ready) self.releaseStandaloneGpu();
+            const app = try self.ensureHeadlessApp();
+            const out_dir = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, "out" });
+            defer self.allocator.free(out_dir);
+            try safe_fs.ensureDirPath(out_dir);
+
+            gl_mod.preferSyncSoftwareJit();
+            // Construct `gpu_driver` in its final field storage BEFORE `stepOne()`.
+            self.gpu_driver = self.initHeadlessGpuDriver(app, out_dir) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.latchGpuInitFailure(err);
+                return error.HeadlessGpuInitFailed;
+            };
+            errdefer {
+                app.passes.releaseGl(true);
+                self.gpu_driver.?.deinit();
+                self.gpu_driver = null;
+            }
+            self.gpu_driver.?.setPolicyGate(studio_app.StudioApp.policyAllowCb, app);
+            self.gpu_driver.?.stepOne();
+            self.gpu_driver_started = true;
+            self.gpu_retry_error = null;
+        }
+        return &self.gpu_driver.?;
+    }
+
+    fn initHeadlessGpuDriver(self: *McpServer, app: *studio_app.StudioApp, out_dir: []const u8) !kiln.headless.driver.HeadlessDriver {
+        if (self.test_fail_gpu_init) return error.EglNoDisplay;
+        return kiln.headless.driver.HeadlessDriver.init(self.allocator, .{
+            .width = self.gpu_driver_w,
+            .height = self.gpu_driver_h,
+            .dpr = self.gpu_driver_dpr,
+            .max_elements = 4096,
+            .output_dir = out_dir,
+        }, STUDIO_ATLAS, app.callbacks());
     }
 
     fn handleKilnOp(raw: *anyopaque, line: []const u8, writer: *std.Io.Writer) anyerror!void {
@@ -331,17 +449,33 @@ pub const McpServer = struct {
             if (!std.mem.endsWith(u8, resp, "\n")) try writer.writeByte('\n');
             return;
         }
-        return self.handleInProcessKilnOp(line, writer);
+        // Buffer the in-process answer so a thrown error never follows a partial write, and answer
+        // thrown errors with the same `{"ok":false,"error":"<Name>"}` line live Studio's socket sends.
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        self.handleInProcessKilnOp(line, &buf.writer) catch |err| {
+            try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
+            return;
+        };
+        try writer.writeAll(buf.written());
     }
 
     fn handleInProcessKilnOp(self: *McpServer, line: []const u8, writer: *std.Io.Writer) anyerror!void {
-        const is_act = blk: {
-            var p = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch break :blk false;
-            defer p.deinit();
-            if (p.value != .object) break :blk false;
-            const op = domain.getStr(p.value.object, "op") orelse break :blk false;
-            break :blk std.mem.eql(u8, op, "act");
-        };
+        var is_act = false;
+        var wants_png = false;
+        {
+            var p = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch null;
+            defer if (p) |*pp| pp.deinit();
+            if (p) |pp| {
+                if (pp.value == .object) {
+                    const op = domain.getStr(pp.value.object, "op") orelse "";
+                    is_act = std.mem.eql(u8, op, "act");
+                    // Kiln captures only for a non-empty string `png` on `snapshot` / `export_frame`.
+                    const png = domain.getStr(pp.value.object, "png") orelse "";
+                    wants_png = png.len > 0 and (std.mem.eql(u8, op, "snapshot") or std.mem.eql(u8, op, "export_frame"));
+                }
+            }
+        }
         if (is_act and self.attach_mode == .headless and self.hasRunningLiveStudio()) {
             try writer.writeAll("{\"ok\":false,\"error\":\"live_studio_running\",\"reason\":\"headless_mutation_blocked_while_studio_open\"}\n");
             return;
@@ -352,11 +486,88 @@ pub const McpServer = struct {
         }
 
         try self.session.flushSave();
-        const drv = try self.ensureCpuDriver();
+        const gpu_drv: ?*kiln.headless.driver.HeadlessDriver = if (self.headless_gpu and self.gpu_init_error == null)
+            self.ensureGpuDriver() catch |err| switch (err) {
+                error.HeadlessGpuInitFailed => null,
+                else => return err,
+            }
+        else
+            null;
+        if (gpu_drv) |drv| {
+            const app = self.cpu_app.?;
+            _ = app.session.pollExternalReload();
+            app.vp.seekTo(self.playhead_sec);
+            app.vp.mode = self.mode;
+            app.vp.loupe_enabled = self.loupe.enabled;
+            app.vp.loupe_uv = self.loupe.uv;
+            drv.renderCurrent();
+
+            if (is_act) app.beginAgentBatch("Studio action");
+            var batch_closed = !is_act;
+            defer if (!batch_closed) {
+                _ = app.rollbackAgentBatch();
+            };
+
+            if (is_act) {
+                const ok = try agent_bridge.executeKilnActWithAutoScroll(
+                    self.allocator,
+                    app,
+                    drv,
+                    line,
+                    writer,
+                );
+                if (!ok) {
+                    _ = app.rollbackAgentBatch();
+                } else {
+                    app.endAgentBatch();
+                }
+                batch_closed = true;
+            } else {
+                try drv.handleCommandJson(line, writer);
+            }
+
+            self.gpu_driver_w = drv.egl.width;
+            self.gpu_driver_h = drv.egl.height;
+            self.gpu_driver_dpr = drv.dpr;
+            if (app.session.dirty) {
+                app.session.flushSave() catch {};
+                _ = self.session.pollExternalReload();
+            }
+            self.playhead_sec = app.vp.playhead_sec;
+            self.mode = app.vp.mode;
+            self.loupe = .{
+                .enabled = app.vp.loupe_enabled,
+                .uv = app.vp.loupe_uv,
+            };
+            return;
+        }
+
+        // `--gpu` driver init failed (latched, or this call's re-init): PNG ops say why instead of
+        // a bare `capture_unsupported`.
+        const gpu_err: ?anyerror = if (self.gpu_init_error != null)
+            self.gpu_init_error
+        else if (self.headless_gpu)
+            self.gpu_retry_error
+        else
+            null;
+        if (gpu_err) |gerr| {
+            if (wants_png) {
+                try writer.print(
+                    "{{\"ok\":false,\"error\":\"capture_unsupported\",\"reason\":\"gpu_init_failed:{s}\"}}\n",
+                    .{@errorName(gerr)},
+                );
+                return;
+            }
+        }
+
+        var drv = try self.ensureCpuDriver();
         const app = self.cpu_app.?;
         _ = app.session.pollExternalReload();
         app.vp.seekTo(self.playhead_sec);
         app.vp.mode = self.mode;
+        app.vp.loupe_enabled = self.loupe.enabled;
+        app.vp.loupe_uv = self.loupe.uv;
+        drv.renderCurrent();
 
         if (is_act) app.beginAgentBatch("Studio action");
         var batch_closed = !is_act;
@@ -365,16 +576,19 @@ pub const McpServer = struct {
         };
 
         if (is_act) {
-            var act_buf: std.Io.Writer.Allocating = .init(self.allocator);
-            defer act_buf.deinit();
-            try drv.handleCommandJson(line, &act_buf.writer);
-            if (agent_bridge.responseIsError(self.allocator, act_buf.written())) {
+            const ok = try agent_bridge.executeKilnActWithAutoScroll(
+                self.allocator,
+                app,
+                &drv,
+                line,
+                writer,
+            );
+            if (!ok) {
                 _ = app.rollbackAgentBatch();
             } else {
                 app.endAgentBatch();
             }
             batch_closed = true;
-            try writer.writeAll(act_buf.written());
         } else {
             try drv.handleCommandJson(line, writer);
         }
@@ -385,6 +599,10 @@ pub const McpServer = struct {
         }
         self.playhead_sec = app.vp.playhead_sec;
         self.mode = app.vp.mode;
+        self.loupe = .{
+            .enabled = app.vp.loupe_enabled,
+            .uv = app.vp.loupe_uv,
+        };
     }
 
     // -----------------------------------------------------------------------
@@ -537,13 +755,17 @@ pub const McpServer = struct {
             self.playhead_sec,
             &self.mode,
             &self.stage_cam,
+            &self.loupe,
             args,
             false,
         ) catch |err| {
             try writeToolErrJson(out, @errorName(err));
             return;
         };
-        try domain.writeTelemetryJsonWithWarning(&self.session, self.playhead_sec, self.mode, null, 0.0, res.warning, out);
+        if (res.focus_uv) |uv| {
+            self.loupe.uv = uv;
+        }
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, self.mode, self.loupe, null, 0.0, res.warning, out);
     }
 
     fn toolSeekCb(ctx: ?*anyopaque, _: std.mem.Allocator, args_json: []const u8, out: *std.Io.Writer) anyerror!void {
@@ -571,7 +793,7 @@ pub const McpServer = struct {
             try writeToolErrJson(out, @errorName(err));
             return;
         };
-        try domain.writeTelemetryJson(&self.session, self.playhead_sec, self.mode, null, 0.0, out);
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, self.mode, self.loupe, null, 0.0, null, out);
     }
 
     fn toolRenderCb(ctx: ?*anyopaque, _: std.mem.Allocator, args_json: []const u8, out: *std.Io.Writer) anyerror!void {
@@ -714,27 +936,68 @@ pub const McpServer = struct {
                 const w = try domain.getClampedU32(args, "width", 1280, 160, 3840);
                 const h = try domain.getClampedU32(args, "height", 720, 90, 2160);
                 const taps = try domain.getClampedU32(args, "dof_taps", 64, 1, 256);
-                try self.ensureGpu(w, h);
-                const eval = domain.evalAt(&self.session, self.playhead_sec);
-                if (self.media) |*m| {
-                    try m.updateForEval(self.session.current.states, &eval);
+                if (self.gpu_driver) |*drv| {
+                    // Reuse `HeadlessDriver`'s already-current EGL/CGL context rather than creating
+                    // a competing second EGL display.
+                    const app = self.cpu_app.?;
+                    _ = app.session.pollExternalReload();
+                    app.vp.seekTo(self.playhead_sec);
+                    // A full Studio UI frame is only needed to (re)build the viewport pipeline and
+                    // state media: skip it when both are current, but still reload after a stage
+                    // edit or a `capture` that replaced the frame files (new revision / sources hash).
+                    const media_current = app.vp.pipeline_ready and app.vp.media != null and
+                        app.vp.loaded_revision == app.session.revision and
+                        app.vp.loaded_sources_hash == app.session.sources_hash;
+                    if (!media_current) drv.renderCurrent();
+                    if (!app.vp.pipeline_ready or app.vp.media == null) return error.HeadlessGpuNotReady;
+                    const prev_w = app.vp.pipeline.width;
+                    const prev_h = app.vp.pipeline.height;
+                    const resized = prev_w != w or prev_h != h;
+                    if (resized) try app.vp.pipeline.resize(w, h);
+                    defer {
+                        if (resized and prev_w > 0 and prev_h > 0) {
+                            app.vp.pipeline.resize(prev_w, prev_h) catch {};
+                        }
+                        app.vp.content_epoch +%= 1;
+                        kiln.gfx.gl.c.glBindFramebuffer(kiln.gfx.gl.c.GL_FRAMEBUFFER, drv.egl.fbo);
+                    }
+                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    if (app.vp.media) |*m| {
+                        try m.updateForEval(self.session.current.states, &eval);
+                    }
+                    const out = app.vp.pipeline.renderFrameWithStageCam(
+                        &self.session.current,
+                        &eval,
+                        app.vp.media.?.textures,
+                        req_mode,
+                        .{ .dof_taps = taps },
+                        false,
+                        self.stage_cam,
+                    );
+                    try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
+                } else {
+                    try self.ensureGpu(w, h);
+                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    if (self.media) |*m| {
+                        try m.updateForEval(self.session.current.states, &eval);
+                    }
+                    const out = self.pipeline.renderFrameWithStageCam(
+                        &self.session.current,
+                        &eval,
+                        self.media.?.textures,
+                        req_mode,
+                        .{ .dof_taps = taps },
+                        false,
+                        self.stage_cam,
+                    );
+                    try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
                 }
-                const out = self.pipeline.renderFrameWithStageCam(
-                    &self.session.current,
-                    &eval,
-                    self.media.?.textures,
-                    req_mode,
-                    .{ .dof_taps = taps },
-                    false,
-                    self.stage_cam,
-                );
-                try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
             }
             render_ms = timer.readMs();
             rendered_png = png_path;
         }
 
-        try domain.writeTelemetryJson(&self.session, self.playhead_sec, req_mode, rendered_png, render_ms, writer);
+        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, req_mode, self.loupe, rendered_png, render_ms, null, writer);
     }
 
     fn toolRenderHeadless(self: *McpServer, args: ?std.json.ObjectMap, frozen_stage_path: ?[]const u8, writer: *std.Io.Writer) !void {
@@ -926,5 +1189,5 @@ fn writeToolErrJson(writer: *std.Io.Writer, err_name: []const u8) !void {
 fn writeSocketErrJson(writer: *std.Io.Writer, err: anyerror) !void {
     try writer.writeAll("{\"ok\":false,\"error\":\"studio_unresponsive\",\"reason\":");
     try std.json.Stringify.encodeJsonString(@errorName(err), .{}, writer);
-    try writer.writeAll(",\"hint\":\"Live Studio is not responding on its Unix socket. On macOS, a locked screen, asleep display, or fully occluded window pauses the vsync loop; unlock/focus Studio or run dolly mcp with --headless.\"}");
+    try writer.writeAll(",\"hint\":\"Live Studio did not answer on its Unix socket in time. It may be busy (a large synchronous snapshot), stalled, or suspended by the OS. Bring the Studio window forward and retry, or close Studio and use dolly mcp --headless (headless edits are refused while Studio is open).\"}");
 }

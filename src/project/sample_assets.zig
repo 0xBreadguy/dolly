@@ -1,5 +1,79 @@
 const std = @import("std");
 const png_io = @import("../renderer/png_io.zig");
+const safe_fs = @import("safe_fs.zig");
+
+pub const SAMPLE_STUDIO_FILE = "01-studio.png";
+pub const SAMPLE_PALETTE_FILE = "02-command-palette.png";
+pub const SAMPLE_STUDIO_REL = "frames/" ++ SAMPLE_STUDIO_FILE;
+pub const SAMPLE_PALETTE_REL = "frames/" ++ SAMPLE_PALETTE_FILE;
+
+/// SHA-256 of the decoded RGBA8 pixels of the unmodified starter frames that `dolly init` writes.
+/// `removeIfUnmodifiedSampleFrame` compares against these instead of re-rasterising 4K frames;
+/// the "v0.3.0 review fixes: WS-C" tests regenerate the frames and check the digests still match.
+pub const SAMPLE_STUDIO_RGBA_SHA256 = "65b40e5f145c2ec859cf9b7f02da5c2ef0227e80ce26e5d79265cd4e94d5189b";
+pub const SAMPLE_PALETTE_RGBA_SHA256 = "edc3db264ab5dc4d7e9ebb027d35fcb2f9ee9550bfa3e4be4e811bd8cad14045";
+pub const SAMPLE_WIDTH: u32 = 3840;
+pub const SAMPLE_HEIGHT: u32 = 2160;
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Reads width/height from a PNG's IHDR (the first 24 bytes) without decoding it.
+fn readPngSize(path: []const u8) ?[2]u32 {
+    const io = safe_fs.defaultIo();
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var hdr: [24]u8 = undefined;
+    const n = f.readPositionalAll(io, &hdr, 0) catch return null;
+    if (n < 24) return null;
+    const sig = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (!std.mem.eql(u8, hdr[0..8], &sig) or !std.mem.eql(u8, hdr[12..16], "IHDR")) return null;
+    return .{ std.mem.readInt(u32, hdr[16..20], .big), std.mem.readInt(u32, hdr[20..24], .big) };
+}
+
+/// Removes `<project_dir>/frames/<file_name>` ONLY if it is a regular (non-symlink) file whose
+/// decoded RGBA pixels match Dolly's unmodified procedural starter sample frame bit-for-bit
+/// (by SHA-256). Any other size is rejected from the PNG header before decoding.
+/// Returns `true` if the unmodified starter file was removed, `false` if absent or user-modified.
+pub fn removeIfUnmodifiedSampleFrame(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    file_name: []const u8,
+) !bool {
+    const is_studio = std.mem.eql(u8, file_name, SAMPLE_STUDIO_FILE);
+    const is_palette = std.mem.eql(u8, file_name, SAMPLE_PALETTE_FILE);
+    if (!is_studio and !is_palette) return false;
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ project_dir, "frames" });
+    defer allocator.free(frames_dir);
+    safe_fs.rejectSymlinkPath(frames_dir) catch return false;
+
+    const full_path = try std.Io.Dir.path.join(allocator, &.{ frames_dir, file_name });
+    defer allocator.free(full_path);
+    safe_fs.rejectSymlinkPath(full_path) catch return false;
+
+    const io = safe_fs.defaultIo();
+    const st = std.Io.Dir.cwd().statFile(io, full_path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file) return false;
+
+    const size = readPngSize(full_path) orelse return false;
+    if (size[0] != SAMPLE_WIDTH or size[1] != SAMPLE_HEIGHT) return false;
+
+    var decoded = png_io.loadPng(allocator, full_path) catch return false;
+    defer decoded.deinit(allocator);
+    if (decoded.width != SAMPLE_WIDTH or decoded.height != SAMPLE_HEIGHT) return false;
+
+    const expected = if (is_palette) SAMPLE_PALETTE_RGBA_SHA256 else SAMPLE_STUDIO_RGBA_SHA256;
+    const actual = sha256Hex(decoded.pixels);
+    if (!std.mem.eql(u8, &actual, expected)) return false;
+
+    std.Io.Dir.cwd().deleteFile(io, full_path) catch return false;
+    return true;
+}
 
 const Rgba = [4]u8;
 
@@ -226,6 +300,19 @@ pub fn generateSampleFrames(allocator: std.mem.Allocator, frames_dir: []const u8
     const p2 = try std.Io.Dir.path.join(allocator, &.{ frames_dir, "02-command-palette.png" });
     defer allocator.free(p2);
     try png_io.savePng(allocator, p2, w, h, pixels, false);
+}
+
+/// SHA-256 digests (studio, palette) of freshly rasterised starter frame pixels. The WS-C tests
+/// compare these with `SAMPLE_*_RGBA_SHA256` so a drawing change can't silently stop capture from
+/// recognising (and cleaning up) unmodified starter frames.
+pub fn computeSampleDigests(allocator: std.mem.Allocator) ![2][64]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, SAMPLE_WIDTH) * @as(usize, SAMPLE_HEIGHT) * 4);
+    defer allocator.free(pixels);
+    var canvas = Canvas{ .w = SAMPLE_WIDTH, .h = SAMPLE_HEIGHT, .px = pixels };
+    drawStudioBase(&canvas);
+    const studio = sha256Hex(pixels);
+    drawCommandPaletteOverlay(&canvas);
+    return .{ studio, sha256Hex(pixels) };
 }
 
 fn drawStudioBase(c: *Canvas) void {

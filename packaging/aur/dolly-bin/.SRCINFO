@@ -1,6 +1,6 @@
 pkgbase = dolly-bin
 	pkgdesc = Turn UI screenshots into macro 3D product films (prebuilt binary)
-	pkgver = 0.3.0
+	pkgver = 0.3.1
 	pkgrel = 1
 	url = https://github.com/0xBreadguy/dolly
 	arch = x86_64
@@ -17,9 +17,9 @@ pkgbase = dolly-bin
 	conflicts = dolly
 	options = !strip
 	options = !debug
-	source_x86_64 = https://github.com/0xBreadguy/dolly/releases/download/v0.3.0/dolly-v0.3.0-linux-x86_64.tar.gz
+	source_x86_64 = https://github.com/0xBreadguy/dolly/releases/download/v0.3.1/dolly-v0.3.1-linux-x86_64.tar.gz
 	sha256sums_x86_64 = 0000000000000000000000000000000000000000000000000000000000000000
-	source_aarch64 = https://github.com/0xBreadguy/dolly/releases/download/v0.3.0/dolly-v0.3.0-linux-aarch64.tar.gz
+	source_aarch64 = https://github.com/0xBreadguy/dolly/releases/download/v0.3.1/dolly-v0.3.1-linux-aarch64.tar.gz
 	sha256sums_aarch64 = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = dolly-bin

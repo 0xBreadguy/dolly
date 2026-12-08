@@ -65,8 +65,8 @@ That installs `dolly` (with bundled `SDL3`, `libpng` on macOS, and the agent ski
 Or download a standalone tarball (`macos-arm64`, `linux-x86_64`, or `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases) — you only need `ffmpeg` on `PATH` (plus standard Mesa EGL/GLES3 and `libpng16` on Linux):
 
 ```bash
-tar -xzf dolly-v0.3.0-macos-arm64.tar.gz
-./dolly-v0.3.0-macos-arm64/bin/dolly --version
+tar -xzf dolly-v0.3.1-macos-arm64.tar.gz
+./dolly-v0.3.1-macos-arm64/bin/dolly --version
 ```
 
 Each release also generates a Homebrew formula (`dolly.rb`) and Arch AUR `dolly-bin` `PKGBUILD`/`SRCINFO`; see [`packaging/README.md`](packaging/README.md).

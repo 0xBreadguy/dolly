@@ -10,12 +10,12 @@ Every stage change persists atomically to `stage.json` (`solo` is never persiste
 
 ## Hook it up
 
-Build Dolly first (`zig build -Doptimize=ReleaseFast`) and use absolute paths below.
+Install Dolly first — via Homebrew (`brew install 0xBreadguy/tap/dolly` on Apple Silicon macOS or Linux), a prebuilt archive from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases), or building from source (`zig build -Doptimize=ReleaseFast`). Use an absolute path for your stage directory below.
 
 **Claude Code**
 
 ```bash
-claude mcp add dolly -- /path/to/dolly/zig-out/bin/dolly mcp /path/to/my-stage
+claude mcp add dolly -- dolly mcp /path/to/my-stage
 ```
 
 Add `-s project` to write it to a shared `.mcp.json` instead of your user config.
@@ -26,7 +26,7 @@ Add `-s project` to write it to a shared `.mcp.json` instead of your user config
 {
   "mcpServers": {
     "dolly": {
-      "command": "/path/to/dolly/zig-out/bin/dolly",
+      "command": "dolly",
       "args": ["mcp", "/path/to/my-stage"]
     }
   }
@@ -37,9 +37,11 @@ Add `-s project` to write it to a shared `.mcp.json` instead of your user config
 
 ```toml
 [mcp_servers.dolly]
-command = "/path/to/dolly/zig-out/bin/dolly"
+command = "dolly"
 args = ["mcp", "/path/to/my-stage"]
 ```
+
+If a GUI MCP client doesn't inherit your shell `PATH`, replace `"dolly"` with the full binary path (for example `/opt/homebrew/bin/dolly` on Apple Silicon Homebrew, `/home/linuxbrew/.linuxbrew/bin/dolly` on Linuxbrew, or `/path/to/dolly/zig-out/bin/dolly` from a source build).
 
 On Linux without a GPU, add `LIBGL_ALWAYS_SOFTWARE=1` and `EGL_PLATFORM=surfaceless` to the server's environment (`-e` in `claude mcp add`, an `env` object/table in the configs above).
 

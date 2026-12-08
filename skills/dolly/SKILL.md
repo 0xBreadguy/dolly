@@ -20,7 +20,13 @@ Everything lives in one plain project folder (`stage.json`, `frames/`, `audio/`,
 dolly --version
 ```
 
-If `dolly` is not on `PATH`, check for a local build (`./zig-out/bin/dolly`), grab a prebuilt archive from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases), or build from source with Zig `0.17.1` (`zig build -Doptimize=ReleaseFast`). `ffmpeg` and `ffprobe` must be on `PATH` for video export, scripted recording, and cue verification.
+If `dolly` is not on `PATH`, install it via Homebrew on macOS (Apple Silicon) or Linux:
+
+```bash
+brew install 0xBreadguy/tap/dolly
+```
+
+You can also check for a local build (`./zig-out/bin/dolly`), download a prebuilt archive (`macos-arm64`, `linux-x86_64`, `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases), or build from source with Zig `0.17.1` (`zig build -Doptimize=ReleaseFast` — required on Intel Macs). `ffmpeg` and `ffprobe` must be on `PATH` for video export, scripted recording, and cue verification (Homebrew installs `ffmpeg` automatically).
 
 On Linux without a GPU or display server (SSH, containers, CI), set:
 

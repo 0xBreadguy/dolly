@@ -85,14 +85,14 @@ Rendering doesn't need a display. `dolly render`, `bounce` and `mcp` all run hea
 
 | Command | What it does |
 | :--- | :--- |
-| `dolly init <dir>` | Scaffolds `stage.json` and sample `@4x` frames. `--preset` picks a starting shot (`macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`); `--scored` adds a procedural soundtrack; `--duration <sec>` and `--fps 24\|30\|60` scale keyframes, cues, and starter stem envelopes to length. |
-| `dolly meta <dir>` | Reads or atomically updates `stage.json` metadata (`--duration <sec>`, `--fps 24\|30\|60`, `--seed <N>`, `--name <str>`) without touching keyframes or styles. |
+| `dolly init <dir>` | Scaffolds `stage.json` and sample `@4x` frames. `--preset` picks a starting shot (`macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`); `--scored` adds a procedural soundtrack; `--duration <sec>` (2–600, or 2–300 with `--scored`; plain decimal) and `--fps 24\|30\|60` scale keyframes, cues, and starter stem envelopes to length, snapped to the frame grid. |
+| `dolly meta <dir>` | Reads or atomically updates `stage.json` metadata (`--duration <sec>`, `--fps 24\|30\|60`, `--seed <N>`, `--name <str>`) without touching keyframes or styles. It only writes when a value changes, and warns on stderr when a new `--duration` or `--fps` leaves keyframes, states, cues or stem envelopes past the end (judged on the rendered frame grid of `round(duration × fps)` frames; an audio beat only needs to fall before the film's last sample). |
 | `dolly capture <url> --dir <dir>` | Captures a live URL at `@3x`/`@4x` through headless Chromium, optionally running a multi-state `--script`, and writes the frames and states into the project. `--gpu` turns on GPU rasterization for WebGL-heavy pages. When capturing into a freshly initialized project, unmodified starter sample frames (`01-studio.png`, `02-command-palette.png`) are cleaned out automatically (user-modified frames are never deleted). |
-| `dolly open <dir>` | The 60fps studio: the picture (Film, Stage or Passes), a settings panel, and one timeline for screens, camera keyframes and sound. Click the picture to focus, drag keyframes, undo anything, and export in the background. Edits sync both ways with `stage.json`, and the live agent socket keeps serving even when the window is occluded, minimized, or screen-locked. `--verify-studio <out>` screenshots each studio state headlessly; `--record <script.json> --out <film.mp4>` runs the real Studio offscreen on a virtual clock with scripted human input and live MCP calls straight into `ffmpeg`. See [The studio](#the-studio). |
+| `dolly open <dir>` | The 60fps studio: the picture (Film, Stage or Passes), a settings panel, and one timeline for screens, camera keyframes and sound. Click the picture to focus, drag keyframes, undo anything, and export in the background. Edits sync both ways with `stage.json`, and the live agent socket keeps serving while the window is occluded, minimized, or hidden (on macOS Dolly also opts out of App Nap while the socket is up; real screen-lock behaviour hasn't been soak-tested yet). `--verify-studio <out>` screenshots each studio state headlessly; `--record <script.json> --out <film.mp4>` runs the real Studio offscreen on a virtual clock with scripted human input and live MCP calls straight into `ffmpeg`. See [The studio](#the-studio). |
 | `dolly render <dir>` | Deterministic virtual-clock render. Stills (`--still`, `--frame`) or film, `--4k`/`--1080p`/`--size`, `--mode film\|stage\|passes\|sound`, `--codec h264\|hevc10\|prores4444\|png-seq` (`hevc10` uses 10-bit GPU `P010` readback into `libx265` `hvc1`; `png-seq` writes `frame_%06d.png` via Kiln's damage-reusing `PngStreamEncoder`; `--transparent` preserves alpha on `prores4444` and `png-seq`), `--cache` / `--cache-dir <path>` for 1-second closed-GOP content-addressed segment caching, `--stems`, `--remux`. Held-Time 4K automatically skips Passes 1–3 on held frames (still running Pass 4 when film grain is enabled) and reuses readback bytes when grain is zero. When the stage has cues, sync is checked after export (`--verify-cues`/`--no-verify-cues` override that). `--stage-file <path>` renders a stage file other than `<dir>/stage.json` against the project's assets, and `--progress` prints one machine-readable progress line per step; the studio's Export uses both. |
 | `dolly bounce <dir>` | Bounces the score to a 48 kHz `master.wav` with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet` for a PNG you can read without listening. |
 | `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` and records its SHA-256 and provenance (`--prompt`, `--tool`). |
-| `dolly verify-cues <dir> <media>` | Checks a delivered video independently with FFmpeg: visual cuts, audio onsets and loudness against the stage's cues. Writes `verify-cues.json` and exits non-zero on a miss. |
+| `dolly verify-cues <dir> <media>` | Checks a delivered video independently with FFmpeg: visual cuts and crossfades, audio onsets in the delivered mix, and loudness against the stage's cues. Visual cues need evenly spaced frame timestamps, so variable-frame-rate files fail them; a stream muxed with an offset is measured as late as it plays, and a flash where a cut or fade belongs fails. Transitions are checked frame by frame as the renderer draws them, including fades the next state cuts short and cuts that fall between frames. A transition smaller than the camera's own frame-to-frame motion can't be timed and fails, so keep state changes where the camera is still or slow. Writes `verify-cues.json` and exits non-zero on a miss. |
 | `dolly mcp <dir> [--attach \| --headless] [--gpu]` | Stdio MCP server (`get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues` plus Kiln's `kiln_*` UI tools). Auto-attaches live to an open `dolly open <dir>` Studio window (with Policy Pill, drag protection, Ghost Reticle, and coalesced Undo) or falls back cleanly to headless mode (`--gpu` enables offscreen EGL/CGL Studio rendering for `kiln_snapshot` PNGs and `kiln_export_frame`). |
 | `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |
 
@@ -129,6 +129,23 @@ Run `dolly` with no arguments for the full flag list.
 
 Numbers can be dragged sideways or clicked and typed. Hold `Shift` while dragging for fine steps, and double-click a setting's name to put it back to its default.
 
+### Scripted recordings
+
+`dolly open <dir> --record <script.json> --out <film.mp4>` films the real Studio offscreen on a virtual clock. A JSON script drives it with human input (clicks, drags, keys, typing, wheel on named controls) and live MCP calls, and every frame goes straight from the GPU into `ffmpeg`.
+
+```bash
+dolly open my-project --record demo.json --out renders/demo.mp4 --log renders/demo.jsonl --audio
+```
+
+| Flag | Does |
+| :--- | :--- |
+| `--size WxH`, `--dpr F`, `--fps 24\|30\|60` | Window size, pixel ratio and frame rate (override the script) |
+| `--codec h264\|hevc10\|prores4444` | Encoder, `h264` by default |
+| `--audio` / `--no-audio` | Mux the project's soundtrack, trimmed or padded to the film's exact length |
+| `--log <file.jsonl>` | One line per MCP call, with the raw response. A failed run writes `<file>.failed.jsonl` instead and leaves `--log` alone |
+
+The recording runs on a private copy, so your `stage.json` is never written. It writes only `--out` and `--log` (log first, then the film is renamed into place), and refuses tools that would write other files. A failed MCP call fails the run unless the event says `"expect_error": true`, and a missing, ambiguous or covered target always does. Ctrl-C stops cleanly with exit status 130 and leaves an existing `--out` (and its `--log`) untouched. These flags are errors without `--record`. [docs/recording.md](docs/recording.md) has the script format.
+
 ## Using Dolly from an agent
 
 `dolly mcp <dir> [--attach | --headless] [--gpu]` gives an agent the whole loop: inspect the shot, change it live inside an open Studio window (or headlessly with no display — add `--gpu` for offscreen GPU Studio PNG captures), render, and check the delivered file, all saved back to `stage.json`. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex and other MCP clients, the tool reference, and the mistakes agents tend to make.
@@ -143,7 +160,7 @@ zig build -Doptimize=ReleaseFast        # desktop binary (needs SDL3)
 zig fmt --check build.zig build.zig.zon src
 ```
 
-GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Linux (Mesa llvmpipe) and macOS (`macos-15` arm64), checks formatting, then builds the release binary and smoke-tests `init`, `bounce`, a 1080p still render, and `--verify-studio`. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
+GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `ffmpeg`/`ffprobe` on `PATH`. CI runs the suite in strict mode on Linux (Mesa llvmpipe) and macOS (`macos-15` arm64), checks formatting, then builds the release binary and smoke-tests `init`, `bounce`, a 1080p still render, `--verify-studio`, and a scripted `--record` run. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and the PR flow. If you're working with a coding agent, [AGENTS.md](AGENTS.md) has the rules it needs. Codex, Cursor, Copilot and Antigravity read it directly, and Claude Code and Gemini CLI load it through `CLAUDE.md` and `GEMINI.md`. Security reports go through [SECURITY.md](SECURITY.md).
 
 ## Learn more
 

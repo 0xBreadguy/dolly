@@ -144,6 +144,9 @@ jobs:
           ./zig-out/bin/dolly render "$RUNNER_TEMP/ci-stage" \
             --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/ci-stage/out/still-1080p.png"
 
+      - name: Smoke — scripted Studio recording (release binary)
+        run: bash .github/scripts/record-smoke.sh ./zig-out/bin/dolly "$RUNNER_TEMP/ci-stage"
+
       - name: Upload smoke output
         if: always()
         continue-on-error: true
@@ -185,6 +188,9 @@ jobs:
             --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/ci-stage/out/still-1080p.png"
           ./zig-out/bin/dolly open "$RUNNER_TEMP/ci-stage" \
             --verify-studio "$RUNNER_TEMP/ci-stage/out/studio"
+
+      - name: Smoke — scripted Studio recording (release binary)
+        run: bash .github/scripts/record-smoke.sh ./zig-out/bin/dolly "$RUNNER_TEMP/ci-stage"
 
       - name: Upload macOS smoke output
         if: always()

@@ -35,6 +35,7 @@ const wav_mod = @import("../audio/wav.zig");
 const live_mix_mod = @import("../audio/live_mix.zig");
 const audio_playback = @import("../audio/playback.zig");
 const export_job_mod = @import("export_job.zig");
+const macos_activity = @import("macos_activity.zig");
 const params = @import("params.zig");
 const passes_mod = @import("passes.zig");
 const ui_mod = @import("ui.zig");
@@ -214,6 +215,13 @@ pub const StudioApp = struct {
     /// When true (headless `--verify-studio` / pure-CPU MCP), disables wall-clock watcher
     /// debounce and async background bounces so every virtual frame is 100% deterministic.
     deterministic_headless: bool = false,
+    /// Set by the headless MCP server (`dolly mcp --headless`), whose loupe telemetry measures
+    /// `uv` in the film's aspect rather than Studio's picture. The Studio `set_loupe virtual_px`
+    /// action aims in the same aspect so its result matches that telemetry.
+    loupe_in_film_aspect: bool = false,
+    /// True only under `dolly open --record`: exports are refused (button, Enter, `export_start`,
+    /// agent clicks on `export.render` / `export.retry`) so a scripted film never writes to the project.
+    recording: bool = false,
 
     // Pointer, focus, menu navigation, and keyboard state.
     drag: Drag = .none,
@@ -248,10 +256,23 @@ pub const StudioApp = struct {
     ui_dirty: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, project_dir: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, null);
+    }
+
+    /// `dolly open --record`: runs Studio on a private `stage.json` copy at `stage_path` so saves
+    /// never touch `<project_dir>/stage.json`. Assets still resolve against `project_dir`.
+    pub fn initWithStagePath(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: []const u8) !*StudioApp {
+        return initInner(allocator, project_dir, stage_path);
+    }
+
+    fn initInner(allocator: std.mem.Allocator, project_dir: []const u8, stage_path: ?[]const u8) !*StudioApp {
         const self = try allocator.create(StudioApp);
         errdefer allocator.destroy(self);
 
-        const session = try watcher_mod.StageSession.init(allocator, project_dir);
+        const session = if (stage_path) |sp|
+            try watcher_mod.StageSession.initWithStagePath(allocator, project_dir, sp)
+        else
+            try watcher_mod.StageSession.init(allocator, project_dir);
         self.* = .{
             .allocator = allocator,
             .session = session,
@@ -341,7 +362,7 @@ pub const StudioApp = struct {
         if (self.agent_policy == .inspect) return false;
         if ((std.mem.eql(u8, act_in.action, "export_start") or
             std.mem.eql(u8, act_in.target_id, "export.render") or
-            std.mem.eql(u8, act_in.target_id, "export.retry")) and self.isAnyExportRunning())
+            std.mem.eql(u8, act_in.target_id, "export.retry")) and (self.recording or self.isAnyExportRunning()))
         {
             return false;
         }
@@ -732,6 +753,10 @@ pub const StudioApp = struct {
     }
 
     fn startExport(self: *StudioApp) void {
+        if (self.recording) {
+            self.setNotice(false, "Exports are off while recording a script.", .{});
+            return;
+        }
         if (self.isAnyExportRunning()) {
             self.setNotice(false, "An export is already running.", .{});
             return;
@@ -2148,53 +2173,44 @@ pub const StudioApp = struct {
                     return .ok;
                 }
             }
+            // Validate the whole request before committing anything: agent-batch rollback restores
+            // the stage, not `vp.loupe_enabled` / `vp.mode`, so a refused aim must change nothing.
+            var next_uv: ?[2]f32 = null;
             if (act_in.args.len >= 3 and std.mem.eql(u8, act_in.args[0], "virtual_px")) {
                 const vx = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_virtual_px" };
                 const vy = std.fmt.parseFloat(f32, act_in.args[2]) catch return .{ .err = "invalid_virtual_px" };
-                if (!std.math.isFinite(vx) or !std.math.isFinite(vy)) return .{ .err = "invalid_virtual_px" };
-                const s = &self.session.current;
-                const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-                const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-                if (vx < 0.0 or vx > vw or vy < 0.0 or vy > vh) return .{ .err = "virtual_px_out_of_bounds" };
                 const eval = self.vp.currentEval();
-                const plane_w = s.stage.plane_width_m;
-                const plane_h = plane_w / @max(0.1, self.vp.plane_aspect);
-                const proj = cam_mod.projectPlaneUvToViewport(
-                    eval.camera_pos,
-                    eval.camera_target,
-                    eval.roll_deg,
-                    eval.focal_length_mm,
-                    self.vp.last_vp_aspect,
-                    .{ vx / vw, vy / vh },
-                    plane_w,
-                    plane_h,
-                ) orelse return .{ .err = "target_behind_camera" };
+                // Aim in the aspect the loupe telemetry measures: Studio's picture live (and in
+                // `--record`), the film's `meta.resolution` under `dolly mcp --headless`.
+                const aim_aspect = if (self.loupe_in_film_aspect) vp_bridge.filmAspect(&self.session.current) else self.vp.last_vp_aspect;
+                const proj = vp_bridge.projectVirtualPx(
+                    &self.session.current,
+                    &eval,
+                    self.vp.plane_aspect,
+                    aim_aspect,
+                    .{ vx, vy },
+                ) catch |err| return .{ .err = switch (err) {
+                    error.InvalidVirtualPx => "invalid_virtual_px",
+                    error.VirtualPxOutOfBounds => "virtual_px_out_of_bounds",
+                    error.TargetBehindCamera => "target_behind_camera",
+                } };
                 if (!proj.in_viewport) return .{ .err = "target_out_of_frame" };
-                self.vp.loupe_enabled = true;
-                self.vp.mode = .film;
-                self.vp.loupe_uv = proj.viewport_uv;
-                return .ok;
+                next_uv = proj.viewport_uv;
+            } else if (act_in.args.len >= 2) {
+                next_uv = parseLoupeUv(act_in.args[0], act_in.args[1]) catch |err| return .{ .err = loupeUvErrCode(err) };
+            } else if (act_in.value) |txt| {
+                var it = std.mem.splitScalar(u8, txt, ',');
+                const us = it.next() orelse return .{ .err = "invalid_uv" };
+                const vs = it.next() orelse return .{ .err = "invalid_uv" };
+                next_uv = parseLoupeUv(us, vs) catch |err| return .{ .err = loupeUvErrCode(err) };
             }
             self.vp.loupe_enabled = true;
             self.vp.mode = .film;
-            if (act_in.args.len >= 2) {
-                const u = std.fmt.parseFloat(f32, act_in.args[0]) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, act_in.args[1]) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
-            } else if (act_in.value) |txt| {
-                var it = std.mem.splitScalar(u8, txt, ',');
-                const us = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const vs = std.mem.trim(u8, it.next() orelse return .{ .err = "invalid_uv" }, " ");
-                const u = std.fmt.parseFloat(f32, us) catch return .{ .err = "invalid_uv" };
-                const v = std.fmt.parseFloat(f32, vs) catch return .{ .err = "invalid_uv" };
-                if (!std.math.isFinite(u) or !std.math.isFinite(v)) return .{ .err = "invalid_uv" };
-                self.vp.loupe_uv = .{ std.math.clamp(u, 0.0, 1.0), std.math.clamp(v, 0.0, 1.0) };
-            }
+            if (next_uv) |uv| self.vp.loupe_uv = uv;
             return .ok;
         }
         if (std.mem.eql(u8, act_in.action, "export_start")) {
-            if (self.isAnyExportRunning()) return .{ .err = "action_refused" };
+            if (self.recording or self.isAnyExportRunning()) return .{ .err = "action_refused" };
             self.perform(.export_start);
             return .ok;
         }
@@ -2204,6 +2220,22 @@ pub const StudioApp = struct {
         }
 
         return .{ .err = "action_not_handled" };
+    }
+
+    /// Parses a `set_loupe` viewport UV. Out-of-range values are an error, never clamped.
+    fn parseLoupeUv(us: []const u8, vs: []const u8) error{ InvalidUv, UvOutOfBounds }![2]f32 {
+        const u = std.fmt.parseFloat(f32, std.mem.trim(u8, us, " ")) catch return error.InvalidUv;
+        const v = std.fmt.parseFloat(f32, std.mem.trim(u8, vs, " ")) catch return error.InvalidUv;
+        if (!std.math.isFinite(u) or !std.math.isFinite(v)) return error.InvalidUv;
+        if (u < 0.0 or u > 1.0 or v < 0.0 or v > 1.0) return error.UvOutOfBounds;
+        return .{ u, v };
+    }
+
+    fn loupeUvErrCode(err: error{ InvalidUv, UvOutOfBounds }) []const u8 {
+        return switch (err) {
+            error.InvalidUv => "invalid_uv",
+            error.UvOutOfBounds => "uv_out_of_bounds",
+        };
     }
 
     fn eventSource(ev: host_types.Event) host_types.InputSource {
@@ -2740,6 +2772,16 @@ pub const WindowLoopPolicy = struct {
         return if (next_occluded) .entered_occluded else .became_visible;
     }
 
+    /// The pacer's wait, except that a visible window with a paint pending (the first frame,
+    /// or just made visible again) never waits. The pacer's status can still be the settled
+    /// `-1` from an occluded iteration, which would otherwise block in `SDL_WaitEvent` (no
+    /// socket) or delay the paint by the 50 ms socket cap. A visible iteration with
+    /// `!has_rendered or ui_dirty` always does a full render and clears both, so this can't spin.
+    pub fn pacerWaitMs(self: *const WindowLoopPolicy, pacer_wait_ms: i32, has_rendered: bool, ui_dirty: bool) i32 {
+        if (!self.occluded and (!has_rendered or ui_dirty)) return 0;
+        return pacer_wait_ms;
+    }
+
     pub fn waitTimeoutMs(
         self: *const WindowLoopPolicy,
         has_server: bool,
@@ -2750,7 +2792,10 @@ pub const WindowLoopPolicy = struct {
         if (has_pending_writes) return 1;
         if (self.occluded) {
             if (has_clients) return 4;
-            if (has_server) return 16;
+            // While the pacer still reports motion (`raw_wait_ms == 0`: playback, springs,
+            // scroll momentum) keep a 16 ms cadence; once settled, wake no more often than a
+            // visible idle Studio does.
+            if (has_server) return if (raw_wait_ms == 0) 16 else 50;
             return 50;
         }
         if (!has_server) return raw_wait_ms;
@@ -2770,6 +2815,15 @@ pub const WindowLoopPolicy = struct {
         if (self.occluded) return false;
         if (!has_rendered or ui_dirty or moving or saw_event or agent_cmds > 0) return true;
         return (elapsed_sec - self.last_present_sec) >= self.idle_heartbeat_sec;
+    }
+
+    /// Settles the frame pacer at the end of EVERY loop iteration, presented or not. Skipping
+    /// this on a visible, non-presented iteration leaves `pacer.status.moving` latched from the
+    /// last animated frame, so `waitTimeoutMs()` keeps returning 0 and the loop busy-polls a
+    /// core until the idle heartbeat presents. Visible frames ask for the low-rate (4 Hz) idle
+    /// cadence; occluded frames don't (their wait is governed by `waitTimeoutMs`).
+    pub fn finishIteration(self: *const WindowLoopPolicy, pacer: *kiln.loop.FramePacer, moving: bool) kiln.loop.FrameStatus {
+        return pacer.finishFrame(false, null, moving, !self.occluded, false, false);
     }
 };
 
@@ -2841,6 +2895,13 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
     defer live_host.deinit();
     // Release offscreen capture FBO before SDL3 destroys the GL context.
     defer live_host.releaseGl(true);
+    // macOS: keep App Nap from stretching socket wakeups while the window is hidden, occluded, or
+    // behind a locked screen. Held from listener bind to teardown; a no-op elsewhere.
+    var app_nap_guard = if (live_host.hasServer())
+        macos_activity.Activity.begin("Dolly Studio live co-director socket")
+    else
+        macos_activity.Activity{};
+    defer app_nap_guard.end();
 
     var running = true;
     var timer = safe_fs.Timer.start();
@@ -2857,22 +2918,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         // Check occlusion/minimized/hidden flags before waiting so entering occlusion drops
         // vsync and uses a timer-driven socket cadence without blocking in `swapBuffers()`.
         const pre_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
-        switch (loop_policy.updateOcclusion(pre_occluded)) {
-            .unchanged => {},
-            .entered_occluded => {
-                _ = sdl.SDL_GL_SetSwapInterval(0);
-            },
-            .became_visible => {
-                _ = sdl.SDL_GL_SetSwapInterval(1);
-                win.refreshSizes();
-                layout.setDimensions(win.logical_w, win.logical_h);
-                renderer.invalidateRetained();
-                app.ui_dirty = true;
-                pacer.invalidate();
-            },
-        }
+        applyOcclusionTransition(loop_policy.updateOcclusion(pre_occluded), &win, layout, renderer, app, &pacer);
 
-        const raw_wait_ms = pacer.status.waitTimeoutMs();
+        const raw_wait_ms = loop_policy.pacerWaitMs(pacer.status.waitTimeoutMs(), has_rendered, app.ui_dirty);
         const wait_ms = loop_policy.waitTimeoutMs(
             live_host.hasServer(),
             live_host.hasClients(),
@@ -2936,20 +2984,7 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         // Re-check occlusion flags right after draining SDL events so a just-arrived
         // occlusion/minimize/screen-lock transition skips `swapBuffers()` on this very frame.
         const post_occluded = WindowLoopPolicy.isFlagsOccluded(SdlWindowExt.SDL_GetWindowFlags(win.window));
-        switch (loop_policy.updateOcclusion(post_occluded)) {
-            .unchanged => {},
-            .entered_occluded => {
-                _ = sdl.SDL_GL_SetSwapInterval(0);
-            },
-            .became_visible => {
-                _ = sdl.SDL_GL_SetSwapInterval(1);
-                win.refreshSizes();
-                layout.setDimensions(win.logical_w, win.logical_h);
-                renderer.invalidateRetained();
-                app.ui_dirty = true;
-                pacer.invalidate();
-            },
-        }
+        applyOcclusionTransition(loop_policy.updateOcclusion(post_occluded), &win, layout, renderer, app, &pacer);
 
         // Sync SDL3 IME / text input lifecycle with `kiln-behaviors.TextEdit`.
         const want_text = app.edit != null;
@@ -3066,11 +3101,36 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
             win.swapBuffers();
             loop_policy.last_present_sec = elapsed;
             frame_idx += 1;
-            _ = pacer.finishFrame(false, null, moving, true, false, false);
-        } else if (loop_policy.occluded) {
-            // Keep frame pacing awake while occluded only when live simulation/audio is active.
-            _ = pacer.finishFrame(false, null, moving, false, false, false);
         }
+        // Settle pacing on every iteration (presented, idle-skipped, or occluded).
+        _ = loop_policy.finishIteration(&pacer, moving);
+    }
+}
+
+/// Side effects of an occlusion transition: drop vsync while hidden so `swapBuffers()` can never
+/// block the socket-pumping thread, and on becoming visible restore vsync, pick up any resize or
+/// DPI change that happened while hidden, and force a full redraw.
+fn applyOcclusionTransition(
+    transition: WindowLoopPolicy.OcclusionTransition,
+    win: *kiln.host.sdl3.DesktopWindow,
+    layout: anytype,
+    renderer: anytype,
+    app: *StudioApp,
+    pacer: *kiln.loop.FramePacer,
+) void {
+    switch (transition) {
+        .unchanged => {},
+        .entered_occluded => {
+            _ = sdl.SDL_GL_SetSwapInterval(0);
+        },
+        .became_visible => {
+            _ = sdl.SDL_GL_SetSwapInterval(1);
+            win.refreshSizes();
+            layout.setDimensions(win.logical_w, win.logical_h);
+            renderer.invalidateRetained();
+            app.ui_dirty = true;
+            pacer.invalidate();
+        },
     }
 }
 

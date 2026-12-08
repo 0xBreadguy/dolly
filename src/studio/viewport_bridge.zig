@@ -85,6 +85,42 @@ pub fn probeAtUv(
     };
 }
 
+/// Aspect (w/h) of the delivered film, from `meta.resolution`.
+pub fn filmAspect(s: *const stage_mod.Stage) f32 {
+    return @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+}
+
+pub const VirtualPxError = error{ InvalidVirtualPx, VirtualPxOutOfBounds, TargetBehindCamera };
+
+/// Projects a UI-plane pixel (`surface.virtual_resolution` space) through the evaluated camera
+/// into a viewport of `view_aspect` (w/h). The returned `distance_m` and `plane_uv` do not depend
+/// on `view_aspect`; `viewport_uv` and `in_viewport` do. Shared by `act click_to_focus` /
+/// `act set_loupe` (`agent/domain.zig`) and the Studio `set_loupe` semantic action (`app.zig`).
+pub fn projectVirtualPx(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    plane_aspect: f32,
+    view_aspect: f32,
+    vpx: [2]f32,
+) VirtualPxError!cam_mod.PlaneProjection {
+    if (!std.math.isFinite(vpx[0]) or !std.math.isFinite(vpx[1])) return error.InvalidVirtualPx;
+    const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
+    const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
+    if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) return error.VirtualPxOutOfBounds;
+    const plane_w = s.stage.plane_width_m;
+    const plane_h = plane_w / @max(0.1, plane_aspect);
+    return cam_mod.projectPlaneUvToViewport(
+        eval.camera_pos,
+        eval.camera_target,
+        eval.roll_deg,
+        eval.focal_length_mm,
+        view_aspect,
+        .{ vpx[0] / vw, vpx[1] / vh },
+        plane_w,
+        plane_h,
+    ) orelse error.TargetBehindCamera;
+}
+
 /// Raycasts a 32x18 grid across the camera frustum so framing coverage and bounds remain exact
 /// even on oblique macro shots where UI plane corners sit behind the camera.
 pub fn computeFraming(

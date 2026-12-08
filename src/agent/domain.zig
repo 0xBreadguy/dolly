@@ -123,6 +123,15 @@ pub const PARAM_SPECS = [_]ParamSpec{
 pub const LoupeState = struct {
     enabled: bool = false,
     uv: [2]f32 = .{ 0.5, 0.5 },
+    /// Aspect (w/h) of the viewport `uv` is measured in. Live Studio passes its picture aspect
+    /// (`vp.last_vp_aspect`) so loupe aim, the `virtual_px` reticle and `loupe` telemetry agree
+    /// with Studio's `stage.loupe` node; null (headless) means the film aspect (`meta.resolution`).
+    /// Session-only, never persisted.
+    view_aspect: ?f32 = null,
+
+    fn viewAspect(self: LoupeState, s: *const stage_mod.Stage) f32 {
+        return self.view_aspect orelse vp_bridge.filmAspect(s);
+    }
 };
 
 pub const LoupeTelemetry = struct {
@@ -139,6 +148,9 @@ pub const ActWarning = struct {
     code: []const u8,
     detail: []const u8,
     keyframe_id: ?[]const u8 = null,
+    /// Static machine-readable sub-codes, written as the additive `warnings` array (`set_meta`).
+    items: [4][]const u8 = undefined,
+    items_len: u8 = 0,
 };
 
 pub const ActResult = struct {
@@ -231,9 +243,8 @@ pub fn writeTelemetryJsonFull(
     const eval = evalAt(session, playhead_sec);
     const tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
     const fr = vp_bridge.computeFraming(s, &eval, session.plane_aspect);
-    const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
     const loupe_tel: ?LoupeTelemetry = if (loupe.enabled) blk: {
-        const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, aspect, loupe.uv);
+        const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, loupe.viewAspect(s), loupe.uv);
         break :blk .{
             .enabled = true,
             .uv = pr.uv,
@@ -247,10 +258,18 @@ pub fn writeTelemetryJsonFull(
     const state_id = s.states[eval.curr_state_idx].id;
     const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
 
+    var warn_items: [4][]const u8 = undefined;
+    var warn_len: usize = 0;
+    if (warning) |w| {
+        warn_len = w.items_len;
+        @memcpy(warn_items[0..warn_len], w.items[0..warn_len]);
+    }
+
     const SnapshotPayload = struct {
         ok: bool = true,
         warning: ?[]const u8 = null,
         warning_detail: ?[]const u8 = null,
+        warnings: ?[]const []const u8 = null,
         overridden_by_keyframe: ?[]const u8 = null,
         project: []const u8,
         mode: []const u8,
@@ -293,6 +312,7 @@ pub fn writeTelemetryJsonFull(
     const body = SnapshotPayload{
         .warning = if (warning) |w| w.code else null,
         .warning_detail = if (warning) |w| w.detail else null,
+        .warnings = if (warn_len > 0) warn_items[0..warn_len] else null,
         .overridden_by_keyframe = if (warning) |w| w.keyframe_id else null,
         .project = s.meta.name,
         .mode = @tagName(mode),
@@ -463,24 +483,11 @@ pub fn executeAct(
 
         if (has_vpx) {
             const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
-            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
-                return error.VirtualPxOutOfBounds;
-            }
-            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
-            const proj = cam_mod.projectPlaneUvToViewport(
-                eval.camera_pos,
-                eval.camera_target,
-                eval.roll_deg,
-                eval.focal_length_mm,
-                aspect,
-                plane_uv,
-                plane_w,
-                plane_h,
-            ) orelse return error.TargetBehindCamera;
+            // What gets saved (distance, plane UV) is aspect-independent; only the reticle UV is
+            // projected into the viewport the agent sees (Studio's picture when live).
+            const proj = try vp_bridge.projectVirtualPx(s, &eval, session.plane_aspect, loupe.viewAspect(s), vpx);
             focus_dist = proj.distance_m;
-            focus_plane_uv = plane_uv;
+            focus_plane_uv = proj.plane_uv;
             if (proj.in_viewport) reticle_uv = proj.viewport_uv;
         } else {
             const uv = getVec2(args, "uv") orelse return error.MissingUv;
@@ -497,6 +504,25 @@ pub fn executeAct(
             focus_dist = hit.distance_m;
             focus_plane_uv = if (hit.inside_plane) hit.plane_uv else null;
             reticle_uv = uv;
+            // `uv` is in the film frame. Live, the reticle and loupe live in Studio's picture
+            // (`view_aspect`), so re-project the focused plane point there; otherwise a
+            // non-16:9 film would aim the loupe at a different point from the one focused.
+            if (loupe.view_aspect) |va| {
+                if (hit.inside_plane) {
+                    if (cam_mod.projectPlaneUvToViewport(
+                        eval.camera_pos,
+                        eval.camera_target,
+                        eval.roll_deg,
+                        eval.focal_length_mm,
+                        va,
+                        hit.plane_uv,
+                        plane_w,
+                        plane_h,
+                    )) |proj| {
+                        reticle_uv = if (proj.in_viewport) proj.viewport_uv else null;
+                    }
+                }
+            }
         }
 
         if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);
@@ -522,32 +548,16 @@ pub fn executeAct(
         else
             null;
 
+        // Validate everything before touching `loupe` / `mode`: a refused aim changes nothing.
         var next_uv = loupe.uv;
         if (has_uv) {
             const uv = getVec2(args, "uv") orelse return error.InvalidUv;
-            next_uv = .{ std.math.clamp(uv[0], 0.0, 1.0), std.math.clamp(uv[1], 0.0, 1.0) };
+            if (uv[0] < 0.0 or uv[0] > 1.0 or uv[1] < 0.0 or uv[1] > 1.0) return error.UvOutOfBounds;
+            next_uv = uv;
         } else if (has_vpx) {
             const vpx = getVec2(args, "virtual_px") orelse return error.InvalidVirtualPx;
-            const vw: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[0]));
-            const vh: f32 = @floatFromInt(@max(@as(u32, 1), s.surface.virtual_resolution[1]));
-            if (vpx[0] < 0.0 or vpx[0] > vw or vpx[1] < 0.0 or vpx[1] > vh) {
-                return error.VirtualPxOutOfBounds;
-            }
             const eval = evalAt(session, playhead_sec);
-            const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
-            const plane_w = s.stage.plane_width_m;
-            const plane_h = plane_w / @max(0.1, session.plane_aspect);
-            const plane_uv = [2]f32{ vpx[0] / vw, vpx[1] / vh };
-            const proj = cam_mod.projectPlaneUvToViewport(
-                eval.camera_pos,
-                eval.camera_target,
-                eval.roll_deg,
-                eval.focal_length_mm,
-                aspect,
-                plane_uv,
-                plane_w,
-                plane_h,
-            ) orelse return error.TargetBehindCamera;
+            const proj = try vp_bridge.projectVirtualPx(s, &eval, session.plane_aspect, loupe.viewAspect(s), vpx);
             if (!proj.in_viewport) return error.TargetOutOfFrame;
             next_uv = proj.viewport_uv;
         }
@@ -597,22 +607,46 @@ pub fn executeAct(
     }
 
     if (std.mem.eql(u8, action, "set_meta")) {
-        var next_dur: ?f64 = null;
-        var next_fps: ?u32 = null;
-        if (getFloat(args, "duration_sec")) |d| {
-            if (d <= 0.0 or d > 600.0) return error.InvalidDuration;
+        var next_dur = s.meta.duration_sec;
+        var next_fps = s.meta.fps;
+        // Validate every supplied value before touching the stage, so a rejected call writes nothing.
+        const dur_arg = try strictMetaNumber(args, "duration_sec");
+        if (dur_arg) |d| {
+            try stage_mod.validateDuration(d);
             next_dur = d;
         }
-        if (getInt(args, "fps")) |f| {
-            if (f != 24 and f != 30 and f != 60) return error.InvalidFps;
-            next_fps = @intCast(f);
+        const fps_arg = try strictMetaNumber(args, "fps");
+        if (fps_arg) |f| {
+            // 24.0 is 24; 24.9 is not silently truncated.
+            if (@trunc(f) != f or f < 0.0 or f > 1000.0) return error.InvalidFps;
+            next_fps = try stage_mod.validateFps(@intFromFloat(f));
+        }
+
+        // `set_meta` never retimes the timeline; say what a new duration or frame grid leaves
+        // unplayable.
+        var warning: ?ActWarning = null;
+        if (dur_arg != null or fps_arg != null) {
+            const past = stage_mod.pastEnd(s, next_dur, next_fps);
+            if (past.any()) {
+                var w = ActWarning{
+                    .code = "timeline_past_duration",
+                    .detail = "The new duration leaves keyframes, states, cues or stem envelopes past the end. They are kept but will not play; retime them or extend duration_sec.",
+                };
+                w.items_len = @intCast(past.codes(&w.items).len);
+                warning = w;
+            }
+        }
+
+        // A no-op leaves stage.json byte-identical and records no undo step.
+        if (next_dur == s.meta.duration_sec and next_fps == s.meta.fps) {
+            return .{ .mutated_stage = false, .warning = warning };
         }
         if (record_checkpoint) session.checkpointWithSource("set_meta", .agent);
-        if (next_dur) |d| s.meta.duration_sec = d;
-        if (next_fps) |f| s.meta.fps = f;
+        s.meta.duration_sec = next_dur;
+        s.meta.fps = next_fps;
         session.markDirty();
         try session.flushSave();
-        return .{ .mutated_stage = true };
+        return .{ .mutated_stage = true, .warning = warning };
     }
 
     if (std.mem.eql(u8, action, "set_stem_param")) {
@@ -952,6 +986,20 @@ pub fn parseMode(s: []const u8) !pipe_mod.RenderMode {
 pub fn hasKey(obj: ?std.json.ObjectMap, key: []const u8) bool {
     const o = obj orelse return false;
     return o.get(key) != null;
+}
+
+/// A `set_meta` number: null when the key is absent, `error.ExpectedNumber` when it is present with
+/// any other JSON type (string, bool, null, ...) or is not finite.
+fn strictMetaNumber(obj: ?std.json.ObjectMap, key: []const u8) !?f64 {
+    const o = obj orelse return null;
+    const v = o.get(key) orelse return null;
+    const f: f64 = switch (v) {
+        .float => |x| x,
+        .integer => |i| @floatFromInt(i),
+        else => return error.ExpectedNumber,
+    };
+    if (!std.math.isFinite(f)) return error.ExpectedNumber;
+    return f;
 }
 
 pub fn getStr(obj: ?std.json.ObjectMap, key: []const u8) ?[]const u8 {

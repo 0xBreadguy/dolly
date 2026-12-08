@@ -116,6 +116,18 @@ class Dolly < Formula
     pkgshare.install "skills"
   end
 
+  def caveats
+    <<~EOS
+      Agent skill bundled at:
+        #{opt_pkgshare}/skills/dolly/SKILL.md
+      Or install via Skills CLI:
+        npx skills add ${REPO}
+
+      Optional: dolly capture also needs Node 26 and Chromium/Chrome on PATH
+      (or set DOLLY_BROWSER).
+    EOS
+  end
+
   test do
     assert_match version.to_s, shell_output("#{bin}/dolly --version")
     system bin/"dolly", "init", testpath/"stage"

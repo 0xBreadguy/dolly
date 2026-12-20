@@ -443,6 +443,7 @@ pub const Pipeline = struct {
     /// plane-interior DoF fast path.
     gather_tex: gl.GLuint = 0,
     gather_uses_r11f: bool = true,
+    compact_dof: bool = false,
 
     tile_fbo: [3]gl.GLuint = .{ 0, 0, 0 },
     tile_tex: [3]gl.GLuint = .{ 0, 0, 0 },
@@ -503,9 +504,16 @@ pub const Pipeline = struct {
             return error.MissingFloatFramebufferSupport;
         }
 
+        // Apple's OpenGL Software Renderer (`GLRendererFloat`, used on GPU-less Macs and macOS CI)
+        // synchronously LLVM-JITs every shader variant (`GLLLVM_SYNC_JIT=1`), spending >10s per context
+        // compiling the 4x-unrolled multi-specialization DoF CFG. Use the compact single-loop DoF shader
+        // on Apple Software Renderer: identical optical math and render graph, <1s JIT.
+        const compact_dof = gl_mod.is_macos and std.mem.find(u8, caps.renderer, "Apple Software Renderer") != null;
+
         var self = Pipeline{
             .final_hdr = high_precision_output,
             .gather_uses_r11f = hasR11fColorRenderable(caps),
+            .compact_dof = compact_dof,
         };
         errdefer self.teardown(true);
 
@@ -514,8 +522,8 @@ pub const Pipeline = struct {
         self.tile_reduce_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_REDUCE_FRAG, "dof_tile_reduce");
         self.tile_build_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_BUILD_FRAG, "dof_tile_build");
         self.tile_dilate_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_DILATE_FRAG, "dof_tile_dilate");
-        self.dof_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_FRAG, "dof");
-        self.dof_prog_transparent = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_FRAG_TRANSPARENT, "dof_transparent");
+        self.dof_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, if (compact_dof) shaders.DOF_FRAG_COMPACT else shaders.DOF_FRAG, "dof");
+        self.dof_prog_transparent = try linkProg(program_cache, shaders.FULLSCREEN_VERT, if (compact_dof) shaders.DOF_FRAG_TRANSPARENT_COMPACT else shaders.DOF_FRAG_TRANSPARENT, "dof_transparent");
         self.bloom_pre_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_PREFILTER_FRAG, "bloom_prefilter");
         self.bloom_down_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_DOWN_FRAG, "bloom_down");
         self.bloom_blur_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_BLUR_FRAG, "bloom_blur");
@@ -1241,7 +1249,7 @@ pub const Pipeline = struct {
             gl.glBindTexture(gl.GL_TEXTURE_2D, self.gather_tex);
             setInt(dof_prog, "uGatherTex", 3);
             // Far taps (> 24 px) read the half-resolution level of the radiance copy.
-            if (use_gather_mip1) {
+            if (!self.compact_dof and use_gather_mip1) {
                 gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
             } else {

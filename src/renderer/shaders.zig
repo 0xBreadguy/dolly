@@ -476,6 +476,7 @@ const DOF_FRAG_BODY =
     \\    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
     \\}
     \\
+    \\#if DOF_FAST_PATH
     \\const int M_ALIGN[128] = int[128](
     \\    0, 0, 13, 13, 13, 13, -8, -8, -8, 5, 5, 5, 5, -16, -16, -16,
     \\    -3, -3, -3, -3, -3, 10, 10, 10, -11, -11, -11, -11, 2, 2, 2, 2,
@@ -486,6 +487,7 @@ const DOF_FRAG_BODY =
     \\    -2, -2, -2, -2, 11, 11, 11, 11, -10, -10, -10, 3, 3, 3, 3, 3,
     \\    16, 16, 16, -5, -5, -5, -5, 8, 8, 8, -13, -13, -13, -13, 0, 0
     \\);
+    \\#endif
     \\
     \\// Exact golden-angle spiral tap i: (sampleUv, rPx)
     \\vec3 dofTapPos(int i, float radJitter, float fTaps, float maxRadius, float angleJitter) {
@@ -519,6 +521,7 @@ const DOF_FRAG_BODY =
     \\    }
     \\}
     \\
+    \\#if DOF_FAST_PATH
     \\const vec2 GA_ROT = vec2(-0.7373688780783197, 0.6754902942615238);
     \\
     \\// Plane-interior fast taps: every texel the bilinear footprint can touch was written by the
@@ -603,6 +606,7 @@ const DOF_FRAG_BODY =
     \\    d = vec2(M.x * d.x - M.y * d.y, M.z * d.x + M.x * d.y);
     \\    if (q >= qEnd) { q -= fTaps; d = d0; }
     \\}
+    \\#endif
     \\
     \\void main() {
     \\    vec4 center = texture(uSceneTex, vUv);
@@ -663,6 +667,7 @@ const DOF_FRAG_BODY =
     \\    float accCov = centerCov;
     \\    float totalCovW = 1.0;
     \\
+    \\#if DOF_FAST_PATH
     \\    // Coherence-ordered traversal: start the golden-angle spiral at index m so that every
     \\    // lane of a SIMD group fetches tap k near the same absolute angle. The tap set (and each
     \\    // tap's exact position/weight) is unchanged; only the summation order differs.
@@ -810,6 +815,14 @@ const DOF_FRAG_BODY =
     \\        i++; if (i >= localTaps) i = 0;
     \\        k++;
     \\    }
+    \\#else
+    \\    for (int idx = 0; idx < 256; ++idx) {
+    \\        if (idx >= localTaps) break;
+    \\        vec3 p0 = dofTapPos(idx, radJitter, fTaps, maxRadius, angleJitter);
+    \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\    }
+    \\#endif
     \\
     \\    outDof = vec4(acc / totalW.xyx, normCoc);
     \\    outDofCov = (DOF_TRANSPARENT != 0) ? (accCov / totalCovW) : 1.0;
@@ -817,9 +830,12 @@ const DOF_FRAG_BODY =
 ;
 
 /// Opaque-background DoF (coverage gather compiled out).
-pub const DOF_FRAG = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 1\n" ++ DOF_FRAG_BODY;
 /// Transparent-background DoF (also gathers straight-alpha plane coverage).
-pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 1\n" ++ DOF_FRAG_BODY;
+/// Compact single-loop DoF variants for Apple Software Renderer (avoids multi-second GLVM sync-JIT).
+pub const DOF_FRAG_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_TRANSPARENT_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
 
 pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;

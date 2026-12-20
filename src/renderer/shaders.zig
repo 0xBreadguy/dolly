@@ -36,6 +36,7 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\
     \\layout(location = 0) out vec4 outScene;
     \\layout(location = 1) out float outCoverage;
+    \\layout(location = 2) out vec4 outGather;
     \\
     \\const float WALL_Z = -0.35;
     \\
@@ -47,6 +48,7 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\void main() {
     \\    if (uBgMode == 2) {
     \\        outScene = vec4(0.0, 0.0, 0.0, 100.0);
+    \\        outGather = vec4(0.0);
     \\        outCoverage = 0.0;
     \\        return;
     \\    }
@@ -72,6 +74,7 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\        }
     \\    }
     \\    outScene = vec4(col, wallDepth);
+    \\    outGather = vec4(col, 1.0);
     \\    outCoverage = 0.0;
     \\}
 ;
@@ -134,6 +137,7 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\layout(location = 0) out vec4 outScene;
     \\layout(location = 1) out float outCoverage;
+    \\layout(location = 2) out vec4 outGather;
     \\
     \\const float WALL_Z = -0.35;
     \\const float PI = 3.14159265359;
@@ -314,15 +318,44 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    }
     \\
     \\    outScene = vec4(radiance, vViewDepth);
+    \\    outGather = vec4(radiance, 1.0);
     \\    outCoverage = edgeAlpha;
     \\}
 ;
 
-// Pass 2a: Classify each 16x16 tile -> { maxAbsCoc, maxNearCoc, minDepth, hasPlane }
-pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
+// Pass 2a (level 1): 4x4 depth/coverage reduction -> { minDepth, maxDepth, maxCoverage, minCoverage }.
+// Signed CoC is monotonic in depth, so per-tile CoC bounds follow exactly from depth bounds.
+pub const DOF_TILE_REDUCE_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uSceneTex;
     \\uniform sampler2D uCoverageTex;
     \\uniform ivec2 uSceneSize;
+    \\out vec4 outReduce;
+    \\void main() {
+    \\    ivec2 base = ivec2(gl_FragCoord.xy) * 4;
+    \\    float minD = 1e30;
+    \\    float maxD = -1e30;
+    \\    float maxCov = 0.0;
+    \\    float minCov = 1.0;
+    \\    for (int y = 0; y < 4; ++y) {
+    \\        int py = min(base.y + y, uSceneSize.y - 1);
+    \\        for (int x = 0; x < 4; ++x) {
+    \\            int px = min(base.x + x, uSceneSize.x - 1);
+    \\            float depth = texelFetch(uSceneTex, ivec2(px, py), 0).a;
+    \\            minD = min(minD, depth);
+    \\            maxD = max(maxD, depth);
+    \\            float cov = texelFetch(uCoverageTex, ivec2(px, py), 0).r;
+    \\            maxCov = max(maxCov, cov);
+    \\            minCov = min(minCov, cov);
+    \\        }
+    \\    }
+    \\    outReduce = vec4(minD, maxD, maxCov, minCov);
+    \\}
+;
+
+// Pass 2a (level 2): Classify each 16x16 tile -> { maxAbsCoc, maxNearCoc, minCov, hasPlane + 2*hasGeom }
+pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
+    \\uniform sampler2D uReduceTex;
+    \\uniform ivec2 uReduceSize;
     \\uniform float uViewportHeight;
     \\uniform float uFocalLengthM;
     \\uniform float uApertureFstop;
@@ -342,62 +375,75 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\}
     \\
     \\void main() {
-    \\    ivec2 tileCoord = ivec2(gl_FragCoord.xy);
-    \\    ivec2 base = tileCoord * 16;
-    \\    float maxAbs = 0.0;
-    \\    float maxNear = 0.0;
-    \\    float hasPlane = 0.0;
-    \\    for (int y = 0; y < 16; ++y) {
-    \\        int py = min(base.y + y, uSceneSize.y - 1);
-    \\        for (int x = 0; x < 16; ++x) {
-    \\            int px = min(base.x + x, uSceneSize.x - 1);
-    \\            float depth = texelFetch(uSceneTex, ivec2(px, py), 0).a;
-    \\            float cov = texelFetch(uCoverageTex, ivec2(px, py), 0).r;
-    \\            float coc = computeSignedCocRadiusPx(depth);
-    \\            maxAbs = max(maxAbs, abs(coc));
-    \\            if (coc < 0.0) maxNear = max(maxNear, -coc);
-    \\            if (cov > 0.001) hasPlane = 1.0;
+    \\    ivec2 base = ivec2(gl_FragCoord.xy) * 4;
+    \\    float minD = 1e30;
+    \\    float maxD = -1e30;
+    \\    float maxCov = 0.0;
+    \\    float minCov = 1.0;
+    \\    for (int y = 0; y < 4; ++y) {
+    \\        int py = min(base.y + y, uReduceSize.y - 1);
+    \\        for (int x = 0; x < 4; ++x) {
+    \\            int px = min(base.x + x, uReduceSize.x - 1);
+    \\            vec4 r = texelFetch(uReduceTex, ivec2(px, py), 0);
+    \\            minD = min(minD, r.x);
+    \\            maxD = max(maxD, r.y);
+    \\            maxCov = max(maxCov, r.z);
+    \\            minCov = min(minCov, r.w);
     \\        }
     \\    }
-    \\    outTile = vec4(maxAbs, maxNear, 0.0, hasPlane);
+    \\    float cocNear = computeSignedCocRadiusPx(minD);
+    \\    float cocFar = computeSignedCocRadiusPx(maxD);
+    \\    float maxAbs = max(abs(cocNear), abs(cocFar));
+    \\    float maxNear = max(0.0, -cocNear);
+    \\    // w = plane-coverage bit + 2 * any-geometry bit (transparent backdrop depth is 100)
+    \\    float hasPlane = ((maxCov > 0.001) ? 1.0 : 0.0) + ((minD < 99.0) ? 2.0 : 0.0);
+    \\    outTile = vec4(maxAbs, maxNear, minCov, hasPlane);
     \\}
 ;
 
 // Pass 2b: Dilate tile bounds by ceil(maxCoc / 16) so foreground bokeh bleed is never clipped
+// (separable max: one horizontal + one vertical pass of the same square neighbourhood).
 pub const DOF_TILE_DILATE_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uTileSrc;
     \\uniform ivec2 uTileSize;
     \\uniform int uTileRadius;
+    \\uniform int uFlagRadius;      // min-dilation radius of the plane-interior coverage flag (z)
+    \\uniform ivec2 uDir;
     \\out vec4 outTile;
     \\void main() {
     \\    ivec2 tc = ivec2(gl_FragCoord.xy);
     \\    float maxAbs = 0.0;
     \\    float maxNear = 0.0;
     \\    float hasPlane = 0.0;
+    \\    float hasGeom = 0.0;
+    \\    float minCov = 1.0;
     \\    int r = min(uTileRadius, 8);
-    \\    for (int dy = -8; dy <= 8; ++dy) {
-    \\        if (dy < -r || dy > r) continue;
-    \\        int ty = clamp(tc.y + dy, 0, uTileSize.y - 1);
-    \\        for (int dx = -8; dx <= 8; ++dx) {
-    \\            if (dx < -r || dx > r) continue;
-    \\            int tx = clamp(tc.x + dx, 0, uTileSize.x - 1);
-    \\            vec4 t = texelFetch(uTileSrc, ivec2(tx, ty), 0);
-    \\            maxAbs = max(maxAbs, t.x);
-    \\            maxNear = max(maxNear, t.y);
-    \\            hasPlane = max(hasPlane, t.w);
+    \\    int rf = min(uFlagRadius, 16);
+    \\    for (int d = -16; d <= 16; ++d) {
+    \\        if (d < -max(r, rf) || d > max(r, rf)) continue;
+    \\        ivec2 t = clamp(tc + uDir * d, ivec2(0), uTileSize - ivec2(1));
+    \\        vec4 v = texelFetch(uTileSrc, t, 0);
+    \\        if (d >= -r && d <= r) {
+    \\            maxAbs = max(maxAbs, v.x);
+    \\            maxNear = max(maxNear, v.y);
+    \\            hasPlane = max(hasPlane, (fract(v.w * 0.5) > 0.25) ? 1.0 : 0.0);
+    \\        }
+    \\        if (d >= -rf && d <= rf) {
+    \\            minCov = min(minCov, v.z);
+    \\            hasGeom = max(hasGeom, (v.w >= 2.0) ? 1.0 : 0.0);
     \\        }
     \\    }
-    \\    outTile = vec4(maxAbs, maxNear, 0.0, hasPlane);
+    \\    outTile = vec4(maxAbs, maxNear, minCov, hasPlane + 2.0 * hasGeom);
     \\}
 ;
 
 // Pass 2c: Tile-accelerated golden-angle spiral DoF with IGN angle+radius jitter & axial CA
-pub const DOF_FRAG = GLSL_HEADER ++
+const DOF_FRAG_BODY =
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uSceneTex;     // RGB = linear HDR, A = view depth (m)
     \\uniform sampler2D uCoverageTex;  // R = plane coverage
-    \\uniform sampler2D uTileTex;      // dilated 16x16 tile { maxAbs, maxNear, 0, hasPlane }
+    \\uniform sampler2D uTileTex;      // dilated 16x16 tile { maxAbs, maxNear, minCov, hasPlane + 2*hasGeom }
     \\uniform ivec2 uTileSize;
     \\uniform vec2 uTexelSize;
     \\uniform float uViewportHeight;
@@ -407,7 +453,9 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\uniform float uMaxCocPx;
     \\uniform int uTapCount;
     \\uniform float uAxialCA;
-    \\uniform int uTransparentBg;
+    \\uniform sampler2D uGatherTex;  // R11G11B10F radiance copy (fast path)
+    \\uniform vec3 uInvZ;            // plane 1/depth = dot(uv, xy) + z
+    \\uniform int uFastPath;
     \\
     \\layout(location = 0) out vec4 outDof; // RGB = DoF HDR, A = normalized signed CoC [-1..1]
     \\layout(location = 1) out float outDofCov;
@@ -428,9 +476,137 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
     \\}
     \\
+    \\const int M_ALIGN[128] = int[128](
+    \\    0, 0, 13, 13, 13, 13, -8, -8, -8, 5, 5, 5, 5, -16, -16, -16,
+    \\    -3, -3, -3, -3, -3, 10, 10, 10, -11, -11, -11, -11, 2, 2, 2, 2,
+    \\    15, 15, 15, 15, -6, -6, -6, -6, 7, 7, 7, -14, -14, -14, -14, -1,
+    \\    -1, -1, -1, 12, 12, 12, 12, -9, -9, -9, 4, 4, 4, 4, -17, -17,
+    \\    -17, -4, -4, -4, -4, -4, 9, 9, 9, -12, -12, -12, -12, 1, 1, 1,
+    \\    1, 14, 14, 14, 14, -7, -7, -7, 6, 6, 6, 6, -15, -15, -15, -15,
+    \\    -2, -2, -2, -2, 11, 11, 11, 11, -10, -10, -10, 3, 3, 3, 3, 3,
+    \\    16, 16, 16, -5, -5, -5, -5, 8, 8, 8, -13, -13, -13, -13, 0, 0
+    \\);
+    \\
+    \\// Exact golden-angle spiral tap i: (sampleUv, rPx)
+    \\vec3 dofTapPos(int i, float radJitter, float fTaps, float maxRadius, float angleJitter) {
+    \\    float fi = float(i);
+    \\    float rNorm = sqrt((fi + radJitter) / fTaps);
+    \\    float rPx = rNorm * maxRadius;
+    \\    float theta = (fi + 0.5) * GOLDEN_ANGLE + angleJitter;
+    \\    vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
+    \\    return vec3(clamp(vUv + offset, vec2(0.0005), vec2(0.9995)), rPx);
+    \\}
+    \\
+    \\// smoothstep(r - 1.5, r + 1.5, x) == S(clamp(x / 3 + 0.5 - r / 3)), S(t) = t*t*(3-2t).
+    \\void dofAccum(vec4 s, vec3 p, float cocK, float cocKF, vec2 caS3, vec2 cReach3, float nearA, float frontA,
+    \\              inout vec3 acc, inout vec2 totalW, inout float accCov, inout float totalCovW) {
+    \\    float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\    float rP3 = p.z * (1.0 / 3.0);
+    \\    vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
+    \\    vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
+    \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
+    \\    vec2 centerReach = tc * tc * (3.0 - 2.0 * tc);
+    \\    vec2 w = (sCoc < -0.5 && s.a < nearA) ? sampleReach
+    \\           : ((s.a < frontA) ? centerReach * sampleReach : centerReach);
+    \\    acc += s.rgb * w.xyx;
+    \\    totalW += w;
+    \\    if (DOF_TRANSPARENT != 0) {
+    \\        float wg = w.y;
+    \\        if (wg > 0.0001) {
+    \\            accCov += textureLod(uCoverageTex, p.xy, 0.0).r * wg;
+    \\            totalCovW += wg;
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\const vec2 GA_ROT = vec2(-0.7373688780783197, 0.6754902942615238);
+    \\
+    \\// Plane-interior fast taps: every texel the bilinear footprint can touch was written by the
+    \\// UI plane, whose view depth is analytic (1/depth is affine in screen uv), so only the compact
+    \\// R11G11B10F radiance copy is fetched. The texel-scaled spiral direction advances by a constant
+    \\// (anisotropically scaled) golden-angle rotation M; q = tap index + radial jitter.
+    \\// Per-pixel weight specialisations from the plane's 1/depth bound over the tap disk:
+    \\//   S: neither near-field nor in-front branch can fire -> purely radial weight
+    \\//   Y: only the near-field (sampleReach) branch can fire
+    \\//   M: only the in-front (centerReach * sampleReach) branch can fire
+    \\//   F: general
+    \\// Far taps (> 24 px) read the half-resolution level.
+    \\void dofTapS(inout float q, inout vec2 d, vec2 d0, float qEnd, float fTaps, vec3 M, float r3Scale, float lod, vec2 cReach3,
+    \\        inout vec3 acc, inout vec2 totalW) {
+    \\    float sq = sqrt(q);
+    \\    vec2 uv = clamp(vUv + d * sq, vec2(0.0005), vec2(0.9995));
+    \\    float rP3 = sq * r3Scale;
+    \\    vec3 c = textureLod(uGatherTex, uv, lod).rgb;
+    \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
+    \\    vec2 w = tc * tc * (3.0 - 2.0 * tc);
+    \\    acc += c * w.xyx;
+    \\    totalW += w;
+    \\    q += 1.0;
+    \\    d = vec2(M.x * d.x - M.y * d.y, M.z * d.x + M.x * d.y);
+    \\    if (q >= qEnd) { q -= fTaps; d = d0; }
+    \\}
+    \\
+    \\void dofTapY(inout float q, inout vec2 d, vec2 d0, float qEnd, float fTaps, vec3 M, float r3Scale, float lod, vec2 cReach3, vec3 rawP, float T1, vec2 kN,
+    \\        inout vec3 acc, inout vec2 totalW) {
+    \\    float sq = sqrt(q);
+    \\    vec2 uv = clamp(vUv + d * sq, vec2(0.0005), vec2(0.9995));
+    \\    float rP3 = sq * r3Scale;
+    \\    vec3 c = textureLod(uGatherTex, uv, lod).rgb;
+    \\    // Only the near-field branch can fire; there sCoc < -0.5 so |sCoc| = -sCoc.
+    \\    float raw = dot(uv, rawP.xy) + rawP.z;
+    \\    float sCoc = max(raw, -uMaxCocPx);
+    \\    vec2 t = clamp((raw < T1) ? (kN * sCoc + (0.5 - rP3)) : (cReach3 - rP3), 0.0, 1.0);
+    \\    vec2 w = t * t * (3.0 - 2.0 * t);
+    \\    acc += c * w.xyx;
+    \\    totalW += w;
+    \\    q += 1.0;
+    \\    d = vec2(M.x * d.x - M.y * d.y, M.z * d.x + M.x * d.y);
+    \\    if (q >= qEnd) { q -= fTaps; d = d0; }
+    \\}
+    \\
+    \\void dofTapM(inout float q, inout vec2 d, vec2 d0, float qEnd, float fTaps, vec3 M, float r3Scale, float lod, vec2 cReach3, vec3 rawP, float T2, vec2 caS3,
+    \\        inout vec3 acc, inout vec2 totalW) {
+    \\    float sq = sqrt(q);
+    \\    vec2 uv = clamp(vUv + d * sq, vec2(0.0005), vec2(0.9995));
+    \\    float rP3 = sq * r3Scale;
+    \\    vec3 c = textureLod(uGatherTex, uv, lod).rgb;
+    \\    // Only the in-front branch can fire: w = centerReach * (c2 ? sampleReach : 1).
+    \\    float raw = dot(uv, rawP.xy) + rawP.z;
+    \\    float sCoc = clamp(raw, -uMaxCocPx, uMaxCocPx);
+    \\    vec2 ts = (raw < T2) ? clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0) : vec2(1.0);
+    \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
+    \\    vec2 w = (tc * tc * (3.0 - 2.0 * tc)) * (ts * ts * (3.0 - 2.0 * ts));
+    \\    acc += c * w.xyx;
+    \\    totalW += w;
+    \\    q += 1.0;
+    \\    d = vec2(M.x * d.x - M.y * d.y, M.z * d.x + M.x * d.y);
+    \\    if (q >= qEnd) { q -= fTaps; d = d0; }
+    \\}
+    \\
+    \\void dofTapF(inout float q, inout vec2 d, vec2 d0, float qEnd, float fTaps, vec3 M, float r3Scale, float lod, float cocK, float cocKF, vec2 caS3, vec2 cReach3, float izNear, float izFront,
+    \\        inout vec3 acc, inout vec2 totalW) {
+    \\    float sq = sqrt(q);
+    \\    vec2 uv = clamp(vUv + d * sq, vec2(0.0005), vec2(0.9995));
+    \\    float rP3 = sq * r3Scale;
+    \\    vec3 c = textureLod(uGatherTex, uv, lod).rgb;
+    \\    float iz = dot(uv, uInvZ.xy) + uInvZ.z;
+    \\    float sCoc = clamp(cocK - cocKF * min(iz, 20.0), -uMaxCocPx, uMaxCocPx);
+    \\    vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
+    \\    vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
+    \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
+    \\    vec2 centerReach = tc * tc * (3.0 - 2.0 * tc);
+    \\    vec2 w = (sCoc < -0.5 && iz > izNear) ? sampleReach
+    \\           : ((iz > izFront) ? centerReach * sampleReach : centerReach);
+    \\    acc += c * w.xyx;
+    \\    totalW += w;
+    \\    q += 1.0;
+    \\    d = vec2(M.x * d.x - M.y * d.y, M.z * d.x + M.x * d.y);
+    \\    if (q >= qEnd) { q -= fTaps; d = d0; }
+    \\}
+    \\
     \\void main() {
     \\    vec4 center = texture(uSceneTex, vUv);
-    \\    float centerCov = (uTransparentBg != 0) ? texture(uCoverageTex, vUv).r : 1.0;
+    \\    float centerCov = (DOF_TRANSPARENT != 0) ? texture(uCoverageTex, vUv).r : 1.0;
     \\    float centerCoc = computeSignedCocRadiusPx(center.a);
     \\    float absCenterCoc = abs(centerCoc);
     \\    float normCoc = (uMaxCocPx > 0.001) ? (centerCoc / uMaxCocPx) : 0.0;
@@ -438,13 +614,20 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\    ivec2 tileCoord = clamp(ivec2(gl_FragCoord.xy) / 16, ivec2(0), uTileSize - ivec2(1));
     \\    vec4 tile = texelFetch(uTileTex, tileCoord, 0);
     \\    float tileMaxNear = tile.y;
-    \\    float tileHasPlane = tile.w;
+    \\    float tileHasPlane = (fract(tile.w * 0.5) > 0.25) ? 1.0 : 0.0;
+    \\    // Transparent backdrop with no geometry anywhere in reach: every tap is exactly zero.
+    \\    // Guarded by uFastPath != 0 so clamped flag dilation (> 16 tiles) never skips distant geometry.
+    \\    if (DOF_TRANSPARENT != 0 && uFastPath != 0 && tile.w < 0.5) {
+    \\        outDof = vec4(0.0, 0.0, 0.0, normCoc);
+    \\        outDofCov = 0.0;
+    \\        return;
+    \\    }
     \\
     \\    // Tile-safe early-out:
     \\    // 1. Pure smooth cyclorama background with zero UI plane inside blur radius
     \\    // 2. Sharp region with zero near-field bokeh bleed possible
     \\    float maxRadius = max(absCenterCoc * (1.0 + uAxialCA), tileMaxNear);
-    \\    if (uMaxCocPx < 0.25 || uTapCount <= 1 || maxRadius < 0.35 || (tileHasPlane < 0.5 && uTransparentBg == 0)) {
+    \\    if (uMaxCocPx < 0.25 || uTapCount <= 1 || maxRadius < 0.35 || (tileHasPlane < 0.5 && DOF_TRANSPARENT == 0)) {
     \\        outDof = vec4(center.rgb, normCoc);
     \\        outDofCov = centerCov;
     \\        return;
@@ -460,51 +643,183 @@ pub const DOF_FRAG = GLSL_HEADER ++
     \\    float angleJitter = ign(gl_FragCoord.xy) * 6.2831853;
     \\    float radJitter = ign(gl_FragCoord.xy + vec2(17.3, 9.1));
     \\
-    \\    // Fast macro lens axial CA: magenta in front of focus, subtle green behind focus
-    \\    vec3 caScale = 1.0 + uAxialCA * vec3(-1.0, 1.0, -1.0) * sign(centerCoc);
-    \\    vec3 absCenter3 = vec3(absCenterCoc) * caScale;
+    \\    // Fast macro lens axial CA: magenta in front of focus, subtle green behind focus.
+    \\    // R and B share the same CA scale, so reach & weights are tracked as (rb, g) pairs.
+    \\    const float K3 = 1.0 / 3.0;
+    \\    float cSgn = sign(centerCoc);
+    \\    vec2 cReach3 = vec2(absCenterCoc) * (vec2(1.0) + uAxialCA * vec2(-cSgn, cSgn)) * K3 + 0.5;
+    \\    vec2 caS3 = vec2(-uAxialCA, uAxialCA) * K3;
+    \\
+    \\    // Thin-lens CoC as cocK - cocKF / depth
+    \\    float denomL = max(0.01, uApertureFstop * max(0.02, uFocusDistanceM - uFocalLengthM));
+    \\    float cocK = 0.5 * (uFocalLengthM * uFocalLengthM / denomL) * (uViewportHeight / SENSOR_HEIGHT_M);
+    \\    float cocKF = cocK * uFocusDistanceM;
+    \\
+    \\    float frontA = center.a - 0.015;
+    \\    float nearA = center.a - 0.005;
     \\
     \\    vec3 acc = center.rgb;
-    \\    vec3 totalW = vec3(1.0);
+    \\    vec2 totalW = vec2(1.0);
     \\    float accCov = centerCov;
     \\    float totalCovW = 1.0;
     \\
-    \\    for (int i = 0; i < 256; ++i) {
-    \\        if (i >= localTaps) break;
-    \\        float fi = float(i);
-    \\        float rNorm = sqrt((fi + radJitter) / fTaps);
-    \\        float rPx = rNorm * maxRadius;
-    \\        float theta = (fi + 0.5) * GOLDEN_ANGLE + angleJitter;
-    \\        vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
-    \\        vec2 sampleUv = clamp(vUv + offset, vec2(0.0005), vec2(0.9995));
+    \\    // Coherence-ordered traversal: start the golden-angle spiral at index m so that every
+    \\    // lane of a SIMD group fetches tap k near the same absolute angle. The tap set (and each
+    \\    // tap's exact position/weight) is unchanged; only the summation order differs.
+    \\    // M_ALIGN[b] = argmin_{|m| <= 17} |wrap(m * GOLDEN_ANGLE + angleJitter)| for jitter bin b.
+    \\    int mBest = M_ALIGN[clamp(int(angleJitter * (128.0 / 6.2831853)), 0, 127)];
+    \\    int i = mBest - localTaps * int(floor(float(mBest) / fTaps));
+    \\    if (i < 0) i += localTaps;
+    \\    if (i >= localTaps) i -= localTaps;
+    \\    int k = 0;
+    \\    float jA = angleJitter;
     \\
-    \\        vec4 s = textureLod(uSceneTex, sampleUv, 0.0);
-    \\        float sCoc = computeSignedCocRadiusPx(s.a);
-    \\        float absSCoc = abs(sCoc);
-    \\
-    \\        vec3 sCaScale = 1.0 + uAxialCA * vec3(-1.0, 1.0, -1.0) * sign(sCoc);
-    \\        vec3 sampleReach3 = smoothstep(vec3(rPx - 1.5), vec3(rPx + 1.5), vec3(absSCoc) * sCaScale);
-    \\        vec3 centerReach3 = smoothstep(vec3(rPx - 1.5), vec3(rPx + 1.5), absCenter3);
-    \\
-    \\        vec3 fgReject3 = (s.a < center.a - 0.015) ? sampleReach3 : vec3(1.0);
-    \\        vec3 w3 = (sCoc < -0.5 && s.a < center.a - 0.005) ? sampleReach3 : (centerReach3 * fgReject3);
-    \\
-    \\        acc += s.rgb * w3;
-    \\        totalW += w3;
-    \\
-    \\        if (uTransparentBg != 0) {
-    \\            float wg = w3.g;
-    \\            if (wg > 0.0001) {
-    \\                accCov += textureLod(uCoverageTex, sampleUv, 0.0).r * wg;
-    \\                totalCovW += wg;
+    \\    // Plane-interior tiles (dilated min coverage: > 0 opaque, == 1 transparent) take the fast path.
+    \\    bool fastPath = uFastPath != 0 && tile.z > ((DOF_TRANSPARENT != 0) ? 0.999 : 0.001);
+    \\    if (fastPath) {
+    \\        float rScale = maxRadius * inversesqrt(fTaps);
+    \\        vec2 uvScale = rScale * uTexelSize;
+    \\        float r3Scale = rScale * K3;
+    \\        float th0 = 0.5 * GOLDEN_ANGLE + jA;
+    \\        vec2 d0 = vec2(cos(th0), sin(th0)) * uvScale;
+    \\        float thS = (float(i) + 0.5) * GOLDEN_ANGLE + jA;
+    \\        vec2 d = vec2(cos(thS), sin(thS)) * uvScale;
+    \\        float aspT = uTexelSize.x / uTexelSize.y;
+    \\        vec3 M = vec3(GA_ROT.x, GA_ROT.y * aspT, GA_ROT.y / aspT);
+    \\        float q = float(i) + radJitter;
+    \\        float qEnd = fTaps + radJitter - 0.5;
+    \\        float qLod = 64.0 / (r3Scale * r3Scale);  // far taps (rPx > 24) read mip 1
+    \\        float izNear = (nearA > 0.0) ? 1.0 / nearA : 1e30;
+    \\        float izFront = (frontA > 0.0) ? 1.0 / frontA : 1e30;
+    \\        // Bounds of the tap disk (+ bilinear footprint): edge clamping and plane 1/depth maximum.
+    \\        vec2 hExt = (maxRadius + 1.0) * uTexelSize;
+    \\        bool inside = all(greaterThanEqual(vUv - hExt, vec2(0.0005))) && all(lessThanEqual(vUv + hExt, vec2(0.9995)));
+    \\        float izMax;
+    \\        if (inside) {
+    \\            izMax = dot(vUv, uInvZ.xy) + uInvZ.z + (maxRadius + 1.0) * length(uInvZ.xy * uTexelSize);
+    \\        } else {
+    \\            vec2 lo = clamp(vUv - hExt, vec2(0.0005), vec2(0.9995));
+    \\            vec2 hi = clamp(vUv + hExt, vec2(0.0005), vec2(0.9995));
+    \\            izMax = uInvZ.z + max(uInvZ.x * lo.x, uInvZ.x * hi.x) + max(uInvZ.y * lo.y, uInvZ.y * hi.y);
+    \\        }
+    \\        izMax = izMax * 1.0001 + 1e-6;
+    \\        bool c2Possible = izMax >= izFront;
+    \\        bool c1Possible = izMax >= izNear && cocK - cocKF * min(izMax, 20.0) <= -0.4999;
+    \\        // Specialised modes drop the 20 m^-1 depth floor, exact when it would clamp to -maxCoc anyway.
+    \\        bool noFloor = cocK - 20.0 * cocKF <= -uMaxCocPx;
+    \\        vec3 rawP = vec3(-cocKF * uInvZ.xy, cocK - cocKF * uInvZ.z);
+    \\        float T1 = (uMaxCocPx > 0.5) ? min(-0.5, cocK - cocKF * izNear) : -1e30;
+    \\        float T2 = cocK - cocKF * izFront;
+    \\        vec2 kN = caS3 - vec2(K3);
+    \\        if (!c1Possible && !c2Possible) {
+    \\            for (int it = 0; it < 64; ++it) {
+    \\                if (k + 4 > localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapS(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, acc, totalW);
+    \\                dofTapS(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, acc, totalW);
+    \\                dofTapS(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, acc, totalW);
+    \\                dofTapS(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, acc, totalW);
+    \\                k += 4;
+    \\            }
+    \\            for (int r = 0; r < 4; ++r) {
+    \\                if (k >= localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapS(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, acc, totalW);
+    \\                k++;
+    \\            }
+    \\        } else if (noFloor && !c2Possible) {
+    \\            for (int it = 0; it < 64; ++it) {
+    \\                if (k + 4 > localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapY(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T1, kN, acc, totalW);
+    \\                dofTapY(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T1, kN, acc, totalW);
+    \\                dofTapY(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T1, kN, acc, totalW);
+    \\                dofTapY(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T1, kN, acc, totalW);
+    \\                k += 4;
+    \\            }
+    \\            for (int r = 0; r < 4; ++r) {
+    \\                if (k >= localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapY(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T1, kN, acc, totalW);
+    \\                k++;
+    \\            }
+    \\        } else if (noFloor && !c1Possible) {
+    \\            for (int it = 0; it < 64; ++it) {
+    \\                if (k + 4 > localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapM(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T2, caS3, acc, totalW);
+    \\                dofTapM(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T2, caS3, acc, totalW);
+    \\                dofTapM(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T2, caS3, acc, totalW);
+    \\                dofTapM(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T2, caS3, acc, totalW);
+    \\                k += 4;
+    \\            }
+    \\            for (int r = 0; r < 4; ++r) {
+    \\                if (k >= localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapM(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cReach3, rawP, T2, caS3, acc, totalW);
+    \\                k++;
+    \\            }
+    \\        } else {
+    \\            for (int it = 0; it < 64; ++it) {
+    \\                if (k + 4 > localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapF(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cocK, cocKF, caS3, cReach3, izNear, izFront, acc, totalW);
+    \\                dofTapF(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cocK, cocKF, caS3, cReach3, izNear, izFront, acc, totalW);
+    \\                dofTapF(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cocK, cocKF, caS3, cReach3, izNear, izFront, acc, totalW);
+    \\                dofTapF(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cocK, cocKF, caS3, cReach3, izNear, izFront, acc, totalW);
+    \\                k += 4;
+    \\            }
+    \\            for (int r = 0; r < 4; ++r) {
+    \\                if (k >= localTaps) break;
+    \\                float lod = (q > qLod) ? 1.0 : 0.0;
+    \\                dofTapF(q, d, d0, qEnd, fTaps, M, r3Scale, lod, cocK, cocKF, caS3, cReach3, izNear, izFront, acc, totalW);
+    \\                k++;
     \\            }
     \\        }
+    \\        outDof = vec4(acc / totalW.xyx, normCoc);
+    \\        outDofCov = 1.0;
+    \\        return;
     \\    }
     \\
-    \\    outDof = vec4(acc / totalW, normCoc);
-    \\    outDofCov = (uTransparentBg != 0) ? (accCov / totalCovW) : 1.0;
+    \\    for (int it = 0; it < 64; ++it) {
+    \\        if (k + 4 > localTaps) break;
+    \\        int i0 = i;
+    \\        int i1 = i0 + 1; if (i1 >= localTaps) i1 = 0;
+    \\        int i2 = i1 + 1; if (i2 >= localTaps) i2 = 0;
+    \\        int i3 = i2 + 1; if (i3 >= localTaps) i3 = 0;
+    \\        vec3 p0 = dofTapPos(i0, radJitter, fTaps, maxRadius, jA);
+    \\        vec3 p1 = dofTapPos(i1, radJitter, fTaps, maxRadius, jA);
+    \\        vec3 p2 = dofTapPos(i2, radJitter, fTaps, maxRadius, jA);
+    \\        vec3 p3 = dofTapPos(i3, radJitter, fTaps, maxRadius, jA);
+    \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
+    \\        vec4 s1 = textureLod(uSceneTex, p1.xy, 0.0);
+    \\        vec4 s2 = textureLod(uSceneTex, p2.xy, 0.0);
+    \\        vec4 s3 = textureLod(uSceneTex, p3.xy, 0.0);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s1, p1, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s2, p2, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s3, p3, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        i = i3 + 1; if (i >= localTaps) i = 0;
+    \\        k += 4;
+    \\    }
+    \\    for (int r = 0; r < 4; ++r) {
+    \\        if (k >= localTaps) break;
+    \\        vec3 p0 = dofTapPos(i, radJitter, fTaps, maxRadius, jA);
+    \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        i++; if (i >= localTaps) i = 0;
+    \\        k++;
+    \\    }
+    \\
+    \\    outDof = vec4(acc / totalW.xyx, normCoc);
+    \\    outDofCov = (DOF_TRANSPARENT != 0) ? (accCov / totalCovW) : 1.0;
     \\}
 ;
+
+/// Opaque-background DoF (coverage gather compiled out).
+pub const DOF_FRAG = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n" ++ DOF_FRAG_BODY;
+/// Transparent-background DoF (also gathers straight-alpha plane coverage).
+pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n" ++ DOF_FRAG_BODY;
 
 pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;

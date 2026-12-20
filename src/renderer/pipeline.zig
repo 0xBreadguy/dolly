@@ -422,9 +422,11 @@ pub const Pipeline = struct {
     // Programs
     bg_prog: gl.GLuint = 0,
     win_prog: gl.GLuint = 0,
+    tile_reduce_prog: gl.GLuint = 0,
     tile_build_prog: gl.GLuint = 0,
     tile_dilate_prog: gl.GLuint = 0,
     dof_prog: gl.GLuint = 0,
+    dof_prog_transparent: gl.GLuint = 0,
     bloom_pre_prog: gl.GLuint = 0,
     bloom_down_prog: gl.GLuint = 0,
     bloom_blur_prog: gl.GLuint = 0,
@@ -437,9 +439,18 @@ pub const Pipeline = struct {
     scene_tex: gl.GLuint = 0,
     scene_cov_tex: gl.GLuint = 0,
     scene_depth_rb: gl.GLuint = 0,
+    /// Compact radiance copy (Pass 1 MRT 2: R11F_G11F_B10F with RGBA16F fallback) gathered by the
+    /// plane-interior DoF fast path.
+    gather_tex: gl.GLuint = 0,
+    gather_uses_r11f: bool = true,
 
-    tile_fbo: [2]gl.GLuint = .{ 0, 0 },
-    tile_tex: [2]gl.GLuint = .{ 0, 0 },
+    tile_fbo: [3]gl.GLuint = .{ 0, 0, 0 },
+    tile_tex: [3]gl.GLuint = .{ 0, 0, 0 },
+    /// 4x4 depth/coverage reduction feeding the 16x16 tile build.
+    tile_q_w: u32 = 0,
+    tile_q_h: u32 = 0,
+    tile_q_fbo: gl.GLuint = 0,
+    tile_q_tex: gl.GLuint = 0,
 
     dof_fbo: gl.GLuint = 0,
     dof_tex: gl.GLuint = 0,
@@ -494,14 +505,17 @@ pub const Pipeline = struct {
 
         var self = Pipeline{
             .final_hdr = high_precision_output,
+            .gather_uses_r11f = hasR11fColorRenderable(caps),
         };
         errdefer self.teardown(true);
 
         self.bg_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BG_FRAG, "bg");
         self.win_prog = try linkProg(program_cache, shaders.WINDOW_VERT, shaders.WINDOW_FRAG, "window");
+        self.tile_reduce_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_REDUCE_FRAG, "dof_tile_reduce");
         self.tile_build_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_BUILD_FRAG, "dof_tile_build");
         self.tile_dilate_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_TILE_DILATE_FRAG, "dof_tile_dilate");
         self.dof_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_FRAG, "dof");
+        self.dof_prog_transparent = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.DOF_FRAG_TRANSPARENT, "dof_transparent");
         self.bloom_pre_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_PREFILTER_FRAG, "bloom_prefilter");
         self.bloom_down_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_DOWN_FRAG, "bloom_down");
         self.bloom_blur_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.BLOOM_BLUR_FRAG, "bloom_blur");
@@ -542,9 +556,11 @@ pub const Pipeline = struct {
             if (self.empty_vao != 0) gl.glDeleteVertexArrays(1, &self.empty_vao);
             if (self.bg_prog != 0) gl.glDeleteProgram(self.bg_prog);
             if (self.win_prog != 0) gl.glDeleteProgram(self.win_prog);
+            if (self.tile_reduce_prog != 0) gl.glDeleteProgram(self.tile_reduce_prog);
             if (self.tile_build_prog != 0) gl.glDeleteProgram(self.tile_build_prog);
             if (self.tile_dilate_prog != 0) gl.glDeleteProgram(self.tile_dilate_prog);
             if (self.dof_prog != 0) gl.glDeleteProgram(self.dof_prog);
+            if (self.dof_prog_transparent != 0) gl.glDeleteProgram(self.dof_prog_transparent);
             if (self.bloom_pre_prog != 0) gl.glDeleteProgram(self.bloom_pre_prog);
             if (self.bloom_down_prog != 0) gl.glDeleteProgram(self.bloom_down_prog);
             if (self.bloom_blur_prog != 0) gl.glDeleteProgram(self.bloom_blur_prog);
@@ -560,10 +576,15 @@ pub const Pipeline = struct {
         if (self.scene_tex != 0) gl.glDeleteTextures(1, &self.scene_tex);
         if (self.scene_cov_tex != 0) gl.glDeleteTextures(1, &self.scene_cov_tex);
         if (self.scene_depth_rb != 0) gl.glDeleteRenderbuffers(1, &self.scene_depth_rb);
+        if (self.gather_tex != 0) gl.glDeleteTextures(1, &self.gather_tex);
 
-        for (0..2) |i| {
+        for (0..3) |i| {
             if (self.tile_fbo[i] != 0) gl.glDeleteFramebuffers(1, &self.tile_fbo[i]);
             if (self.tile_tex[i] != 0) gl.glDeleteTextures(1, &self.tile_tex[i]);
+        }
+        if (self.tile_q_fbo != 0) gl.glDeleteFramebuffers(1, &self.tile_q_fbo);
+        if (self.tile_q_tex != 0) gl.glDeleteTextures(1, &self.tile_q_tex);
+        for (0..2) |i| {
             if (self.bloom_q_fbo[i] != 0) gl.glDeleteFramebuffers(1, &self.bloom_q_fbo[i]);
             if (self.bloom_q_tex[i] != 0) gl.glDeleteTextures(1, &self.bloom_q_tex[i]);
             if (self.bloom_e_fbo[i] != 0) gl.glDeleteFramebuffers(1, &self.bloom_e_fbo[i]);
@@ -585,8 +606,11 @@ pub const Pipeline = struct {
         self.scene_tex = 0;
         self.scene_cov_tex = 0;
         self.scene_depth_rb = 0;
-        self.tile_fbo = .{ 0, 0 };
-        self.tile_tex = .{ 0, 0 };
+        self.gather_tex = 0;
+        self.tile_fbo = .{ 0, 0, 0 };
+        self.tile_tex = .{ 0, 0, 0 };
+        self.tile_q_fbo = 0;
+        self.tile_q_tex = 0;
         self.dof_fbo = 0;
         self.dof_tex = 0;
         self.dof_cov_tex = 0;
@@ -784,6 +808,8 @@ pub const Pipeline = struct {
         self.height = h;
         self.tile_w = @max(@as(u32, 1), (w + 15) / 16);
         self.tile_h = @max(@as(u32, 1), (h + 15) / 16);
+        self.tile_q_w = @max(@as(u32, 1), (w + 3) / 4);
+        self.tile_q_h = @max(@as(u32, 1), (h + 3) / 4);
         self.bloom_q_w = @max(@as(u32, 1), w / 4);
         self.bloom_q_h = @max(@as(u32, 1), h / 4);
         self.bloom_e_w = @max(@as(u32, 1), w / 8);
@@ -791,7 +817,7 @@ pub const Pipeline = struct {
 
         const draw_bufs_2 = [_]gl.GLenum{ gl.GL_COLOR_ATTACHMENT0, gl.GL_COLOR_ATTACHMENT1 };
 
-        // Pass 1: Scene RGBA16F + R8 coverage + Depth24
+        // Pass 1: Scene RGBA16F + R8 coverage + compact radiance copy (R11F_G11F_B10F with RGBA16F fallback) + Depth24
         self.scene_tex = createRenderTex(w, h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
         self.scene_cov_tex = createRenderTex(w, h, gl_mod.GL_R8, gl.GL_RED, gl.GL_UNSIGNED_BYTE, gl.GL_LINEAR);
         gl.glGenRenderbuffers(1, &self.scene_depth_rb);
@@ -803,11 +829,38 @@ pub const Pipeline = struct {
         gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.scene_tex, 0);
         gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT1, gl.GL_TEXTURE_2D, self.scene_cov_tex, 0);
         gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_RENDERBUFFER, self.scene_depth_rb);
-        gl.glDrawBuffers(2, &draw_bufs_2);
+        const draw_bufs_3 = [_]gl.GLenum{ gl.GL_COLOR_ATTACHMENT0, gl.GL_COLOR_ATTACHMENT1, gl.GL_COLOR_ATTACHMENT2 };
+        gl.glDrawBuffers(3, &draw_bufs_3);
+
+        if (self.gather_uses_r11f) {
+            self.gather_tex = createRenderTex(w, h, GL_R11F_G11F_B10F, gl.GL_RGB, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT2, gl.GL_TEXTURE_2D, self.gather_tex, 0);
+            const r11f_err = gl.glGetError();
+            const r11f_st = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER);
+            if (r11f_err != gl.GL_NO_ERROR or r11f_st != gl.GL_FRAMEBUFFER_COMPLETE) {
+                std.log.warn("R11F_G11F_B10F MRT attachment unsupported (err=0x{x}, fbo=0x{x}); falling back to RGBA16F", .{ r11f_err, r11f_st });
+                gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT2, gl.GL_TEXTURE_2D, 0, 0);
+                gl.glDeleteTextures(1, &self.gather_tex);
+                self.gather_tex = 0;
+                while (gl.glGetError() != gl.GL_NO_ERROR) {}
+                self.gather_uses_r11f = false;
+            }
+        }
+        if (!self.gather_uses_r11f) {
+            self.gather_tex = createRenderTex(w, h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT2, gl.GL_TEXTURE_2D, self.gather_tex, 0);
+        }
         try checkFbo("scene");
 
         // Pass 2a/2b: 16x16 CoC tile textures (RGBA16F, nearest)
-        for (0..2) |i| {
+        self.tile_q_tex = createRenderTex(self.tile_q_w, self.tile_q_h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_NEAREST);
+        gl.glGenFramebuffers(1, &self.tile_q_fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_q_fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.tile_q_tex, 0);
+        try checkFbo("tile_q");
+        for (0..3) |i| {
             self.tile_tex[i] = createRenderTex(self.tile_w, self.tile_h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_NEAREST);
             gl.glGenFramebuffers(1, &self.tile_fbo[i]);
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[i]);
@@ -1117,16 +1170,25 @@ pub const Pipeline = struct {
             // PASS 2a: 16x16 Tile CoC Classification
             // -------------------------------------------------------------------
             gl.glBindVertexArray(self.empty_vao);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_q_fbo);
+            gl.glViewport(0, 0, @intCast(self.tile_q_w), @intCast(self.tile_q_h));
+            gl.glUseProgram(self.tile_reduce_prog);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+            setInt(self.tile_reduce_prog, "uSceneTex", 0);
+            gl.glActiveTexture(gl.GL_TEXTURE1);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
+            setInt(self.tile_reduce_prog, "uCoverageTex", 1);
+            setIvec2(self.tile_reduce_prog, "uSceneSize", .{ @intCast(self.width), @intCast(self.height) });
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[0]);
             gl.glViewport(0, 0, @intCast(self.tile_w), @intCast(self.tile_h));
             gl.glUseProgram(self.tile_build_prog);
             gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-            setInt(self.tile_build_prog, "uSceneTex", 0);
-            gl.glActiveTexture(gl.GL_TEXTURE1);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
-            setInt(self.tile_build_prog, "uCoverageTex", 1);
-            setIvec2(self.tile_build_prog, "uSceneSize", .{ @intCast(self.width), @intCast(self.height) });
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_q_tex);
+            setInt(self.tile_build_prog, "uReduceTex", 0);
+            setIvec2(self.tile_build_prog, "uReduceSize", .{ @intCast(self.tile_q_w), @intCast(self.tile_q_h) });
             setFloat(self.tile_build_prog, "uViewportHeight", h_f);
             setFloat(self.tile_build_prog, "uFocalLengthM", eval.focal_length_mm * 0.001);
             setFloat(self.tile_build_prog, "uApertureFstop", eval.aperture_fstop);
@@ -1135,17 +1197,27 @@ pub const Pipeline = struct {
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
             // -------------------------------------------------------------------
-            // PASS 2b: Dilate Tile CoC Bounds
+            // PASS 2b: Dilate Tile CoC Bounds (separable: horizontal -> tile[2], vertical -> tile[1])
             // -------------------------------------------------------------------
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[1]);
-            gl.glViewport(0, 0, @intCast(self.tile_w), @intCast(self.tile_h));
+            const tile_rad: i32 = @intFromFloat(@ceil(max_coc_px / 16.0));
+            const max_tap_reach = max_coc_px * (1.0 + @abs(s.film.axial_ca));
+            const use_gather_mip1 = max_tap_reach > 23.5;
             gl.glUseProgram(self.tile_dilate_prog);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[0]);
             setInt(self.tile_dilate_prog, "uTileSrc", 0);
             setIvec2(self.tile_dilate_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
-            const tile_rad: i32 = @intFromFloat(@ceil(max_coc_px / 16.0));
             setInt(self.tile_dilate_prog, "uTileRadius", @min(tile_rad, 8));
+            // Plane-interior flag must cover the full tap reach (+ bilinear footprint, wider on mip 1).
+            const flag_reach = max_tap_reach + (if (use_gather_mip1) @as(f32, 4.0) else @as(f32, 2.0));
+            const flag_rad: i32 = @intFromFloat(@ceil(flag_reach / 16.0));
+            setInt(self.tile_dilate_prog, "uFlagRadius", @min(flag_rad, 16));
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[2]);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[0]);
+            setIvec2(self.tile_dilate_prog, "uDir", .{ 1, 0 });
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[1]);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[2]);
+            setIvec2(self.tile_dilate_prog, "uDir", .{ 0, 1 });
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
             // -------------------------------------------------------------------
@@ -1153,28 +1225,56 @@ pub const Pipeline = struct {
             // -------------------------------------------------------------------
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.dof_fbo);
             gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
-            gl.glUseProgram(self.dof_prog);
+            const dof_prog = if (is_transparent != 0) self.dof_prog_transparent else self.dof_prog;
+            gl.glUseProgram(dof_prog);
 
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-            setInt(self.dof_prog, "uSceneTex", 0);
+            setInt(dof_prog, "uSceneTex", 0);
             gl.glActiveTexture(gl.GL_TEXTURE1);
             gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
-            setInt(self.dof_prog, "uCoverageTex", 1);
+            setInt(dof_prog, "uCoverageTex", 1);
             gl.glActiveTexture(gl.GL_TEXTURE2);
             gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[1]);
-            setInt(self.dof_prog, "uTileTex", 2);
+            setInt(dof_prog, "uTileTex", 2);
+            gl.glActiveTexture(gl.GL_TEXTURE3);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.gather_tex);
+            setInt(dof_prog, "uGatherTex", 3);
+            // Far taps (> 24 px) read the half-resolution level of the radiance copy.
+            if (use_gather_mip1) {
+                gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+            } else {
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+            }
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            {
+                // UI plane (world z = 0): 1/viewDepth is affine in screen uv.
+                const tan_x: f64 = @as(f64, half_tan_y) * @as(f64, aspect);
+                const tan_y: f64 = half_tan_y;
+                const rz: f64 = cam_right[2];
+                const uz: f64 = cam_up[2];
+                const fz: f64 = cam_fwd[2];
+                const pz: f64 = active_pos[2];
+                const fast_ok = flag_rad <= 16 and @abs(pz) > 1e-4;
+                const kz: f64 = if (fast_ok) -1.0 / pz else 0.0;
+                setVec3(dof_prog, "uInvZ", .{
+                    @floatCast(kz * 2.0 * rz * tan_x),
+                    @floatCast(kz * 2.0 * uz * tan_y),
+                    @floatCast(kz * (fz - rz * tan_x - uz * tan_y)),
+                });
+                setInt(dof_prog, "uFastPath", if (fast_ok) 1 else 0);
+            }
 
-            setIvec2(self.dof_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
-            setVec2(self.dof_prog, "uTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
-            setFloat(self.dof_prog, "uViewportHeight", h_f);
-            setFloat(self.dof_prog, "uFocalLengthM", eval.focal_length_mm * 0.001);
-            setFloat(self.dof_prog, "uApertureFstop", eval.aperture_fstop);
-            setFloat(self.dof_prog, "uFocusDistanceM", eval.focus_distance_m);
-            setFloat(self.dof_prog, "uMaxCocPx", max_coc_px);
-            setInt(self.dof_prog, "uTapCount", @intCast(@min(quality.dof_taps, 256)));
-            setFloat(self.dof_prog, "uAxialCA", s.film.axial_ca);
-            setInt(self.dof_prog, "uTransparentBg", is_transparent);
+            setIvec2(dof_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
+            setVec2(dof_prog, "uTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
+            setFloat(dof_prog, "uViewportHeight", h_f);
+            setFloat(dof_prog, "uFocalLengthM", eval.focal_length_mm * 0.001);
+            setFloat(dof_prog, "uApertureFstop", eval.aperture_fstop);
+            setFloat(dof_prog, "uFocusDistanceM", eval.focus_distance_m);
+            setFloat(dof_prog, "uMaxCocPx", max_coc_px);
+            setInt(dof_prog, "uTapCount", @intCast(@min(quality.dof_taps, 256)));
+            setFloat(dof_prog, "uAxialCA", s.film.axial_ca);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
             // -------------------------------------------------------------------
@@ -1388,6 +1488,31 @@ fn linkProg(
         return cache.link(vert_src, frag_src);
     }
     return shaders.compileProgram(vert_src, frag_src, label);
+}
+
+const GL_R11F_G11F_B10F: gl.GLint = 0x8C3A;
+const GL_TEXTURE_MAX_LEVEL: gl.GLenum = 0x813D;
+const GL_LINEAR_MIPMAP_NEAREST: gl.GLint = 0x2701;
+
+/// Desktop OpenGL 3.0+ (including macOS OpenGL 4.1 Core) guarantees `GL_R11F_G11F_B10F` is
+/// color-renderable and filterable. OpenGL ES 3.0–3.2 requires `GL_EXT_color_buffer_float`
+/// (or `GL_APPLE_color_buffer_packed_float`) to attach `GL_R11F_G11F_B10F` to an FBO.
+fn hasR11fColorRenderable(caps: gl_mod.GlCaps) bool {
+    if (!caps.is_gles) return true;
+    var num_exts: gl.GLint = 0;
+    gl.glGetIntegerv(gl.GL_NUM_EXTENSIONS, &num_exts);
+    var i: gl.GLint = 0;
+    while (i < num_exts) : (i += 1) {
+        const ext_ptr = gl.glGetStringi(gl.GL_EXTENSIONS, @intCast(i));
+        if (ext_ptr == null) continue;
+        const ext = std.mem.span(@as([*:0]const u8, @ptrCast(ext_ptr)));
+        if (std.mem.eql(u8, ext, "GL_EXT_color_buffer_float") or
+            std.mem.eql(u8, ext, "GL_APPLE_color_buffer_packed_float"))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn createRenderTex(w: u32, h: u32, internal_fmt: gl.GLint, fmt: gl.GLenum, ty: gl.GLenum, filter: gl.GLint) gl.GLuint {

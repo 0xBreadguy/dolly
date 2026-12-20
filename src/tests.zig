@@ -1296,9 +1296,13 @@ test "GL4.1/GLES3 portability: target shader headers, GL_NO_ERROR mip textures, 
         shaders_mod.BG_FRAG,
         shaders_mod.WINDOW_VERT,
         shaders_mod.WINDOW_FRAG,
+        shaders_mod.DOF_TILE_REDUCE_FRAG,
         shaders_mod.DOF_TILE_BUILD_FRAG,
         shaders_mod.DOF_TILE_DILATE_FRAG,
         shaders_mod.DOF_FRAG,
+        shaders_mod.DOF_FRAG_TRANSPARENT,
+        shaders_mod.DOF_FRAG_COMPACT,
+        shaders_mod.DOF_FRAG_TRANSPARENT_COMPACT,
         shaders_mod.BLOOM_PREFILTER_FRAG,
         shaders_mod.BLOOM_DOWN_FRAG,
         shaders_mod.BLOOM_BLUR_FRAG,
@@ -9267,4 +9271,101 @@ test "pipeline normal-incidence Schlick Fresnel produces no NaN black-square blo
         }
         try std.testing.expectEqual(@as(usize, 0), dark_count);
     }
+}
+
+test "pipeline 4K DoF optimization: odd viewports, resize, transparent/opaque determinism, and RGBA16F gather fallback" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    const gl = gl_mod.c;
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    // Exercise odd non-tile-aligned viewport dimensions and resize() transitions (including >24px CoC mip-1 path).
+    var pipeline = try pipe_mod.Pipeline.init(caps, 333, 191);
+    defer pipeline.deinit();
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    const tw: u32 = 160;
+    const th: u32 = 90;
+    const tex_px = try allocator.alloc(u8, tw * th * 4);
+    defer allocator.free(tex_px);
+    for (0..th) |y| {
+        for (0..tw) |x| {
+            const idx = (y * tw + x) * 4;
+            tex_px[idx + 0] = @intCast((x * 255) / (tw - 1));
+            tex_px[idx + 1] = @intCast((y * 255) / (th - 1));
+            tex_px[idx + 2] = if (((x / 8) ^ (y / 8)) & 1 == 0) 230 else 45;
+            tex_px[idx + 3] = 255;
+        }
+    }
+
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tw, th, tex_px, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ ui_tex, ui_tex };
+
+    var s = stage_mod.makePreset("dof-opt-edge", .focus_rack);
+    s.surface.subpixel_layout = "oled_stripe";
+    s.lens.max_coc_px = 48.0; // triggers half-res mip-1 far-field sampling (>24px)
+    s.film.axial_ca = 0.08;
+    const eval = timeline_mod.evaluate(&s, 0.5, 12, 333.0 / 191.0);
+
+    // 1. Opaque + transparent + passes + stage at odd viewport size, verifying determinism & GL_NO_ERROR.
+    const buf_a = try allocator.alloc(u8, 333 * 191 * 4);
+    defer allocator.free(buf_a);
+    const buf_b = try allocator.alloc(u8, 333 * 191 * 4);
+    defer allocator.free(buf_b);
+
+    const out_a = pipeline.renderFrame(&s, &eval, &state_textures, .film, .{ .dof_taps = 64, .enable_held_skip = false }, false);
+    pipeline.readbackRgba8(out_a.fbo, buf_a);
+    const out_b = pipeline.renderFrame(&s, &eval, &state_textures, .film, .{ .dof_taps = 64, .enable_held_skip = false }, false);
+    pipeline.readbackRgba8(out_b.fbo, buf_b);
+    try std.testing.expectEqualSlices(u8, buf_a, buf_b);
+
+    // Transparent mode on a pulled-back frame must produce straight alpha (both empty backdrop and opaque plane).
+    var s_pull = stage_mod.makePreset("dof-opt-pullback", .macro_reveal);
+    s_pull.lens.max_coc_px = 48.0;
+    const eval_pull = timeline_mod.evaluate(&s_pull, 3.6, 216, 333.0 / 191.0);
+    const out_tr = pipeline.renderFrame(&s_pull, &eval_pull, &state_textures, .film, .{ .dof_taps = 64, .enable_held_skip = false }, true);
+    pipeline.readbackRgba8(out_tr.fbo, buf_a);
+    var zero_alpha: usize = 0;
+    var full_alpha: usize = 0;
+    for (0..333 * 191) |i| {
+        const a = buf_a[i * 4 + 3];
+        if (a == 0) zero_alpha += 1;
+        if (a == 255) full_alpha += 1;
+    }
+    try std.testing.expect(zero_alpha > 100);
+    try std.testing.expect(full_alpha > 100);
+
+    _ = pipeline.renderFrame(&s, &eval, &state_textures, .passes, .{ .dof_taps = 32, .enable_held_skip = false }, false);
+    _ = pipeline.renderFrame(&s, &eval, &state_textures, .stage, .{ .dof_taps = 32, .enable_held_skip = false }, false);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    // 2. Resize to another odd size AND verify RGBA16F gather fallback matches R11F within tiny quantization tolerance.
+    try pipeline.resize(517, 293);
+    const eval2 = timeline_mod.evaluate(&s, 0.5, 12, 517.0 / 293.0);
+    const fb_r11f = try allocator.alloc(u8, 517 * 293 * 4);
+    defer allocator.free(fb_r11f);
+    const fb_f16 = try allocator.alloc(u8, 517 * 293 * 4);
+    defer allocator.free(fb_f16);
+
+    const out_r11f = pipeline.renderFrame(&s, &eval2, &state_textures, .film, .{ .dof_taps = 64, .enable_held_skip = false }, false);
+    pipeline.readbackRgba8(out_r11f.fbo, fb_r11f);
+
+    // Force RGBA16F fallback path and re-create targets.
+    pipeline.gather_uses_r11f = false;
+    pipeline.width = 0;
+    try pipeline.resize(517, 293);
+    const out_f16 = pipeline.renderFrame(&s, &eval2, &state_textures, .film, .{ .dof_taps = 64, .enable_held_skip = false }, false);
+    pipeline.readbackRgba8(out_f16.fbo, fb_f16);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    var max_diff: u8 = 0;
+    for (fb_r11f, fb_f16) |a, b| {
+        const d: u8 = if (a >= b) a - b else b - a;
+        if (d > max_diff) max_diff = d;
+    }
+    try std.testing.expect(max_diff <= 2);
 }

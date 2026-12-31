@@ -311,7 +311,11 @@ test "MCP server JSON-RPC 2.0 compliance, get_stage, snapshot, act, seek, and er
     {
         var p = try expectValidSingleLineRpc(allocator, out.written());
         defer p.deinit();
-        try std.testing.expect(p.value.object.get("result").?.object.get("instructions") != null);
+        const result = p.value.object.get("result").?.object;
+        try std.testing.expect(result.get("instructions") != null);
+        const info = result.get("serverInfo").?.object;
+        try std.testing.expectEqualStrings("dolly", info.get("name").?.string);
+        try std.testing.expectEqualStrings(build_options.version, info.get("version").?.string);
     }
 
     // 2. tools/list exposes all 6 Dolly tools + 5 Kiln built-in tools on a single NDJSON line
@@ -5484,6 +5488,14 @@ test "WS-M M1: forced split batch answers byte-for-byte what Kiln answers" {
         focal_delta: f32,
     };
     const cases = [_]Case{
+        // Hover steps have no action name. Splitting must preserve the pointer coordinates.
+        .{
+            .line = "{\"op\":\"act\",\"steps\":[{\"target\":\"mode.stage\",\"move_to\":[0.25,0.5]}]}",
+            .ok = true,
+            .steps_executed = 1,
+            .hit_pos = true,
+            .focal_delta = 0.0,
+        },
         // Success; `hit_pos` comes from the last step that produced one, and the embedded snapshot
         // honours `include_hidden`.
         .{
@@ -5642,7 +5654,8 @@ test "WS-M M1: live auto-scroll split batch returns changes, hit_pos, include_hi
 
     // 1. Success with `include_hidden`: the scrolled-in control reports its value and visibility
     //    change, `hit_pos` survives a later step without one, and clipped nodes are listed.
-    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"delta\":0.1}],\"include_snapshot\":true,\"include_hidden\":true}", &out);
+    // A nullable alias from a socket client must not clear the target used for scrolling.
+    try rig.send("{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"mode.film\"},{\"action\":\"adjust\",\"target\":\"film.bloom_intensity\",\"ref\":null,\"delta\":0.1}],\"include_snapshot\":true,\"include_hidden\":true}", &out);
     {
         var p = try wsmParse(out.written());
         defer p.deinit();
@@ -6069,12 +6082,26 @@ test "WS-M M5: --gpu init failure falls back to the CPU driver; headless thrown 
     try std.testing.expectEqual(@as(?anyerror, error.EglNoDisplay), srv.gpu_init_error);
     try std.testing.expect(srv.gpu_driver == null);
 
-    // A Kiln parse error thrown in-process answers with the same JSON line live Studio's socket sends.
+    // Kiln validates built-in MCP arguments before it dispatches to either backend.
     {
-        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":null}");
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try srv.handleJsonLine(
+            \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kiln_act","arguments":{"action":"adjust","target":"lens.focal_length","delta":null}}}
+        , &out.writer);
+        var p = try expectValidSingleLineRpc(allocator, out.written());
+        defer p.deinit();
+        try std.testing.expect(p.value.object.get("result") == null);
+        const rpc_error = p.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32602), rpc_error.get("code").?.integer);
+        try std.testing.expectEqualStrings("Invalid tool arguments", rpc_error.get("message").?.string);
+    }
+    // A long escaped action reaches the session parser and exercises Dolly's in-process error reply.
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"\\u0061ction_name_that_is_longer_than_thirty_two_chars\"}");
         defer r.deinit();
         try std.testing.expect(r.is_error);
-        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"InvalidActionParam\"}", std.mem.trim(u8, r.text, " \r\n"));
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"StringTooLong\"}", std.mem.trim(u8, r.text, " \r\n"));
     }
     try std.testing.expectApproxEqAbs(focal0 + 2.0, srv.session.current.lens.focal_length_mm, 0.01);
 }

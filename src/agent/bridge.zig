@@ -1,7 +1,5 @@
-//! Single adapter boundary isolating experimental `kiln-agent` imports from the rest of Dolly.
+//! Dolly's adapter for `kiln-agent`, semver-stable since Kiln v1.2.0.
 //!
-//! Stability contract (Kiln v1.1.0):
-//! - `kiln-agent` is experimental; `AgentSession` and the NDJSON wire contract are stable.
 //! - ONLY this file imports `@import("kiln-agent")`.
 //! - Exposes:
 //!   1. Project-hash-scoped socket naming & discovery (`dolly-<8hex>`).
@@ -159,20 +157,12 @@ pub fn responseIsError(allocator: std.mem.Allocator, json_line: []const u8) bool
     return false;
 }
 
-/// The target a Kiln `act` step resolves, read the way Kiln's own parser reads it: `target` and
-/// `ref` are aliases, the later key in the object wins, and a non-string or empty value clears it.
+/// Kiln ignores null aliases and rejects two supplied targets when it parses the step.
 fn kilnStepTarget(obj: std.json.ObjectMap) ?[]const u8 {
-    var tid: ?[]const u8 = null;
-    var it = obj.iterator();
-    while (it.next()) |entry| {
-        const k = entry.key_ptr.*;
-        if (!std.mem.eql(u8, k, "target") and !std.mem.eql(u8, k, "ref")) continue;
-        tid = switch (entry.value_ptr.*) {
-            .string => |s| if (s.len > 0) s else null,
-            else => null,
-        };
-    }
-    return tid;
+    const target = domain.getStr(obj, "target");
+    const ref = domain.getStr(obj, "ref");
+    if (target != null and ref != null) return null;
+    return target orelse ref;
 }
 
 /// Numeric value of a JSON number (`integer`, `float`, or an unparsed `number_string` such as
@@ -207,7 +197,7 @@ fn liveSettleFramesExceed(max_frames: ?std.json.Value, limit: f64) bool {
 /// fields Kiln's `parseStepObject` reads. Anything else (`op`, `include_snapshot`, `png`, `dpr`,
 /// ...) would change meaning at the top level of a request, so it is dropped.
 const FORWARDED_STEP_KEYS = [_][]const u8{
-    "action", "target", "ref", "key", "text", "value", "delta", "mods", "dx", "dy", "steps", "from", "args",
+    "action", "target", "ref", "key", "text", "value", "delta", "mods", "dx", "dy", "steps", "from", "move_to", "args",
 };
 
 fn isForwardedStepKey(key: []const u8) bool {

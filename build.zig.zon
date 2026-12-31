@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .kiln = .{
-            .url = "git+https://github.com/0xBreadguy/kiln?ref=v1.1.0#e50bb8bc09282ff458d1b2c96e8cf0e8e671367b",
-            .hash = "kiln-1.1.0-9beOTjEIIwCs4z3OgqEgPQMZPpziy3x6V3rodMUfI0Ot",
+            .url = "git+https://github.com/0xBreadguy/kiln?ref=v1.2.0#63be7402d2e85fa4654503d745ccf05d51923800",
+            .hash = "kiln-1.2.0-9beOTt6pJQCLwJhFHzS1IA12VPtqPOa_52o71Z8GJ2so",
         },
     },
     .paths = .{

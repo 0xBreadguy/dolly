@@ -1438,7 +1438,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v4"); // v4: R11F_G11F_B10F plane-interior DoF + half-res far-field sampling
+    h.putStr("dolly-seg-cache-v5"); // v5: 16-tile 4K DoF dilation reach (#27) + continuous transparent edge alpha (#28)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.

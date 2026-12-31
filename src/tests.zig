@@ -9450,3 +9450,156 @@ test "MCP headless kiln_act surfaces flushSave failure and rolls back in-memory 
     defer disk.deinit();
     try std.testing.expectApproxEqAbs(orig_focal, disk.stage().lens.focal_length_mm, 1e-4);
 }
+
+test "Issues #27 & #28: 4K DoF halo matches 1080p reach and transparent edge alpha falls off monotonically" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    const gl = gl_mod.c;
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    var pipeline = try pipe_mod.Pipeline.init(caps, 1920, 1080);
+    defer pipeline.deinit();
+
+    // Solid white UI plane texture matching the #27/#28 repro.
+    const tex_w: u32 = 128;
+    const tex_h: u32 = 72;
+    const white = try allocator.alloc(u8, tex_w * tex_h * 4);
+    defer allocator.free(white);
+    @memset(white, 255);
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tex_w, tex_h, white, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ui_tex};
+
+    const states = [_]stage_mod.UiState{.{
+        .id = "white",
+        .label = "White",
+        .t_sec = 0.0,
+        .source = "frames/white.png",
+        .transition = .{ .type = "cut", .duration_sec = 0.0 },
+    }};
+    var kfs = [_]stage_mod.Keyframe{.{
+        .id = "k",
+        .t_sec = 0.0,
+        .camera = .{ .position = .{ 0.0, 0.0, 0.6 }, .target = .{ 0.0, 0.0, 0.0 } },
+    }};
+    var s = stage_mod.makePreset("dof-27-28", .macro_reveal);
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.stage.plane_width_m = 0.12;
+    s.stage.corner_radius_px = 0.0;
+    s.stage.bezel_mm = 0.0;
+    s.lens.focal_length_mm = 85.0;
+    s.lens.aperture_fstop = 1.4;
+    s.lens.focus_distance_m = 3.0;
+    s.lens.max_coc_px = 96.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.states = &states;
+    s.keyframes = &kfs;
+
+    const Helper = struct {
+        fn rowStripMean(buf: []const u8, w: u32, h: u32, x: u32, channel: usize) f32 {
+            const cy = h / 2;
+            var sum: f32 = 0.0;
+            var count: f32 = 0.0;
+            var dy: i32 = -2;
+            while (dy <= 2) : (dy += 1) {
+                const y: u32 = @intCast(@as(i32, @intCast(cy)) + dy);
+                sum += @as(f32, @floatFromInt(buf[(y * w + x) * 4 + channel])) / 255.0;
+                count += 1.0;
+            }
+            return sum / count;
+        }
+    };
+
+    const fb_1080 = try allocator.alloc(u8, 1920 * 1080 * 4);
+    defer allocator.free(fb_1080);
+    const fb_1080_a = try allocator.alloc(u8, 1920 * 1080 * 4);
+    defer allocator.free(fb_1080_a);
+    const fb_2160 = try allocator.alloc(u8, 3840 * 2160 * 4);
+    defer allocator.free(fb_2160);
+    const fb_2160_a = try allocator.alloc(u8, 3840 * 2160 * 4);
+    defer allocator.free(fb_2160_a);
+
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const q = pipe_mod.RenderQuality{ .dof_taps = 256, .enable_held_skip = false };
+
+    // 1080p opaque + transparent
+    const o1 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+    pipeline.readbackRgba8(o1.fbo, fb_1080);
+    const t1 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(t1.fbo, fb_1080_a);
+
+    // 2160p opaque + transparent
+    try pipeline.resize(3840, 2160);
+    const o2 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+    pipeline.readbackRgba8(o2.fbo, fb_2160);
+    const t2 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(t2.fbo, fb_2160_a);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    // #27: 2160p outer halo (x = 496..512 in 1080p units, >128px out at 4K) must not be clipped to 0,
+    // and must match 1080p scaled 2x across the entire edge profile (476..640).
+    try std.testing.expect(Helper.rowStripMean(fb_2160, 3840, 2160, 500 * 2, 0) > 0.20);
+    var x: u32 = 476;
+    while (x <= 640) : (x += 4) {
+        const l1 = Helper.rowStripMean(fb_1080, 1920, 1080, x, 0);
+        const l2 = Helper.rowStripMean(fb_2160, 3840, 2160, x * 2, 0);
+        try std.testing.expect(@abs(l1 - l2) <= 0.035);
+    }
+
+    // #28 (near-field): transparent alpha must rise monotonically across the plane's left edge
+    // at both 1080p and 2160p with no cliff (previously dropped 0.84 -> 0.52 at x ~= 578),
+    // and 1080p vs 2160p alpha profiles must match.
+    var prev_a1 = Helper.rowStripMean(fb_1080_a, 1920, 1080, 470, 3);
+    var prev_a2 = Helper.rowStripMean(fb_2160_a, 3840, 2160, 470 * 2, 3);
+    try std.testing.expect(prev_a1 < 0.02);
+    try std.testing.expect(prev_a2 < 0.02);
+    x = 472;
+    while (x <= 680) : (x += 2) {
+        const a1 = Helper.rowStripMean(fb_1080_a, 1920, 1080, x, 3);
+        const a2 = Helper.rowStripMean(fb_2160_a, 3840, 2160, x * 2, 3);
+        try std.testing.expect(a1 >= prev_a1 - 0.02);
+        try std.testing.expect(a2 >= prev_a2 - 0.02);
+        try std.testing.expect(@abs(a1 - prev_a1) < 0.04);
+        try std.testing.expect(@abs(a2 - prev_a2) < 0.04);
+        try std.testing.expect(@abs(a1 - a2) <= 0.035);
+        prev_a1 = a1;
+        prev_a2 = a2;
+    }
+    try std.testing.expect(prev_a1 > 0.96);
+    try std.testing.expect(prev_a2 > 0.96);
+
+    // #28 (far-field): plane behind focus must also fall off smoothly with no edge cliff.
+    try pipeline.resize(1920, 1080);
+    s.lens.focus_distance_m = 0.28;
+    kfs[0].camera.position = .{ 0.0, 0.0, 0.6 };
+    const eval_far = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const tf = pipeline.renderFrame(&s, &eval_far, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(tf.fbo, fb_1080_a);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    var prev_af = Helper.rowStripMean(fb_1080_a, 1920, 1080, 470, 3);
+    try std.testing.expect(prev_af < 0.02);
+    var saw_mid = false;
+    x = 472;
+    while (x <= 680) : (x += 2) {
+        const af = Helper.rowStripMean(fb_1080_a, 1920, 1080, x, 3);
+        try std.testing.expect(af >= prev_af - 0.02);
+        try std.testing.expect(@abs(af - prev_af) < 0.04);
+        if (af > 0.25 and af < 0.75) saw_mid = true;
+        prev_af = af;
+    }
+    try std.testing.expect(saw_mid);
+    try std.testing.expect(prev_af > 0.96);
+}

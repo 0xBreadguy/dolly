@@ -57,7 +57,13 @@ lookup_sha() {
     exit 2
   fi
   local sha
-  sha="$(awk -v target="$filename" '{ f=$2; sub(/^.*\//, "", f); if (f == target) { print $1; exit } }' "$CHECKSUMS")"
+  sha="$(awk -v target="$filename" '{
+    f=$2; sub(/^\*/, "", f); sub(/^.*\//, "", f);
+    if (f == target) { c++; out=$1 }
+  } END { if (c != 1) exit 1; print out }' "$CHECKSUMS")" || {
+    echo "ERROR: expected exactly one SHA-256 entry for '${filename}' in '${CHECKSUMS}'." >&2
+    exit 1
+  }
   if [[ ! "$sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "ERROR: valid 64-hex SHA-256 for '${filename}' not found in '${CHECKSUMS}'." >&2
     exit 1

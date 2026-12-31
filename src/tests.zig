@@ -10069,3 +10069,220 @@ test "Issue #32: --frames a..b parses ranges, matches mid-crossfade full-render 
         .frame_range = .{ .start = 30, .end = 60 },
     }));
 }
+
+test "Property: StageSession seeded state-machine preserves schema version, undo/redo, batch rollback, and zero solo persistence" {
+    const allocator = std.testing.allocator;
+
+    // Run against both a v0.1 stage and a v0.2 scored stage to prove schema preservation under edits.
+    const schemas = [_]bool{ false, true };
+    for (schemas) |is_scored| {
+        var preset = if (is_scored)
+            stage_mod.makeScoredPreset("prop-session", .macro_reveal)
+        else
+            stage_mod.makePreset("prop-session", .macro_reveal);
+        const orig_schema = preset.schema_version;
+
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        var sess = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer sess.deinit();
+
+        var prng = std.Random.DefaultPrng.init(if (is_scored) 0xD011_4001 else 0xD011_4000);
+        const rng = prng.random();
+
+        for (0..60) |step| {
+            const action = rng.intRangeAtMost(u8, 0, 5);
+            switch (action) {
+                0 => {
+                    // Direct user lens edit with checkpoint.
+                    sess.checkpointWithSource("user lens", .user);
+                    sess.current.lens.focal_length_mm = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 24, 135)));
+                    sess.current.lens.aperture_fstop = 1.4 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.4;
+                    sess.markDirty();
+                },
+                1 => {
+                    // Committed agent batch coalesces multiple edits into one `.agent` checkpoint.
+                    const undo_before = sess.undo_stack.items.len;
+                    sess.beginAgentBatch("prop batch");
+                    sess.checkpoint("e1");
+                    sess.current.film.exposure_ev = -1.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 20))) * 0.1;
+                    sess.markDirty();
+                    sess.checkpoint("e2");
+                    sess.current.film.bloom_intensity = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.1;
+                    sess.markDirty();
+                    _ = sess.endAgentBatch();
+                    try std.testing.expectEqual(watcher_mod.InputSource.agent, sess.lastUndoSource().?);
+                    if (undo_before < watcher_mod.StageSession.HISTORY_MAX) {
+                        try std.testing.expectEqual(undo_before + 1, sess.undo_stack.items.len);
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), sess.redo_stack.items.len);
+                },
+                2 => {
+                    // Rolled-back agent batch must restore exact serialized stage AND preserve redo history.
+                    const before_bytes = try stage_mod.serializeAlloc(allocator, &sess.current);
+                    defer allocator.free(before_bytes);
+                    const redo_before = sess.redo_stack.items.len;
+                    const undo_before = sess.undo_stack.items.len;
+
+                    sess.beginAgentBatch("rollback probe");
+                    sess.checkpoint("tmp");
+                    sess.current.lens.focal_length_mm = 199.0;
+                    sess.current.film.vignette = 0.99;
+                    sess.markDirty();
+                    try std.testing.expect(sess.rollbackAgentBatch());
+
+                    const after_bytes = try stage_mod.serializeAlloc(allocator, &sess.current);
+                    defer allocator.free(after_bytes);
+                    try std.testing.expectEqualStrings(before_bytes, after_bytes);
+                    try std.testing.expectEqual(redo_before, sess.redo_stack.items.len);
+                    try std.testing.expectEqual(undo_before, sess.undo_stack.items.len);
+                },
+                3 => {
+                    // Undo -> Redo round-trip must reproduce exact serialized stage bytes.
+                    if (sess.canUndo()) {
+                        const before_undo = try stage_mod.serializeAlloc(allocator, &sess.current);
+                        defer allocator.free(before_undo);
+                        try std.testing.expect(sess.undo() != null);
+                        try std.testing.expect(sess.redo() != null);
+                        const after_redo = try stage_mod.serializeAlloc(allocator, &sess.current);
+                        defer allocator.free(after_redo);
+                        try std.testing.expectEqualStrings(before_undo, after_redo);
+                    }
+                },
+                4 => {
+                    // Keep an undo step on the redo stack to stress redo preservation on step 2.
+                    if (sess.canUndo()) _ = sess.undo();
+                },
+                5 => {
+                    // Flush to disk and verify round-trip + schema version preservation + zero "solo".
+                    try sess.flushSave();
+                    const raw = try std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), sess.stage_path, allocator, .limited(8 * 1024 * 1024));
+                    defer allocator.free(raw);
+                    try std.testing.expect(std.mem.find(u8, raw, "\"solo\"") == null);
+                    var reloaded = try stage_mod.loadFromSlice(allocator, raw);
+                    defer reloaded.deinit();
+                    try std.testing.expectEqualStrings(orig_schema, reloaded.stage().schema_version);
+                    _ = step;
+                },
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "Property: audio mixer seeded multi-stem invariants (determinism, stem-null, ceiling, seed isolation)" {
+    const allocator = std.testing.allocator;
+    var base = stage_mod.makeScoredPreset("prop-audio", .macro_reveal);
+    base.meta.duration_sec = 0.6;
+    base.meta.fps = 30;
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xD011_4002);
+    const rng = prng.random();
+    const waves = [_][]const u8{ "saw", "sine", "triangle" };
+    const noises = [_][]const u8{ "white", "pink", "brown" };
+
+    for (0..6) |case_idx| {
+        var s = base;
+        s.meta.seed = @intCast(1000 + case_idx * 97);
+        const norm = (case_idx % 2) == 0;
+        const ceiling: f32 = -1.5;
+        s.audio.?.master = .{
+            .normalize = norm,
+            .target_lufs = -16.0,
+            .gain_db = if (norm) 0.0 else -3.0,
+            .ceiling_dbtp = ceiling,
+            .highpass_hz = 25.0,
+            .fade_out_sec = 0.05,
+        };
+
+        const ride_mode: ?[]const u8 = if (case_idx % 2 == 0) "offset" else "absolute";
+        const r_gain = [_]stage_mod.AudioRide{.{
+            .param = "gain_db",
+            .from = "camera.speed",
+            .mode = ride_mode,
+            .in = .{ 0.0, 2.0 },
+            .out = if (case_idx % 2 == 0) .{ -2.0, 3.0 } else .{ -10.0, -4.0 },
+            .curve = "lin",
+        }};
+        const r_lp = [_]stage_mod.AudioRide{.{
+            .param = "lowpass_hz",
+            .from = "camera.distance_m",
+            .mode = ride_mode,
+            .in = .{ 0.2, 2.0 },
+            .out = if (case_idx % 2 == 0) .{ 0.5, 2.0 } else .{ 400.0, 2400.0 },
+            .curve = "exp",
+        }};
+
+        const gain1: f32 = -12.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 8)));
+        const gain2: f32 = -18.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 6)));
+        const send1: f32 = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 5))) * 0.1;
+        const pan1: f32 = -0.5 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.1;
+
+        const stems_2 = [_]stage_mod.AudioStem{
+            .{
+                .id = "tone_a",
+                .source = .{ .tone = .{ .wave = waves[case_idx % waves.len], .notes = &.{"A1"}, .start_sec = 0.0, .end_sec = 0.5, .attack_sec = 0.05, .release_sec = 0.1 } },
+                .lowpass_hz = 900.0,
+                .gain_db = gain1,
+                .pan = pan1,
+                .send = send1,
+                .rides = &r_gain,
+            },
+            .{
+                .id = "noise_b",
+                .source = .{ .noise = .{ .color = noises[case_idx % noises.len], .start_sec = 0.0, .end_sec = 0.5, .attack_sec = 0.05, .release_sec = 0.1 } },
+                .lowpass_hz = 1200.0,
+                .gain_db = gain2,
+                .send = 0.15,
+                .rides = &r_lp,
+            },
+        };
+        s.audio.?.stems = &stems_2;
+
+        var b1 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+        defer b1.deinit(allocator);
+        var b2 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+        defer b2.deinit(allocator);
+
+        // 1. Determinism: identical master_sha256.
+        try std.testing.expectEqualStrings(&b1.report.master_sha256, &b2.report.master_sha256);
+
+        // 2. Finite samples & stem-null invariant (`sum(dry) + reverb == pre_master`).
+        for (b1.master.samples) |v| try std.testing.expect(std.math.isFinite(v));
+        for (0..b1.pre_master.frames) |fi| {
+            var sum_l: f32 = b1.reverb_return.getL(fi);
+            var sum_r: f32 = b1.reverb_return.getR(fi);
+            for (b1.stems) |st| {
+                if (!st.mute) {
+                    sum_l += st.dry.getL(fi);
+                    sum_r += st.dry.getR(fi);
+                }
+            }
+            try std.testing.expectApproxEqAbs(b1.pre_master.getL(fi), sum_l, 1e-5);
+            try std.testing.expectApproxEqAbs(b1.pre_master.getR(fi), sum_r, 1e-5);
+        }
+
+        // 3. True-peak ceiling compliance.
+        try std.testing.expect(b1.report.master.true_peak_dbtp <= ceiling + 0.15);
+
+        // 4. Per-stem seed isolation: appending an extra muted noise stem must not perturb master or existing stems.
+        const stems_3 = [_]stage_mod.AudioStem{
+            stems_2[0],
+            stems_2[1],
+            .{
+                .id = "extra_muted",
+                .source = .{ .noise = .{ .color = "white", .start_sec = 0.0, .end_sec = 0.5 } },
+                .gain_db = -6.0,
+                .mute = true,
+            },
+        };
+        var s3 = s;
+        s3.audio.?.stems = &stems_3;
+        var b3 = try audio_mixer.bounce(allocator, &s3, proj.dir_path, null, null);
+        defer b3.deinit(allocator);
+        try std.testing.expectEqualStrings(&b1.report.master_sha256, &b3.report.master_sha256);
+        try std.testing.expectEqualSlices(f32, b1.stems[1].dry.samples, b3.stems[1].dry.samples);
+    }
+}

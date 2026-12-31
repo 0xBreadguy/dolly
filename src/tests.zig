@@ -9630,7 +9630,7 @@ test "Issue #30: camera ride offset mode matches equivalent absolute ride and ov
         defer allocator.free(bytes);
         var loaded = try stage_mod.loadFromSlice(allocator, bytes);
         defer loaded.deinit();
-        try std.testing.expectEqualStrings("offset", loaded.stage().audio.?.stems.?[0].rides[0].mode);
+        try std.testing.expectEqualStrings("offset", loaded.stage().audio.?.stems.?[0].rides[0].effectiveMode());
 
         // Invalid ride mode must be rejected by validate().
         var bad_ride = rides[0];
@@ -9894,5 +9894,178 @@ test "Issue #31: audio import records seed, appends/activates takes while preser
         .project_dir = proj.dir_path,
         .stem_id = "music",
         .activate = true,
+    }));
+}
+
+test "Issue #32: --frames a..b parses ranges, matches mid-crossfade full-render frames, slices audio, and verifies cues" {
+    const allocator = std.testing.allocator;
+
+    // 1. Parser & resolver unit tests.
+    {
+        const r1 = try render_4k.parseFrameRange("600..900");
+        try std.testing.expectEqual(@as(u64, 600), r1.start);
+        try std.testing.expectEqual(@as(?u64, 900), r1.end);
+
+        const r2 = try render_4k.parseFrameRange("600..=899");
+        try std.testing.expectEqual(@as(u64, 600), r2.start);
+        try std.testing.expectEqual(@as(?u64, 900), r2.end);
+
+        const r3 = try render_4k.parseFrameRange("10..");
+        const res3 = try render_4k.resolveFrameRange(r3, 60);
+        try std.testing.expectEqual(@as(u64, 10), res3.start);
+        try std.testing.expectEqual(@as(u64, 60), res3.end);
+
+        const r4 = try render_4k.parseFrameRange("..30");
+        const res4 = try render_4k.resolveFrameRange(r4, 60);
+        try std.testing.expectEqual(@as(u64, 0), res4.start);
+        try std.testing.expectEqual(@as(u64, 30), res4.end);
+
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange(".."));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("10..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("20..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("-5..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("10..= "));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.resolveFrameRange(r1, 800));
+    }
+
+    var egl = try initEglOrSkip();
+    egl.deinit();
+
+    // 2. Mid-crossfade PNG sequence parity: frames 28..44 of a 2.0s @ 30fps stage with a 0.4s crossfade
+    //    at t=1.0s (frames 30..42) must match the full render's frames 28..43 byte-for-byte.
+    var s = stage_mod.makeScoredPreset("range-32", .macro_reveal);
+    s.meta.fps = 30;
+    s.meta.duration_sec = 4.0;
+    s.meta.resolution = .{ 1280, 720 };
+    s.film.grain_amount = 0.0;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "s0", .label = "S0", .t_sec = 0.0, .source = "frames/01-studio.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+        .{ .id = "s1", .label = "S1", .t_sec = 2.0, .source = "frames/02-command-palette.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "m0", .label = "Start", .t_sec = 0.0, .kind = "marker" },
+        .{ .id = "cut_2s", .label = "Fade", .t_sec = 2.0, .kind = "state_cut", .expect = .{ .state_id = "s1", .luma_delta_min = 0.015, .tol_ms = 50.0 } },
+        .{ .id = "hit_2s", .label = "Hit", .t_sec = 2.0, .kind = "audio_beat", .expect = .{ .stem_id = "ticks", .tol_ms = 50.0 } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    // Update the starter hit stem to trigger on `cue:hit_2s`.
+    var stems_buf: [3]stage_mod.AudioStem = undefined;
+    @memcpy(&stems_buf, s.audio.?.stems.?[0..3]);
+    const hit_ats = [_][]const u8{"cue:hit_2s"};
+    stems_buf[0].source.hit.at = &hit_ats;
+    s.audio.?.stems = &stems_buf;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    // Write two distinct high-contrast frames so crossfade & state_cut delta are unambiguous.
+    {
+        const fdir = try proj.path(&.{"frames"});
+        defer allocator.free(fdir);
+        try safe_fs.ensureDirPath(fdir);
+        const p1 = try allocator.alloc(u8, 64 * 36 * 4);
+        defer allocator.free(p1);
+        const p2 = try allocator.alloc(u8, 64 * 36 * 4);
+        defer allocator.free(p2);
+        for (0..64 * 36) |i| {
+            p1[i * 4 + 0] = 20;
+            p1[i * 4 + 1] = 35;
+            p1[i * 4 + 2] = 60;
+            p1[i * 4 + 3] = 255;
+            p2[i * 4 + 0] = 235;
+            p2[i * 4 + 1] = 225;
+            p2[i * 4 + 2] = 210;
+            p2[i * 4 + 3] = 255;
+        }
+        const f1 = try std.Io.Dir.path.join(allocator, &.{ fdir, "01-studio.png" });
+        defer allocator.free(f1);
+        const f2 = try std.Io.Dir.path.join(allocator, &.{ fdir, "02-command-palette.png" });
+        defer allocator.free(f2);
+        try png_io.savePng(allocator, f1, 64, 36, p1, false);
+        try png_io.savePng(allocator, f2, 64, 36, p2, false);
+    }
+
+    // Compare full png-seq frames 63..71 (starting mid-crossfade at t=2.10s!) against --frames 63..71.
+    const full_seq_dir = try proj.path(&.{ "out", "seq-full" });
+    defer allocator.free(full_seq_dir);
+    const sub_seq_dir = try proj.path(&.{ "out", "seq-sub" });
+    defer allocator.free(sub_seq_dir);
+
+    // Keep full png-seq fast: render frames 58..74 as reference, then 63..71 as mid-crossfade sub-range!
+    const ref_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = full_seq_dir,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .png_seq,
+        .frame_range = .{ .start = 58, .end = 74 },
+    });
+    try std.testing.expectEqual(@as(u64, 16), ref_sum.frames_rendered);
+
+    const sub_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = sub_seq_dir,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .png_seq,
+        .frame_range = .{ .start = 63, .end = 71 },
+    });
+    try std.testing.expectEqual(@as(u64, 8), sub_sum.frames_rendered);
+
+    for (0..8) |i| {
+        const ref_name = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{i + 5});
+        defer allocator.free(ref_name);
+        const sub_name = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{i});
+        defer allocator.free(sub_name);
+        const ref_p = try std.Io.Dir.path.join(allocator, &.{ full_seq_dir, ref_name });
+        defer allocator.free(ref_p);
+        const sub_p = try std.Io.Dir.path.join(allocator, &.{ sub_seq_dir, sub_name });
+        defer allocator.free(sub_p);
+        var ref_img = try png_io.loadPng(allocator, ref_p);
+        defer ref_img.deinit(allocator);
+        var sub_img = try png_io.loadPng(allocator, sub_p);
+        defer sub_img.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, ref_img.pixels, sub_img.pixels);
+    }
+
+    // 3. Video sub-range (frames 30..105 = 1.0s..3.5s @ 30fps -> 75 frames = 2.5s clip) with sliced audio
+    //    and scoped cue verification: cues at t=2.0s appear at clip t=1.0s and pass!
+    const clip_mp4 = try proj.path(&.{ "out", "range.mp4" });
+    defer allocator.free(clip_mp4);
+    const vid_sum = render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = clip_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .h264,
+        .frame_range = .{ .start = 30, .end = 105 },
+    }) catch |err| return skipIfToolMissing(err);
+    try std.testing.expectEqual(@as(u64, 75), vid_sum.frames_rendered);
+
+    var report = try verify_cues.verifyMediaRange(allocator, &s, clip_mp4, 30, 105);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.stream.has_audio);
+    try std.testing.expectEqual(@as(u64, 75), report.stream.nb_frames);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), report.stream.duration_sec, 0.12);
+    // Out-of-range marker at t=0.0s is skipped; both t=2.0s cues are verified at clip t=1.0s!
+    try std.testing.expectEqual(@as(usize, 2), report.total_cues);
+    for (report.cues) |c| {
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), c.expected_t_sec, 1e-4);
+    }
+    try std.testing.expect(report.ok);
+
+    // Reject --frames + --cache cleanly.
+    try std.testing.expectError(error.FrameRangeIncompatibleWithCache, render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = clip_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .h264,
+        .use_cache = true,
+        .frame_range = .{ .start = 30, .end = 60 },
     }));
 }

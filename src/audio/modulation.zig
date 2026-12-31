@@ -219,7 +219,8 @@ pub fn bakeRideForStem(
 ) !BakedRide {
     const param = try RideParam.fromString(spec.param);
     const src = try RideSource.fromString(spec.from);
-    const mode = try RideMode.fromString(spec.mode);
+    const mode_name = spec.effectiveMode();
+    const mode = try RideMode.fromString(mode_name);
     const curve = try RideCurve.fromString(spec.curve);
     const raw = track.series(src);
     const values = try allocator.alloc(f32, raw.len);
@@ -305,7 +306,7 @@ pub fn bakeRideForStem(
         .param_name = spec.param,
         .from_name = spec.from,
         .mode = mode,
-        .mode_name = spec.mode,
+        .mode_name = mode_name,
         .enabled = spec.enabled,
         .overrides_base = overrides_base,
         .values = values,

@@ -78,6 +78,8 @@ pub const SCHEMA_RENDER =
     "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\",\"bounce\"]}," ++
     "\"still_sec\":{\"type\":\"number\",\"minimum\":0}," ++
     "\"frame\":{\"type\":\"integer\",\"minimum\":0}," ++
+    "\"frame_start\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional inclusive start frame for a sub-range video render (half-open [frame_start, frame_end)).\"}," ++
+    "\"frame_end\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Optional exclusive end frame for a sub-range video render (defaults to stage total frames).\"}," ++
     "\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}," ++
     "\"codec\":{\"type\":\"string\",\"enum\":[\"h264\",\"hevc10\",\"prores4444\"]}," ++
     "\"transparent\":{\"type\":\"boolean\"}," ++

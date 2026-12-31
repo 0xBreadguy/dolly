@@ -662,7 +662,7 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
@@ -672,6 +672,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var dof_taps: u32 = 256;
     var still_sec: ?f64 = null;
     var still_frame: ?u64 = null;
+    var frame_range: ?render_4k.FrameRange = null;
     var codec: render_4k.VideoCodec = .h264;
     var transparent = false;
     var write_stems = false;
@@ -718,6 +719,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         } else if (std.mem.eql(u8, arg, "--frame") and i + 1 < args.len) {
             i += 1;
             still_frame = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--frames")) {
+            const v = flagValue(args, &i, "render", stderr);
+            frame_range = render_4k.parseFrameRange(v) catch
+                failExit(stderr, "Invalid --frames '{s}': expected a..b (half-open), a..=b (inclusive), a.., or ..b with non-negative integers.\n", .{v});
         } else if (std.mem.eql(u8, arg, "--taps") and i + 1 < args.len) {
             i += 1;
             dof_taps = try std.fmt.parseInt(u32, args[i], 10);
@@ -765,6 +770,13 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly render`.\n", .{arg});
         }
+    }
+
+    if (frame_range != null) {
+        if (sound_sheet_mode) failExit(stderr, "Cannot combine --frames with --mode sound.\n", .{});
+        if (still_sec != null or still_frame != null) failExit(stderr, "Cannot combine --frames with --still or --frame.\n", .{});
+        if (remux_src != null) failExit(stderr, "Cannot combine --frames with --remux.\n", .{});
+        if (use_cache) failExit(stderr, "Cannot combine --frames with --cache or --cache-dir.\n", .{});
     }
 
     if (sound_sheet_mode) {
@@ -827,7 +839,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         failExit(stderr, "--verify-cues requires a video container (h264, hevc10, or prores4444), not png-seq.\n", .{});
     }
 
-    const summary = try render_4k.run(allocator, .{
+    const summary = render_4k.run(allocator, .{
         .project_dir = dir,
         .out_path = out_path,
         .width = width,
@@ -836,6 +848,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .dof_taps = dof_taps,
         .still_sec = still_sec,
         .still_frame = still_frame,
+        .frame_range = frame_range,
         .codec = codec,
         .transparent = transparent,
         .write_stems = write_stems,
@@ -843,7 +856,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .cache_dir = cache_dir,
         .stage_path = stage_file,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
-    });
+    }) catch |err| switch (err) {
+        error.InvalidFrameRange => failExit(stderr, "Invalid --frames range for this stage's total frame count.\n", .{}),
+        else => return err,
+    };
 
     const ms_per_frame = summary.elapsed_ms / @as(f64, @floatFromInt(@max(@as(u64, 1), summary.frames_rendered)));
     try stdout.print("Rendered {d} frame(s) @ {d}x{d} ({s}, {d}-tap DoF) -> {s}\n", .{
@@ -880,7 +896,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         const should_verify = verify_override orelse (loaded.stage().cues.len > 0 or loaded.stage().audio != null);
         if (should_verify) {
             if (report_progress) printExportProgress(null, .verify, 0, 0);
-            var report = try verify_cues.verifyMedia(allocator, loaded.stage(), out_path);
+            const vr = try render_4k.resolveFrameRange(frame_range, loaded.stage().totalFrames());
+            var report = try verify_cues.verifyMediaRange(allocator, loaded.stage(), out_path, vr.start, vr.end);
             defer report.deinit(allocator);
 
             const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";

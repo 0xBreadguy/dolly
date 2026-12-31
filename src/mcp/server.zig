@@ -1060,6 +1060,23 @@ pub const McpServer = struct {
             if (fi < 0) return error.InvalidArgument;
             break :blk @intCast(fi);
         } else null;
+        const frame_range: ?render_4k.FrameRange = if (domain.hasKey(args, "frame_start") or domain.hasKey(args, "frame_end")) blk: {
+            if (still_sec != null or still_frame != null) return error.InvalidArgument;
+            const fs: u64 = if (domain.hasKey(args, "frame_start")) b2: {
+                const v = domain.getInt(args, "frame_start") orelse return error.InvalidArgument;
+                if (v < 0) return error.InvalidArgument;
+                break :b2 @intCast(v);
+            } else 0;
+            const fe: ?u64 = if (domain.hasKey(args, "frame_end")) b3: {
+                const v = domain.getInt(args, "frame_end") orelse return error.InvalidArgument;
+                if (v <= 0) return error.InvalidArgument;
+                break :b3 @intCast(v);
+            } else null;
+            if (fe) |e| {
+                if (fs >= e) return error.InvalidArgument;
+            }
+            break :blk .{ .start = fs, .end = fe };
+        } else null;
         const dof_taps = try domain.getClampedU32(args, "dof_taps", 256, 1, 256);
         const transparent: bool = domain.getBool(args, "transparent") orelse false;
         const codec: render_4k.VideoCodec = if (domain.getStr(args, "codec")) |c|
@@ -1107,6 +1124,7 @@ pub const McpServer = struct {
             .dof_taps = dof_taps,
             .still_sec = still_sec,
             .still_frame = still_frame,
+            .frame_range = frame_range,
             .codec = codec,
             .transparent = transparent,
             .write_stems = write_stems,
@@ -1138,7 +1156,8 @@ pub const McpServer = struct {
             else
                 (verify_stage.cues.len > 0 or verify_stage.states.len > 1 or verify_stage.audio != null);
             if (should_verify) {
-                if (verify_cues.verifyMedia(self.allocator, verify_stage, out_path)) |rep_val| {
+                const vr: render_4k.ResolvedFrameRange = render_4k.resolveFrameRange(frame_range, verify_stage.totalFrames()) catch .{ .start = 0, .end = verify_stage.totalFrames() };
+                if (verify_cues.verifyMediaRange(self.allocator, verify_stage, out_path, vr.start, vr.end)) |rep_val| {
                     var rep = rep_val;
                     defer rep.deinit(self.allocator);
                     try writer.writeAll(",\"cue_verification\":");

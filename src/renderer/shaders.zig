@@ -109,7 +109,7 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\uniform vec2 uPlaneSize;
     \\uniform vec2 uVirtualRes;
-    \\uniform int uSubpixelLayout;      // 0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_pentile
+    \\uniform int uSubpixelLayout;      // 0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_stripe
     \\uniform float uSubpixelStrength;
     \\uniform float uSubpixelPeak;      // Energy-preserving peak pedestal (linear units, default 1.28)
     \\uniform float uPixelGap;

@@ -338,7 +338,7 @@ pub const McpServer = struct {
 
     fn ensureHeadlessApp(self: *McpServer) !*studio_app.StudioApp {
         if (self.cpu_app == null) {
-            try self.session.flushSave();
+            if (self.session.dirty) try self.session.flushSave();
             // Same stage file as the session (a private copy under `--record`), never a fresh
             // `<project_dir>/stage.json`.
             const app = try studio_app.StudioApp.initWithStagePath(self.allocator, self.session.project_dir, self.session.stage_path);
@@ -460,6 +460,24 @@ pub const McpServer = struct {
         try writer.writeAll(buf.written());
     }
 
+    fn flushHeadlessAppSave(
+        self: *McpServer,
+        app: *studio_app.StudioApp,
+        is_act: bool,
+        batch_closed: *bool,
+    ) !void {
+        if (!app.session.dirty) return;
+        app.session.flushSave() catch |err| {
+            if (is_act and !batch_closed.*) {
+                _ = app.rollbackAgentBatch();
+                app.session.dirty = false;
+                batch_closed.* = true;
+            }
+            return err;
+        };
+        _ = self.session.pollExternalReload();
+    }
+
     fn handleInProcessKilnOp(self: *McpServer, line: []const u8, writer: *std.Io.Writer) anyerror!void {
         var is_act = false;
         var wants_png = false;
@@ -485,7 +503,7 @@ pub const McpServer = struct {
             return;
         }
 
-        try self.session.flushSave();
+        if (self.session.dirty) try self.session.flushSave();
         const gpu_drv: ?*kiln.headless.driver.HeadlessDriver = if (self.headless_gpu and self.gpu_init_error == null)
             self.ensureGpuDriver() catch |err| switch (err) {
                 error.HeadlessGpuInitFailed => null,
@@ -518,21 +536,20 @@ pub const McpServer = struct {
                 );
                 if (!ok) {
                     _ = app.rollbackAgentBatch();
+                    batch_closed = true;
                 } else {
+                    try self.flushHeadlessAppSave(app, true, &batch_closed);
                     app.endAgentBatch();
+                    batch_closed = true;
                 }
-                batch_closed = true;
             } else {
                 try drv.handleCommandJson(line, writer);
+                try self.flushHeadlessAppSave(app, false, &batch_closed);
             }
 
             self.gpu_driver_w = drv.egl.width;
             self.gpu_driver_h = drv.egl.height;
             self.gpu_driver_dpr = drv.dpr;
-            if (app.session.dirty) {
-                app.session.flushSave() catch {};
-                _ = self.session.pollExternalReload();
-            }
             self.playhead_sec = app.vp.playhead_sec;
             self.mode = app.vp.mode;
             self.loupe = .{
@@ -585,18 +602,17 @@ pub const McpServer = struct {
             );
             if (!ok) {
                 _ = app.rollbackAgentBatch();
+                batch_closed = true;
             } else {
+                try self.flushHeadlessAppSave(app, true, &batch_closed);
                 app.endAgentBatch();
+                batch_closed = true;
             }
-            batch_closed = true;
         } else {
             try drv.handleCommandJson(line, writer);
+            try self.flushHeadlessAppSave(app, false, &batch_closed);
         }
 
-        if (app.session.dirty) {
-            app.session.flushSave() catch {};
-            _ = self.session.pollExternalReload();
-        }
         self.playhead_sec = app.vp.playhead_sec;
         self.mode = app.vp.mode;
         self.loupe = .{

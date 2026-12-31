@@ -9396,3 +9396,57 @@ test "pipeline 4K DoF optimization: odd viewports, resize, transparent/opaque de
     }
     try std.testing.expect(max_diff <= 2);
 }
+
+test "MCP headless kiln_act surfaces flushSave failure and rolls back in-memory mutation" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("mcp-save-err", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+
+    // Warm up the headless Studio app and read the initial focal length.
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    const app = srv.cpu_app.?;
+    const orig_focal = app.session.current.lens.focal_length_mm;
+
+    // Replace stage.json with a symlink to a copy holding identical bytes so `pollExternalReload`
+    // sees no external edit while `saveAtomic` (`writeFileAtomicNoSymlink`) fails closed even as root.
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    const backing_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage-backing.json" });
+    defer allocator.free(backing_path);
+    const io = safe_fs.defaultIo();
+    try std.Io.Dir.cwd().rename(stage_path, std.Io.Dir.cwd(), backing_path, io);
+    try std.Io.Dir.cwd().symLink(io, "stage-backing.json", stage_path, .{});
+
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":10.0}");
+        defer r.deinit();
+        try std.testing.expect(std.mem.find(u8, r.text, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "SymlinkNotAllowed") != null);
+    }
+
+    // In-memory state must have rolled back cleanly and not stay dirty for subsequent reads.
+    try std.testing.expectApproxEqAbs(orig_focal, app.session.current.lens.focal_length_mm, 1e-4);
+    try std.testing.expect(!app.session.dirty);
+    try std.testing.expectEqual(@as(usize, 0), app.session.undo_stack.items.len);
+
+    // Subsequent read-only snapshot succeeds cleanly without failing on stale dirty state.
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.find(u8, r.text, "\"ok\":false") == null);
+    }
+
+    // Disk stage.json remains untouched.
+    var disk = try stage_mod.loadFromFile(allocator, stage_path);
+    defer disk.deinit();
+    try std.testing.expectApproxEqAbs(orig_focal, disk.stage().lens.focal_length_mm, 1e-4);
+}

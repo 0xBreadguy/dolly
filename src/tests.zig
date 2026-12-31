@@ -9729,3 +9729,170 @@ test "Issue #30: camera ride offset mode matches equivalent absolute ride and ov
     }
     try std.testing.expect(saw_gain and saw_lp and saw_pan);
 }
+
+test "Issue #31: audio import records seed, appends/activates takes while preserving stem settings, and enforces 8-take cap" {
+    const allocator = std.testing.allocator;
+
+    const preset = stage_mod.makePreset("audio-import-31", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Generate two distinct 0.25s stereo 48 kHz WAVs (220 Hz vs 440 Hz).
+    const src_a = try proj.path(&.{"src_a.wav"});
+    defer allocator.free(src_a);
+    const src_b = try proj.path(&.{"src_b.wav"});
+    defer allocator.free(src_b);
+    {
+        var buf_a = try audio_wav.StereoBuffer.initZero(allocator, 12000);
+        defer buf_a.deinit(allocator);
+        var buf_b = try audio_wav.StereoBuffer.initZero(allocator, 12000);
+        defer buf_b.deinit(allocator);
+        for (0..12000) |i| {
+            const t = @as(f64, @floatFromInt(i)) / audio_wav.SAMPLE_RATE_F64;
+            const va: f32 = @floatCast(0.35 * @sin(2.0 * std.math.pi * 220.0 * t));
+            const vb: f32 = @floatCast(0.35 * @sin(2.0 * std.math.pi * 440.0 * t));
+            buf_a.set(i, va, va);
+            buf_b.set(i, vb, vb);
+        }
+        try audio_wav.writeWavF32(allocator, src_a, &buf_a);
+        try audio_wav.writeWavF32(allocator, src_b, &buf_b);
+    }
+
+    // 1. Import base stem with --seed.
+    {
+        var res = audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_a,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .tool = "lyria-4",
+            .prompt = "warm analog synth",
+            .seed = 4201,
+        }) catch |err| return skipIfToolMissing(err);
+        defer res.deinit(allocator);
+        try std.testing.expectEqualStrings("music", res.stem_id);
+        try std.testing.expect(res.take_id == null);
+    }
+
+    // Customize stem gain/send so we can prove --take preserves them.
+    const stage_path = try proj.path(&.{"stage.json"});
+    defer allocator.free(stage_path);
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        var s = loaded.stage().*;
+        const stems = try allocator.dupe(stage_mod.AudioStem, s.audio.?.stems.?);
+        defer allocator.free(stems);
+        stems[0].gain_db = -7.5;
+        stems[0].send = 0.35;
+        s.audio.?.stems = stems;
+        try stage_mod.saveAtomic(allocator, stage_path, &s);
+    }
+
+    var bounce_base_hash: [64]u8 = undefined;
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(?u64, 4201), loaded.stage().audio.?.stems.?[0].source.wav.provenance.?.seed);
+        var b = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, null, null);
+        defer b.deinit(allocator);
+        bounce_base_hash = b.report.master_sha256;
+    }
+
+    // 2. Append take t1 (not activated) -> active_take stays null, gain/send preserved.
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .tool = "lyria-4",
+            .prompt = "brighter take",
+            .seed = 9001,
+            .take_id = "t1",
+            .activate = false,
+        });
+        defer res.deinit(allocator);
+        try std.testing.expectEqualStrings("audio/stems/music-t1.wav", res.rel_wav);
+    }
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        const st = loaded.stage().audio.?.stems.?[0];
+        try std.testing.expectApproxEqAbs(@as(f32, -7.5), st.gain_db, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.35), st.send, 1e-4);
+        try std.testing.expect(st.source.wav.active_take == null);
+        try std.testing.expectEqual(@as(usize, 1), st.source.wav.takes.len);
+        try std.testing.expectEqual(@as(?u64, 9001), st.source.wav.takes[0].provenance.?.seed);
+    }
+
+    // 3. Append take t2 with --activate -> active_take becomes t2, bounce audio actually changes!
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .seed = 9002,
+            .take_id = "t2",
+            .activate = true,
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(res.activated);
+    }
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        const st = loaded.stage().audio.?.stems.?[0];
+        try std.testing.expectEqualStrings("t2", st.source.wav.active_take.?);
+        try std.testing.expectEqual(@as(usize, 2), st.source.wav.takes.len);
+        var b = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, null, null);
+        defer b.deinit(allocator);
+        try std.testing.expect(!std.mem.eql(u8, &bounce_base_hash, &b.report.master_sha256));
+    }
+
+    // 4. Fill up to 8 takes, verify replacing an existing take id succeeds at 8, and a 9th fails closed.
+    for ([_][]const u8{ "t3", "t4", "t5", "t6", "t7", "t8" }) |tid| {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_a,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .take_id = tid,
+        });
+        res.deinit(allocator);
+    }
+    // Re-importing existing take t8 is allowed (replaces in place, still 8 takes).
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .seed = 8888,
+            .take_id = "t8",
+        });
+        res.deinit(allocator);
+    }
+    // 9th distinct take fails closed with TooManyAudioTakes and does not create music-t9.wav.
+    try std.testing.expectError(error.TooManyAudioTakes, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .take_id = "t9",
+    }));
+    // Error paths: missing stem, unsafe take id, activate without take.
+    try std.testing.expectError(error.StemNotFound, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "nonexistent",
+        .take_id = "t1",
+    }));
+    try std.testing.expectError(error.InvalidTakeId, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .take_id = "../evil",
+    }));
+    try std.testing.expectError(error.ActivateRequiresTake, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .activate = true,
+    }));
+}

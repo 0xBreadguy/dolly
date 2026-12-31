@@ -533,3 +533,176 @@ pub fn renderSoundSheet(
     }
     try loudness_mod.renderSoundSheetPng(allocator, s, items, &res.reverb_return, &res.report, out_path);
 }
+
+pub const AudioImportOptions = struct {
+    src_file: []const u8,
+    project_dir: []const u8,
+    stem_id: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    tool: ?[]const u8 = null,
+    seed: ?u64 = null,
+    take_id: ?[]const u8 = null,
+    activate: bool = false,
+};
+
+pub const AudioImportResult = struct {
+    stem_id: []u8,
+    take_id: ?[]u8,
+    rel_wav: []u8,
+    dst_wav: []u8,
+    sha256_hex: [64]u8,
+    activated: bool,
+
+    pub fn deinit(self: *AudioImportResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.stem_id);
+        if (self.take_id) |t| allocator.free(t);
+        allocator.free(self.rel_wav);
+        allocator.free(self.dst_wav);
+    }
+};
+
+/// Normalizes `src_file` to 48 kHz f32 stereo WAV under `<project_dir>/audio/stems/` and updates
+/// `stage.json` atomically. When `take_id` is set, adds (or replaces) a take on an existing `wav`
+/// stem while preserving its mix/EQ/ride settings, enforces the 8-take cap, and optionally sets
+/// `active_take` when `activate` is true.
+pub fn importAudioIntoProject(allocator: std.mem.Allocator, opts: AudioImportOptions) !AudioImportResult {
+    if (opts.activate and opts.take_id == null) return error.ActivateRequiresTake;
+
+    const base_name = std.Io.Dir.path.stem(opts.src_file);
+    const id = opts.stem_id orelse base_name;
+    if (!isSafePathSegment(id)) return error.InvalidStemId;
+    if (opts.take_id) |tid| {
+        if (!isSafePathSegment(tid)) return error.InvalidTakeId;
+    }
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "stage.json" });
+    defer allocator.free(stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    defer loaded.deinit();
+
+    var cur = loaded.stage().*;
+    cur.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    var aud = cur.audio orelse stage_mod.AudioSpec{ .master = .{} };
+    if (aud.master == null) aud.master = .{};
+
+    var stems_list: std.ArrayList(stage_mod.AudioStem) = .empty;
+    defer stems_list.deinit(allocator);
+    if (aud.stems) |existing| {
+        try stems_list.appendSlice(allocator, existing);
+    } else if (aud.path) |legacy_path| {
+        try stems_list.append(allocator, .{
+            .id = "bed",
+            .label = "Bed",
+            .source = .{ .wav = .{ .path = legacy_path, .offset_sec = aud.legacyOffsetSec() } },
+            .gain_db = aud.legacyGainDb(),
+        });
+        aud.path = null;
+        aud.offset_sec = null;
+        aud.gain_db = null;
+    }
+
+    // Preflight take-mode invariants before running ffmpeg so errors never leave stray WAVs.
+    var target_stem_idx: ?usize = null;
+    for (stems_list.items, 0..) |st, idx| {
+        if (std.mem.eql(u8, st.id, id)) {
+            target_stem_idx = idx;
+            break;
+        }
+    }
+    if (opts.take_id) |tid| {
+        const idx = target_stem_idx orelse return error.StemNotFound;
+        switch (stems_list.items[idx].source) {
+            .wav => |w| {
+                var existing_take = false;
+                for (w.takes) |tk| {
+                    if (std.mem.eql(u8, tk.id, tid)) {
+                        existing_take = true;
+                        break;
+                    }
+                }
+                if (!existing_take and w.takes.len >= 8) return error.TooManyAudioTakes;
+            },
+            else => return error.StemNotWav,
+        }
+    }
+
+    var stems_dir_handle = try safe_fs.ensureSubdirNoSymlink(opts.project_dir, &.{ "audio", "stems" });
+    stems_dir_handle.close(safe_fs.defaultIo());
+
+    const rel_wav = if (opts.take_id) |tid|
+        try std.fmt.allocPrint(allocator, "audio/stems/{s}-{s}.wav", .{ id, tid })
+    else
+        try std.fmt.allocPrint(allocator, "audio/stems/{s}.wav", .{id});
+    errdefer allocator.free(rel_wav);
+
+    const dst_wav = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, rel_wav });
+    errdefer allocator.free(dst_wav);
+    try safe_fs.rejectSymlinkPath(dst_wav);
+
+    const sha_hex = try wav_mod.importWithFfmpeg(allocator, opts.src_file, dst_wav);
+
+    const prov = stage_mod.AudioProvenance{
+        .tool = opts.tool,
+        .prompt = opts.prompt,
+        .seed = opts.seed,
+        .sha256 = &sha_hex,
+    };
+
+    var takes_list: std.ArrayList(stage_mod.AudioTake) = .empty;
+    defer takes_list.deinit(allocator);
+
+    if (opts.take_id) |tid| {
+        const st = &stems_list.items[target_stem_idx.?];
+        var w = st.source.wav;
+        try takes_list.appendSlice(allocator, w.takes);
+        const new_take = stage_mod.AudioTake{
+            .id = tid,
+            .path = rel_wav,
+            .provenance = prov,
+        };
+        var replaced_take = false;
+        for (takes_list.items) |*tk| {
+            if (std.mem.eql(u8, tk.id, tid)) {
+                tk.* = new_take;
+                replaced_take = true;
+                break;
+            }
+        }
+        if (!replaced_take) try takes_list.append(allocator, new_take);
+        w.takes = takes_list.items;
+        if (opts.activate) w.active_take = tid;
+        st.source = .{ .wav = w };
+    } else {
+        const new_stem = stage_mod.AudioStem{
+            .id = id,
+            .label = id,
+            .color = "#8BB2D6",
+            .source = .{ .wav = .{
+                .path = rel_wav,
+                .provenance = prov,
+            } },
+        };
+        if (target_stem_idx) |idx| {
+            stems_list.items[idx] = new_stem;
+        } else {
+            try stems_list.append(allocator, new_stem);
+        }
+    }
+
+    aud.stems = stems_list.items;
+    cur.audio = aud;
+    try stage_mod.saveAtomic(allocator, stage_path, &cur);
+
+    const stem_id_owned = try allocator.dupe(u8, id);
+    errdefer allocator.free(stem_id_owned);
+    const take_id_owned: ?[]u8 = if (opts.take_id) |tid| try allocator.dupe(u8, tid) else null;
+
+    return .{
+        .stem_id = stem_id_owned,
+        .take_id = take_id_owned,
+        .rel_wav = rel_wav,
+        .dst_wav = dst_wav,
+        .sha256_hex = sha_hex,
+        .activated = opts.activate,
+    };
+}

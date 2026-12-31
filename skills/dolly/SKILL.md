@@ -46,7 +46,7 @@ export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless
 | Render still | `dolly render <dir> --1080p --still 0.0 --taps 32 --out <dir>/out/still.png` | Fast visual check (`--mode film\|stage\|passes\|sound`; `--4k` for final) |
 | Render video | `dolly render <dir> --4k --codec h264 --out <dir>/out/film-4k.mp4` | Full film (`h264`, `hevc10`, `prores4444`, `png-seq`; `--transparent` on `prores4444`/`png-seq`; `--cache` for 1s closed-GOP segment caching; runs cue verification automatically when cues exist) |
 | Audio bounce | `dolly bounce <dir> [--stems] --sound-sheet <dir>/out/sound-sheet.png` | Deterministic 48 kHz `master.wav`, `out/audio/report.json` (LUFS, true peak, ride percentiles, lint flags), and readable waveform/ride sheet |
-| Import stem | `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` | Normalize any audio file to 48 kHz WAV under `audio/stems/` with SHA-256 provenance |
+| Import stem | `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]` | Normalize any audio file to 48 kHz WAV under `audio/stems/` with SHA-256/seed provenance, or append/activate a take (max 8) on an existing stem |
 | Verify export | `dolly verify-cues <dir> <media_path> [--out verify-cues.json]` | Independent FFmpeg frame-by-frame check of visual cuts/crossfades, audio onsets, and loudness against stage cues (exits non-zero on miss; requires constant-frame-rate video) |
 | Inspect | `dolly inspect <dir>` | Print stage summary and GPU capabilities |
 

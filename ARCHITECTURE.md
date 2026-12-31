@@ -369,7 +369,7 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
   - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present on video container exports) and writes `verify-cues.json`.
 - `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
-- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` *(M4)*
+- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]` *(M4)*
   - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
 - `dolly mcp <dir> [--attach | --headless] [--gpu]`
   - Native stdio JSON-RPC 2.0 MCP server unified on `kiln-agent`'s `McpServer` (isolated behind `src/agent/bridge.zig`). Auto-attaches to a running `dolly open <dir>` Studio window via its project-hash-scoped Unix socket (`dolly-<8hex>`) — routing Dolly domain edits directly into Studio's authoritative `StageSession` — or falls back cleanly to headless `in_process` mode with lazy GPU init (`--attach` requires live Studio; `--headless` forces headless; `--gpu` enables GPU-backed offscreen `HeadlessDriver` Studio rendering for `kiln_snapshot` PNGs and `kiln_export_frame`). Exposes Dolly's 6 `CustomTool`s plus Kiln's 5 built-in semantic tools (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `kiln_export_frame`):

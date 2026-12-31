@@ -581,28 +581,35 @@ fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
 
 fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 2 or !std.mem.eql(u8, args[0], "import")) {
-        failExit(stderr, "Usage: dolly audio import <file> --into <dir> [--stem <id>] [--prompt \"...\"] [--tool \"...\"]\n", .{});
+        failExit(stderr, "Usage: dolly audio import <file> --into <dir> [--stem <id>] [--prompt \"...\"] [--tool \"...\"] [--seed <N>] [--take <id> [--activate]]\n", .{});
     }
     const src_file = args[1];
     var project_dir: ?[]const u8 = null;
     var stem_id: ?[]const u8 = null;
     var prompt_txt: ?[]const u8 = null;
     var tool_name: ?[]const u8 = null;
+    var seed_val: ?u64 = null;
+    var take_id: ?[]const u8 = null;
+    var activate = false;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
-        if ((std.mem.eql(u8, args[i], "--into") or std.mem.eql(u8, args[i], "--dir")) and i + 1 < args.len) {
-            i += 1;
-            project_dir = args[i];
-        } else if (std.mem.eql(u8, args[i], "--stem") and i + 1 < args.len) {
-            i += 1;
-            stem_id = args[i];
-        } else if (std.mem.eql(u8, args[i], "--prompt") and i + 1 < args.len) {
-            i += 1;
-            prompt_txt = args[i];
-        } else if (std.mem.eql(u8, args[i], "--tool") and i + 1 < args.len) {
-            i += 1;
-            tool_name = args[i];
+        if (std.mem.eql(u8, args[i], "--into") or std.mem.eql(u8, args[i], "--dir")) {
+            project_dir = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--stem")) {
+            stem_id = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--prompt")) {
+            prompt_txt = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--tool")) {
+            tool_name = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--seed")) {
+            const v = flagValue(args, &i, "audio import", stderr);
+            seed_val = stage_mod.parseStrictUnsigned(u64, v) orelse
+                failExit(stderr, "Invalid --seed '{s}': expected a non-negative integer.\n", .{v});
+        } else if (std.mem.eql(u8, args[i], "--take")) {
+            take_id = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--activate")) {
+            activate = true;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly audio import`.\n", .{args[i]});
         }
@@ -610,77 +617,47 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
     const dir = project_dir orelse {
         failExit(stderr, "Missing --into <dir> for `dolly audio import`.\n", .{});
     };
-
-    const base_name = std.Io.Dir.path.stem(src_file);
-    const id = stem_id orelse base_name;
-    if (!audio_mixer.isSafePathSegment(id)) {
-        failExit(stderr, "Invalid stem id '{s}': must be a single path segment without '/', '\\', or '..'.\n", .{id});
+    if (activate and take_id == null) {
+        failExit(stderr, "`--activate` requires `--take <id>` in `dolly audio import`.\n", .{});
     }
-    var stems_dir_handle = try safe_fs.ensureSubdirNoSymlink(dir, &.{ "audio", "stems" });
-    stems_dir_handle.close(safe_fs.defaultIo());
-    const rel_wav = try std.fmt.allocPrint(allocator, "audio/stems/{s}.wav", .{id});
-    defer allocator.free(rel_wav);
-    const dst_wav = try std.Io.Dir.path.join(allocator, &.{ dir, rel_wav });
-    defer allocator.free(dst_wav);
-    try safe_fs.rejectSymlinkPath(dst_wav);
-
-    const sha_hex = try audio_wav.importWithFfmpeg(allocator, src_file, dst_wav);
-
-    const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
-    defer allocator.free(stage_path);
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
-    defer loaded.deinit();
-
-    var cur = loaded.stage().*;
-    cur.schema_version = stage_mod.SCHEMA_VERSION_V2;
-    var aud = cur.audio orelse stage_mod.AudioSpec{ .master = .{} };
-    if (aud.master == null) aud.master = .{};
-
-    var stems_list: std.ArrayList(stage_mod.AudioStem) = .empty;
-    defer stems_list.deinit(allocator);
-    if (aud.stems) |existing| {
-        try stems_list.appendSlice(allocator, existing);
-    } else if (aud.path) |legacy_path| {
-        try stems_list.append(allocator, .{
-            .id = "bed",
-            .label = "Bed",
-            .source = .{ .wav = .{ .path = legacy_path, .offset_sec = aud.legacyOffsetSec() } },
-            .gain_db = aud.legacyGainDb(),
-        });
-        aud.path = null;
-        aud.offset_sec = null;
-        aud.gain_db = null;
+    if (take_id != null and stem_id == null) {
+        failExit(stderr, "`--take <id>` requires `--stem <existing_stem_id>` in `dolly audio import`.\n", .{});
     }
 
-    const new_stem = stage_mod.AudioStem{
-        .id = id,
-        .label = id,
-        .color = "#8BB2D6",
-        .source = .{ .wav = .{
-            .path = rel_wav,
-            .provenance = .{
-                .tool = tool_name,
-                .prompt = prompt_txt,
-                .sha256 = &sha_hex,
-            },
-        } },
+    var res = audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_file,
+        .project_dir = dir,
+        .stem_id = stem_id,
+        .prompt = prompt_txt,
+        .tool = tool_name,
+        .seed = seed_val,
+        .take_id = take_id,
+        .activate = activate,
+    }) catch |err| switch (err) {
+        error.InvalidStemId => failExit(stderr, "Invalid stem id: must be a single path segment without '/', '\\', or '..'.\n", .{}),
+        error.InvalidTakeId => failExit(stderr, "Invalid take id: must be a single path segment without '/', '\\', or '..'.\n", .{}),
+        error.StemNotFound => failExit(stderr, "Stem '{s}' not found in {s}/stage.json; import the base stem first.\n", .{ stem_id orelse "", dir }),
+        error.StemNotWav => failExit(stderr, "Stem '{s}' is not a wav stem and cannot hold audio takes.\n", .{stem_id orelse ""}),
+        error.TooManyAudioTakes => failExit(stderr, "Stem '{s}' already has 8 takes (maximum allowed).\n", .{stem_id orelse ""}),
+        else => return err,
     };
+    defer res.deinit(allocator);
 
-    var replaced = false;
-    for (stems_list.items) |*st| {
-        if (std.mem.eql(u8, st.id, id)) {
-            st.* = new_stem;
-            replaced = true;
-            break;
-        }
+    if (res.take_id) |tid| {
+        try stdout.print("Imported 48 kHz f32 WAV take '{s}' on stem '{s}'{s} -> {s} (sha256={s})\n", .{
+            tid,
+            res.stem_id,
+            if (res.activated) " (active)" else "",
+            res.dst_wav,
+            res.sha256_hex[0..12],
+        });
+    } else {
+        try stdout.print("Imported 48 kHz f32 WAV stem '{s}' -> {s} (sha256={s})\n", .{
+            res.stem_id,
+            res.dst_wav,
+            res.sha256_hex[0..12],
+        });
     }
-    if (!replaced) try stems_list.append(allocator, new_stem);
-
-    aud.stems = stems_list.items;
-    cur.audio = aud;
-    try stage_mod.saveAtomic(allocator, stage_path, &cur);
-
-    try stdout.print("Imported 48 kHz f32 WAV stem '{s}' -> {s} (sha256={s})\n", .{ id, dst_wav, sha_hex[0..12] });
 }
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {

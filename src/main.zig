@@ -567,6 +567,13 @@ fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         bounced.report.master_sha256[0..12],
     });
     try stdout.print("  report:   {s}/report.json ({d:.1} ms)\n", .{ audio_out_dir, elapsed_ms });
+    if (bounced.report.lint_flags.len > 0) {
+        try stdout.writeAll("  lint:    ");
+        for (bounced.report.lint_flags, 0..) |flag, fi| {
+            try stdout.print("{s}{s}", .{ if (fi == 0) " " else ", ", flag });
+        }
+        try stdout.writeByte('\n');
+    }
     if (sheet_png) |sp| {
         try stdout.print("  sheet:    {s}\n", .{sp});
     }

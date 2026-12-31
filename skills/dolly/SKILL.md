@@ -74,7 +74,7 @@ Always follow **Look -> Direct -> Check -> Calibrate -> Render & Verify**:
    - `set_stem_param` / `set_audio_master`: adjust mix, EQ, sends, normalization, ceiling.
    - `set_mode` / `orbit_stage`: switch `film`/`stage`/`passes` or orbit the Stage director camera (session-only).
 3. **Check every pass.** Take `snapshot` PNGs in `mode: "film"`, `mode: "passes"` (6-up Scene / Depth / CoC / DoF / Bloom / Final), and `mode: "stage"` (3D camera frustum and path).
-4. **Calibrate sound from data.** Call `render` with `mode: "sound"` (or `dolly bounce --sound-sheet`). Read `report.json`: fix any lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`) and use the reported `camera.speed` / `camera.distance_m` percentiles to calibrate camera-ride input ranges instead of guessing.
+4. **Calibrate sound from data.** Call `render` with `mode: "sound"` (or `dolly bounce --sound-sheet`). Read `report.json`: fix any lint flags (`inaudible_stem`, `ride_stuck`, `ride_overrides_base`, `tail_truncated`, `clipping`) and use the reported `camera.speed` / `camera.distance_m` percentiles to calibrate camera-ride input ranges instead of guessing. Ride `out` ranges default to `"mode": "absolute"` (replacing the stem's base value); set `"mode": "offset"` to add a dB/pan/send/linear-Hz delta (or multiply a `curve: "exp"` filter ratio) on top of the stem's base value.
 5. **Render and verify.** Call `render` for the final still or film, and verify the delivered file with `verify_cues`.
 
 ### Studio UI tools (`kiln_*`)

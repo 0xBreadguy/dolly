@@ -465,6 +465,7 @@ Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound
         {
           "param": "lowpass_hz",
           "from": "camera.speed",
+          "mode": "absolute",
           "enabled": true,
           "in": [0.0, 2.5],
           "out": [70.0, 450.0],
@@ -499,7 +500,7 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
 - **Master & Per-Stem Metrics:** Integrated/short-term (10 Hz)/momentary LUFS, true peak (`dBTP`), LRA, crest factor, active ranges, DC/clip counts, and 5-band energy (`sub`, `low`, `mid`, `high`, `air`) per marker segment.
 - **Telemetry Percentiles:** Min / P50 / P90 / Max of each camera signal (`camera.speed`, `camera.distance_m`, etc.) so agents calibrate `rides[].in` ranges from real numbers rather than guessing blind.
 - **Ride Utilization & Hit Salience:** Per-ride actual `min`/`max`/`pct_clamped`, plus **per-hit salience** (stem energy vs. rest of mix in its dominant band at each onset) as the quantitative check for "are the ticks audible?".
-- **Lint Flags & Bounce Delta:** Structured warnings (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`, `reverb_louder_than_dry`) plus `delta` against the previous bounce.
+- **Lint Flags & Bounce Delta:** Structured warnings (`inaudible_stem`, `ride_stuck`, `ride_overrides_base`, `tail_truncated`, `clipping`, `reverb_louder_than_dry`) plus `delta` against the previous bounce. Ride `mode` defaults to `"absolute"` (replacing the stem's base value, flagged by `ride_overrides_base:<stem>.<param>` when a non-default base is set); set `"mode": "offset"` to modulate relative to the stem's base value (additive dB/pan/send/linear-Hz delta, or multiplicative ratio for `curve: "exp"` filters).
 - **Sound Sheet PNG (`--mode sound`):** Headless composite of aligned waveforms, labelled markers, baked ride curves, and the short-term LUFS curve—the audio counterpart to `--mode passes` for multimodal inspection.
 
 ### 6.4 Kiln Studio UI Integration (`dolly open`)

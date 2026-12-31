@@ -342,6 +342,7 @@ pub const EqBand = struct {
 pub const AudioRide = struct {
     param: []const u8,
     from: []const u8,
+    mode: []const u8 = "absolute",
     enabled: bool = true,
     in: [2]f32,
     out: [2]f32,
@@ -611,6 +612,7 @@ pub const Stage = struct {
                 for (st.rides) |r| {
                     if (!isValidRideParam(r.param)) return error.InvalidRideParam;
                     if (!isValidRideSource(r.from)) return error.InvalidRideSource;
+                    if (!isValidRideMode(r.mode)) return error.InvalidRideMode;
                     if (!isValidRideCurve(r.curve)) return error.InvalidRideCurve;
                     if (!std.math.isFinite(r.in[0]) or !std.math.isFinite(r.in[1]) or
                         !std.math.isFinite(r.out[0]) or !std.math.isFinite(r.out[1]) or
@@ -634,6 +636,10 @@ pub const Stage = struct {
                 return error.InvalidAudioMaster;
             }
         }
+    }
+
+    pub fn isValidRideMode(m: []const u8) bool {
+        return std.mem.eql(u8, m, "absolute") or std.mem.eql(u8, m, "offset");
     }
 
     pub fn isValidRideParam(p: []const u8) bool {

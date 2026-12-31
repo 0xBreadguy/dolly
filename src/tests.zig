@@ -9603,3 +9603,129 @@ test "Issues #27 & #28: 4K DoF halo matches 1080p reach and transparent edge alp
     try std.testing.expect(saw_mid);
     try std.testing.expect(prev_af > 0.96);
 }
+
+test "Issue #30: camera ride offset mode matches equivalent absolute ride and override lint fires cleanly" {
+    const allocator = std.testing.allocator;
+
+    // 1. Validation & stage.json round-trip for `mode: "offset"` and invalid mode rejection.
+    {
+        var s = stage_mod.makeScoredPreset("ride-mode-rt", .macro_reveal);
+        const rides = [_]stage_mod.AudioRide{.{
+            .param = "gain_db",
+            .from = "camera.speed",
+            .mode = "offset",
+            .in = .{ 0.0, 2.0 },
+            .out = .{ 0.0, 6.0 },
+            .curve = "lin",
+        }};
+        const stems = [_]stage_mod.AudioStem{.{
+            .id = "drone",
+            .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+            .gain_db = -12.0,
+            .rides = &rides,
+        }};
+        s.audio.?.stems = &stems;
+
+        const bytes = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes);
+        var loaded = try stage_mod.loadFromSlice(allocator, bytes);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("offset", loaded.stage().audio.?.stems.?[0].rides[0].mode);
+
+        // Invalid ride mode must be rejected by validate().
+        var bad_ride = rides[0];
+        bad_ride.mode = "relative";
+        const bad_rides = [_]stage_mod.AudioRide{bad_ride};
+        var bad_stem = stems[0];
+        bad_stem.rides = &bad_rides;
+        const bad_stems = [_]stage_mod.AudioStem{bad_stem};
+        s.audio.?.stems = &bad_stems;
+        try std.testing.expectError(error.InvalidRideMode, s.validate());
+    }
+
+    // 2. Offset gain_db (-12 base + [0, 6]) must produce the exact same master_sha256 as absolute [-12, -6]
+    //    and emit zero `ride_overrides_base` lint flags; whereas non-default base + absolute ride MUST emit it.
+    var s_base = stage_mod.makeScoredPreset("ride-mode-eq", .macro_reveal);
+    s_base.audio.?.master.?.normalize = false;
+    var proj = try TestProject.init(&s_base);
+    defer proj.deinit();
+
+    const offset_rides = [_]stage_mod.AudioRide{
+        .{ .param = "gain_db", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ 0.0, 6.0 }, .curve = "lin" },
+        .{ .param = "lowpass_hz", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ 0.5, 2.0 }, .curve = "exp" },
+        .{ .param = "pan", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ -0.25, 0.25 }, .curve = "lin" },
+    };
+    const abs_equiv_rides = [_]stage_mod.AudioRide{
+        .{ .param = "gain_db", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ -12.0, -6.0 }, .curve = "lin" },
+        .{ .param = "lowpass_hz", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ 500.0, 2000.0 }, .curve = "exp" },
+        .{ .param = "pan", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ 0.0, 0.5 }, .curve = "lin" },
+    };
+    const stems_off = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = -12.0,
+        .lowpass_hz = 1000.0,
+        .pan = 0.25,
+        .rides = &offset_rides,
+    }};
+    const stems_abs = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = 0.0,
+        .lowpass_hz = null,
+        .pan = 0.0,
+        .rides = &abs_equiv_rides,
+    }};
+    const stems_shadow = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = -12.0,
+        .lowpass_hz = 1000.0,
+        .pan = 0.25,
+        .rides = &abs_equiv_rides,
+    }};
+
+    var s_off = s_base;
+    s_off.audio.?.stems = &stems_off;
+    var b_off = try audio_mixer.bounce(allocator, &s_off, proj.dir_path, null, null);
+    defer b_off.deinit(allocator);
+    var b_off2 = try audio_mixer.bounce(allocator, &s_off, proj.dir_path, null, null);
+    defer b_off2.deinit(allocator);
+
+    var s_abs = s_base;
+    s_abs.audio.?.stems = &stems_abs;
+    var b_abs = try audio_mixer.bounce(allocator, &s_abs, proj.dir_path, null, null);
+    defer b_abs.deinit(allocator);
+
+    var s_shadow = s_base;
+    s_shadow.audio.?.stems = &stems_shadow;
+    var b_shadow = try audio_mixer.bounce(allocator, &s_shadow, proj.dir_path, null, null);
+    defer b_shadow.deinit(allocator);
+
+    // Determinism of offset mode + exact sample equivalence against equivalent absolute ride.
+    try std.testing.expectEqualStrings(&b_off.report.master_sha256, &b_off2.report.master_sha256);
+    try std.testing.expectEqual(b_abs.master.samples.len, b_off.master.samples.len);
+    var max_sample_diff: f32 = 0.0;
+    for (b_abs.master.samples, b_off.master.samples) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_sample_diff) max_sample_diff = d;
+    }
+    try std.testing.expect(max_sample_diff < 1e-6);
+    try std.testing.expectEqualStrings("offset", b_off.report.stems[0].rides[0].mode);
+    try std.testing.expectApproxEqAbs(@as(f32, -12.0), b_off.report.stems[0].rides[0].min_val, 0.25);
+
+    // Lint checks: neither `offset` nor default-base `absolute` triggers `ride_overrides_base`;
+    // shadowed non-default base + `absolute` triggers it for every shadowed param.
+    for (b_off.report.lint_flags) |f| try std.testing.expect(!std.mem.startsWith(u8, f, "ride_overrides_base:"));
+    for (b_abs.report.lint_flags) |f| try std.testing.expect(!std.mem.startsWith(u8, f, "ride_overrides_base:"));
+
+    var saw_gain = false;
+    var saw_lp = false;
+    var saw_pan = false;
+    for (b_shadow.report.lint_flags) |f| {
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.gain_db")) saw_gain = true;
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.lowpass_hz")) saw_lp = true;
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.pan")) saw_pan = true;
+    }
+    try std.testing.expect(saw_gain and saw_lp and saw_pan);
+}

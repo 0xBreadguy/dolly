@@ -124,7 +124,7 @@ pub fn bounce(
             allocator.free(baked_rides);
         }
         for (st.rides, 0..) |rspec, ri| {
-            baked_rides[ri] = try mod_mod.bakeRide(allocator, &tel_track, rspec);
+            baked_rides[ri] = try mod_mod.bakeRideForStem(allocator, &tel_track, rspec, &st);
             built_rides += 1;
         }
 
@@ -368,6 +368,7 @@ fn buildAudioReport(
             r_reps[ri] = .{
                 .param = br.param_name,
                 .from = br.from_name,
+                .mode = br.mode_name,
                 .enabled = br.enabled,
                 .min_val = br.min_val,
                 .max_val = br.max_val,
@@ -375,6 +376,9 @@ fn buildAudioReport(
             };
             if (br.enabled and @abs(br.max_val - br.min_val) < 1e-4) {
                 try lint.append(allocator, try std.fmt.allocPrint(allocator, "ride_stuck:{s}.{s}", .{ st.id, br.param_name }));
+            }
+            if (br.overrides_base) {
+                try lint.append(allocator, try std.fmt.allocPrint(allocator, "ride_overrides_base:{s}.{s}", .{ st.id, br.param_name }));
             }
         }
 

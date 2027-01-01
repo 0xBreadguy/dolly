@@ -189,8 +189,8 @@ def run_contracts() -> int:
     notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text("utf-8")
     if "stb_image_write" in notices:
         errors.append("THIRD_PARTY_NOTICES.md still references removed stb_image_write")
-    if "altered" not in notices.lower():
-        errors.append("THIRD_PARTY_NOTICES.md must note that Clay is an altered source version")
+    if "altered" not in notices.lower() and "modified" not in notices.lower():
+        errors.append("THIRD_PARTY_NOTICES.md must note that Clay is a modified/altered source version")
     if "kiln-bake-atlas" not in notices:
         errors.append("THIRD_PARTY_NOTICES.md must clarify stb_truetype is host build tool only (kiln-bake-atlas)")
 

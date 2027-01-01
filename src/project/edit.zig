@@ -151,6 +151,57 @@ fn captureKeyframe(s: *const stage_mod.Stage, t_sec: f64, plane_aspect: f32, id:
         ov.light_pool_pos = ev.light_pool_pos;
         has_ov = true;
     }
+    var any_bg = false;
+    var any_cyc_in = false;
+    var any_cyc_out = false;
+    var any_bloom = false;
+    var any_subpx = false;
+    var any_glass = false;
+    var any_ca = false;
+    var any_axial = false;
+    for (s.keyframes) |kf| {
+        const kov = kf.overrides orelse continue;
+        if (kov.background_color != null) any_bg = true;
+        if (kov.cyclorama_inner != null) any_cyc_in = true;
+        if (kov.cyclorama_outer != null) any_cyc_out = true;
+        if (kov.bloom_intensity != null) any_bloom = true;
+        if (kov.subpixel_strength != null) any_subpx = true;
+        if (kov.glass_reflectivity != null) any_glass = true;
+        if (kov.chromatic_aberration != null) any_ca = true;
+        if (kov.axial_ca != null) any_axial = true;
+    }
+    if (any_bg) {
+        ov.background_color = ev.background_color;
+        has_ov = true;
+    }
+    if (any_cyc_in) {
+        ov.cyclorama_inner = ev.cyclorama_inner;
+        has_ov = true;
+    }
+    if (any_cyc_out) {
+        ov.cyclorama_outer = ev.cyclorama_outer;
+        has_ov = true;
+    }
+    if (any_bloom) {
+        ov.bloom_intensity = ev.bloom_intensity;
+        has_ov = true;
+    }
+    if (any_subpx) {
+        ov.subpixel_strength = ev.subpixel_strength;
+        has_ov = true;
+    }
+    if (any_glass) {
+        ov.glass_reflectivity = ev.glass_reflectivity;
+        has_ov = true;
+    }
+    if (any_ca) {
+        ov.chromatic_aberration = ev.chromatic_aberration;
+        has_ov = true;
+    }
+    if (any_axial) {
+        ov.axial_ca = ev.axial_ca;
+        has_ov = true;
+    }
 
     // The easing on a keyframe shapes the move that arrives at it. Borrow the next keyframe's
     // so the second half of a split move keeps its character.

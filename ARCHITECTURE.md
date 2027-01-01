@@ -286,6 +286,10 @@ The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.
 }
 ```
 
+### Animatable Look Overrides & Deterministic Shutter Motion Blur
+- **`keyframes[].overrides`:** In addition to `focus_distance_m`, `focus_point_uv`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, and `light_pool_pos`, keyframes may optionally override `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, and `axial_ca`. Omitted fields fall back to the base `stage`/`surface`/`film` values so existing stages stay byte-identical; present overrides interpolate smoothly between keyframes using the segment easing curve.
+- **Deterministic Shutter Motion Blur (`film.shutter_angle_deg`, `film.shutter_samples`):** Optional `shutter_angle_deg` in `[0, 360]` (default effective `0.0`, zero extra passes) and `shutter_samples` in `[1, 16]` (default effective `8` when `shutter_angle_deg > 0`, `1` when `0`). When enabled on moving frames, the shared render graph evaluates the timeline at deterministic centered subframe timestamps `t + ((k + 0.5) / N - 0.5) * (shutter_angle_deg / 360) / fps` (clamped to `[0, duration_sec]`), accumulates linear HDR DoF radiance and straight-alpha coverage across all `N` subframes before Bloom and final Filmic Composite/Grade, and feeds the exact same path in both Studio and export. Held-Time 4K and the 1-second segment cache hash every subframe evaluation and all look overrides so moving shutter frames and animated look changes are never wrongly skipped or mis-cached.
+
 ### Right-Hand Inspector Mapping (~12 Primary Sliders)
 - **Lens & Focus (4):** Focal Length (`mm`), Aperture (`f/`), Focus Distance (`m`, plus direct click-to-focus on UI plane), Max Bokeh (`px`).
 - **Display Surface (4):** Subpixel Strength, Glass Sheen (`glass_reflectivity`), Overhead Light Pool (`light_pool_intensity`), Light Spread.

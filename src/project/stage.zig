@@ -236,6 +236,21 @@ pub const FilmSettings = struct {
     grain_size: f32 = 1.0,
     chromatic_aberration: f32 = 0.12,
     axial_ca: f32 = 0.06,
+    shutter_angle_deg: ?f32 = null,
+    shutter_samples: ?u32 = null,
+
+    pub const DEFAULT_SHUTTER_SAMPLES: u32 = 8;
+    pub const MAX_SHUTTER_SAMPLES: u32 = 16;
+
+    pub fn effectiveShutterAngleDeg(self: FilmSettings) f32 {
+        return std.math.clamp(self.shutter_angle_deg orelse 0.0, 0.0, 360.0);
+    }
+
+    pub fn effectiveShutterSamples(self: FilmSettings) u32 {
+        const angle = self.effectiveShutterAngleDeg();
+        if (angle <= 0.0) return 1;
+        return std.math.clamp(self.shutter_samples orelse DEFAULT_SHUTTER_SAMPLES, 1, MAX_SHUTTER_SAMPLES);
+    }
 };
 
 pub const Transition = struct {
@@ -265,6 +280,14 @@ pub const KeyframeOverrides = struct {
     exposure_ev: ?f32 = null,
     light_pool_intensity: ?f32 = null,
     light_pool_pos: ?[3]f32 = null,
+    background_color: ?[3]f32 = null,
+    cyclorama_inner: ?[3]f32 = null,
+    cyclorama_outer: ?[3]f32 = null,
+    bloom_intensity: ?f32 = null,
+    subpixel_strength: ?f32 = null,
+    glass_reflectivity: ?f32 = null,
+    chromatic_aberration: ?f32 = null,
+    axial_ca: ?f32 = null,
 };
 
 pub const Keyframe = struct {
@@ -501,6 +524,15 @@ pub const Stage = struct {
         {
             return error.NonFiniteParameter;
         }
+        if (!isFiniteOptF32(self.film.shutter_angle_deg)) {
+            return error.NonFiniteParameter;
+        }
+        if (self.film.shutter_angle_deg) |angle| {
+            if (angle < 0.0 or angle > 360.0) return error.InvalidShutterAngle;
+        }
+        if (self.film.shutter_samples) |samples| {
+            if (samples < 1 or samples > FilmSettings.MAX_SHUTTER_SAMPLES) return error.InvalidShutterSamples;
+        }
         _ = try BackgroundMode.fromString(self.stage.background_mode);
         _ = try SubpixelLayout.fromString(self.surface.subpixel_layout);
         if (self.states.len == 0) return error.NoStates;
@@ -525,12 +557,18 @@ pub const Stage = struct {
             }
             if (kf.overrides) |ov| {
                 if (!isFiniteOptF32(ov.focus_distance_m) or !isFiniteOptF32(ov.aperture_fstop) or
-                    !isFiniteOptF32(ov.exposure_ev) or !isFiniteOptF32(ov.light_pool_intensity))
+                    !isFiniteOptF32(ov.exposure_ev) or !isFiniteOptF32(ov.light_pool_intensity) or
+                    !isFiniteOptF32(ov.bloom_intensity) or !isFiniteOptF32(ov.subpixel_strength) or
+                    !isFiniteOptF32(ov.glass_reflectivity) or !isFiniteOptF32(ov.chromatic_aberration) or
+                    !isFiniteOptF32(ov.axial_ca))
                 {
                     return error.NonFiniteParameter;
                 }
                 if (ov.focus_point_uv) |uv| if (!isFiniteVec2(uv)) return error.NonFiniteParameter;
                 if (ov.light_pool_pos) |lp| if (!isFiniteVec3(lp)) return error.NonFiniteParameter;
+                if (ov.background_color) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
+                if (ov.cyclorama_inner) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
+                if (ov.cyclorama_outer) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
             }
         }
         for (self.cues) |cue| {

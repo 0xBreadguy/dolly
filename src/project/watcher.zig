@@ -31,6 +31,8 @@ pub const StageSession = struct {
     has_audio_peaks: bool = false,
     /// True aspect ratio of `states[0]` read from its 24-byte PNG IHDR header (available before EGL init).
     plane_aspect: f32 = 16.0 / 9.0,
+    /// Fingerprint of `states[0]` (`path`, `mtime`, `size`) so idle polls never re-spawn `ffprobe`.
+    cached_aspect_hash: u64 = 0,
     /// Content/mtime hash of `states[].source` so GPU textures reload if a frame PNG changes in-place.
     sources_hash: u64 = 0,
     /// Scratch buffer for duration-scaled preset keyframes.
@@ -498,10 +500,14 @@ pub const StageSession = struct {
                 hasher.update(std.mem.asBytes(&fstat.size));
             } else |_| {}
             if (i == 0) {
-                if (video_source.isVideoPath(st.source)) {
-                    if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
-                } else {
-                    if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                const state0_hash = hasher.final();
+                if (state0_hash != self.cached_aspect_hash) {
+                    if (video_source.isVideoPath(st.source)) {
+                        if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
+                    } else {
+                        if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                    }
+                    self.cached_aspect_hash = state0_hash;
                 }
             }
         }

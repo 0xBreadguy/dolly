@@ -403,14 +403,7 @@ fn initVideoReadbackRing(
 }
 
 fn videoFrameForState(media: *const video_source.StateMediaSet, idx: usize) ?u64 {
-    if (idx >= media.videos.len) return null;
-    const slot = media.videos[idx] orelse return null;
-    if (slot.streaming) {
-        if (slot.stream) |st| {
-            if (st.has_frame) return st.current_frame_idx;
-        }
-    }
-    return slot.last_uploaded_frame;
+    return media.uploadedContentKey(idx);
 }
 
 fn videoFrameKeysForEval(
@@ -1619,10 +1612,10 @@ fn computeSegmentCacheKey(
 
         if (shutter_samples > 1) {
             for (0..shutter_samples) |k| {
-                const tk = timeline_mod.shutterSubframeTime(
+                const tk = timeline_mod.shutterSubframeTimeInShot(
+                    s,
                     t,
                     s.meta.fps,
-                    s.meta.duration_sec,
                     shutter_angle,
                     @intCast(k),
                     shutter_samples,

@@ -23,6 +23,7 @@ comptime {
 }
 
 extern "c" fn png_image_begin_read_from_file(image: *png_image, file_name: [*:0]const u8) c_int;
+extern "c" fn png_image_begin_read_from_memory(image: *png_image, memory: *const anyopaque, size: usize) c_int;
 extern "c" fn png_image_finish_read(image: *png_image, background: ?*const anyopaque, buffer: [*]u8, row_stride: i32, colormap: ?*anyopaque) c_int;
 extern "c" fn png_image_free(image: *png_image) void;
 
@@ -74,6 +75,33 @@ pub fn loadPng(allocator: std.mem.Allocator, path: []const u8) !ImageRgba {
         .height = height,
         .pixels = pixels,
     };
+}
+
+/// Decodes an in-memory PNG payload directly into a pre-allocated RGBA8 buffer of exact dimensions
+/// `expected_w x expected_h`. Used by indexed PNG-in-MOV video playback for zero-spawn O(1) frame decode.
+pub fn loadPngFromMemoryInto(
+    png_bytes: []const u8,
+    expected_w: u32,
+    expected_h: u32,
+    dst_rgba: []u8,
+) !void {
+    if (png_bytes.len == 0) return error.PngReadHeaderFailed;
+    const expected_bytes = std.math.mul(usize, std.math.mul(usize, @as(usize, expected_w), @as(usize, expected_h)) catch return error.PngDimensionsTooLarge, 4) catch return error.PngDimensionsTooLarge;
+    if (dst_rgba.len < expected_bytes) return error.BufferTooSmall;
+
+    var image: png_image = .{ .version = PNG_IMAGE_VERSION };
+    if (png_image_begin_read_from_memory(&image, png_bytes.ptr, png_bytes.len) == 0) {
+        return error.PngReadHeaderFailed;
+    }
+    defer png_image_free(&image);
+
+    if (image.width != expected_w or image.height != expected_h) {
+        return error.PngDimensionsMismatch;
+    }
+    image.format = PNG_FORMAT_RGBA;
+    if (png_image_finish_read(&image, null, dst_rgba.ptr, 0, null) == 0) {
+        return error.PngDecodeFailed;
+    }
 }
 
 /// Write RGBA8 buffer to a lossless PNG file using Kiln's pure-Zig parallel SIMD encoder

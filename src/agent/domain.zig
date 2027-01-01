@@ -45,14 +45,14 @@ pub const SCHEMA_ACT =
     "\"label\":{\"type\":\"string\"}," ++
     "\"stem_id\":{\"type\":\"string\"}," ++
     "\"t_sec\":{\"type\":\"number\",\"minimum\":0}," ++
-    "\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\"]}," ++
+    "\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\",\"hold\"]}," ++
     "\"position\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"roll_deg\":{\"type\":\"number\"}," ++
     "\"fov_deg\":{\"type\":\"number\"}," ++
     "\"aperture_fstop\":{\"type\":\"number\"}," ++
     "\"focus_distance_m\":{\"type\":\"number\"}," ++
-    "\"focus_point_uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2}," ++
+    "\"focus_point_uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Optional UI-plane focus UV [u, v] in [0..1] for upsert_keyframe.\"}," ++
     "\"exposure_ev\":{\"type\":\"number\"}," ++
     "\"light_pool_intensity\":{\"type\":\"number\"}," ++
     "\"light_pool_pos\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
@@ -802,25 +802,45 @@ fn actUpsertKeyframe(
     record_checkpoint: bool,
 ) !void {
     const s = &session.current;
-    const t_sec = std.math.clamp(getFloat(args, "t_sec") orelse playhead_sec, 0.0, s.meta.duration_sec);
-    const eval = evalAt(session, playhead_sec);
+    const explicit_t = getFloat(args, "t_sec");
     var id_buf: [64]u8 = undefined;
-    const id = getStr(args, "id") orelse try std.fmt.bufPrint(&id_buf, "kf_{d}", .{@as(u64, @intFromFloat(@round(t_sec * 1000.0)))});
-    const easing = getStr(args, "easing") orelse "ease_in_out";
-    _ = try stage_mod.EasingKind.fromString(easing);
+    const fallback_t = std.math.clamp(explicit_t orelse playhead_sec, 0.0, s.meta.duration_sec);
+    const id = getStr(args, "id") orelse try std.fmt.bufPrint(&id_buf, "kf_{d}", .{@as(u64, @intFromFloat(@round(fallback_t * 1000.0)))});
 
-    var ov = stage_mod.KeyframeOverrides{};
-    var has_ov = false;
+    // If patching an existing keyframe ID, preserve omitted fields cleanly instead of resetting them.
+    var existing_opt: ?stage_mod.Keyframe = null;
+    for (s.keyframes) |kf| {
+        if (std.mem.eql(u8, kf.id, id)) {
+            existing_opt = kf;
+            break;
+        }
+    }
+
+    const t_sec = if (explicit_t) |tv|
+        std.math.clamp(tv, 0.0, s.meta.duration_sec)
+    else if (existing_opt) |ex|
+        ex.t_sec
+    else
+        fallback_t;
+
+    const eval = evalAt(session, t_sec);
+    const easing = getStr(args, "easing") orelse if (existing_opt) |ex| ex.easing else "ease_in_out";
+    const ease_kind = try stage_mod.EasingKind.fromString(easing);
+
+    var ov = if (existing_opt) |ex| (ex.overrides orelse stage_mod.KeyframeOverrides{}) else stage_mod.KeyframeOverrides{};
+    var has_ov = existing_opt != null and existing_opt.?.overrides != null;
     if (getFloat(args, "aperture_fstop")) |a| {
         ov.aperture_fstop = std.math.clamp(@as(f32, @floatCast(a)), 0.95, 22.0);
         has_ov = true;
     }
     if (getFloat(args, "focus_distance_m")) |fd| {
         ov.focus_distance_m = std.math.clamp(@as(f32, @floatCast(fd)), 0.05, 50.0);
+        ov.focus_point_uv = null;
         has_ov = true;
     }
-    if (getVec2(args, "focus_point_uv")) |uv| {
-        ov.focus_point_uv = .{ std.math.clamp(uv[0], 0.0, 1.0), std.math.clamp(uv[1], 0.0, 1.0) };
+    if (getVec2(args, "focus_point_uv")) |fuv| {
+        ov.focus_point_uv = .{ std.math.clamp(fuv[0], 0.0, 1.0), std.math.clamp(fuv[1], 0.0, 1.0) };
+        ov.focus_distance_m = null;
         has_ov = true;
     }
     if (getFloat(args, "exposure_ev")) |ev| {
@@ -868,15 +888,23 @@ fn actUpsertKeyframe(
         has_ov = true;
     }
 
+    const base_cam = if (existing_opt) |ex| ex.camera else stage_mod.CameraPose{
+        .position = eval.camera_pos,
+        .target = eval.camera_target,
+        .roll_deg = eval.roll_deg,
+        .fov_deg = null,
+    };
+
     const new_kf = stage_mod.Keyframe{
         .id = id,
         .t_sec = t_sec,
         .easing = easing,
+        .bezier = if (ease_kind == .hold) null else if (existing_opt) |ex| ex.bezier else null,
         .camera = .{
-            .position = getVec3(args, "position") orelse eval.camera_pos,
-            .target = getVec3(args, "target") orelse eval.camera_target,
-            .roll_deg = if (getFloat(args, "roll_deg")) |r| @floatCast(r) else eval.roll_deg,
-            .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else null,
+            .position = getVec3(args, "position") orelse base_cam.position,
+            .target = getVec3(args, "target") orelse base_cam.target,
+            .roll_deg = if (getFloat(args, "roll_deg")) |r| @floatCast(r) else base_cam.roll_deg,
+            .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else base_cam.fov_deg,
         },
         .overrides = if (has_ov) ov else null,
     };

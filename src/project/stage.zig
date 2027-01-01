@@ -66,6 +66,7 @@ pub const EasingKind = enum {
     cubic_out,
     expo_out,
     spring,
+    hold,
 
     pub fn fromString(s: []const u8) !EasingKind {
         if (std.mem.eql(u8, s, "linear")) return .linear;
@@ -73,6 +74,7 @@ pub const EasingKind = enum {
         if (std.mem.eql(u8, s, "cubic_out")) return .cubic_out;
         if (std.mem.eql(u8, s, "expo_out")) return .expo_out;
         if (std.mem.eql(u8, s, "spring")) return .spring;
+        if (std.mem.eql(u8, s, "hold")) return .hold;
         return error.InvalidEasingKind;
     }
 
@@ -83,6 +85,44 @@ pub const EasingKind = enum {
             .cubic_out => "cubic_out",
             .expo_out => "expo_out",
             .spring => "spring",
+            .hold => "hold",
+        };
+    }
+};
+
+pub const HitVoice = enum {
+    click,
+    knock,
+    tick,
+    tap,
+    key,
+    chime,
+
+    pub fn fromString(s: []const u8) !HitVoice {
+        if (std.mem.eql(u8, s, "click")) return .click;
+        if (std.mem.eql(u8, s, "knock")) return .knock;
+        if (std.mem.eql(u8, s, "tick")) return .tick;
+        if (std.mem.eql(u8, s, "tap")) return .tap;
+        if (std.mem.eql(u8, s, "key")) return .key;
+        if (std.mem.eql(u8, s, "chime")) return .chime;
+        return error.InvalidHitVoice;
+    }
+
+    pub fn toString(self: HitVoice) []const u8 {
+        return switch (self) {
+            .click => "click",
+            .knock => "knock",
+            .tick => "tick",
+            .tap => "tap",
+            .key => "key",
+            .chime => "chime",
+        };
+    }
+
+    pub fn isLegacy(self: HitVoice) bool {
+        return switch (self) {
+            .click, .knock, .tick => true,
+            .tap, .key, .chime => false,
         };
     }
 };
@@ -321,6 +361,17 @@ pub const WavSource = struct {
     provenance: ?AudioProvenance = null,
 };
 
+pub const HitVariation = struct {
+    /// Uniform per-hit pitch jitter in +/- cents (`[0, 300]`).
+    pitch_cents: f32 = 0.0,
+    /// Uniform per-hit gain jitter in +/- dB (`[0, 6]`).
+    gain_db: f32 = 0.0,
+    /// Uniform per-hit stereo pan spread in +/- pan (`[0, 0.5]`, constant-power).
+    pan: f32 = 0.0,
+    /// Uniform per-hit decay jitter in +/- percent (`[0, 50]`).
+    decay_pct: f32 = 0.0,
+};
+
 pub const HitSource = struct {
     at: []const []const u8 = &.{},
     voice: []const u8 = "click",
@@ -328,6 +379,8 @@ pub const HitSource = struct {
     decay_ms: f32 = 30.0,
     pitch_hz: f32 = 600.0,
     pitch_end_hz: f32 = 180.0,
+    /// Optional deterministic seeded per-hit variation; omitted when null so existing stages stay byte-identical.
+    variation: ?HitVariation = null,
 };
 
 pub const ToneSource = struct {
@@ -544,7 +597,7 @@ pub const Stage = struct {
             if (i > 0 and st.t_sec < self.states[i - 1].t_sec) return error.UnsortedStates;
         }
         for (self.keyframes, 0..) |kf, i| {
-            _ = try EasingKind.fromString(kf.easing);
+            const ease_kind = try EasingKind.fromString(kf.easing);
             if (!std.math.isFinite(kf.t_sec) or kf.t_sec < 0.0) return error.NegativeTimestamp;
             if (i > 0 and kf.t_sec < self.keyframes[i - 1].t_sec) return error.UnsortedKeyframes;
             if (!isFiniteVec3(kf.camera.position) or !isFiniteVec3(kf.camera.target) or
@@ -553,6 +606,7 @@ pub const Stage = struct {
                 return error.NonFiniteParameter;
             }
             if (kf.bezier) |bz| {
+                if (ease_kind == .hold) return error.BezierOnHold;
                 for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
             }
             if (kf.overrides) |ov| {
@@ -630,10 +684,20 @@ pub const Stage = struct {
                         if (w.takes.len > 8) return error.TooManyAudioTakes;
                     },
                     .hit => |h| {
+                        _ = try HitVoice.fromString(h.voice);
                         if (!std.math.isFinite(h.decay_ms) or h.decay_ms <= 0.0 or
                             !std.math.isFinite(h.pitch_hz) or !std.math.isFinite(h.pitch_end_hz))
                         {
                             return error.NonFiniteParameter;
+                        }
+                        if (h.variation) |v| {
+                            if (!std.math.isFinite(v.pitch_cents) or v.pitch_cents < 0.0 or v.pitch_cents > 300.0 or
+                                !std.math.isFinite(v.gain_db) or v.gain_db < 0.0 or v.gain_db > 6.0 or
+                                !std.math.isFinite(v.pan) or v.pan < 0.0 or v.pan > 0.5 or
+                                !std.math.isFinite(v.decay_pct) or v.decay_pct < 0.0 or v.decay_pct > 50.0)
+                            {
+                                return error.InvalidHitVariation;
+                            }
                         }
                     },
                     .tone => |t| {

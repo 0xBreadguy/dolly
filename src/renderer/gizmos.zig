@@ -224,16 +224,20 @@ pub const GizmoBatch = struct {
             self.line(eval.camera_pos, corner, .{ 0.30, 0.78, 0.98, 0.55 });
         }
 
-        // 4. Camera track spline across the full timeline
+        // 4. Camera track spline across the full timeline (breaking cleanly across hard cuts)
         const spline_col = [4]f32{ 0.98, 0.74, 0.26, 0.90 };
         const steps: usize = 48;
         const plane_aspect = plane_w / @max(0.05, plane_h);
         var prev_pos: cam_mod.Vec3 = undefined;
+        var prev_t: f64 = 0.0;
         for (0..steps + 1) |i| {
             const t = (s.meta.duration_sec * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(steps));
             const ev = timeline_mod.evaluate(s, t, 0, plane_aspect);
-            if (i > 0) self.line(prev_pos, ev.camera_pos, spline_col);
+            if (i > 0 and !timeline_mod.hasCameraCutIn(s, prev_t, t)) {
+                self.line(prev_pos, ev.camera_pos, spline_col);
+            }
             prev_pos = ev.camera_pos;
+            prev_t = t;
         }
         for (s.keyframes) |kf| {
             self.diamond(kf.camera.position, 0.032, .{ 1.0, 0.85, 0.40, 1.0 });

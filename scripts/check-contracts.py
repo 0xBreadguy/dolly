@@ -7,6 +7,7 @@ Checks enforced:
   3. Required license & third-party notice files exist and match Kiln v1.2.0 packaging.
   4. Single-source version parity across build.zig.zon, Homebrew formula, and AUR PKGBUILD/.SRCINFO.
   5. Every dotted set_param name documented in skills/dolly/SKILL.md exists in PARAM_SPECS.
+  6. Schema-to-Zig-to-MCP enum parity for EasingKind, HitVoice, and TransitionKind.
 
 Helper modes:
   --verify-test-summary <log>    Fail if any test skipped or fewer than --min-tests passed.
@@ -19,6 +20,7 @@ Helper modes:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -230,6 +232,50 @@ def run_contracts() -> int:
             data = p.read_bytes()
             if home_pat.search(data):
                 errors.append(f"Hardcoded personal home path found in tracked file: {rel}")
+
+    # 6. Schema-to-Zig-to-MCP enum parity (EasingKind, HitVoice, TransitionKind)
+    stage_zig = (REPO_ROOT / "src/project/stage.zig").read_text("utf-8")
+    schema_v2 = json.loads((REPO_ROOT / "schemas/stage.v0.2.schema.json").read_text("utf-8"))
+
+    def zig_enum_strings(enum_name: str) -> set[str]:
+        m = re.search(
+            rf"pub const {enum_name} = enum\b.*?pub fn fromString\(.*?\).*?\{{(.*?)\n    \}}",
+            stage_zig,
+            re.DOTALL,
+        )
+        if not m:
+            errors.append(f"src/project/stage.zig: could not locate {enum_name}.fromString")
+            return set()
+        return set(re.findall(r'std\.mem\.eql\(u8,\s*s,\s*"([^"]+)"\)', m.group(1)))
+
+    schema_easings = set(schema_v2["properties"]["keyframes"]["items"]["properties"]["easing"]["enum"])
+    zig_easings = zig_enum_strings("EasingKind")
+    if schema_easings != zig_easings:
+        errors.append(f"EasingKind mismatch: schema v0.2 {sorted(schema_easings)} != stage.zig {sorted(zig_easings)}")
+
+    mcp_easing_m = re.search(r'\\"easing\\":\{\\"type\\":\\"string\\",\\"enum\\":\[([^\]]+)\]', domain_text)
+    if not mcp_easing_m:
+        errors.append("src/agent/domain.zig: could not locate SCHEMA_ACT easing enum")
+    else:
+        mcp_easings = set(re.findall(r'\\"([^\\"]+)\\"', mcp_easing_m.group(1)))
+        if mcp_easings != zig_easings:
+            errors.append(f"MCP easing enum mismatch: domain.zig {sorted(mcp_easings)} != stage.zig {sorted(zig_easings)}")
+
+    hit_oneof = schema_v2["properties"]["audio"]["properties"]["stems"]["items"]["properties"]["source"]["oneOf"]
+    hit_schema = next((x["properties"]["hit"]["properties"] for x in hit_oneof if "hit" in x.get("required", [])), {})
+    schema_voices = set(hit_schema.get("voice", {}).get("enum", []))
+    zig_voices = zig_enum_strings("HitVoice")
+    if schema_voices != zig_voices:
+        errors.append(f"HitVoice mismatch: schema v0.2 {sorted(schema_voices)} != stage.zig {sorted(zig_voices)}")
+
+    schema_transitions = set(
+        schema_v2["properties"]["states"]["items"]["properties"]["transition"]["properties"]["type"]["enum"]
+    )
+    zig_transitions = zig_enum_strings("TransitionKind")
+    if schema_transitions != zig_transitions:
+        errors.append(
+            f"TransitionKind mismatch: schema v0.2 {sorted(schema_transitions)} != stage.zig {sorted(zig_transitions)}"
+        )
 
     if errors:
         for e in errors:

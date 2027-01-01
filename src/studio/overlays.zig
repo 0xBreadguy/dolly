@@ -374,6 +374,7 @@ fn easingAbout(kind: stage_mod.EasingKind) []const u8 {
         .cubic_out => "Starts quickly and eases to a stop.",
         .expo_out => "Most of the move happens early.",
         .spring => "Overshoots a little, then settles.",
+        .hold => "Holds the previous pose, then cuts cleanly.",
     };
 }
 

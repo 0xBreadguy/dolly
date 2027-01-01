@@ -44,6 +44,66 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+pub const CaptureMask = struct {
+    selector: []const u8,
+    color: []const u8 = "#12141a",
+    radius_px: ?f64 = null,
+    required: bool = true,
+
+    fn validate(self: CaptureMask) !void {
+        if (std.mem.trim(u8, self.selector, " \r\n\t\x0c").len == 0) return error.EmptyMaskSelector;
+        // Only opaque CSS hex literals. Never let an invalid CSS declaration fall
+        // back to a transparent background, or resolve a page-controlled variable.
+        if ((self.color.len != 4 and self.color.len != 7) or self.color[0] != '#') return error.InvalidMaskColor;
+        for (self.color[1..]) |c| if (!std.ascii.isHex(c)) return error.InvalidMaskColor;
+        if (self.radius_px) |r| if (!std.math.isFinite(r) or r < 0) return error.InvalidMaskRadius;
+    }
+};
+
+fn parseMask(raw: []const u8) !CaptureMask {
+    var mask = CaptureMask{ .selector = raw };
+    // Leave attribute selectors like [name="email"] intact.
+    if (std.mem.findScalarLast(u8, raw, '=')) |i| {
+        const suffix = raw[i + 1 ..];
+        if (std.mem.findScalar(u8, suffix, ']') == null and (i == 0 or raw[i - 1] != '\\')) {
+            mask.selector = raw[0..i];
+            mask.color = suffix;
+        }
+    }
+    try mask.validate();
+    return mask;
+}
+
+/// Parse only the redaction policy. The returned masks borrow the script and arena.
+pub fn parseScriptMasks(arena: std.mem.Allocator, script: []const u8) ![]const CaptureMask {
+    const doc = std.json.parseFromSliceLeaky(struct { masks: []const std.json.Value = &.{} }, arena, script, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidCaptureMasks,
+        else => return err,
+    };
+    const masks = try arena.alloc(CaptureMask, doc.masks.len);
+    for (doc.masks, masks) |v, *mask| {
+        mask.* = switch (v) {
+            .string => .{ .selector = v.string },
+            .object => blk: {
+                // The standard decoder also accepts byte arrays and quoted numbers.
+                for ([_][]const u8{ "selector", "color" }) |key| {
+                    if (v.object.get(key)) |value| if (value != .string) return error.InvalidCaptureMask;
+                }
+                if (v.object.get("radius_px")) |r| {
+                    if (r != .integer and r != .float) return error.InvalidMaskRadius;
+                }
+                break :blk std.json.parseFromValueLeaky(CaptureMask, arena, v, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidCaptureMask,
+                };
+            },
+            else => return error.InvalidCaptureMask,
+        };
+        try mask.validate();
+    }
+    return masks;
+}
+
 pub const CaptureOptions = struct {
     storage_state: ?[]const u8 = null,
     color_scheme: ?[]const u8 = null,
@@ -54,6 +114,8 @@ pub const CaptureOptions = struct {
     // Keep parseCliArgs allocation-free and movable. One object slot belongs to the plate.
     layers: [stage_mod.MAX_OBJECTS - 1]Layer = undefined,
     layer_count: usize = 0,
+    masks: [64]CaptureMask = undefined,
+    mask_count: usize = 0,
 
     url: []const u8,
     project_dir: []const u8 = ".",
@@ -156,7 +218,7 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
     };
 
     const value_flags = [_][]const u8{
-        "--dir", "--out", "--scale", "--wait-ms", "--script", "--size", "--clip", "--fps", "--clock", "--clip-codec", "--storage-state", "--color-scheme", "--locale", "--timezone", "--object", "--layer",
+        "--dir", "--out", "--scale", "--wait-ms", "--script", "--size", "--clip", "--fps", "--clock", "--clip-codec", "--storage-state", "--color-scheme", "--locale", "--timezone", "--object", "--layer", "--mask",
     };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -213,6 +275,12 @@ pub fn parseCliArgs(args: []const []const u8) !CaptureOptions {
         } else if (eq(arg, "--layer")) {
             i += 1;
             try opts.addLayer(try parseLayer(args[i]));
+        } else if (eq(arg, "--mask")) {
+            i += 1;
+            if (args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingFlagValue;
+            if (opts.mask_count == opts.masks.len) return error.TooManyCaptureMasks;
+            opts.masks[opts.mask_count] = try parseMask(args[i]);
+            opts.mask_count += 1;
         } else if (eq(arg, "--color-scheme")) {
             i += 1;
             if (!eq(args[i], "light") and !eq(args[i], "dark")) return error.InvalidColorScheme;
@@ -247,6 +315,14 @@ fn serializeConfigJsonWithStage(
     stage_seed: u32,
     retake: bool,
 ) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cli_masks = opts.masks[0..opts.mask_count];
+    for (cli_masks) |mask| try mask.validate();
+    // Validate and execute the same bytes even if the script is edited during capture.
+    const script = if (opts.script_path) |p| try std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), p, a, .unlimited) else null;
+    const script_masks = if (script) |bytes| try parseScriptMasks(a, bytes) else &.{};
     const cfg = .{
         .url = opts.url,
         .storageState = opts.storage_state,
@@ -257,12 +333,13 @@ fn serializeConfigJsonWithStage(
         .timezone = opts.timezone,
         .transparent = opts.transparent,
         .layers = opts.layers[0..opts.layer_count],
+        .masks = try std.mem.concat(a, CaptureMask, &.{ script_masks, cli_masks }),
         .framesDir = frames_dir,
         .width = opts.width,
         .height = opts.height,
         .scale = opts.scale,
         .waitMs = opts.wait_ms,
-        .scriptPath = opts.script_path,
+        .script = script,
         .clipId = opts.clip_id,
         .fps = effective_fps,
         .seed = stage_seed,
@@ -321,7 +398,7 @@ pub const CapturedCue = struct {
 };
 
 /// Embedded zero-dependency Node 26 CDP (Chrome DevTools Protocol) capture harness.
-/// Piped directly into `node --input-type=module -` (no temp driver file collision).
+/// Only static source goes on argv. Pipe the config and validated script snapshot over stdin.
 /// Drives local `chromium` / `google-chrome-stable` with isolated `--user-data-dir`,
 /// `Emulation.setDeviceMetricsOverride` (@3x/@4x HiDPI), `--force-color-profile=srgb`,
 /// `--disable-lcd-text`, optional page-side deterministic virtual clock + WAAPI seeking,
@@ -335,7 +412,7 @@ const CDP_CAPTURE_MJS =
     \\import { homedir, tmpdir } from 'node:os';
     \\import { join, resolve, sep } from 'node:path';
     \\
-    \\const cfg = JSON.parse(process.argv[2]);
+    \\const cfg = JSON.parse(readFileSync(0, 'utf8'));
     \\const home = homedir();
     \\const browserBins = [
     \\  process.env.DOLLY_BROWSER,
@@ -373,6 +450,8 @@ const CDP_CAPTURE_MJS =
     \\}
     \\
     \\function excMsg(details, fallback) {
+    \\  // An exception thrown by a page or eval step may contain a field value.
+    \\  if (cfg.masks?.length) return fallback;
     \\  return details?.exception?.description || details?.text || fallback;
     \\}
     \\
@@ -688,12 +767,14 @@ const CDP_CAPTURE_MJS =
     \\          sock.send(JSON.stringify(msg));
     \\        });
     \\      },
-    \\      waitEvent(method, timeoutMs = 15000) {
-    \\        return new Promise((res, rej) => {
-    \\          const t = setTimeout(() => rej(new Error(`Event timeout: ${method}`)), timeoutMs);
-    \\          const arr = listeners.get(method) || [];
-    \\          arr.push((p) => { clearTimeout(t); res(p); });
-    \\          listeners.set(method, arr);
+    \\      waitEvent(method, timeoutMs) {
+    \\        return new Promise(resolve => {
+    \\          const onEvent = () => { clearTimeout(timer); resolve(true); };
+    \\          const timer = setTimeout(() => {
+    \\            if (listeners.get(method) === onEvent) listeners.delete(method);
+    \\            resolve(false);
+    \\          }, timeoutMs);
+    \\          listeners.set(method, onEvent);
     \\        });
     \\      },
     \\    }));
@@ -706,9 +787,8 @@ const CDP_CAPTURE_MJS =
     \\        if (m.error) p.rej(new Error(m.error.message || JSON.stringify(m.error)));
     \\        else p.res(m.result);
     \\      } else if (m.method && listeners.has(m.method)) {
-    \\        const arr = listeners.get(m.method);
+    \\        listeners.get(m.method)();
     \\        listeners.delete(m.method);
-    \\        for (const fn of arr) fn(m.params);
     \\      }
     \\    });
     \\  });
@@ -723,13 +803,48 @@ const CDP_CAPTURE_MJS =
     \\
     \\async function navigate(cdp, sessionId, input) {
     \\  const url = !/^[a-z][\w+.-]*:/i.test(input) && /\.html?$/i.test(input) ? pathToFileURL(input).href : input;
-    \\  const load = cdp.waitEvent('Page.loadEventFired', 15000).catch(() => {});
+    \\  const load = cdp.waitEvent('Page.loadEventFired', 15000);
     \\  const nav = await cdp.send('Page.navigate', { url }, sessionId);
     \\  if (nav.errorText) throw new Error('Navigation failed: ' + nav.errorText);
-    \\  if (nav.loaderId) await load;
+    \\  if (nav.loaderId && !await load) throw new Error('Navigation timeout waiting for Page.loadEventFired (15000 ms)');
     \\  await sleep(cfg.waitMs);
     \\  await settlePaint(cdp, sessionId, true);
     \\  return url;
+    \\}
+    \\
+    \\// Poll from Node. A wait observes the current page, never ticks the clip clock.
+    \\async function waitFor(cdp, sessionId, step, index) {
+    \\  const {selector, timeout_ms: ms = 5000} = step;
+    \\  const context = `wait_for step ${index} selector ${JSON.stringify(selector)} (timeout_ms=${ms})`;
+    \\  if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647) throw new Error(context + ': invalid timeout');
+    \\  if (typeof selector !== 'string' || !selector.trim()) throw new Error(context + ': invalid CSS selector');
+    \\  const deadline = performance.now() + ms;
+    \\  const timeout = new Error(context + ': timeout waiting for a visible element');
+    \\  function isVisible(sel) {
+    \\    let matches;
+    \\    try { matches = document.querySelectorAll(sel); } catch { return null; }
+    \\    return [...matches].some(el => {
+    \\      const r = el.getBoundingClientRect();
+    \\      return r.width > 0 && r.height > 0 && el.checkVisibility({opacityProperty:true, visibilityProperty:true});
+    \\    });
+    \\  }
+    \\  // Include a blocked renderer in the deadline. Zero requests one immediate probe.
+    \\  let timer;
+    \\  const expired = new Promise((_, reject) => {
+    \\    if (ms) timer = setTimeout(() => reject(timeout), ms);
+    \\  });
+    \\  try {
+    \\    do {
+    \\      touchProgress();
+    \\      const visible = await Promise.race([evaluate(cdp, sessionId, isVisible, selector), expired]);
+    \\      if (visible === null) throw new Error(context + ': invalid CSS selector');
+    \\      if (visible && (!ms || performance.now() <= deadline)) return;
+    \\      await sleep(Math.min(25, Math.max(0, deadline - performance.now())));
+    \\    } while (performance.now() < deadline);
+    \\    throw timeout;
+    \\  } finally {
+    \\    clearTimeout(timer);
+    \\  }
     \\}
     \\
     \\const transparentBg = { color: { r: 0, g: 0, b: 0, a: 0 } };
@@ -1043,9 +1158,80 @@ const CDP_CAPTURE_MJS =
     \\  }
     \\}
     \\
-    \\async function screenshot(cdp, sessionId) {
-    \\  const shot = await cdp.send('Page.captureScreenshot', {format:'png', fromSurface:true, optimizeForSpeed:true}, sessionId);
-    \\  return Buffer.from(shot.data, 'base64');
+    \\// Run after any WAAPI layer isolation, so its sibling walk never hides the
+    \\// overlay. Only geometry and styles are needed. Never read text or form values.
+    \\function coverMasks(masks) {
+    \\  const host = document.createElement('div');
+    \\  const shadow = host.attachShadow({mode:'closed'});
+    \\  host.popover = 'manual';
+    \\  for (const [key,value] of Object.entries({
+    \\    all:'initial', position:'fixed', inset:'0', 'pointer-events':'none', 'z-index':'2147483647',
+    \\  })) host.style.setProperty(key, value, 'important');
+    \\  const measure = () => {
+    \\    const boxes = [];
+    \\    for (const [index, mask] of masks.entries()) {
+    \\      let matches;
+    \\      try { matches = [...document.querySelectorAll(mask.selector)].filter(el => el !== host); }
+    \\      catch { return `Mask ${index}: invalid CSS selector ${JSON.stringify(mask.selector)}`; }
+    \\      if (!matches.length && mask.required)
+    \\        return `Required mask ${index} matched no elements: ${JSON.stringify(mask.selector)}`;
+    \\      for (const el of matches) {
+    \\        const r = el.getBoundingClientRect();
+    \\        const style = getComputedStyle(el);
+    \\        if (style.display === 'contents') return `Mask ${index}: display:contents has no box. Select its children instead.`;
+    \\        if (!r.width || !r.height) continue;
+    \\        const d = devicePixelRatio;
+    \\        const x = Math.floor(r.left*d)/d, y = Math.floor(r.top*d)/d;
+    \\        boxes.push({
+    \\          position:'fixed', pointerEvents:'none', backgroundColor:mask.color,
+    \\          left:x+'px', top:y+'px', width:(Math.ceil(r.right*d)/d-x)+'px', height:(Math.ceil(r.bottom*d)/d-y)+'px',
+    \\          borderRadius:mask.radius_px == null ? style.borderRadius : mask.radius_px+'px',
+    \\        });
+    \\      }
+    \\    }
+    \\    return boxes;
+    \\  };
+    \\  const boxes = measure();
+    \\  if (typeof boxes === 'string') return boxes;
+    \\  for (const box of boxes) {
+    \\    const cover = document.createElement('div');
+    \\    Object.assign(cover.style, box);
+    \\    shadow.appendChild(cover);
+    \\  }
+    \\  document.documentElement.appendChild(host);
+    \\  try {
+    \\    host.showPopover();
+    \\    if (!host.matches(':popover-open')) throw new Error();
+    \\  } catch {
+    \\    host.remove();
+    \\    return 'Cannot install redaction masks in the top layer';
+    \\  }
+    \\  window.__dollyFinishMasks = () => {
+    \\    try {
+    \\      // Discard the in-memory PNG if a navigation, page mutation or asynchronous
+    \\      // scroll invalidated coverage while Chrome was taking the screenshot.
+    \\      return host.matches(':popover-open') && JSON.stringify(measure()) === JSON.stringify(boxes);
+    \\    } finally {
+    \\      host.remove();
+    \\      delete window.__dollyFinishMasks;
+    \\    }
+    \\  };
+    \\  return null;
+    \\}
+    \\
+    \\async function screenshot(cdp, sessionId, optimizeForSpeed = true) {
+    \\  const masked = cfg.masks?.length > 0;
+    \\  if (masked) {
+    \\    const issue = await evaluate(cdp, sessionId, coverMasks, cfg.masks);
+    \\    if (issue !== null) throw new Error(issue || 'Cannot install redaction masks');
+    \\  }
+    \\  try {
+    \\    const shot = await cdp.send('Page.captureScreenshot', {format:'png', fromSurface:true, optimizeForSpeed}, sessionId);
+    \\    return Buffer.from(shot.data, 'base64');
+    \\  } finally {
+    \\    if (masked && !await evaluate(cdp, sessionId, () => window.__dollyFinishMasks?.()))
+    \\      throw new Error('Redaction masks changed during screenshot. Wait for a stable layout.');
+    \\  }
     \\}
     \\
     \\async function maskedFrame(cdp, sessionId, selectors, isolate) {
@@ -1199,7 +1385,7 @@ const CDP_CAPTURE_MJS =
     \\      const holdN = Math.max(1, Number(clipStep.frames || fps));
     \\      for (let k = 0; k < holdN; k++) await captureOneFrame();
     \\    }
-    \\    for (const s of subSteps) {
+    \\    for (const [stepIndex, s] of subSteps.entries()) {
     \\      touchProgress();
     \\      const act = s.action;
     \\      if (act === 'goto') {
@@ -1212,15 +1398,7 @@ const CDP_CAPTURE_MJS =
     \\          : Math.max(1, Math.round(((s.ms ?? 300) * fps) / 1000));
     \\        for (let k = 0; k < n; k++) await captureOneFrame();
     \\      } else if (act === 'wait_for') {
-    \\        const deadline = Date.now() + (s.timeout_ms ?? 5000);
-    \\        while (Date.now() < deadline) {
-    \\          const r = await cdp.send('Runtime.evaluate', {
-    \\            expression: `(() => { const el = document.querySelector(${JSON.stringify(s.selector)}); if (!el) return false; const b = el.getBoundingClientRect(); return b.width > 0 && b.height > 0; })()`,
-    \\            returnByValue: true,
-    \\          }, sessionId);
-    \\          if (r.result?.value === true) break;
-    \\          await sleep(25);
-    \\        }
+    \\        await waitFor(cdp, sessionId, s, stepIndex);
     \\      } else if (act === 'move' || act === 'hover') {
     \\        const pt = s.selector ? await resolveElementCenter(cdp, sessionId, s.selector, Boolean(s.scroll_into_view)) : { x: Number(s.x ?? cursorX), y: Number(s.y ?? cursorY) };
     \\        const n = typeof s.frames === 'number'
@@ -1294,7 +1472,8 @@ const CDP_CAPTURE_MJS =
     \\        const mods = modifierMask(s.modifiers);
     \\        await dispatchKeyPress(cdp, sessionId, s.key || 'Enter', mods);
     \\        if (s.cue !== false) {
-    \\          recordInteraction('press', s.id || (typeof s.cue === 'string' ? s.cue : null), s.label || `Press ${s.key || 'Enter'}`, pt);
+    \\          const label = cfg.masks.length && s.key?.length === 1 ? 'Key press' : `Press ${s.key || 'Enter'}`;
+    \\          recordInteraction('press', s.id || (typeof s.cue === 'string' ? s.cue : null), s.label || label, pt);
     \\        }
     \\        const afterN = Math.max(1, Math.round(((s.wait_ms ?? 80) * fps) / 1000));
     \\        for (let k = 0; k < afterN; k++) await captureOneFrame();
@@ -1435,7 +1614,7 @@ const CDP_CAPTURE_MJS =
     \\  watchdog.unref();
     \\
     \\  mkdirSync(cfg.framesDir, { recursive: true });
-    \\  const scriptDoc = cfg.scriptPath ? JSON.parse(readFileSync(cfg.scriptPath, 'utf8')) : null;
+    \\  const scriptDoc = cfg.script == null ? null : JSON.parse(cfg.script);
     \\  let steps = scriptDoc ? scriptDoc.steps : [{ action: 'screenshot', id: 'state_01', label: 'Captured UI', file: '01-capture.png' }];
     \\  cfg.subjects = scriptDoc?.subjects ?? [];
     \\  // A saved recipe also contains the script's layers. Read padding and selectors
@@ -1508,10 +1687,12 @@ const CDP_CAPTURE_MJS =
     \\  let idx = 0;
     \\  let nextAutoT = 0;
     \\
-    \\  for (const step of steps) {
+    \\  for (const [stepIndex, step] of steps.entries()) {
     \\    touchProgress();
     \\    if (step.action === 'goto') {
     \\      await navigate(cdp, sessionId, step.url);
+    \\    } else if (step.action === 'wait_for') {
+    \\      await waitFor(cdp, sessionId, step, stepIndex);
     \\    } else if (step.action === 'wait_ms') {
     \\      await sleep(step.ms || 300);
     \\    } else if (step.action === 'click') {
@@ -1558,8 +1739,7 @@ const CDP_CAPTURE_MJS =
     \\      idx++;
     \\      const file = mediaName(step.file || `${String(idx).padStart(2, '0')}-${step.id || 'state'}.png`, step.id || `state_${idx}`);
     \\      const { framesRoot, outFile } = validateOutputFile(cfg.framesDir, file);
-    \\      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
-    \\      writeAtomicFile(framesRoot, outFile, Buffer.from(shot.data, 'base64'));
+    \\      writeAtomicFile(framesRoot, outFile, await screenshot(cdp, sessionId, false));
     \\      const tSec = typeof step.t_sec === 'number' ? step.t_sec : nextAutoT;
     \\      captured.push({
     \\        id: step.id || `state_${idx}`,
@@ -1671,10 +1851,8 @@ fn runCapture(allocator: std.mem.Allocator, opts: CaptureOptions, summary: ?*Ret
 
 fn runDriver(allocator: std.mem.Allocator, cfg_json: []const u8) ![]u8 {
     const io = safe_fs.defaultIo();
-    // Pipe embedded ESM driver directly via stdin (`node --input-type=module - <cfg>`) so
-    // concurrent captures never collide on a shared temporary driver file.
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "node", "--input-type=module", "-", cfg_json },
+        .argv = &.{ "node", "--input-type=module", "-e", CDP_CAPTURE_MJS },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -1697,7 +1875,7 @@ fn runDriver(allocator: std.mem.Allocator, cfg_json: []const u8) ![]u8 {
     };
 
     if (child.stdin) |stdin_file| {
-        try stdin_file.writeStreamingAll(io, CDP_CAPTURE_MJS);
+        try stdin_file.writeStreamingAll(io, cfg_json);
         stdin_file.close(io);
         child.stdin = null;
     }
@@ -2467,7 +2645,9 @@ fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: 
     if (objects.items.len > 0) s.objects = objects.items;
     if (opts.url.len == 0) return;
     s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
-    s.capture = .{
+    // The stage recipe has no field for CLI masks. Never save a retake
+    // that could silently recapture without them. Script masks replay by path.
+    s.capture = if (opts.mask_count != 0) null else .{
         .url = opts.url,
         .script = opts.script_path,
         .clip_id = opts.clip_id,

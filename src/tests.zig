@@ -14631,3 +14631,82 @@ test "Wave 3B: reject missing object IDs and malformed ride sources" {
         try std.testing.expectError(error.InvalidRideSource, s.validate());
     }
 }
+
+// === Wave 3D: Capture redaction masks & wait_for timeout tests ===
+
+test "Wave 3D: repeatable capture masks preserve CSS attributes and accept only opaque hex colors" {
+    const opts = try capture_mod.parseCliArgs(&.{
+        "local.html", "--mask", "input[name=email]", "--mask", "[data-id='a=b'] > span:first-child=#AbC123", "--mask", "#card=#abc",
+    });
+    try std.testing.expectEqual(3, opts.mask_count);
+    try std.testing.expectEqualStrings("input[name=email]", opts.masks[0].selector);
+    try std.testing.expectEqualStrings("#12141a", opts.masks[0].color);
+    try std.testing.expect(opts.masks[0].required);
+    try std.testing.expectEqualStrings("[data-id='a=b'] > span:first-child", opts.masks[1].selector);
+    try std.testing.expectEqualStrings("#AbC123", opts.masks[1].color);
+    try std.testing.expectEqualStrings("#abc", opts.masks[2].color);
+    try std.testing.expectError(error.MissingFlagValue, capture_mod.parseCliArgs(&.{ "x", "--mask" }));
+    try std.testing.expectError(error.MissingFlagValue, capture_mod.parseCliArgs(&.{ "x", "--mask", "--gpu" }));
+    try std.testing.expectError(error.EmptyMaskSelector, capture_mod.parseCliArgs(&.{ "x", "--mask", "=#abc" }));
+    for ([_][]const u8{ "#x=#1234", "#x=#ff000000", "#x=#GGG" }) |bad| {
+        try std.testing.expectError(error.InvalidMaskColor, capture_mod.parseCliArgs(&.{ "x", "--mask", bad }));
+    }
+}
+
+test "Wave 3D: script and CLI masks reach the same capture including optional rounded masks" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const script = try proj.path(&.{"capture.json"});
+    defer a.free(script);
+    try stage_mod.writeBytesAtomic(script,
+        \\{"masks":[".email",{"selector":"#card","required":false,"color":"#999","radius_px":3.5}],"steps":[{"action":"screenshot"}]}
+    );
+    const opts = try capture_mod.parseCliArgs(&.{ "local.html", "--script", script, "--mask", "input" });
+    const config = try capture_mod.serializeConfigJson(a, opts, "frames");
+    defer a.free(config);
+    var parsed = try std.json.parseFromSlice(struct { masks: []const capture_mod.CaptureMask }, a, config, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const masks = parsed.value.masks;
+    try std.testing.expectEqual(3, masks.len);
+    try std.testing.expectEqualStrings(".email", masks[0].selector);
+    try std.testing.expect(masks[0].required and masks[0].radius_px == null);
+    try std.testing.expectEqualStrings("#999", masks[1].color);
+    try std.testing.expectEqual(3.5, masks[1].radius_px.?);
+    try std.testing.expect(!masks[1].required);
+    try std.testing.expectEqualStrings("input", masks[2].selector);
+}
+
+test "Wave 3D: reject malformed script redactions before launching the browser" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(0, (try capture_mod.parseScriptMasks(a, "{}")).len);
+    try std.testing.expectError(error.InvalidCaptureMasks, capture_mod.parseScriptMasks(a, "{\"masks\":null}"));
+    try std.testing.expectError(error.InvalidCaptureMasks, capture_mod.parseScriptMasks(a, "{\"masks\":\".private\"}"));
+    try std.testing.expectError(error.EmptyMaskSelector, capture_mod.parseScriptMasks(a, "{\"masks\":[\"  \"]}"));
+    for ([_][]const u8{ "null", "{}", "{\"selector\":1}", "{\"selector\":[65]}", "{\"selector\":\"x\",\"required\":\"false\"}" }) |bad| {
+        const doc = try std.fmt.allocPrint(a, "{{\"masks\":[{s}]}}", .{bad});
+        try std.testing.expectError(error.InvalidCaptureMask, capture_mod.parseScriptMasks(a, doc));
+    }
+    try std.testing.expectError(error.InvalidMaskColor, capture_mod.parseScriptMasks(a,
+        \\{"masks":[{"selector":"input","color":"transparent"}]}
+    ));
+    for ([_][]const u8{ "-1", "\"2\"", "1e999", "null" }) |bad| {
+        const doc = try std.fmt.allocPrint(a, "{{\"masks\":[{{\"selector\":\"x\",\"radius_px\":{s}}}]}}", .{bad});
+        try std.testing.expectError(error.InvalidMaskRadius, capture_mod.parseScriptMasks(a, doc));
+    }
+}
+
+test "Wave 3D: CLI redactions cannot be lost on a later retake" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    var opts = try capture_mod.parseCliArgs(&.{ "https://example.org", "--dir", proj.dir_path, "--mask", "#secret" });
+    const states = [_]capture_mod.CapturedState{.{ .id = "a", .label = "Page", .rel_path = "frames/a.png", .t_sec = 0 }};
+    opts.mask_count = 0;
+    try capture_mod.syncCapture(a, opts, &states, &.{}, null);
+    opts.mask_count = 1;
+    try capture_mod.syncCapture(a, opts, &states, &.{}, null);
+    try std.testing.expectError(error.NoCaptureMetadata, capture_mod.runRetake(a, .{ .project_dir = proj.dir_path }));
+}

@@ -14477,3 +14477,157 @@ test "Wave 2A: retake parses overrides and refuses a stage without a recipe befo
     defer proj.deinit();
     try std.testing.expectError(error.NoCaptureMetadata, capture_mod.runRetake(std.testing.allocator, .{ .project_dir = proj.dir_path }));
 }
+
+// === Wave 3B: Object-driven audio rides & signed velocity (#52) tests ===
+
+fn wave3bStage(rides: []const stage_mod.AudioRide, objects: []const stage_mod.StageObject, stem: *stage_mod.AudioStem) stage_mod.Stage {
+    var s = w2bStage(objects);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.meta.duration_sec = 1;
+    s.meta.resolution = .{ 1920, 1080 };
+    s.cues = &.{};
+    s.lens = .{ .focal_length_mm = 50, .aperture_fstop = 2, .focus_distance_m = 1, .max_coc_px = 24 };
+    s.keyframes = &.{.{ .id = "static", .t_sec = 0, .camera = .{ .position = .{ 0, 0, 1 }, .target = .{ 0, 0, 0 } } }};
+    stem.* = .{
+        .id = "tone",
+        .source = .{ .tone = .{ .wave = "sine", .notes = &.{"A7"}, .attack_sec = 0.01, .release_sec = 0.01 } },
+        .rides = rides,
+    };
+    s.audio = .{ .master = .{ .normalize = false, .fade_out_sec = 0 }, .stems = stem[0..1] };
+    return s;
+}
+
+fn wave3bEnergy(buf: *const audio_wav.StereoBuffer, start: usize, end: usize) [2]f64 {
+    var energy: [2]f64 = .{ 0, 0 };
+    for (start..end) |i| {
+        const l: f64 = buf.getL(i);
+        const r: f64 = buf.getR(i);
+        energy[0] += l * l;
+        energy[1] += r * r;
+    }
+    return energy;
+}
+
+test "Wave 3B: projected card pans across stereo and bounces identically at 24/30/60 fps" {
+    const a = std.testing.allocator;
+    const objects = [_]stage_mod.StageObject{
+        .{ .id = "page", .states = &W2B_PAGE_STATES },
+        .{ .id = "card.front", .states = &W2B_CARD_STATES, .keyframes = &.{
+            .{ .id = "left", .t_sec = 0, .pose = .{ .position = .{ -0.8, 0, 0 } } },
+            .{ .id = "right", .t_sec = 1, .easing = "linear", .pose = .{ .position = .{ 0.8, 0, 0 } } },
+        } },
+    };
+    var stem: stage_mod.AudioStem = undefined;
+    var s = wave3bStage(&.{
+        .{ .param = "pan", .from = "object:card.front.screen_x", .in = .{ -1, 1 }, .out = .{ -0.8, 0.8 }, .curve = "lin", .attack_sec = 0.01, .release_sec = 0.01 },
+        .{ .param = "gain_db", .from = "camera.velocity_z", .in = .{ -1, 1 }, .out = .{ -9, -3 }, .curve = "lin" },
+    }, &objects, &stem);
+    // Move the target along the optical axis. Projection stays fixed while distance changes.
+    s.keyframes = &.{
+        .{ .id = "a", .t_sec = 0, .camera = .{ .position = .{ 0, 0, 1 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "b", .t_sec = 0.5, .easing = "linear", .camera = .{ .position = .{ 0, 0, 1 }, .target = .{ 0, 0, 0.5 } } },
+        .{ .id = "c", .t_sec = 1, .easing = "linear", .camera = .{ .position = .{ 0, 0, 1 }, .target = .{ 0, 0, 0 } } },
+    };
+    s.meta.fps = 24;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var b = try audio_mixer.bounce(a, loaded.stage(), proj.dir_path, 1, null);
+    defer b.deinit(a);
+    const early = wave3bEnergy(&b.master, 4800, 9600);
+    const late = wave3bEnergy(&b.master, 38400, 43200);
+    try std.testing.expect(early[0] > 10 * early[1]);
+    try std.testing.expect(late[1] > 10 * late[0]);
+    const xs = try b.telemetry.series(try audio_mod.RideSource.fromString("object:card.front.screen_x"));
+    try std.testing.expectEqual(@as(f32, -1.5), xs[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.375), xs[300], 1e-5);
+    try std.testing.expectEqual(@as(f32, 1.5), xs[750]);
+
+    const path = try proj.path(&.{"report.json"});
+    defer a.free(path);
+    try b.report.saveAtomic(a, path);
+    const bytes = try proj.tmp.dir.readFileAlloc(std.testing.io, "report.json", a, .limited(65536));
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(audio_loud.AudioReport, a, bytes, .{});
+    defer parsed.deinit();
+    const velocity = parsed.value.telemetry_percentiles.camera_velocity_z;
+    try std.testing.expectApproxEqAbs(@as(f32, -1), velocity.min, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), velocity.max, 0.001);
+    const pan = parsed.value.stems[0].rides[0];
+    try std.testing.expectEqualStrings("object:card.front.screen_x", pan.from);
+    try std.testing.expectEqual(@as(f32, -0.8), pan.min_val);
+    try std.testing.expectEqual(@as(f32, 0.8), pan.max_val);
+    try std.testing.expectApproxEqAbs(@as(f32, 46.67), pan.pct_clamped, 0.2);
+    for ([_]u32{ 30, 60 }) |fps| {
+        s.meta.fps = fps;
+        var other = try audio_mixer.bounce(a, &s, proj.dir_path, 1, null);
+        defer other.deinit(a);
+        try std.testing.expectEqual(b.report.master_sha256, other.report.master_sha256);
+    }
+}
+
+test "Wave 3B: absolute CoC opens a reversed lowpass ride at focus and measures axial depth" {
+    const a = std.testing.allocator;
+    const objects = [_]stage_mod.StageObject{.{ .id = "card", .states = &W2B_CARD_STATES, .keyframes = &.{
+        .{ .id = "near", .t_sec = 0, .pose = .{ .position = .{ 0.2, 0, 0.5 } } },
+        .{ .id = "sharp", .t_sec = 0.4, .easing = "hold", .pose = .{ .position = .{ 0.2, 0, 0 } } },
+        .{ .id = "far", .t_sec = 0.8, .easing = "hold", .pose = .{ .position = .{ 0.2, 0, -1 } } },
+    } }};
+    var stem: stage_mod.AudioStem = undefined;
+    const s = wave3bStage(&.{
+        .{ .param = "lowpass_hz", .from = "object:card.coc", .in = .{ 20, 0 }, .out = .{ 300, 12000 }, .curve = "exp", .attack_sec = 0.01, .release_sec = 0.01 },
+        .{ .param = "gain_db", .from = "object:card.distance_m", .in = .{ 0.5, 2 }, .out = .{ -3, -6 }, .curve = "lin" },
+    }, &objects, &stem);
+    try s.validate();
+    var b = try audio_mixer.bounce(a, &s, ".", 1, null);
+    defer b.deinit(a);
+    const depth = try b.telemetry.series(try audio_mod.RideSource.fromString("object:card.distance_m"));
+    try std.testing.expectEqual(@as(f32, 0.5), depth[0]);
+    try std.testing.expectEqual(@as(f32, 1), depth[300]);
+    try std.testing.expectEqual(@as(f32, 2), depth[600]);
+    const coc = try b.telemetry.series(try audio_mod.RideSource.fromString("object:card.coc"));
+    try std.testing.expectEqual(@as(f32, 24), coc[0]);
+    try std.testing.expectEqual(@as(f32, 0), coc[300]);
+    try std.testing.expectApproxEqAbs(@as(f32, 14.80263), coc[600], 1e-4);
+    const lp = b.report.stems[0].rides[0];
+    try std.testing.expectEqual(@as(f32, 300), lp.min_val);
+    try std.testing.expectEqual(@as(f32, 12000), lp.max_val);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), lp.pct_clamped, 0.1);
+    const blurred = wave3bEnergy(&b.master, 4800, 14400);
+    const sharp = wave3bEnergy(&b.master, 24000, 33600);
+    try std.testing.expect(sharp[0] > 100 * blurred[0]);
+}
+
+test "Wave 3B: signed push and pull stay bounded at hold cuts including the final tick" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makePreset("velocity", .macro_reveal);
+    s.meta.duration_sec = 1;
+    s.keyframes = &.{
+        .{ .id = "push", .t_sec = 0, .camera = .{ .position = .{ 1, 0, 0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "end", .t_sec = 0.25, .easing = "linear", .camera = .{ .position = .{ 0.5, 0, 0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "cut", .t_sec = 0.5, .easing = "hold", .camera = .{ .position = .{ 8, 0, 0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "pull", .t_sec = 1, .easing = "linear", .camera = .{ .position = .{ 8.5, 0, 0 }, .target = .{ 0, 0, 0 } } },
+        .{ .id = "last", .t_sec = 1, .easing = "hold", .camera = .{ .position = .{ 1, 0, 0 }, .target = .{ 0, 0, 0 } } },
+    };
+    var track = try audio_mod.TelemetryTrack.bake(a, &s, 48_000, 1);
+    defer track.deinit(a);
+    const v = track.camera_velocity_z;
+    try std.testing.expectApproxEqAbs(@as(f32, -2), v[100], 0.001);
+    try std.testing.expectEqual(@as(f32, 0), v[374]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), v[375], 0.001);
+    try std.testing.expectEqual(@as(f32, 0), v[750]);
+    for (v) |speed| try std.testing.expect(speed >= -2.001 and speed <= 1.001);
+}
+
+test "Wave 3B: reject missing object IDs and malformed ride sources" {
+    const objects = [_]stage_mod.StageObject{.{ .id = "card", .states = &W2B_CARD_STATES }};
+    var stem: stage_mod.AudioStem = undefined;
+    var rides = [_]stage_mod.AudioRide{.{ .param = "pan", .from = "object:missing.screen_x", .in = .{ -1, 1 }, .out = .{ -1, 1 } }};
+    const s = wave3bStage(&rides, &objects, &stem);
+    try std.testing.expectError(error.UnknownRideObject, s.validate());
+    for ([_][]const u8{ "object:.coc", "object:card", "object:card.blur", "object:card.screen_x.extra", "camera.approach_speed" }) |bad| {
+        rides[0].from = bad;
+        try std.testing.expectError(error.InvalidRideSource, s.validate());
+    }
+}

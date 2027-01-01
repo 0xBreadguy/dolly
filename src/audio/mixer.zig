@@ -54,17 +54,6 @@ pub fn bounce(
     prev_report_path: ?[]const u8,
 ) !BounceResult {
     const total_samples = wav_mod.samplesForStage(s);
-    const plane_aspect = plane_aspect_opt orelse timeline_mod.resolveProjectPlaneAspect(allocator, project_dir, s);
-
-    // Probing sources can spawn `ffprobe`, so skip it when focus never leaves the primary object.
-    const object_aspects: []const f32 = if (mod_mod.focusNeedsObjectAspects(s))
-        try mod_mod.resolveObjectAspects(allocator, project_dir, s, plane_aspect)
-    else
-        &.{};
-    defer allocator.free(object_aspects);
-
-    var tel_track = try mod_mod.TelemetryTrack.bakeWithAspects(allocator, s, total_samples, plane_aspect, object_aspects);
-    errdefer tel_track.deinit(allocator);
 
     // Resolve effective stem list + master + reverb config (upgrading legacy v0.1 single-bed in memory)
     const aud = s.audio orelse return error.NoAudioConfigured;
@@ -104,6 +93,18 @@ pub fn bounce(
     const stereo_buf_bytes = std.math.mul(usize, total_samples, 2 * @sizeOf(f32)) catch return error.AudioMemoryBudgetExceeded;
     const est_total_bytes = std.math.mul(usize, stereo_buf_bytes, stems_spec.len + 4) catch return error.AudioMemoryBudgetExceeded;
     if (est_total_bytes > max_bounce_bytes) return error.AudioMemoryBudgetExceeded;
+
+    const plane_aspect = plane_aspect_opt orelse timeline_mod.resolveProjectPlaneAspect(allocator, project_dir, s);
+
+    // Probing sources can spawn `ffprobe`, so skip it when focus never leaves the primary object.
+    const object_aspects: []const f32 = if (mod_mod.focusNeedsObjectAspects(s))
+        try mod_mod.resolveObjectAspects(allocator, project_dir, s, plane_aspect)
+    else
+        &.{};
+    defer allocator.free(object_aspects);
+
+    var tel_track = try mod_mod.TelemetryTrack.bakeWithAspects(allocator, s, total_samples, plane_aspect, object_aspects);
+    errdefer tel_track.deinit(allocator);
 
     var stem_bounces = try allocator.alloc(StemBounce, stems_spec.len);
     var built_stems: usize = 0;

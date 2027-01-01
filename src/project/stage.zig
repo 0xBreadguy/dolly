@@ -1233,6 +1233,12 @@ pub const Stage = struct {
         }
         if (self.audio) |aud| {
             try validateAudio(&aud);
+            for (aud.stems orelse &.{}) |stem| {
+                for (stem.rides) |ride| {
+                    const src = try @import("../audio/modulation.zig").RideSource.fromString(ride.from);
+                    if (src == .object and self.findObjectIndex(src.object.id) == null) return error.UnknownRideObject;
+                }
+            }
         }
     }
 
@@ -1356,11 +1362,8 @@ pub const Stage = struct {
     }
 
     pub fn isValidRideSource(src: []const u8) bool {
-        return std.mem.eql(u8, src, "camera.speed") or
-            std.mem.eql(u8, src, "camera.distance_m") or
-            std.mem.eql(u8, src, "lens.focus_distance_m") or
-            std.mem.eql(u8, src, "lens.aperture_fstop") or
-            std.mem.eql(u8, src, "state.transition_mix");
+        _ = @import("../audio/modulation.zig").RideSource.fromString(src) catch return false;
+        return true;
     }
 
     pub fn isValidRideCurve(c: []const u8) bool {

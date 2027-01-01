@@ -174,8 +174,8 @@ pub fn verifyMediaRange(
             }
             try cue_specs.append(allocator, cue);
         }
-    } else if (s.states.len > 1) {
-        for (s.states[1..]) |st| {
+    } else if (s.primaryStates().len > 1) {
+        for (s.primaryStates()[1..]) |st| {
             if (is_range and (st.t_sec <= offset_sec + half_frame_sec or st.t_sec >= end_sec - half_frame_sec)) continue;
             try cue_specs.append(allocator, .{
                 .id = st.id,
@@ -316,6 +316,16 @@ pub fn ptsOnFrameGrid(pts_sorted: []const f64, fps: f64) bool {
     return true;
 }
 
+fn cueStates(s: *const stage_mod.Stage, state_id: ?[]const u8) []const stage_mod.UiState {
+    if (state_id) |id| {
+        for (s.states) |st| if (std.mem.eql(u8, st.id, id)) return s.states;
+        for (s.objects orelse &.{}) |obj| {
+            for (obj.states) |st| if (std.mem.eql(u8, st.id, id)) return obj.states;
+        }
+    }
+    return s.primaryStates();
+}
+
 fn evaluateSingleCue(
     allocator: std.mem.Allocator,
     s: *const stage_mod.Stage,
@@ -374,9 +384,11 @@ fn evaluateSingleCue(
 
     // The state this cue verifies: the one it names, else the nearest one in time. Its crossfade
     // length sets the expectation (only when the cue names it or sits within 50 ms of it).
+    // Neighbours and fade spans only have meaning within the owning object's timeline.
+    const states = cueStates(s, expect.state_id);
     var named: ?usize = null;
     if (expect.state_id) |sid| {
-        for (s.states, 0..) |st, i| {
+        for (states, 0..) |st, i| {
             if (std.mem.eql(u8, st.id, sid)) {
                 named = i;
                 break;
@@ -384,24 +396,24 @@ fn evaluateSingleCue(
         }
     }
     var nearest: ?usize = null;
-    for (s.states, 0..) |st, i| {
-        if (nearest == null or @abs(st.t_sec - cue.t_sec) < @abs(s.states[nearest.?].t_sec - cue.t_sec)) nearest = i;
+    for (states, 0..) |st, i| {
+        if (nearest == null or @abs(st.t_sec - cue.t_sec) < @abs(states[nearest.?].t_sec - cue.t_sec)) nearest = i;
     }
     var crossfade_dur: f64 = 0.0;
     if (std.mem.eql(u8, cue.kind, "state_cut")) {
         const match: ?usize = if (expect.state_id != null)
             named
-        else if (nearest) |i| (if (@abs(s.states[i].t_sec - cue.t_sec) < 0.05) i else null) else null;
+        else if (nearest) |i| (if (@abs(states[i].t_sec - cue.t_sec) < 0.05) i else null) else null;
         if (match) |i| {
-            if (std.mem.eql(u8, s.states[i].transition.type, "crossfade")) crossfade_dur = s.states[i].transition.duration_sec;
+            if (std.mem.eql(u8, states[i].transition.type, "crossfade")) crossfade_dur = states[i].transition.duration_sec;
         }
     }
     if (crossfade_dur <= 1e-6) crossfade_dur = 0.0;
     // The renderer's state timeline on the frame grid (`Drawing`), shifted into clip time when
     // verifying a sub-range render so every transition is measured as it is drawn.
-    const marks = try allocator.alloc(Mark, s.states.len);
+    const marks = try allocator.alloc(Mark, states.len);
     defer allocator.free(marks);
-    for (s.states, marks) |st, *m| m.* = .{ .t_sec = st.t_sec - time_offset_sec, .fade_sec = renderedCrossfadeSec(st) };
+    for (states, marks) |st, *m| m.* = .{ .t_sec = st.t_sec - time_offset_sec, .fade_sec = renderedCrossfadeSec(st) };
     const first_buf = try allocator.alloc(i64, marks.len);
     defer allocator.free(first_buf);
     const end_buf = try allocator.alloc(i64, marks.len);
@@ -420,7 +432,7 @@ fn evaluateSingleCue(
     // have keeps to its own time too.
     const named_missing = expect.state_id != null and named == null;
     const own: Transition = if (own_state != null and own_state.? > 0 and !named_missing)
-        .{ .drawing = &stage_drawing, .state = own_state.?, .shift_sec = cue.t_sec - s.states[own_state.?].t_sec }
+        .{ .drawing = &stage_drawing, .state = own_state.?, .shift_sec = cue.t_sec - states[own_state.?].t_sec }
     else
         .{ .drawing = &lone_drawing, .state = 1 };
     if (own.drawing == &stage_drawing and stage_drawing.span(own.state) == null) {
@@ -434,10 +446,10 @@ fn evaluateSingleCue(
             .reason = "state_hidden_by_next_state",
         };
     }
-    const neighbours = try allocator.alloc(usize, s.states.len);
+    const neighbours = try allocator.alloc(usize, states.len);
     defer allocator.free(neighbours);
     var n_neighbours: usize = 0;
-    for (1..s.states.len) |j| {
+    for (1..@max(1, states.len)) |j| {
         if (own_state != null and j == own_state.?) continue;
         neighbours[n_neighbours] = j;
         n_neighbours += 1;

@@ -19,6 +19,7 @@ const pipe_mod = @import("../renderer/pipeline.zig");
 const gizmos_mod = @import("../renderer/gizmos.zig");
 const video_source = @import("../renderer/video_source.zig");
 const render_4k = @import("../export/render_4k.zig");
+const cut_sheet = @import("../export/cut_sheet.zig");
 const verify_cues = @import("../export/verify_cues.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 const studio_app = @import("../studio/app.zig");
@@ -228,7 +229,7 @@ pub const McpServer = struct {
             },
             .{
                 .name = "act",
-                .description = "Mutate stage parameters, click-to-focus on the 3D UI plane, upsert keyframes or cues/markers, edit audio stem/master mix (mute/gain/pan/send/filter/active_take; solo is never persisted), set meta duration/fps, apply presets, switch viewport mode, or orbit the 3D stage camera. Persists atomically to stage.json.",
+                .description = "Mutate stage parameters, click-to-focus on the 3D UI plane, create, patch or delete objects, object poses, states, looks, camera keys or cues/markers, edit audio stem/master mix (mute/gain/pan/send/filter/active_take; solo is never persisted), set meta duration/fps, apply presets, switch viewport mode, or orbit the 3D stage camera. Persists atomically to stage.json.",
                 .input_schema = domain.SCHEMA_ACT,
                 .ctx = self,
                 .handler = toolActCb,
@@ -242,7 +243,7 @@ pub const McpServer = struct {
             },
             .{
                 .name = "render",
-                .description = "Run a deterministic headless still PNG, Sound Sheet PNG (mode=sound), audio-only 48 kHz bounce (mode=bounce), or full video export (H.264/HEVC10 MP4 or ProRes 4444 MOV) and optional automatic post-export FFmpeg cue & EBU R128 loudness verification.",
+                .description = "Run a deterministic headless still PNG, Film Cut Sheet PNG with optional report_path JSON (mode=cut_sheet), Sound Sheet PNG (mode=sound), audio-only 48 kHz bounce (mode=bounce), or full video export (H.264/HEVC10 MP4 or ProRes 4444 MOV) and optional automatic post-export FFmpeg cue & EBU R128 loudness verification.",
                 .input_schema = domain.SCHEMA_RENDER,
                 .ctx = self,
                 .handler = toolRenderCb,
@@ -939,6 +940,7 @@ pub const McpServer = struct {
             }
         }
 
+        var snapshot_media: ?*const video_source.SceneMediaSet = null;
         var rendered_png: ?[]const u8 = null;
         var render_ms: f64 = 0.0;
 
@@ -977,7 +979,8 @@ pub const McpServer = struct {
                         app.vp.content_epoch +%= 1;
                         kiln.gfx.gl.c.glBindFramebuffer(kiln.gfx.gl.c.GL_FRAMEBUFFER, drv.egl.fbo);
                     }
-                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    snapshot_media = &app.vp.media.?;
+                    const eval = domain.evalWithMedia(&self.session, self.playhead_sec, snapshot_media);
                     if (app.vp.media) |*m| {
                         try m.updateForEval(&self.session.current, &eval);
                     }
@@ -993,7 +996,8 @@ pub const McpServer = struct {
                     try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
                 } else {
                     try self.ensureGpu(w, h);
-                    const eval = domain.evalAt(&self.session, self.playhead_sec);
+                    snapshot_media = &self.media.?;
+                    const eval = domain.evalWithMedia(&self.session, self.playhead_sec, snapshot_media);
                     if (self.media) |*m| {
                         try m.updateForEval(&self.session.current, &eval);
                     }
@@ -1013,7 +1017,7 @@ pub const McpServer = struct {
             rendered_png = png_path;
         }
 
-        try domain.writeTelemetryJsonFull(&self.session, self.playhead_sec, req_mode, self.loupe, rendered_png, render_ms, null, writer);
+        try domain.writeTelemetryWithMedia(&self.session, self.playhead_sec, req_mode, self.loupe, rendered_png, render_ms, null, snapshot_media, writer);
     }
 
     fn toolRenderHeadless(self: *McpServer, args: ?std.json.ObjectMap, frozen_stage_path: ?[]const u8, writer: *std.Io.Writer) !void {
@@ -1021,6 +1025,23 @@ pub const McpServer = struct {
         const write_stems: bool = domain.getBool(args, "stems") orelse false;
 
         if (domain.getStr(args, "mode")) |m| {
+            if (std.mem.eql(u8, m, "cut_sheet")) {
+                var frozen = if (frozen_stage_path) |path| try stage_mod.loadFromFile(self.allocator, path) else null;
+                defer if (frozen) |*loaded| loaded.deinit();
+                const stage = if (frozen) |*loaded| loaded.stage() else &self.session.current;
+                const opts = cut_sheet.CutSheetOptions{
+                    .out_path = out_path,
+                    .report_path = domain.getStr(args, "report_path"),
+                    .tile_width = try domain.getClampedU32(args, "width", 480, 160, 7680),
+                    .tile_height = try domain.getClampedU32(args, "height", 270, 64, 4320),
+                    .max_tiles = try domain.getClampedU32(args, "max_tiles", 16, 1, 64),
+                    .dof_taps = try domain.getClampedU32(args, "dof_taps", 32, 1, 256),
+                };
+                self.releaseGpu();
+                try cut_sheet.renderCutSheet(self.allocator, self.session.project_dir, stage, opts);
+                try std.json.Stringify.value(.{ .ok = true, .mode = "cut_sheet", .out_path = out_path, .report_path = opts.report_path }, .{ .emit_null_optional_fields = false }, writer);
+                return;
+            }
             if (std.mem.eql(u8, m, "sound")) {
                 if (self.live_socket_path == null) try self.session.flushSave();
                 var timer = safe_fs.Timer.start();

@@ -1350,6 +1350,13 @@ pub const LiveStudioHost = struct {
         };
     }
 
+    // A second RPC can arrive before the first viewport repaint after an object edit.
+    fn currentMedia(self: *LiveStudioHost) ?*const @import("../renderer/video_source.zig").SceneMediaSet {
+        const vp = &self.app.vp;
+        if (vp.loaded_sources_hash != self.app.session.sources_hash) return null;
+        return if (vp.media) |*m| m else null;
+    }
+
     fn handleDollyOp(self: *LiveStudioHost, op: []const u8, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         if (std.mem.eql(u8, op, "dolly_get_stage")) {
             try domain.writeGetStageJson(&self.app.session, writer);
@@ -1411,7 +1418,7 @@ pub const LiveStudioHost = struct {
             }
 
             const loupe_state = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 req_mode,
@@ -1419,6 +1426,7 @@ pub const LiveStudioHost = struct {
                 rendered_png,
                 render_ms,
                 null,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1440,7 +1448,7 @@ pub const LiveStudioHost = struct {
             self.app.vp.playing = false;
             self.app.seek(target_t);
             const loupe_state = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
@@ -1448,6 +1456,7 @@ pub const LiveStudioHost = struct {
                 null,
                 0.0,
                 null,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1503,7 +1512,7 @@ pub const LiveStudioHost = struct {
             }
             self.app.ui_dirty = true;
             const final_loupe = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
@@ -1511,6 +1520,7 @@ pub const LiveStudioHost = struct {
                 null,
                 0.0,
                 res.warning,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1585,7 +1595,7 @@ pub const LiveStudioHost = struct {
         dof_taps: u32,
         png_path: []const u8,
     ) !void {
-        if (!self.app.vp.pipeline_ready or self.app.vp.media == null) return error.LiveGpuNotReady;
+        if (!self.app.vp.pipeline_ready or self.currentMedia() == null) return error.LiveGpuNotReady;
         const prev_w = self.app.vp.pipeline.width;
         const prev_h = self.app.vp.pipeline.height;
         const resized = prev_w != w or prev_h != h;
@@ -1601,7 +1611,7 @@ pub const LiveStudioHost = struct {
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
         }
 
-        const eval = self.app.vp.currentEval();
+        const eval = domain.evalWithMedia(&self.app.session, self.app.vp.playhead_sec, self.currentMedia());
         if (self.app.vp.media) |*m| {
             try m.updateForEval(&self.app.session.current, &eval);
         }

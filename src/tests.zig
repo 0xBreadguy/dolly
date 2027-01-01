@@ -13330,3 +13330,314 @@ test "v0.6: segment cache misses when any v0.4 input changes" {
         try std.testing.expectEqual(@as(u64, 0), try H.cached(&s, proj.dir_path, out_mp4));
     }
 }
+
+// === Wave 2C: Cut Sheet, v0.4 verify-cues & MCP parity tests ===
+
+test "Wave 2C: film cut sheet pairs hard cuts, brackets fades and deduplicates markers over MCP" {
+    const a = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    egl.deinit();
+    const pose = FLAT_TEST_CAMERA[0].camera;
+    const s = stage_mod.Stage{
+        .schema_version = "0.4",
+        .meta = .{ .fps = 24, .duration_sec = 2 },
+        .lens = .{ .focus_object = "page" },
+        .objects = &.{
+            .{ .id = "page", .states = &.{.{ .id = "p", .source = "a.png", .t_sec = 0 }} },
+            .{ .id = "plate", .space = "screen", .states = &.{
+                .{ .id = "a", .source = "a.png", .t_sec = 0 },
+                .{ .id = "b", .source = "b.png", .t_sec = 1.25, .transition = .{ .type = "crossfade", .duration_sec = 0.25 } },
+            } },
+        },
+        .keyframes = &.{
+            .{ .id = "a", .camera = pose, .t_sec = 0 },
+            .{ .id = "b", .camera = pose, .t_sec = 0.49, .easing = "hold" },
+            .{ .id = "c", .camera = pose, .t_sec = 1 },
+            .{ .id = "d", .camera = pose, .t_sec = 1 },
+        },
+        .cues = &.{ .{ .id = "ix.demo.click.1", .kind = "marker", .t_sec = 0.25 }, .{ .id = "dup", .kind = "marker", .t_sec = 1 } },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const src1 = try proj.path(&.{"a.png"});
+    defer a.free(src1);
+    const src2 = try proj.path(&.{"b.png"});
+    defer a.free(src2);
+    try writeSolidTestPng(a, src1, 160, 90, .{ 240, 24, 24, 255 });
+    try writeSolidTestPng(a, src2, 160, 90, .{ 24, 24, 240, 255 });
+    const sheet = try proj.path(&.{ "out", "sheet.png" });
+    defer a.free(sheet);
+    const report = try proj.path(&.{ "out", "sheet.json" });
+    defer a.free(report);
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const args = try std.fmt.allocPrint(a, "{{\"mode\":\"cut_sheet\",\"out_path\":{f},\"report_path\":{f},\"width\":320,\"height\":180,\"dof_taps\":8}}", .{ std.json.fmt(sheet, .{}), std.json.fmt(report, .{}) });
+    defer a.free(args);
+    var res = try wsmCallTool(&srv, "render", args);
+    defer res.deinit();
+    try std.testing.expect(!res.is_error and std.mem.find(u8, res.text, "\"ok\":true") != null);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, report, a, .limited(65536));
+    defer a.free(bytes);
+    var json = try wsmParse(bytes);
+    defer json.deinit();
+    const tiles = json.value.object.get("tiles").?.array.items;
+    const frames = [_]i64{ 0, 6, 11, 12, 23, 24, 29, 36, 47 };
+    try std.testing.expectEqual(frames.len, tiles.len);
+    for (tiles, frames) |tile, frame| {
+        const fields = tile.object;
+        try std.testing.expectEqual(frame, fields.get("frame").?.integer);
+        try std.testing.expectEqualStrings("page", fields.get("focus_object").?.string);
+        try std.testing.expectEqual(@as(i64, 2), fields.get("visible_objects").?.integer);
+        try std.testing.expectEqualStrings(switch (frame) {
+            11, 23 => "hard_cut_before",
+            12, 24 => "hard_cut_after",
+            29, 36 => "state_cut",
+            6 => "cue",
+            else => "sample",
+        }, fields.get("reason").?.string);
+    }
+    var img = try png_io.loadPng(a, sheet);
+    defer img.deinit(a);
+    // The screen-space plate covers the tile centres. Check actual rendered pixels across the fade.
+    const first = (img.width / 6 + (img.height / 6) * img.width) * 4;
+    const last = (img.width / 2 + (5 * img.height / 6) * img.width) * 4;
+    try std.testing.expect(img.pixels[first] > img.pixels[first + 2]);
+    try std.testing.expect(img.pixels[last] < img.pixels[last + 2]);
+
+    try @import("export/cut_sheet.zig").renderCutSheet(a, proj.dir_path, &s, .{ .out_path = sheet, .report_path = report, .max_tiles = 2 });
+    const capped = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, report, a, .limited(65536));
+    defer a.free(capped);
+    var pair = try wsmParse(capped);
+    defer pair.deinit();
+    const two = pair.value.object.get("tiles").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), two.len);
+    try std.testing.expectEqual(@as(i64, 11), two[0].object.get("frame").?.integer);
+    try std.testing.expectEqual(@as(i64, 12), two[1].object.get("frame").?.integer);
+}
+
+test "Wave 2C: verify-cues uses the named object's one-frame fade and primary fallback with empty root" {
+    const a = std.testing.allocator;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "a", .source = "a.png", .t_sec = 0 },
+        .{ .id = "b", .source = "b.png", .t_sec = 1, .transition = .{ .type = "crossfade", .duration_sec = 1.0 / 24.0 } },
+    };
+    var s = stage_mod.Stage{
+        .schema_version = "0.4",
+        .meta = .{ .fps = 24, .duration_sec = 2 },
+        .keyframes = &FLAT_TEST_CAMERA,
+        .objects = &.{
+            .{ .id = "background", .states = states[0..1] },
+            .{ .id = "card", .states = &states },
+        },
+        .cues = &.{.{ .id = "check", .kind = "state_cut", .t_sec = 1, .expect = .{ .state_id = "b", .tol_ms = 10 } }},
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const media = try proj.path(&.{"transition.mkv"});
+    defer a.free(media);
+    const mk = std.process.run(a, std.testing.io, .{ .argv = &.{
+        "ffmpeg", "-v",    "error", "-y",                                           "-f",              "lavfi",                                          "-i",   "color=c=0x202020:s=160x90:r=24:d=1.041666667",
+        "-f",     "lavfi", "-i",    "color=c=0xE0E0E0:s=160x90:r=24:d=0.958333333", "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]", "-map", "[v]",
+        "-c:v",   "mpeg4", "-q:v",  "2",                                            media,
+    } }) catch |err| return skipIfToolMissing(err);
+    defer a.free(mk.stdout);
+    defer a.free(mk.stderr);
+    try std.testing.expectEqual(@as(u8, 0), mk.term.exited);
+    for (0..3) |case| {
+        if (case == 1) {
+            s.schema_version = "0.3";
+            s.objects = s.objects.?[1..];
+            s.cues = &.{.{ .id = "unnamed", .kind = "state_cut", .t_sec = 1, .expect = .{ .tol_ms = 10 } }};
+        }
+        if (case == 2) s.cues = &.{};
+        var rep = try verify_cues.verifyMedia(a, &s, media);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.cues.len);
+        try std.testing.expect(rep.ok and rep.cues[0].passed);
+        try std.testing.expectApproxEqAbs(1.0 + 0.5 / 24.0, rep.cues[0].expected_peak_t_sec, 1e-9);
+    }
+}
+
+fn wave2Act(srv: *mcp_server.McpServer, args: []const u8, expected_error: ?[]const u8) !void {
+    var res = try wsmCallTool(srv, "act", args);
+    defer res.deinit();
+    var payload = try wsmParse(res.text);
+    defer payload.deinit();
+    const obj = payload.value.object;
+    if (expected_error) |code| {
+        try std.testing.expectEqualStrings(code, obj.get("error").?.string);
+    } else {
+        try std.testing.expect(!res.is_error and obj.get("ok").?.bool);
+    }
+}
+
+test "Wave 2C: MCP object, state, pose, look, focus, keyframe and cue edits persist and reject invalid deletes" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .keyframes = &FLAT_TEST_CAMERA, .states = &.{.{ .id = "root", .source = "root.png", .t_sec = 0 }} };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"page","state_source":"page.png","position":[0,0,0.25],"alpha_mode":"texture_alpha"}
+    , null);
+    try std.testing.expectEqualStrings("0.3", cur.schema_version);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"page","label":"Hello","opacity":0.75,"uv_rect":[0,0,0.75,1]}
+    , null);
+    try std.testing.expectEqualStrings("0.4", cur.schema_version);
+    try std.testing.expectEqual(@as(f32, 0.25), cur.objects.?[0].pose.position[2]);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object_keyframe","object_id":"page","id":"move","t_sec":1,"rotation_deg":[0,10,0],"uv_rect":[0,0,1,0.5],"easing":"hold"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object_keyframe","object_id":"page","id":"move","opacity":0.5}
+    , null);
+    const key = cur.objects.?[0].keyframes[0];
+    try std.testing.expectEqual(@as(f32, 10), key.pose.rotation_deg[1]);
+    try std.testing.expectEqual(@as(f32, 0.5), key.pose.uv_rect.?[3]);
+    try std.testing.expectEqual(@as(f32, 0.5), key.pose.opacity.?);
+    try wave2Act(&srv,
+        \\{"action":"upsert_state","object_id":"page","id":"clip","t_sec":1,"source":"clip.mov","in_sec":1.5,"rate":0.5,"transition_type":"crossfade","transition_duration_sec":0.25}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_state","object_id":"page","id":"clip","rate":0}
+    , "InvalidStateRate");
+    const clip = cur.objects.?[0].states[1];
+    try std.testing.expectEqual(@as(f64, 1.5), clip.in_sec.?);
+    try std.testing.expectEqual(@as(f64, 0.5), clip.rate.?);
+    try std.testing.expectEqual(@as(f64, 0.25), clip.transition.duration_sec);
+    try wave2Act(&srv,
+        \\{"action":"upsert_look","id":"warm","exposure_ev":0.25,"light_pool_pos":[0,1,2]}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.focus_object","value":"page"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cut","t_sec":1,"look":"warm","focus_object":"page","easing":"hold"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cut","roll_deg":5}
+    , null);
+    var disk = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer disk.deinit();
+    const k = disk.stage().keyframes[1];
+    try std.testing.expectEqualStrings("warm", k.look.?);
+    try std.testing.expectEqualStrings("page", k.overrides.?.focus_object.?);
+    try std.testing.expectEqualStrings("page", disk.stage().lens.focus_object.?);
+    try std.testing.expectEqual(@as(f32, 0.25), disk.stage().effectiveOverrides(&k).exposure_ev.?);
+    try wave2Act(&srv,
+        \\{"action":"delete_look","id":"warm"}
+    , "LookInUse");
+    try wave2Act(&srv,
+        \\{"action":"delete_look","id":"warm","force":true}
+    , null);
+    try std.testing.expect(cur.looks == null and cur.keyframes[1].look == null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cut","focus_object":null,"look":null}
+    , null);
+    try std.testing.expect(cur.keyframes[1].overrides.?.focus_object == null);
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.focus_object","value":null}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_cue","id":"mark","kind":"marker"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_cue","id":"mark"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_keyframe","id":"cut"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_object_keyframe","object_id":"page","id":"move"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_state","object_id":"page","id":"clip"}
+    , null);
+    try std.testing.expect(cur.objects.?[0].states.len == 1 and cur.objects.?[0].keyframes.len == 0);
+    try std.testing.expect(cur.keyframes.len == 1 and cur.cues.len == 0);
+    try wave2Act(&srv,
+        \\{"action":"delete_state","id":"root"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_object","id":"page"}
+    , "LastObject");
+    try wave2Act(&srv,
+        \\{"action":"upsert_state","id":"root","source":"root.png"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"delete_object","id":"page"}
+    , null);
+    try std.testing.expect(cur.objects == null and cur.states.len == 1);
+}
+
+test "Wave 2C: MCP snapshot agrees with export for a tilted portrait object behind a landscape primary" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{
+        .schema_version = "0.4",
+        .lens = .{ .focus_object = "portrait", .focus_point_uv = .{ 0.5, 0.25 } },
+        .keyframes = &FLAT_TEST_CAMERA,
+        .objects = &.{
+            .{ .id = "wide", .states = &.{.{ .id = "w", .source = "wide.png", .t_sec = 0 }} },
+            .{ .id = "portrait", .pose = .{ .rotation_deg = .{ 30, 0, 0 } }, .states = &.{.{ .id = "p", .source = "portrait.png", .t_sec = 0 }} },
+        },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const wide = try proj.path(&.{"wide.png"});
+    defer a.free(wide);
+    const portrait = try proj.path(&.{"portrait.png"});
+    defer a.free(portrait);
+    try writeSolidTestPng(a, wide, 160, 80, .{ 255, 0, 0, 255 });
+    try writeSolidTestPng(a, portrait, 80, 160, .{ 0, 0, 255, 255 });
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    var res = try wsmCallTool(&srv, "snapshot", "{}");
+    defer res.deinit();
+    var payload = try wsmParse(res.text);
+    defer payload.deinit();
+    const expected = timeline_mod.evaluateWithAspects(&s, 0, 0, 2, &.{ 2, 0.5 }).focus_distance_m;
+    try std.testing.expect(@abs(expected - timeline_mod.evaluate(&s, 0, 0, 2).focus_distance_m) > 0.1);
+    for ([_][]const u8{ "telemetry", "optics" }) |section| {
+        const actual = try jsonFloat(payload.value.object.get(section).?.object.get("focus_distance_m").?);
+        try std.testing.expectApproxEqAbs(@as(f64, expected), actual, 1e-5);
+    }
+}
+
+test "Wave 2C: live structural edits obey Inspect and dragging, coalesce forced reference cleanup into one Agent undo" {
+    const a = std.testing.allocator;
+    var loaded = try stage_mod.loadFromSlice(a, V4_STAGE_JSON);
+    defer loaded.deinit();
+    const rig = try WsmLiveRig.create(loaded.stage(), 1280, 720);
+    defer rig.destroy();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const request =
+        \\{"op":"dolly_act","args":{"action":"delete_look","id":"warm","force":true}}
+    ;
+    const session = &rig.app.session;
+    const count = session.undo_stack.items.len;
+    rig.app.agent_policy = .inspect;
+    try rig.send(request, &out);
+    try std.testing.expect(std.mem.find(u8, out.written(), "inspect_mode") != null);
+    rig.app.agent_policy = .co_direct;
+    rig.app.picture_drag = true;
+    try rig.send(request, &out);
+    try std.testing.expect(std.mem.find(u8, out.written(), "user_dragging") != null);
+    rig.app.picture_drag = false;
+    try rig.send(
+        \\{"op":"dolly_act","args":{"action":"delete_look","id":"warm"}}
+    , &out);
+    try std.testing.expect(std.mem.find(u8, out.written(), "LookInUse") != null);
+    try std.testing.expectEqual(count, session.undo_stack.items.len);
+    try rig.send(request, &out);
+    try std.testing.expect(!agent_bridge.responseIsError(a, out.written()));
+    try std.testing.expectEqual(count + 1, session.undo_stack.items.len);
+    try std.testing.expect(session.lastUndoSource().? == .agent);
+    try std.testing.expect(session.current.findLook("warm") == null and session.current.keyframes[0].look == null);
+    try std.testing.expect(session.undo() != null);
+    try std.testing.expect(session.current.findLook("warm") != null);
+    try std.testing.expectEqualStrings("warm", session.current.keyframes[0].look.?);
+}

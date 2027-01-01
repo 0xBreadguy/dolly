@@ -11,12 +11,13 @@ const watcher_mod = @import("../project/watcher.zig");
 const cam_mod = @import("../renderer/camera.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gizmos_mod = @import("../renderer/gizmos.zig");
+const video_source = @import("../renderer/video_source.zig");
 const vp_bridge = @import("../studio/viewport_bridge.zig");
 
 pub const MCP_INSTRUCTIONS =
     "Call get_stage or snapshot first to inspect the 3D stage and optics. " ++
-    "Use seek and act (set_param, click_to_focus with uv or virtual_px, set_loupe, upsert_keyframe, upsert_cue, apply_preset) to direct the shot. " ++
-    "Call render for 4K/1080p stills or video (which automatically runs FFmpeg cue verification). " ++
+    "Use seek and act (set_param, click_to_focus with uv or virtual_px, set_loupe, edit objects, states, keyframes, looks and cues, apply_preset) to direct the shot. " ++
+    "Call render for cut_sheet, 4K/1080p stills or video (which automatically runs FFmpeg cue verification). " ++
     "Built-in kiln_* tools (kiln_snapshot, kiln_act, kiln_seek, kiln_resize, kiln_export_frame) inspect and drive the live Studio UI semantic tree.";
 
 pub const SCHEMA_GET_STAGE = "{\"type\":\"object\",\"properties\":{}}";
@@ -29,7 +30,7 @@ pub const SCHEMA_SNAPSHOT =
     "\"dof_taps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}}}";
 pub const SCHEMA_ACT =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
-    "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"set_loupe\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
+    "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"set_loupe\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"upsert_object\",\"delete_object\",\"upsert_object_keyframe\",\"delete_object_keyframe\",\"upsert_state\",\"delete_state\",\"delete_keyframe\",\"delete_cue\",\"upsert_look\",\"delete_look\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
     "\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"}," ++
     "\"value\":{\"description\":\"Numeric, boolean, or string value for set_param / set_stem_param.\"}," ++
     "\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"}," ++
@@ -43,6 +44,25 @@ pub const SCHEMA_ACT =
     "\"distance\":{\"type\":\"number\"}," ++
     "\"id\":{\"type\":\"string\"}," ++
     "\"label\":{\"type\":\"string\"}," ++
+    "\"object_id\":{\"type\":\"string\",\"description\":\"Object for pose keys or states. Omit for root states.\"}," ++
+    "\"state_source\":{\"type\":\"string\",\"description\":\"Required on object creation. Sets the source of its single state.\"}," ++
+    "\"source\":{\"type\":\"string\"}," ++
+    "\"rotation_deg\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"plane_width_m\":{\"type\":\"number\"}," ++
+    "\"corner_radius_px\":{\"type\":\"number\"}," ++
+    "\"bezel_mm\":{\"type\":\"number\"}," ++
+    "\"alpha_mode\":{\"enum\":[\"opaque\",\"texture_alpha\",null]}," ++
+    "\"mask\":{\"type\":[\"string\",\"null\"]}," ++
+    "\"uv_rect\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4}," ++
+    "\"opacity\":{\"type\":[\"number\",\"null\"],\"minimum\":0,\"maximum\":1}," ++
+    "\"space\":{\"enum\":[\"world\",\"screen\"]}," ++
+    "\"in_sec\":{\"type\":[\"number\",\"null\"],\"minimum\":0}," ++
+    "\"rate\":{\"type\":[\"number\",\"null\"],\"exclusiveMinimum\":0,\"maximum\":16}," ++
+    "\"transition_type\":{\"enum\":[\"cut\",\"crossfade\"]}," ++
+    "\"transition_duration_sec\":{\"type\":\"number\",\"minimum\":0}," ++
+    "\"look\":{\"type\":[\"string\",\"null\"],\"description\":\"Keyframe look id. Pass null to clear.\"}," ++
+    "\"focus_object\":{\"type\":[\"string\",\"null\"],\"description\":\"World object id. Pass null to clear.\"}," ++
+    "\"force\":{\"type\":\"boolean\",\"description\":\"Clear keyframe references when deleting a look.\"}," ++
     "\"stem_id\":{\"type\":\"string\"}," ++
     "\"t_sec\":{\"type\":\"number\",\"minimum\":0}," ++
     "\"easing\":{\"type\":\"string\",\"enum\":[\"linear\",\"ease_in_out\",\"cubic_out\",\"expo_out\",\"spring\",\"hold\"]}," ++
@@ -87,7 +107,9 @@ pub const SCHEMA_RENDER =
     "\"out_path\":{\"type\":\"string\"}," ++
     "\"width\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":7680}," ++
     "\"height\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":4320}," ++
-    "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\",\"bounce\"]}," ++
+    "\"mode\":{\"type\":\"string\",\"enum\":[\"film\",\"stage\",\"passes\",\"sound\",\"bounce\",\"cut_sheet\"]}," ++
+    "\"max_tiles\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}," ++
+    "\"report_path\":{\"type\":\"string\",\"description\":\"Optional cut sheet JSON. Width and height set tile size (default 480x270).\"}," ++
     "\"still_sec\":{\"type\":\"number\",\"minimum\":0}," ++
     "\"frame\":{\"type\":\"integer\",\"minimum\":0}," ++
     "\"frame_start\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional inclusive start frame for a sub-range video render (half-open [frame_start, frame_end)).\"}," ++
@@ -113,6 +135,7 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "lens.focal_length_mm", .kind = "number", .min = 18.0, .max = 200.0 },
     .{ .name = "lens.aperture_fstop", .kind = "number", .min = 0.95, .max = 22.0 },
     .{ .name = "lens.focus_distance_m", .kind = "number", .min = 0.05, .max = 50.0 },
+    .{ .name = "lens.focus_object", .kind = "string|null" },
     .{ .name = "lens.max_coc_px", .kind = "number", .min = 0.0, .max = 96.0 },
     .{ .name = "lens.overscan_px", .kind = "number|auto", .min = 0.0, .max = 96.0 },
     .{ .name = "surface.subpixel_layout", .kind = "enum(none|rgb_stripe|bgr_stripe|oled_stripe)" },
@@ -186,15 +209,50 @@ pub fn writeGetStageJson(session: *const watcher_mod.StageSession, writer: *std.
 }
 
 pub fn evalAt(session: *const watcher_mod.StageSession, playhead_sec: f64) timeline_mod.EvaluatedFrame {
+    return evalWithMedia(session, playhead_sec, null);
+}
+
+pub fn evalWithMedia(session: *const watcher_mod.StageSession, playhead_sec: f64, media: ?*const video_source.SceneMediaSet) timeline_mod.EvaluatedFrame {
     const s = &session.current;
     const fidx: u64 = @intFromFloat(@round(playhead_sec * @as(f64, @floatFromInt(s.meta.fps))));
-    return timeline_mod.evaluate(s, playhead_sec, fidx, session.plane_aspect);
+    if (media) |m| return timeline_mod.evaluateWithAspects(s, playhead_sec, fidx, m.planeAspect(), m.object_aspects);
+
+    // With no GPU, StageSession knows the first source. Probe at most the two
+    // endpoints of this focus rack, even on a long timeline of video clips.
+    const objs = s.objects orelse &.{};
+    var aspects: [stage_mod.MAX_OBJECTS]f32 = @splat(session.plane_aspect);
+    var target: ?usize = null;
+    for (objs, 0..) |*obj, i| {
+        if (obj.effectiveSpace() == .world) {
+            target = i;
+            break;
+        }
+    }
+    if (s.lens.focus_object) |id| target = s.findObjectIndex(id);
+    var incoming: ?usize = null;
+    for (s.keyframes, 0..) |kf, i| {
+        const ov = kf.overrides orelse stage_mod.KeyframeOverrides{};
+        if (i > 0 and kf.t_sec > playhead_sec) {
+            if (ov.focus_object) |id| incoming = s.findObjectIndex(id);
+            break;
+        }
+        if (ov.focus_object) |id| target = s.findObjectIndex(id);
+    }
+    for (objs, 0..) |obj, idx| {
+        if (idx == 0 or (idx != target and idx != incoming) or obj.states.len == 0) continue;
+        const src = obj.states[0].source;
+        const full = std.Io.Dir.path.join(session.allocator, &.{ session.project_dir, src }) catch continue;
+        defer session.allocator.free(full);
+        const aspect = if (video_source.isVideoPath(src)) video_source.probeVideoAspect(session.allocator, full) else timeline_mod.readPngAspect(full);
+        aspects[idx] = aspect orelse continue;
+    }
+    return timeline_mod.evaluateWithAspects(s, playhead_sec, fidx, session.plane_aspect, aspects[0..objs.len]);
 }
 
 pub fn findShadowingKeyframe(s: *const stage_mod.Stage) ?[]const u8 {
     for (s.keyframes) |kf| {
         if (kf.overrides) |ov| {
-            if (ov.aperture_fstop != null or ov.focus_distance_m != null or ov.focus_point_uv != null) {
+            if (ov.aperture_fstop != null or ov.focus_distance_m != null or ov.focus_object != null or ov.focus_point_uv != null) {
                 return kf.id;
             }
         }
@@ -209,10 +267,16 @@ pub fn findOverridingKeyframeForParam(s: *const stage_mod.Stage, param: []const 
                 if (ov.aperture_fstop != null) return kf.id;
             }
         }
+    } else if (std.mem.eql(u8, param, "lens.focus_object")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.focus_object != null or ov.focus_distance_m != null) return kf.id;
+            }
+        }
     } else if (std.mem.eql(u8, param, "lens.focus_distance_m")) {
         for (s.keyframes) |kf| {
             if (kf.overrides) |ov| {
-                if (ov.focus_distance_m != null or ov.focus_point_uv != null) return kf.id;
+                if (ov.focus_distance_m != null or ov.focus_object != null or ov.focus_point_uv != null) return kf.id;
             }
         }
     } else if (std.mem.eql(u8, param, "lens.focal_length_mm")) {
@@ -298,9 +362,24 @@ pub fn writeTelemetryJsonFull(
     warning: ?ActWarning,
     writer: *std.Io.Writer,
 ) !void {
+    return writeTelemetryWithMedia(session, playhead_sec, mode, loupe, png_path, render_ms, warning, null, writer);
+}
+
+pub fn writeTelemetryWithMedia(
+    session: *const watcher_mod.StageSession,
+    playhead_sec: f64,
+    mode: pipe_mod.RenderMode,
+    loupe: LoupeState,
+    png_path: ?[]const u8,
+    render_ms: f64,
+    warning: ?ActWarning,
+    media: ?*const video_source.SceneMediaSet,
+    writer: *std.Io.Writer,
+) !void {
     const s = &session.current;
-    const eval = evalAt(session, playhead_sec);
-    const tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
+    const eval = evalWithMedia(session, playhead_sec, media);
+    var tel = timeline_mod.telemetry(s, eval.time_sec, session.plane_aspect);
+    tel.focus_distance_m = eval.focus_distance_m;
     const fr = vp_bridge.computeFraming(s, &eval, session.plane_aspect);
     const loupe_tel: ?LoupeTelemetry = if (loupe.enabled) blk: {
         const pr = vp_bridge.probeAtUv(s, &eval, session.plane_aspect, loupe.viewAspect(s), loupe.uv);
@@ -407,7 +486,7 @@ pub fn writeTelemetryJsonFull(
         .png_path = png_path,
         .render_ms = if (png_path != null) render_ms else null,
         .counts = .{
-            .states = s.states.len,
+            .states = primary_states.len,
             .keyframes = s.keyframes.len,
             .cues = s.cues.len,
             .stems = stem_count,
@@ -497,6 +576,16 @@ pub fn executeAct(
     const action = getStr(args, "action") orelse return error.MissingAction;
     const s = &session.current;
 
+    if (std.meta.stringToEnum(EditAction, action)) |edit| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var next = s.*;
+        try editStage(arena.allocator(), &next, edit, args.?, playhead_sec);
+        var label: [64]u8 = undefined;
+        try saveEdit(session, next, record_checkpoint, formatActUndoLabel(&label, args));
+        return .{ .mutated_stage = true };
+    }
+
     if (std.mem.eql(u8, action, "set_param")) {
         const param = getStr(args, "param") orelse return error.MissingParam;
         const val = if (args) |a| (a.get("value") orelse return error.MissingValue) else return error.MissingValue;
@@ -508,6 +597,7 @@ pub fn executeAct(
             session.checkpointWithSource(formatActUndoLabel(&lbl_buf, args), .agent);
         }
         const prev_lens = s.lens;
+        const prev_schema = s.schema_version;
         const prev_surface = s.surface;
         const prev_film = s.film;
         const prev_stage = s.stage;
@@ -516,6 +606,7 @@ pub fn executeAct(
         const prev_revision = session.revision;
         errdefer {
             s.lens = prev_lens;
+            s.schema_version = prev_schema;
             s.surface = prev_surface;
             s.film = prev_film;
             s.stage = prev_stage;
@@ -613,6 +704,7 @@ pub fn executeAct(
         }
         s.lens.focus_distance_m = focus_dist;
         s.lens.focus_point_uv = focus_plane_uv;
+        s.lens.focus_object = null;
         if (getBool(args, "apply_to_keyframes") orelse true) {
             try clearConflictingKeyframeOverrides(allocator, session, "lens.focus_distance_m");
         } else {
@@ -759,6 +851,7 @@ pub fn executeAct(
 
 fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *watcher_mod.StageSession, param: []const u8) !void {
     const is_ap = std.mem.eql(u8, param, "lens.aperture_fstop");
+    const is_target = std.mem.eql(u8, param, "lens.focus_object");
     const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
     const is_fl = std.mem.eql(u8, param, "lens.focal_length_mm");
     const is_ev = std.mem.eql(u8, param, "film.exposure_ev");
@@ -768,7 +861,7 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
     const is_glass = std.mem.eql(u8, param, "surface.glass_reflectivity");
     const is_ca = std.mem.eql(u8, param, "film.chromatic_aberration");
     const is_axial = std.mem.eql(u8, param, "film.axial_ca");
-    if (!is_ap and !is_foc and !is_fl and !is_ev and !is_lp and !is_bloom and !is_subpx and !is_glass and !is_ca and !is_axial) {
+    if (!is_ap and !is_target and !is_foc and !is_fl and !is_ev and !is_lp and !is_bloom and !is_subpx and !is_glass and !is_ca and !is_axial) {
         session.markDirty();
         try session.flushSave();
         return;
@@ -780,9 +873,10 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
         if (is_fl) kf.camera.fov_deg = null;
         if (kf.overrides) |*ov| {
             if (is_ap) ov.aperture_fstop = null;
-            if (is_foc) {
+            if (is_foc) ov.focus_point_uv = null;
+            if (is_foc or is_target) {
                 ov.focus_distance_m = null;
-                ov.focus_point_uv = null;
+                ov.focus_object = null;
             }
             if (is_ev) ov.exposure_ev = null;
             if (is_lp) ov.light_pool_intensity = null;
@@ -819,13 +913,7 @@ fn actUpsertKeyframe(
     const id = getStr(args, "id") orelse try std.fmt.bufPrint(&id_buf, "kf_{d}", .{@as(u64, @intFromFloat(@round(fallback_t * 1000.0)))});
 
     // If patching an existing keyframe ID, preserve omitted fields cleanly instead of resetting them.
-    var existing_opt: ?stage_mod.Keyframe = null;
-    for (s.keyframes) |kf| {
-        if (std.mem.eql(u8, kf.id, id)) {
-            existing_opt = kf;
-            break;
-        }
-    }
+    const existing_opt = if (indexById(s.keyframes, id)) |i| s.keyframes[i] else null;
 
     const t_sec = if (explicit_t) |tv|
         std.math.clamp(tv, 0.0, s.meta.duration_sec)
@@ -840,6 +928,11 @@ fn actUpsertKeyframe(
 
     var ov = if (existing_opt) |ex| (ex.overrides orelse stage_mod.KeyframeOverrides{}) else stage_mod.KeyframeOverrides{};
     var has_ov = existing_opt != null and existing_opt.?.overrides != null;
+    if (args.?.get("focus_object")) |val| {
+        ov.focus_object = try focusObjectId(s, val);
+        has_ov = has_ov or ov.focus_object != null;
+    }
+    const look = if (args.?.get("look")) |val| try optionalId(val) else if (existing_opt) |ex| ex.look else null;
     if (getFloat(args, "aperture_fstop")) |a| {
         ov.aperture_fstop = std.math.clamp(@as(f32, @floatCast(a)), 0.95, 22.0);
         has_ov = true;
@@ -918,34 +1011,14 @@ fn actUpsertKeyframe(
             .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else base_cam.fov_deg,
         },
         .overrides = if (has_ov) ov else null,
+        .look = look,
     };
 
-    var list: std.ArrayList(stage_mod.Keyframe) = .empty;
-    defer list.deinit(allocator);
-    var replaced = false;
-    for (s.keyframes) |kf| {
-        if (std.mem.eql(u8, kf.id, id)) {
-            try list.append(allocator, new_kf);
-            replaced = true;
-        } else {
-            try list.append(allocator, kf);
-        }
-    }
-    if (!replaced) try list.append(allocator, new_kf);
-
-    std.mem.sort(stage_mod.Keyframe, list.items, {}, struct {
-        fn lessThan(_: void, a: stage_mod.Keyframe, b: stage_mod.Keyframe) bool {
-            return a.t_sec < b.t_sec;
-        }
-    }.lessThan);
-
-    if (record_checkpoint) session.checkpointWithSource("edit keyframe", .agent);
-    const prev = session.current.keyframes;
-    session.current.keyframes = list.items;
-    session.forceSaveAndReload() catch |err| {
-        session.current.keyframes = prev;
-        return err;
-    };
+    var next = s.*;
+    next.keyframes = try upsert(stage_mod.Keyframe, allocator, s.keyframes, new_kf);
+    defer allocator.free(next.keyframes);
+    if (look != null or ov.focus_object != null) next.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+    try saveEdit(session, next, record_checkpoint, "edit keyframe");
 }
 
 fn actUpsertCue(
@@ -974,32 +1047,10 @@ fn actUpsertCue(
         },
     };
 
-    var list: std.ArrayList(stage_mod.Cue) = .empty;
-    defer list.deinit(allocator);
-    var replaced = false;
-    for (s.cues) |c| {
-        if (std.mem.eql(u8, c.id, id)) {
-            try list.append(allocator, new_cue);
-            replaced = true;
-        } else {
-            try list.append(allocator, c);
-        }
-    }
-    if (!replaced) try list.append(allocator, new_cue);
-
-    std.mem.sort(stage_mod.Cue, list.items, {}, struct {
-        fn lessThan(_: void, a: stage_mod.Cue, b: stage_mod.Cue) bool {
-            return a.t_sec < b.t_sec;
-        }
-    }.lessThan);
-
-    if (record_checkpoint) session.checkpointWithSource("edit cue", .agent);
-    const prev = session.current.cues;
-    session.current.cues = list.items;
-    session.forceSaveAndReload() catch |err| {
-        session.current.cues = prev;
-        return err;
-    };
+    var next = s.*;
+    next.cues = try upsert(stage_mod.Cue, allocator, s.cues, new_cue);
+    defer allocator.free(next.cues);
+    try saveEdit(session, next, record_checkpoint, "edit cue");
 }
 
 fn actSetStemParam(
@@ -1104,6 +1155,11 @@ fn actSetAudioMaster(
 }
 
 pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Value) !void {
+    if (std.mem.eql(u8, param, "lens.focus_object")) {
+        s.lens.focus_object = try focusObjectId(s, val);
+        if (s.lens.focus_object != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        return;
+    }
     if (std.mem.eql(u8, param, "surface.subpixel_layout")) {
         const str = switch (val) {
             .string => |st| st,
@@ -1163,6 +1219,7 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
     } else if (std.mem.eql(u8, param, "lens.focus_distance_m")) {
         s.lens.focus_distance_m = std.math.clamp(num, 0.05, 50.0);
         s.lens.focus_point_uv = null;
+        s.lens.focus_object = null;
     } else if (std.mem.eql(u8, param, "lens.max_coc_px")) {
         s.lens.max_coc_px = std.math.clamp(num, 0.0, 96.0);
     } else if (std.mem.eql(u8, param, "surface.subpixel_strength")) {
@@ -1331,4 +1388,197 @@ pub fn getVec3(obj: ?std.json.ObjectMap, key: []const u8) ?[3]f32 {
         out[idx] = @floatCast(val);
     }
     return out;
+}
+
+const EditAction = enum {
+    upsert_object,
+    delete_object,
+    upsert_object_keyframe,
+    delete_object_keyframe,
+    upsert_state,
+    delete_state,
+    delete_keyframe,
+    delete_cue,
+    upsert_look,
+    delete_look,
+};
+
+/// Materialize borrowed argument strings and copy-on-write slices before committing. A
+/// validation failure must leave both the live arena and its Undo/Redo history intact.
+fn saveEdit(session: *watcher_mod.StageSession, next: stage_mod.Stage, checkpoint: bool, label: []const u8) !void {
+    try next.validate();
+    const bytes = try stage_mod.serializeAlloc(session.allocator, &next);
+    defer session.allocator.free(bytes);
+    var loaded = try stage_mod.loadFromSlice(session.allocator, bytes);
+    errdefer loaded.deinit();
+    if (checkpoint) session.checkpointWithSource(label, .agent);
+    const prev = session.current;
+    session.current = loaded.stage().*;
+    errdefer session.current = prev;
+    try session.flushSave();
+    session.loaded.deinit();
+    session.loaded = loaded;
+    session.revision += 1;
+    if (session.agent_batch_depth > 0 and session.agent_batch_checkpointed) session.agent_batch_mutated = true;
+}
+
+// Return the stage-owned id. The JSON argument is freed after the RPC.
+fn focusObjectId(s: *const stage_mod.Stage, val: std.json.Value) !?[]const u8 {
+    const target = try optionalId(val) orelse return null;
+    const idx = s.findObjectIndex(target) orelse return error.UnknownFocusObject;
+    const obj = &s.objects.?[idx];
+    if (obj.effectiveSpace() == .screen) return error.FocusObjectIsScreenSpace;
+    return obj.id;
+}
+
+fn optionalId(val: std.json.Value) !?[]const u8 {
+    return switch (val) {
+        .null => null,
+        .string => |id| if (id.len == 0) error.InvalidArgument else id,
+        else => error.ExpectedString,
+    };
+}
+
+fn readField(comptime T: type, value: std.json.Value) !T {
+    if (T == []const u8) return if (value == .string) value.string else error.ExpectedString;
+    switch (@typeInfo(T)) {
+        .optional => |opt| return if (value == .null) null else try readField(opt.child, value),
+        .array => |arr| {
+            if (value != .array or value.array.items.len != arr.len) return error.InvalidArgument;
+            var result: T = undefined;
+            for (value.array.items, 0..) |v, i| result[i] = try jsonF32(v);
+            return result;
+        },
+        .float => return switch (value) {
+            .integer => |i| @floatFromInt(i),
+            .float => |f| @floatCast(f),
+            else => error.InvalidValueType,
+        },
+        else => @compileError("Unsupported patch field"),
+    }
+}
+
+fn patchFields(dest: anytype, args: std.json.ObjectMap, comptime fields: anytype) !void {
+    inline for (fields) |name| {
+        if (args.get(name)) |v| @field(dest.*, name) = try readField(@TypeOf(@field(dest.*, name)), v);
+    }
+}
+
+fn indexById(items: anytype, id: []const u8) ?usize {
+    for (items, 0..) |item, i| if (std.mem.eql(u8, item.id, id)) return i;
+    return null;
+}
+
+fn upsert(comptime T: type, arena: std.mem.Allocator, items: []const T, item: T) ![]const T {
+    const idx = indexById(items, item.id) orelse items.len;
+    const copy = try arena.alloc(T, @max(items.len, idx + 1));
+    @memcpy(copy[0..items.len], items);
+    copy[idx] = item;
+    if (@hasField(T, "t_sec")) {
+        // Stable order at shared timestamps is part of the cut contract.
+        std.mem.sort(T, copy, {}, struct {
+            fn earlier(_: void, a: T, b: T) bool {
+                return a.t_sec < b.t_sec;
+            }
+        }.earlier);
+    }
+    return copy;
+}
+
+fn removeById(comptime T: type, arena: std.mem.Allocator, items: []const T, id: []const u8) ![]const T {
+    const idx = indexById(items, id) orelse return error.IdNotFound;
+    const copy = try arena.alloc(T, items.len - 1);
+    @memcpy(copy[0..idx], items[0..idx]);
+    @memcpy(copy[idx..], items[idx + 1 ..]);
+    return copy;
+}
+
+fn editObject(arena: std.mem.Allocator, s: *stage_mod.Stage, args: std.json.ObjectMap) !*stage_mod.StageObject {
+    const oid = getStr(args, "object_id") orelse return error.MissingObjectId;
+    const idx = s.findObjectIndex(oid) orelse return error.ObjectNotFound;
+    const objs = try arena.dupe(stage_mod.StageObject, s.objects.?);
+    s.objects = objs;
+    return &objs[idx];
+}
+
+/// Only the slices on the path to the edit are copied. All others remain borrowed until saveEdit.
+fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, args: std.json.ObjectMap, playhead: f64) !void {
+    const id = getStr(args, "id") orelse return error.MissingId;
+    if (id.len == 0) return error.MissingId;
+    switch (action) {
+        .upsert_object => {
+            var obj = if (s.findObjectIndex(id)) |i| s.objects.?[i] else stage_mod.StageObject{ .id = id };
+            try patchFields(&obj, args, .{ "label", "plane_width_m", "corner_radius_px", "bezel_mm", "alpha_mode", "mask", "uv_rect", "opacity", "space" });
+            try patchFields(&obj.pose, args, .{ "position", "rotation_deg" });
+            if (args.get("state_source")) |v| {
+                const src = try readField([]const u8, v);
+                if (src.len == 0) return error.MissingSource;
+                if (obj.states.len > 1) return error.MultipleStates;
+                var state = if (obj.states.len == 1) obj.states[0] else stage_mod.UiState{ .id = id, .t_sec = 0, .source = src };
+                state.source = src;
+                obj.states = try upsert(stage_mod.UiState, arena, obj.states, state);
+            }
+            if (obj.states.len == 0) return error.MissingSource;
+            s.objects = try upsert(stage_mod.StageObject, arena, s.objects orelse &.{}, obj);
+            s.promoteSchemaVersion(if (obj.uv_rect != null or obj.opacity != null or obj.space != null) stage_mod.SCHEMA_VERSION_V4 else stage_mod.SCHEMA_VERSION_V3);
+        },
+        .delete_object => {
+            const rest = try removeById(stage_mod.StageObject, arena, s.objects orelse &.{}, id);
+            if (rest.len == 0 and s.states.len == 0) return error.LastObject;
+            if (std.mem.eql(u8, s.lens.focus_object orelse "", id)) return error.ObjectInUse;
+            for (s.keyframes) |key| {
+                if (key.overrides) |ov| if (std.mem.eql(u8, ov.focus_object orelse "", id)) return error.ObjectInUse;
+            }
+            for (s.anchors orelse &.{}) |anchor| if (std.mem.eql(u8, anchor.object_id orelse "", id)) return error.ObjectInUse;
+            s.objects = if (rest.len == 0) null else rest;
+        },
+        .upsert_object_keyframe, .delete_object_keyframe => {
+            const obj = try editObject(arena, s, args);
+            if (action == .delete_object_keyframe) {
+                obj.keyframes = try removeById(stage_mod.ObjectKeyframe, arena, obj.keyframes, id);
+                return;
+            }
+            var key = if (indexById(obj.keyframes, id)) |i| obj.keyframes[i] else stage_mod.ObjectKeyframe{ .id = id, .t_sec = playhead, .pose = obj.pose };
+            try patchFields(&key, args, .{ "t_sec", "easing" });
+            try patchFields(&key.pose, args, .{ "position", "rotation_deg", "uv_rect", "opacity" });
+            if (std.mem.eql(u8, key.easing, "hold")) key.bezier = null;
+            obj.keyframes = try upsert(stage_mod.ObjectKeyframe, arena, obj.keyframes, key);
+            if (key.pose.uv_rect != null or key.pose.opacity != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        },
+        .upsert_state, .delete_state => {
+            const states = if (args.contains("object_id")) &(try editObject(arena, s, args)).states else &s.states;
+            if (action == .delete_state) {
+                states.* = try removeById(stage_mod.UiState, arena, states.*, id);
+                return;
+            }
+            var state = if (indexById(states.*, id)) |i| states.*[i] else stage_mod.UiState{ .id = id, .t_sec = playhead, .source = "" };
+            try patchFields(&state, args, .{ "label", "t_sec", "source", "in_sec", "rate" });
+            if (state.source.len == 0) return error.MissingSource;
+            if (args.get("transition_type")) |v| state.transition.type = try readField([]const u8, v);
+            if (args.get("transition_duration_sec")) |v| state.transition.duration_sec = try readField(f64, v);
+            states.* = try upsert(stage_mod.UiState, arena, states.*, state);
+            if (state.in_sec != null or state.rate != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        },
+        .delete_keyframe => s.keyframes = try removeById(stage_mod.Keyframe, arena, s.keyframes, id),
+        .delete_cue => s.cues = try removeById(stage_mod.Cue, arena, s.cues, id),
+        .upsert_look => {
+            var look = if (s.findLook(id)) |lk| lk.* else stage_mod.NamedLook{ .id = id };
+            inline for (@typeInfo(stage_mod.NamedLook).@"struct".field_names) |field| {
+                if (comptime !std.mem.eql(u8, field, "id")) try patchFields(&look, args, .{field});
+            }
+            s.looks = try upsert(stage_mod.NamedLook, arena, s.looks orelse &.{}, look);
+            s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        },
+        .delete_look => {
+            const rest = try removeById(stage_mod.NamedLook, arena, s.looks orelse &.{}, id);
+            const keys = try arena.dupe(stage_mod.Keyframe, s.keyframes);
+            for (keys) |*key| {
+                if (!std.mem.eql(u8, key.look orelse "", id)) continue;
+                if (!(getBool(args, "force") orelse false)) return error.LookInUse;
+                key.look = null;
+            }
+            s.keyframes = keys;
+            s.looks = if (rest.len == 0) null else rest;
+        },
+    }
 }

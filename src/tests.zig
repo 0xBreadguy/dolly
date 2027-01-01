@@ -12504,3 +12504,101 @@ test "Issue #29: render overscan preserves centered framing, keeps off-frame DoF
         try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
     }
 }
+
+test "v0.5.1: object same-time cuts align on exact cut frame, shutter clamps across object cuts, and capture foley/starter polish" {
+    const allocator = std.testing.allocator;
+
+    // 1. Same-time object keyframe pair switches right-continuously on the exact cut timestamp
+    //    (matching camera cuts), never one frame late, and shutter subframes clamp to object cuts.
+    const obj_states = [_]stage_mod.UiState{
+        .{ .id = "card0", .t_sec = 0.0, .source = "frames/card.png" },
+    };
+    const obj_kfs = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "a_in", .t_sec = 0.0, .easing = "linear", .pose = .{ .position = .{ -0.5, 0.0, 0.2 } } },
+        .{ .id = "a_out", .t_sec = 1.0, .easing = "linear", .pose = .{ .position = .{ -0.2, 0.0, 0.2 } } },
+        .{ .id = "b_in", .t_sec = 1.0, .easing = "hold", .pose = .{ .position = .{ 0.8, 0.4, 0.6 }, .rotation_deg = .{ 0.0, 25.0, 0.0 } } },
+        .{ .id = "b_out", .t_sec = 2.0, .easing = "linear", .pose = .{ .position = .{ 1.0, 0.4, 0.6 }, .rotation_deg = .{ 0.0, 30.0, 0.0 } } },
+    };
+    const objs = [_]stage_mod.StageObject{.{
+        .id = "card",
+        .states = &obj_states,
+        .keyframes = &obj_kfs,
+    }};
+
+    const pre_cut = timeline_mod.evaluateObject(&objs[0], 1.0 - 1.0 / 60.0);
+    try std.testing.expect(pre_cut.pose.position[0] < 0.0);
+
+    const at_cut = timeline_mod.evaluateObject(&objs[0], 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), at_cut.pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), at_cut.pose.rotation_deg[1], 1e-5);
+
+    var s_obj = stage_mod.makePreset("obj-cut-shutter", .macro_reveal);
+    s_obj.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s_obj.objects = &objs;
+    // Camera has no cuts, only the object cuts at t=1.0: shutter subframes at t=1.0 must stay >= 1.0.
+    for (0..8) |si| {
+        const st_at = timeline_mod.shutterSubframeTimeInShot(&s_obj, 1.0, 60, 180.0, @intCast(si), 8);
+        try std.testing.expect(st_at >= 1.0);
+        const st_before = timeline_mod.shutterSubframeTimeInShot(&s_obj, 1.0 - 1.0 / 60.0, 60, 180.0, @intCast(si), 8);
+        try std.testing.expect(st_before < 1.0);
+    }
+
+    // 2. Capture replacing starter-only states strips starter `palette_tick` and scaffolds
+    //    `master.normalize = false` on foley-only stages (preserving `normalize = true` when a bed exists).
+    var starter_scored = stage_mod.makeScoredPreset("foley-only-capture", .macro_reveal);
+    // Strip the scored bed stems to test a plain foley-only stage with starter `palette_tick`.
+    starter_scored.audio = null;
+    var proj_foley = try TestProject.init(&starter_scored);
+    defer proj_foley.deinit();
+
+    const cap_states = [_]capture_mod.CapturedState{.{
+        .id = "ui",
+        .label = "UI Clip",
+        .rel_path = "frames/01-ui.mov",
+        .t_sec = 0.0,
+        .duration_sec = 3.0,
+        .is_clip = true,
+    }};
+    const cap_cues = [_]capture_mod.CapturedCue{
+        .{ .id = "ix.ui.click.001", .label = "Click", .t_sec = 0.5, .action_kind = "click", .clip_id = "ui" },
+    };
+    try capture_mod.syncCapturedStatesAndCuesIntoStageGuarded(
+        allocator,
+        proj_foley.dir_path,
+        1280,
+        720,
+        &cap_states,
+        &cap_cues,
+        60,
+        true,
+        .{ .keep = true },
+    );
+
+    var loaded_foley = try stage_mod.loadFromFile(allocator, proj_foley.stage_path);
+    defer loaded_foley.deinit();
+    try std.testing.expectEqual(false, loaded_foley.stage().audio.?.master.?.normalize);
+    for (loaded_foley.stage().cues) |c| {
+        try std.testing.expect(!std.mem.eql(u8, c.id, "palette_tick"));
+    }
+
+    // With an existing bed stem, `--foley` keeps `master.normalize = true`.
+    var with_bed = stage_mod.makeScoredPreset("foley-with-bed", .macro_reveal);
+    with_bed.audio.?.master = null;
+    var proj_bed = try TestProject.init(&with_bed);
+    defer proj_bed.deinit();
+
+    try capture_mod.syncCapturedStatesAndCuesIntoStageGuarded(
+        allocator,
+        proj_bed.dir_path,
+        1280,
+        720,
+        &cap_states,
+        &cap_cues,
+        60,
+        true,
+        .{ .keep = true },
+    );
+    var loaded_bed = try stage_mod.loadFromFile(allocator, proj_bed.stage_path);
+    defer loaded_bed.deinit();
+    try std.testing.expectEqual(true, loaded_bed.stage().audio.?.master.?.normalize);
+}

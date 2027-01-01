@@ -1215,6 +1215,7 @@ const CaptureOutput = struct {
 
 pub fn run(allocator: std.mem.Allocator, opts: CaptureOptions) !usize {
     const io = safe_fs.defaultIo();
+    try safe_fs.ensureDirPath(opts.project_dir);
     var frames_handle = try safe_fs.ensureSubdirNoSymlink(opts.project_dir, &.{"frames"});
     frames_handle.close(io);
     const frames_dir = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "frames" });
@@ -1421,11 +1422,13 @@ pub fn syncCapturedStatesAndCuesIntoStageGuarded(
     var new_cues: std.ArrayList(stage_mod.Cue) = .empty;
     defer new_cues.deinit(allocator);
 
-    // Preserve user-authored cues, stripping only prior auto-generated `state_cut` and `ix.*` cues.
+    // Preserve user-authored cues, stripping only prior auto-generated `state_cut` / `ix.*` cues
+    // (and the starter `palette_tick` cue when replacing untouched starter-only sample states).
     for (s.cues) |existing| {
         if (std.mem.eql(u8, existing.kind, "state_cut")) continue;
         if (std.mem.startsWith(u8, existing.id, "ix.")) continue;
         if (std.mem.startsWith(u8, existing.id, "ix_beat.")) continue;
+        if (all_prior_were_starters and std.mem.eql(u8, existing.id, "palette_tick") and std.mem.eql(u8, existing.kind, "audio_beat")) continue;
         try new_cues.append(allocator, existing);
     }
 
@@ -1501,10 +1504,12 @@ pub fn syncCapturedStatesAndCuesIntoStageGuarded(
             s.schema_version = stage_mod.SCHEMA_VERSION_V2;
         }
         var stems_list: std.ArrayList(stage_mod.AudioStem) = .empty;
+        var had_existing_non_foley = false;
         if (s.audio) |aud| {
             if (aud.stems) |existing_stems| {
                 for (existing_stems) |es| {
                     if (std.mem.eql(u8, es.id, "ui_keys") or std.mem.eql(u8, es.id, "ui_taps") or std.mem.eql(u8, es.id, "ui_confirm")) continue;
+                    had_existing_non_foley = true;
                     try stems_list.append(fa, es);
                 }
             }
@@ -1576,9 +1581,11 @@ pub fn syncCapturedStatesAndCuesIntoStageGuarded(
 
         const existing_master = if (s.audio) |a| a.master else null;
         const existing_reverb = if (s.audio) |a| a.reverb else null;
+        // Sparse UI clicks/keys alone cannot reach -16 LUFS without slamming the limiter, so
+        // scaffold foley-only stages with `normalize = false` until a bed/score stem is added.
         s.audio = .{
             .master = existing_master orelse stage_mod.AudioMaster{
-                .normalize = true,
+                .normalize = had_existing_non_foley,
                 .target_lufs = -16.0,
                 .ceiling_dbtp = -1.5,
                 .highpass_hz = 22.0,
@@ -1633,6 +1640,10 @@ pub fn syncCapturedStatesAndCuesIntoStageGuarded(
     s.cues = new_cues.items;
     s.surface.virtual_resolution = .{ logical_w, logical_h };
     try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    if (s.objects != null) {
+        std.log.warn("dolly capture: stage uses v0.3 objects[]; captured states were written to root states[] (move them into objects[0].states to render them).", .{});
+    }
 
     // Clean out unused starter sample frames ONLY when replacing starter sample states, ONLY when
     // the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames, and

@@ -180,6 +180,7 @@ package() {
 
   install -Dm644 "\${stage}/README.md" "\${pkgdir}/usr/share/doc/\${pkgname}/README.md"
   install -Dm644 "\${stage}/skills/dolly/SKILL.md" "\${pkgdir}/usr/share/doc/\${pkgname}/SKILL.md"
+  install -Dm644 "\${stage}/skills/dolly/references/film-recipes.md" "\${pkgdir}/usr/share/doc/\${pkgname}/references/film-recipes.md"
 }
 EOF
 

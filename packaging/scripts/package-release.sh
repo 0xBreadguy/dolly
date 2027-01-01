@@ -51,13 +51,14 @@ WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 STAGE_DIR="${WORK_DIR}/${ARCHIVE_NAME}"
-mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/skills/dolly" "${STAGE_DIR}/licenses"
+mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/skills/dolly/references" "${STAGE_DIR}/licenses"
 
 install -m 0755 "$BINARY" "${STAGE_DIR}/bin/dolly"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE"
 install -m 0644 "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${STAGE_DIR}/THIRD_PARTY_NOTICES.md"
 install -m 0644 "${REPO_ROOT}/README.md" "${STAGE_DIR}/README.md"
 install -m 0644 "${REPO_ROOT}/skills/dolly/SKILL.md" "${STAGE_DIR}/skills/dolly/SKILL.md"
+install -m 0644 "${REPO_ROOT}/skills/dolly/references/film-recipes.md" "${STAGE_DIR}/skills/dolly/references/film-recipes.md"
 install -m 0644 "${REPO_ROOT}/licenses/OFL-PlusJakartaSans.txt" "${STAGE_DIR}/licenses/OFL-PlusJakartaSans.txt"
 install -m 0644 "${REPO_ROOT}/licenses/OFL-JetBrainsMono.txt" "${STAGE_DIR}/licenses/OFL-JetBrainsMono.txt"
 
@@ -213,7 +214,7 @@ PY
     ;;
 esac
 
-for req in LICENSE THIRD_PARTY_NOTICES.md README.md skills/dolly/SKILL.md licenses/OFL-PlusJakartaSans.txt licenses/OFL-JetBrainsMono.txt; do
+for req in LICENSE THIRD_PARTY_NOTICES.md README.md skills/dolly/SKILL.md skills/dolly/references/film-recipes.md licenses/OFL-PlusJakartaSans.txt licenses/OFL-JetBrainsMono.txt; do
   if [[ ! -s "${STAGE_DIR}/${req}" ]]; then
     echo "ERROR: staged archive is missing required file '${req}'." >&2
     exit 1

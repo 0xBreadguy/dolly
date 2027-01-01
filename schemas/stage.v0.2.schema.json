@@ -57,7 +57,14 @@
         "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
         "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
         "focus_point_uv": { "$ref": "#/$defs/vec2" },
-        "max_coc_px": { "type": "number", "minimum": 0, "maximum": 96 }
+        "max_coc_px": { "type": "number", "minimum": 0, "maximum": 96 },
+        "overscan_px": {
+          "description": "Opt-in render overscan margin in 1080p height-scaled pixels (0..96) or \"auto\" (matches max_coc_px * (1 + |axial_ca|)) so near-field DoF halos and bloom don't pop at frame edges.",
+          "oneOf": [
+            { "type": "number", "minimum": 0, "maximum": 96 },
+            { "type": "string", "enum": ["auto"] }
+          ]
+        }
       }
     },
     "surface": {

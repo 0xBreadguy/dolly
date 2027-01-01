@@ -259,12 +259,92 @@ pub const StageSettings = struct {
     bezel_mm: f32 = 6.0,
 };
 
+pub const OverscanSpec = union(enum) {
+    auto,
+    px: f32,
+
+    pub fn eql(a: OverscanSpec, b: OverscanSpec) bool {
+        return switch (a) {
+            .auto => b == .auto,
+            .px => |va| switch (b) {
+                .px => |vb| va == vb,
+                .auto => false,
+            },
+        };
+    }
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!OverscanSpec {
+        const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+        defer switch (token) {
+            .allocated_string, .allocated_number => |slice| allocator.free(slice),
+            else => {},
+        };
+        return switch (token) {
+            .string, .allocated_string => |s| {
+                if (std.mem.eql(u8, s, "auto")) return .auto;
+                return error.InvalidEnumTag;
+            },
+            .number, .allocated_number => |s| {
+                const v = std.fmt.parseFloat(f32, s) catch return error.InvalidNumber;
+                if (!std.math.isFinite(v)) return error.InvalidNumber;
+                return .{ .px = v };
+            },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonParseFromValue(
+        _: std.mem.Allocator,
+        source: std.json.Value,
+        _: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!OverscanSpec {
+        return switch (source) {
+            .string => |s| if (std.mem.eql(u8, s, "auto")) .auto else error.InvalidEnumTag,
+            .integer => |i| .{ .px = @floatFromInt(i) },
+            .float => |f| if (std.math.isFinite(f)) .{ .px = @floatCast(f) } else error.InvalidNumber,
+            .number_string => |s| blk: {
+                const v = std.fmt.parseFloat(f32, s) catch return error.InvalidNumber;
+                if (!std.math.isFinite(v)) return error.InvalidNumber;
+                break :blk .{ .px = v };
+            },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonStringify(self: OverscanSpec, jw: anytype) !void {
+        switch (self) {
+            .auto => try jw.write("auto"),
+            .px => |v| try jw.write(v),
+        }
+    }
+};
+
 pub const LensSettings = struct {
     focal_length_mm: f32 = 85.0,
     aperture_fstop: f32 = 1.8,
     focus_distance_m: f32 = 0.72,
     focus_point_uv: ?[2]f32 = null,
     max_coc_px: f32 = 46.0,
+    /// Optional render overscan margin in 1080p height-scaled pixels (`0..96`) or `"auto"`
+    /// (matches `max_coc_px * (1 + |axial_ca|)`). Omitted when unset/0 so default stages
+    /// remain byte-identical and zero-cost.
+    overscan_px: ?OverscanSpec = null,
+
+    /// Effective overscan margin in 1080p height-scaled pixels (`0` when unset or `0`).
+    pub fn effectiveOverscan1080p(self: LensSettings, axial_ca: f32) f32 {
+        const spec = self.overscan_px orelse return 0.0;
+        return switch (spec) {
+            .auto => if (!std.math.isFinite(self.max_coc_px) or self.max_coc_px <= 0.0)
+                0.0
+            else
+                std.math.clamp(self.max_coc_px * (1.0 + @abs(axial_ca)), 0.0, 128.0),
+            .px => |v| if (!std.math.isFinite(v) or v <= 0.0) 0.0 else std.math.clamp(v, 0.0, 96.0),
+        };
+    }
 };
 
 pub const SurfaceSettings = struct {
@@ -756,6 +836,15 @@ pub const Stage = struct {
         }
         _ = try BackgroundMode.fromString(self.stage.background_mode);
         _ = try SubpixelLayout.fromString(self.surface.subpixel_layout);
+        if (self.lens.overscan_px) |ov| {
+            switch (ov) {
+                .auto => {},
+                .px => |v| {
+                    if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+                    if (v < 0.0 or v > 96.0) return error.InvalidOverscan;
+                },
+            }
+        }
         if (self.surface.alpha_mode) |am| _ = try AlphaMode.fromString(am);
         if (self.surface.mask) |m| {
             if (m.len == 0) return error.InvalidMaskPath;
@@ -1011,6 +1100,20 @@ pub const Stage = struct {
 
     pub fn totalFrames(self: *const Stage) u64 {
         return totalFramesFor(self.meta.duration_sec, self.meta.fps);
+    }
+
+    /// Peak `|axial_ca|` across base `film.axial_ca` and keyframe overrides so `"auto"` overscan
+    /// covers the full timeline without mid-render FBO reallocation.
+    pub fn maxAxialCa(self: *const Stage) f32 {
+        var peak: f32 = if (std.math.isFinite(self.film.axial_ca)) @abs(self.film.axial_ca) else 0.0;
+        for (self.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.axial_ca) |a| {
+                    if (std.math.isFinite(a)) peak = @max(peak, @abs(a));
+                }
+            }
+        }
+        return peak;
     }
 };
 

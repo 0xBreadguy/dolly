@@ -139,7 +139,11 @@ pub fn verticalFovRad(focal_length_mm: f32) f32 {
 }
 
 pub fn perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) Mat4 {
-    const f = 1.0 / @tan(fov_y_rad * 0.5);
+    return perspectiveFromHalfTan(@tan(fov_y_rad * 0.5), aspect, near, far);
+}
+
+pub fn perspectiveFromHalfTan(half_tan_y: f32, aspect: f32, near: f32, far: f32) Mat4 {
+    const f = 1.0 / half_tan_y;
     const nf = 1.0 / (near - far);
     return .{
         f / aspect, 0, 0,                     0,

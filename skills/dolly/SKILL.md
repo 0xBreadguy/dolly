@@ -64,7 +64,7 @@ Always follow **Look -> Direct -> Check -> Calibrate -> Render & Verify**:
 
 1. **Look first.** Call `get_stage` to read `stage.json` and the full parameter catalog (exact dotted names, ranges, current values). Call `snapshot` with `png_path` and **open the PNG** — telemetry alone does not tell you whether text is legible or framing works.
 2. **Direct.** `seek` to the target moment (`t_sec`, `frame`, `state_id`, `keyframe_id`, or `cue_id`), then use `act`:
-   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `film.bloom_intensity`, `film.shutter_angle_deg`, `film.shutter_samples`, `surface.subpixel_layout`, `surface.pixel_gap`, etc.) + `value` (+ optional `apply_to_keyframes`).
+   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `lens.overscan_px`, `film.bloom_intensity`, `film.shutter_angle_deg`, `film.shutter_samples`, `surface.subpixel_layout`, `surface.pixel_gap`, etc.) + `value` (+ optional `apply_to_keyframes`). Set `lens.overscan_px` to `0..96` (1080p height-scaled px) or `"auto"` when defocused objects enter/exit the frame edge so near-field bokeh halos and bloom don't pop on exit.
    - `click_to_focus`: `uv: [u, v]` in `0..1` **or** framing-independent `virtual_px: [x, y]` (UI-plane pixels) to focus onto the UI plane.
    - `set_loupe`: `enabled` (bool), `uv: [u, v]` **or** `virtual_px: [x, y]` — toggle and aim the 6× Glass Witness optical subpixel loupe deterministically without touching `stage.json`, returning `loupe` optical telemetry (`uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`).
    - `apply_preset`: `macro_reveal`, `cinematic_orbit`, `focus_rack`, or `hero_tilt`.

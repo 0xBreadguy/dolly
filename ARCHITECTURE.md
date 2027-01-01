@@ -168,6 +168,8 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
   - Thin-lens formula (with focal length $f$ in meters, f-stop $N$, focus distance $S_1$, fragment depth $S_2$, sensor height $H_s = 0.024\text{ m}$ full-frame 35mm):
     $$\text{CoC}_{\text{signed}} = \frac{f^2}{N \cdot (S_1 - f)} \cdot \frac{S_2 - S_1}{S_2} \cdot \frac{\text{viewportHeightPx}}{H_s}$$
   - Clamped to `[-max_coc_px, +max_coc_px]` where `max_coc_px` scales linearly with `viewportHeightPx / 1080.0` so 1080p preview and 2160p 4K render produce identical blur framing.
+- **Opt-In Overscan (`lens.overscan_px`):**
+  - Default `0` / omitted (zero-cost, byte-identical). When set to `0..96` (1080p height-scaled pixels) or `"auto"` (`max_coc_px * (1 + |axial_ca|)`), Passes 1–3 expand their FBOs to `(W + 2m) × (H + 2m)` with a compensated projection frustum (`half_tan_y * (H + 2m) / H`, `aspect = (W + 2m) / (H + 2m)`, CPU-clipped by `clipPlaneQuadToFrustum` against the overscanned frustum) so interior pixels sample identical camera rays, angular pitch, CoC, and IGN jitter, while off-frame near-field geometry and bright highlights spill smooth bokeh halos and bloom across the frame edge instead of popping on exit. Pass 4 (`COMPOSITE_FRAG`), `--mode passes`, `--mode stage`, and the Glass Witness loupe crop cleanly back to the inner `W × H` output frame.
 - **Spiral Gather:**
   - `GOLDEN_ANGLE = 2.399963229728653`
   - Sample radius $r_i = \sqrt{(i + 0.5) / N_{\text{taps}}} \cdot R_{\max}$, angle $\theta_i = i \cdot \text{GOLDEN\_ANGLE}$.

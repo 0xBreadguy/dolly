@@ -3,6 +3,7 @@ zig-pkg/
 zig-out/
 out/
 .crumb/
+.tear-failures/
 *.mp4
 *.mov
 .DS_Store

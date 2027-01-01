@@ -1465,10 +1465,12 @@ pub const LiveStudioHost = struct {
 
             var lbl_buf: [64]u8 = undefined;
             const batch_lbl = domain.formatActUndoLabel(&lbl_buf, args);
+            const was_dirty = self.app.session.dirty;
             self.app.beginAgentBatch(batch_lbl);
             var act_committed = false;
             defer if (!act_committed) {
                 _ = self.app.rollbackAgentBatch();
+                if (!was_dirty) self.app.session.dirty = false;
             };
 
             var loupe_state = self.liveLoupeState();

@@ -25,6 +25,7 @@ zig build test                    # all tests (src/tests.zig), no display needed
 zig build test -Dtest-filter=M4a  # only tests whose names contain "M4a"
 DOLLY_TEST_STRICT=1 zig build test --summary all   # what CI runs: missing GPU context or ffmpeg fails instead of skipping
 zig build -Doptimize=ReleaseFast  # desktop binary at zig-out/bin/dolly (needs SDL3)
+zig build tear-host && tear test test/tear/dolly_mcp.tear.ts  # opt-in CPU-only Co-Director MCP model test (requires `tear` + Bun)
 zig fmt --check build.zig build.zig.zon src   # CI fails on unformatted code
 ```
 

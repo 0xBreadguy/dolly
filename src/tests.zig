@@ -9449,6 +9449,32 @@ test "MCP headless kiln_act surfaces flushSave failure and rolls back in-memory 
     var disk = try stage_mod.loadFromFile(allocator, stage_path);
     defer disk.deinit();
     try std.testing.expectApproxEqAbs(orig_focal, disk.stage().lens.focal_length_mm, 1e-4);
+
+    // `act set_param` and `act set_meta` must also roll back in-memory state and clear `dirty`
+    // when `flushSave()` fails, leaving subsequent read-only `kiln_snapshot` calls healthy.
+    const orig_dur = srv.session.current.meta.duration_sec;
+    {
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_param\",\"param\":\"lens.focal_length_mm\",\"value\":92}");
+        defer r.deinit();
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.find(u8, r.text, "SymlinkNotAllowed") != null);
+        try std.testing.expectApproxEqAbs(orig_focal, srv.session.current.lens.focal_length_mm, 1e-4);
+        try std.testing.expect(!srv.session.dirty);
+    }
+    {
+        var r = try wsmCallTool(&srv, "act", "{\"action\":\"set_meta\",\"duration_sec\":6.0}");
+        defer r.deinit();
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.find(u8, r.text, "SymlinkNotAllowed") != null);
+        try std.testing.expectApproxEqAbs(orig_dur, srv.session.current.meta.duration_sec, 1e-4);
+        try std.testing.expect(!srv.session.dirty);
+    }
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.find(u8, r.text, "\"ok\":false") == null);
+    }
 }
 
 test "Issues #27 & #28: 4K DoF halo matches 1080p reach and transparent edge alpha falls off monotonically" {

@@ -88,6 +88,37 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit and headless EGL/CGL/Studio tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // Opt-in CPU-only tear stateful model host (kept out of default install and `zig build test`).
+    const dolly_mod = b.createModule(.{
+        .root_source_file = b.path("src/tear_root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    dolly_mod.addImport("kiln", kiln_mod);
+    dolly_mod.addImport("kiln-behaviors", kiln_behaviors_mod);
+    dolly_mod.addImport("kiln-agent", kiln_agent_mod);
+    dolly_mod.addOptions("build_options", build_options);
+    dolly_mod.addAnonymousImport("studio_atlas", .{ .root_source_file = studio_atlas });
+
+    const tear_host_mod = b.createModule(.{
+        .root_source_file = b.path("test/tear/host.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    tear_host_mod.addImport("kiln", kiln_mod);
+    tear_host_mod.addImport("dolly", dolly_mod);
+
+    const tear_host = b.addExecutable(.{
+        .name = "dolly-tear-host",
+        .root_module = tear_host_mod,
+    });
+    kiln_build.linkHeadless(tear_host, b.graph.host);
+    linkPng(b, tear_host, b.graph.host, false);
+    linkMacosObjc(tear_host, b.graph.host);
+    b.step("tear-host", "Install the CPU-only tear test host").dependOn(&b.addInstallArtifact(tear_host, .{}).step);
 }
 
 fn dirExists(io: std.Io, path: []const u8) bool {

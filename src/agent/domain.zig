@@ -444,11 +444,17 @@ pub fn executeAct(
         const prev_surface = s.surface;
         const prev_film = s.film;
         const prev_stage = s.stage;
+        const prev_dirty = session.dirty;
+        const prev_status = session.status_label;
+        const prev_revision = session.revision;
         errdefer {
             s.lens = prev_lens;
             s.surface = prev_surface;
             s.film = prev_film;
             s.stage = prev_stage;
+            session.dirty = prev_dirty;
+            session.status_label = prev_status;
+            session.revision = prev_revision;
         }
         try applyStageParam(s, param, val);
         const apply_to_kfs = getBool(args, "apply_to_keyframes") orelse false;
@@ -529,7 +535,15 @@ pub fn executeAct(
 
         if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);
         const prev_lens = s.lens;
-        errdefer s.lens = prev_lens;
+        const prev_dirty = session.dirty;
+        const prev_status = session.status_label;
+        const prev_revision = session.revision;
+        errdefer {
+            s.lens = prev_lens;
+            session.dirty = prev_dirty;
+            session.status_label = prev_status;
+            session.revision = prev_revision;
+        }
         s.lens.focus_distance_m = focus_dist;
         s.lens.focus_point_uv = focus_plane_uv;
         if (getBool(args, "apply_to_keyframes") orelse true) {
@@ -644,6 +658,18 @@ pub fn executeAct(
             return .{ .mutated_stage = false, .warning = warning };
         }
         if (record_checkpoint) session.checkpointWithSource("set_meta", .agent);
+        const prev_dur = s.meta.duration_sec;
+        const prev_fps = s.meta.fps;
+        const prev_dirty = session.dirty;
+        const prev_status = session.status_label;
+        const prev_revision = session.revision;
+        errdefer {
+            s.meta.duration_sec = prev_dur;
+            s.meta.fps = prev_fps;
+            session.dirty = prev_dirty;
+            session.status_label = prev_status;
+            session.revision = prev_revision;
+        }
         s.meta.duration_sec = next_dur;
         s.meta.fps = next_fps;
         session.markDirty();
@@ -898,6 +924,18 @@ fn actSetAudioMaster(
     if (getFloat(args, "highpass_hz")) |v| m.highpass_hz = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 120.0);
     if (getFloat(args, "fade_out_sec")) |v| m.fade_out_sec = std.math.clamp(@as(f32, @floatCast(v)), 0.0, 10.0);
     if (record_checkpoint) session.checkpointWithSource("edit audio master", .agent);
+    const prev_schema = session.current.schema_version;
+    const prev_master = session.current.audio.?.master;
+    const prev_dirty = session.dirty;
+    const prev_status = session.status_label;
+    const prev_revision = session.revision;
+    errdefer {
+        session.current.schema_version = prev_schema;
+        session.current.audio.?.master = prev_master;
+        session.dirty = prev_dirty;
+        session.status_label = prev_status;
+        session.revision = prev_revision;
+    }
     session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
     session.current.audio.?.master = m;
     session.markDirty();

@@ -53,6 +53,85 @@ pub fn mulMat4(a: Mat4, b: Mat4) Mat4 {
     return out;
 }
 
+/// Multiplies two `Mat4` matrices in `f64` and rounds once to `f32`.
+/// When `b` is the identity matrix, the result is bit-identical to `a`.
+pub fn mulMat4F64ToF32(a: Mat4, b: Mat4) Mat4 {
+    var out: Mat4 = @splat(0);
+    for (0..4) |col| {
+        for (0..4) |row| {
+            var sum: f64 = 0.0;
+            for (0..4) |k| {
+                sum += @as(f64, a[k * 4 + row]) * @as(f64, b[col * 4 + k]);
+            }
+            out[col * 4 + row] = @floatCast(sum);
+        }
+    }
+    return out;
+}
+
+pub fn identityMat4() Mat4 {
+    return .{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+}
+
+/// Builds a rigid local-to-world transform `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)` in `f64`
+/// (with `rotation_deg = [rx, ry, rz]` in right-handed degrees) and rounds once to `f32`.
+/// Zero position and zero rotation produce the exact identity matrix.
+pub fn modelMatrixFromPose(position: Vec3, rotation_deg: Vec3) Mat4 {
+    const deg_to_rad: f64 = std.math.pi / 180.0;
+    const rx: f64 = @as(f64, rotation_deg[0]) * deg_to_rad;
+    const ry: f64 = @as(f64, rotation_deg[1]) * deg_to_rad;
+    const rz: f64 = @as(f64, rotation_deg[2]) * deg_to_rad;
+
+    const cx: f64 = if (rotation_deg[0] == 0.0) 1.0 else @cos(rx);
+    const sx: f64 = if (rotation_deg[0] == 0.0) 0.0 else @sin(rx);
+    const cy: f64 = if (rotation_deg[1] == 0.0) 1.0 else @cos(ry);
+    const sy: f64 = if (rotation_deg[1] == 0.0) 0.0 else @sin(ry);
+    const cz: f64 = if (rotation_deg[2] == 0.0) 1.0 else @cos(rz);
+    const sz: f64 = if (rotation_deg[2] == 0.0) 0.0 else @sin(rz);
+
+    // R = Ry * Rx * Rz (column-major):
+    // Col 0 (local +X): (cy*cz + sy*sx*sz, cx*sz, -sy*cz + cy*sx*sz)
+    // Col 1 (local +Y): (-cy*sz + sy*sx*cz, cx*cz, sy*sz + cy*sx*cz)
+    // Col 2 (local +Z): (sy*cx, -sx, cy*cx)
+    const r00 = cy * cz + sy * sx * sz;
+    const r10 = cx * sz;
+    const r20 = -sy * cz + cy * sx * sz;
+
+    const r01 = -cy * sz + sy * sx * cz;
+    const r11 = cx * cz;
+    const r21 = sy * sz + cy * sx * cz;
+
+    const r02 = sy * cx;
+    const r12 = -sx;
+    const r22 = cy * cx;
+
+    return .{
+        @floatCast(r00), @floatCast(r10), @floatCast(r20), 0.0,
+        @floatCast(r01), @floatCast(r11), @floatCast(r21), 0.0,
+        @floatCast(r02), @floatCast(r12), @floatCast(r22), 0.0,
+        position[0],     position[1],     position[2],     1.0,
+    };
+}
+
+/// Returns the world-space normal (`M * (0, 0, 1, 0)`) of a rigidly posed plane.
+pub fn planeNormalFromModel(model: Mat4) Vec3 {
+    return normalize(.{ model[8], model[9], model[10] });
+}
+
+/// Transforms a 3D point `(p, 1)` by a column-major `Mat4`.
+pub fn transformPoint(m: Mat4, p: Vec3) Vec3 {
+    return .{
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    };
+}
+
 /// Convert physical focal length (mm) on a 24mm full-frame vertical gate to vertical FOV (radians).
 pub fn verticalFovRad(focal_length_mm: f32) f32 {
     const f = @max(8.0, focal_length_mm);
@@ -145,6 +224,57 @@ pub fn raycastUiPlane(
     const u = hit[0] / plane_w + 0.5;
     const v = 0.5 - hit[1] / plane_h;
     // Camera-space view Z depth along forward axis (matches shader linearViewDepth)
+    const view_depth = dot(sub(hit, eye), fwd);
+    return .{
+        .distance_m = @max(0.05, view_depth),
+        .plane_uv = .{ u, v },
+        .inside_plane = u >= 0.0 and u <= 1.0 and v >= 0.0 and v <= 1.0,
+    };
+}
+
+/// Raycast from viewport normalized UV onto an arbitrarily posed 3D UI plane (`model` rigid transform).
+pub fn raycastTransformedPlane(
+    eye: Vec3,
+    target: Vec3,
+    roll_deg: f32,
+    focal_length_mm: f32,
+    aspect: f32,
+    viewport_uv: [2]f32,
+    model: Mat4,
+    plane_w: f32,
+    plane_h: f32,
+) ?FocusHit {
+    const view = lookAtWithRoll(eye, target, roll_deg);
+    const right = Vec3{ view[0], view[4], view[8] };
+    const up = Vec3{ view[1], view[5], view[9] };
+    const fwd = Vec3{ -view[2], -view[6], -view[10] };
+
+    const half_h = @tan(verticalFovRad(focal_length_mm) * 0.5);
+    const half_w = half_h * aspect;
+    const ndc_x = viewport_uv[0] * 2.0 - 1.0;
+    const ndc_y = 1.0 - viewport_uv[1] * 2.0;
+
+    const ray_dir = normalize(add(
+        fwd,
+        add(scale(right, ndc_x * half_w), scale(up, ndc_y * half_h)),
+    ));
+
+    const center = Vec3{ model[12], model[13], model[14] };
+    const axis_x = Vec3{ model[0], model[1], model[2] };
+    const axis_y = Vec3{ model[4], model[5], model[6] };
+    const normal = planeNormalFromModel(model);
+
+    const denom = dot(ray_dir, normal);
+    if (@abs(denom) < 1e-6) return null;
+    const t = dot(sub(center, eye), normal) / denom;
+    if (t <= 0.01) return null;
+
+    const hit = add(eye, scale(ray_dir, t));
+    const local = sub(hit, center);
+    const lx = dot(local, axis_x);
+    const ly = dot(local, axis_y);
+    const u = lx / @max(1e-5, plane_w) + 0.5;
+    const v = 0.5 - ly / @max(1e-5, plane_h);
     const view_depth = dot(sub(hit, eye), fwd);
     return .{
         .distance_m = @max(0.05, view_depth),

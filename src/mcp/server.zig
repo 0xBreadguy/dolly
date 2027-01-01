@@ -74,7 +74,7 @@ pub const McpServer = struct {
     prog_cache: kiln.gfx.shaders.ProgramCache = undefined,
     pipeline: pipe_mod.Pipeline = .{},
     pipeline_ready: bool = false,
-    media: ?video_source.StateMediaSet = null,
+    media: ?video_source.SceneMediaSet = null,
     tex_sources_hash: u64 = 0,
 
     // Lazy headless StudioApp + driver for headless `kiln_*` built-in semantic tools:
@@ -979,12 +979,12 @@ pub const McpServer = struct {
                     }
                     const eval = domain.evalAt(&self.session, self.playhead_sec);
                     if (app.vp.media) |*m| {
-                        try m.updateForEval(self.session.current.states, &eval);
+                        try m.updateForEval(&self.session.current, &eval);
                     }
-                    const out = app.vp.pipeline.renderFrameWithStageCam(
+                    const out = app.vp.pipeline.renderSceneWithStageCam(
                         &self.session.current,
                         &eval,
-                        app.vp.media.?.textures,
+                        &app.vp.media.?,
                         req_mode,
                         .{ .dof_taps = taps },
                         false,
@@ -995,12 +995,12 @@ pub const McpServer = struct {
                     try self.ensureGpu(w, h);
                     const eval = domain.evalAt(&self.session, self.playhead_sec);
                     if (self.media) |*m| {
-                        try m.updateForEval(self.session.current.states, &eval);
+                        try m.updateForEval(&self.session.current, &eval);
                     }
-                    const out = self.pipeline.renderFrameWithStageCam(
+                    const out = self.pipeline.renderSceneWithStageCam(
                         &self.session.current,
                         &eval,
-                        self.media.?.textures,
+                        &self.media.?,
                         req_mode,
                         .{ .dof_taps = taps },
                         false,
@@ -1200,12 +1200,11 @@ pub const McpServer = struct {
                 m.deinit(true);
                 self.media = null;
             }
-            const next_media = try video_source.StateMediaSet.init(
+            const next_media = try video_source.SceneMediaSet.init(
                 self.allocator,
                 self.session.project_dir,
-                self.session.current.states,
+                &self.session.current,
                 self.caps,
-                self.session.current.meta.fps,
                 false,
             );
             self.session.plane_aspect = next_media.planeAspect();

@@ -171,16 +171,25 @@ fn resolveHitEvents(
     const dur = s.meta.duration_sec;
     for (at) |spec| {
         if (std.mem.eql(u8, spec, "state:*") or std.mem.eql(u8, spec, "states")) {
-            for (s.states) |st| {
+            for (s.primaryStates()) |st| {
                 if (st.t_sec >= 0.0 and st.t_sec < dur) {
                     try list.append(allocator, .{ .t_sec = st.t_sec, .trigger_key = fnv1a64(st.id) ^ 0x5354_4154_0001 });
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "state:")) {
             const target = spec["state:".len..];
-            for (s.states) |st| {
+            for (s.primaryStates()) |st| {
                 if (std.mem.eql(u8, st.id, target) and st.t_sec >= 0.0 and st.t_sec < dur) {
                     try list.append(allocator, .{ .t_sec = st.t_sec, .trigger_key = fnv1a64(st.id) ^ 0x5354_4154_0001 });
+                }
+            }
+            if (s.objects) |objs| {
+                for (objs[1..]) |obj| {
+                    for (obj.states) |st| {
+                        if (std.mem.eql(u8, st.id, target) and st.t_sec >= 0.0 and st.t_sec < dur) {
+                            try list.append(allocator, .{ .t_sec = st.t_sec, .trigger_key = fnv1a64(st.id) ^ 0x5354_4154_0001 });
+                        }
+                    }
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "cue:")) {

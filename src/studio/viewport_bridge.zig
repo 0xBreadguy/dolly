@@ -239,7 +239,7 @@ pub const DollyViewport = struct {
     content_epoch: u64 = 0,
     pipeline: pipe_mod.Pipeline = .{},
     pipeline_ready: bool = false,
-    media: ?video_source.StateMediaSet = null,
+    media: ?video_source.SceneMediaSet = null,
     loaded_revision: u64 = 0,
     loaded_sources_hash: u64 = 0,
     plane_aspect: f32 = 16.0 / 9.0,
@@ -413,14 +413,20 @@ pub const DollyViewport = struct {
                 return false;
             };
         }
-        return if (self.media) |m| m.textures.len > 0 else false;
+        return if (self.media) |*m| m.hasMedia() else false;
     }
 
     fn reloadStateTextures(self: *DollyViewport, caps: gl_mod.GlCaps) !void {
         const s = &self.session.current;
-        // Skip media re-load for slider edits, but reload whenever state count, paths, or file mtimes change!
-        if (self.media != null and
-            self.media.?.textures.len == s.states.len and
+        // Skip media re-load for slider edits, but reload whenever states/objects/masks or file mtimes change!
+        const count_matches = if (self.media) |*m|
+            if (s.objects) |objs|
+                m.objects.len == objs.len
+            else
+                (m.legacy != null and m.legacy.?.states.textures.len == s.states.len)
+        else
+            false;
+        if (count_matches and
             self.loaded_revision != 0 and
             self.loaded_sources_hash == self.session.sources_hash)
         {
@@ -433,12 +439,11 @@ pub const DollyViewport = struct {
             self.media = null;
         }
 
-        const next_media = try video_source.StateMediaSet.init(
+        const next_media = try video_source.SceneMediaSet.init(
             self.allocator,
             self.session.project_dir,
-            s.states,
+            s,
             caps,
-            s.meta.fps,
             false,
         );
         self.plane_aspect = next_media.planeAspect();
@@ -467,15 +472,15 @@ pub const DollyViewport = struct {
 
         const eval = self.currentEval();
         if (self.media) |*m| {
-            m.updateForEval(self.session.current.states, &eval) catch |err| {
+            m.updateForEval(&self.session.current, &eval) catch |err| {
                 std.log.warn("Dolly video state update failed: {}", .{err});
             };
         }
         const taps: u32 = if (vp.headless and vp.physical.w >= 3840) 256 else self.interactive_dof_taps;
-        const out = self.pipeline.renderFrameWithStageCam(
+        const out = self.pipeline.renderSceneWithStageCam(
             &self.session.current,
             &eval,
-            self.media.?.textures,
+            &self.media.?,
             self.mode,
             .{ .dof_taps = taps },
             false,
@@ -537,18 +542,49 @@ pub const DollyViewport = struct {
                         self.triggerGhostReticle(input.uv);
                     }
                     const eval = self.currentEval();
-                    const plane_w = self.session.current.stage.plane_width_m;
-                    const plane_h = plane_w / @max(0.1, self.plane_aspect);
-                    if (cam_mod.raycastUiPlane(
-                        eval.camera_pos,
-                        eval.camera_target,
-                        eval.roll_deg,
-                        eval.focal_length_mm,
-                        self.last_vp_aspect,
-                        input.uv,
-                        plane_w,
-                        plane_h,
-                    )) |hit| {
+                    const hit_opt: ?cam_mod.FocusHit = blk_hit: {
+                        if (self.session.current.objects) |objs| {
+                            var best: ?cam_mod.FocusHit = null;
+                            for (objs, 0..) |*obj, oi| {
+                                const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+                                const ow = obj.effectivePlaneWidth(self.session.current.stage);
+                                const o_asp = if (self.media) |*m|
+                                    (if (oi < m.objects.len) m.objects[oi].states.planeAspect() else self.plane_aspect)
+                                else
+                                    self.plane_aspect;
+                                const oh = ow / @max(0.1, o_asp);
+                                if (cam_mod.raycastTransformedPlane(
+                                    eval.camera_pos,
+                                    eval.camera_target,
+                                    eval.roll_deg,
+                                    eval.focal_length_mm,
+                                    self.last_vp_aspect,
+                                    input.uv,
+                                    oe.model,
+                                    ow,
+                                    oh,
+                                )) |h| {
+                                    if (h.inside_plane) {
+                                        if (best == null or h.distance_m < best.?.distance_m) best = h;
+                                    }
+                                }
+                            }
+                            if (best != null) break :blk_hit best;
+                        }
+                        const plane_w = self.session.current.stage.plane_width_m;
+                        const plane_h = plane_w / @max(0.1, self.plane_aspect);
+                        break :blk_hit cam_mod.raycastUiPlane(
+                            eval.camera_pos,
+                            eval.camera_target,
+                            eval.roll_deg,
+                            eval.focal_length_mm,
+                            self.last_vp_aspect,
+                            input.uv,
+                            plane_w,
+                            plane_h,
+                        );
+                    };
+                    if (hit_opt) |hit| {
                         self.focus_spring.setTarget(hit.distance_m, false);
                         self.focus_override_active = true;
                         self.last_click_uv = input.uv;

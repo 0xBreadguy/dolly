@@ -402,19 +402,103 @@ fn initVideoReadbackRing(
     }
 }
 
-fn videoFrameForState(media: *const video_source.StateMediaSet, idx: usize) ?u64 {
-    return media.uploadedContentKey(idx);
-}
-
 fn videoFrameKeysForEval(
-    media: *const video_source.StateMediaSet,
+    media: *const video_source.SceneMediaSet,
     eval: *const timeline_mod.EvaluatedFrame,
 ) pipe_mod.VideoFrameKeys {
-    return .{
-        .curr_frame = videoFrameForState(media, eval.curr_state_idx),
-        .next_frame = if (eval.transition_mix > 0.001) videoFrameForState(media, eval.next_state_idx) else null,
-    };
+    if (media.legacy) |*leg| {
+        return .{
+            .curr_frame = leg.states.videoFrameForState(eval.curr_state_idx),
+            .next_frame = if (eval.transition_mix > 0.001) leg.states.videoFrameForState(eval.next_state_idx) else null,
+        };
+    }
+    return .{};
 }
+
+const ObjectFileHashes = struct {
+    states: [][32]u8,
+    mask: ?[32]u8 = null,
+};
+
+const SceneFileHashes = struct {
+    legacy_states: [][32]u8 = &.{},
+    legacy_mask: ?[32]u8 = null,
+    objects: []ObjectFileHashes = &.{},
+
+    fn compute(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, s: *const stage_mod.Stage) !SceneFileHashes {
+        if (s.objects) |objs| {
+            var arr = try allocator.alloc(ObjectFileHashes, objs.len);
+            var built: usize = 0;
+            errdefer {
+                for (arr[0..built]) |oh| allocator.free(oh.states);
+                allocator.free(arr);
+            }
+            for (objs, 0..) |*obj, oi| {
+                const st_hashes = try allocator.alloc([32]u8, obj.states.len);
+                errdefer allocator.free(st_hashes);
+                for (obj.states, 0..) |st, si| {
+                    const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, st.source });
+                    defer allocator.free(full);
+                    st_hashes[si] = try hashFileSha256(io, full);
+                }
+                var mask_h: ?[32]u8 = null;
+                if (obj.effectiveMask(s.surface)) |mrel| {
+                    const full_m = try std.Io.Dir.path.join(allocator, &.{ project_dir, mrel });
+                    defer allocator.free(full_m);
+                    mask_h = try hashFileSha256(io, full_m);
+                }
+                arr[oi] = .{ .states = st_hashes, .mask = mask_h };
+                built += 1;
+            }
+            return .{ .objects = arr };
+        }
+
+        const st_hashes = try allocator.alloc([32]u8, s.states.len);
+        errdefer allocator.free(st_hashes);
+        for (s.states, 0..) |st, idx| {
+            const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, st.source });
+            defer allocator.free(full);
+            st_hashes[idx] = try hashFileSha256(io, full);
+        }
+        var mask_h: ?[32]u8 = null;
+        if (s.surface.mask) |mrel| {
+            const full_m = try std.Io.Dir.path.join(allocator, &.{ project_dir, mrel });
+            defer allocator.free(full_m);
+            mask_h = try hashFileSha256(io, full_m);
+        }
+        return .{ .legacy_states = st_hashes, .legacy_mask = mask_h };
+    }
+
+    fn eql(self: *const SceneFileHashes, other: *const SceneFileHashes) bool {
+        if (self.legacy_states.len != other.legacy_states.len) return false;
+        for (self.legacy_states, other.legacy_states) |a, b| {
+            if (!std.mem.eql(u8, &a, &b)) return false;
+        }
+        if ((self.legacy_mask == null) != (other.legacy_mask == null)) return false;
+        if (self.legacy_mask) |a| {
+            if (!std.mem.eql(u8, &a, &other.legacy_mask.?)) return false;
+        }
+        if (self.objects.len != other.objects.len) return false;
+        for (self.objects, other.objects) |oa, ob| {
+            if (oa.states.len != ob.states.len) return false;
+            for (oa.states, ob.states) |a, b| {
+                if (!std.mem.eql(u8, &a, &b)) return false;
+            }
+            if ((oa.mask == null) != (ob.mask == null)) return false;
+            if (oa.mask) |a| {
+                if (!std.mem.eql(u8, &a, &ob.mask.?)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn deinit(self: *SceneFileHashes, allocator: std.mem.Allocator) void {
+        if (self.legacy_states.len > 0) allocator.free(self.legacy_states);
+        for (self.objects) |oh| allocator.free(oh.states);
+        if (self.objects.len > 0) allocator.free(self.objects);
+        self.* = .{};
+    }
+};
 
 /// Lexically resolves relative target paths against the current working directory so
 /// `safe_fs` project-prefix symlink checks work consistently even when `project_dir == "."`
@@ -493,33 +577,23 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var pipeline = try pipe_mod.Pipeline.initWithCacheAndPrecision(caps, &prog_cache, width, height, high_precision_output);
     defer pipeline.deinit();
 
-    // When segment caching is active, hash all state media files immediately around `StateMediaSet.init`
-    // so the cache keys are guaranteed to match the exact decoded texture snapshot.
+    // When segment caching is active, hash all scene media & mask files immediately around
+    // `SceneMediaSet.init` so the cache keys are guaranteed to match the exact decoded texture snapshot.
     const want_cache_hashes = !is_still and opts.use_cache and opts.codec != .png_seq;
-    var state_file_hashes: ?[][32]u8 = null;
-    defer if (state_file_hashes) |h| allocator.free(h);
+    var scene_file_hashes: ?SceneFileHashes = null;
+    defer if (scene_file_hashes) |*h| h.deinit(allocator);
     if (want_cache_hashes) {
-        const hashes = try allocator.alloc([32]u8, s.states.len);
-        errdefer allocator.free(hashes);
-        for (s.states, 0..) |st, idx| {
-            const full_media_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, st.source });
-            defer allocator.free(full_media_path);
-            hashes[idx] = try hashFileSha256(io, full_media_path);
-        }
-        state_file_hashes = hashes;
+        scene_file_hashes = try SceneFileHashes.compute(allocator, io, opts.project_dir, s);
     }
 
-    var media = try video_source.StateMediaSet.init(allocator, opts.project_dir, s.states, caps, s.meta.fps, !is_still);
+    var media = try video_source.SceneMediaSet.init(allocator, opts.project_dir, s, caps, !is_still);
     defer media.deinit(true);
 
-    if (state_file_hashes) |hashes| {
-        for (s.states, 0..) |st, idx| {
-            const full_media_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, st.source });
-            defer allocator.free(full_media_path);
-            const after = try hashFileSha256(io, full_media_path);
-            if (!std.mem.eql(u8, &hashes[idx], &after)) {
-                return error.MediaModifiedDuringExport;
-            }
+    if (scene_file_hashes) |*hashes| {
+        var after = try SceneFileHashes.compute(allocator, io, opts.project_dir, s);
+        defer after.deinit(allocator);
+        if (!hashes.eql(&after)) {
+            return error.MediaModifiedDuringExport;
         }
     }
 
@@ -537,11 +611,11 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         const time_sec: f64 = opts.still_sec orelse timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
 
         const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
-        try media.updateForEval(s.states, &eval);
-        const out = pipeline.renderFrame(
+        try media.updateForEval(s, &eval);
+        const out = pipeline.renderScene(
             s,
             &eval,
-            media.textures,
+            &media,
             opts.mode,
             .{ .dof_taps = opts.dof_taps },
             opts.transparent,
@@ -672,7 +746,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             caps,
             &pipeline,
             &media,
-            state_file_hashes.?,
+            &scene_file_hashes.?,
             &ring_setup.ring,
             readback_path,
             opts,
@@ -738,7 +812,7 @@ fn renderSingleVideoStream(
     io: std.Io,
     s: *const stage_mod.Stage,
     pipeline: *pipe_mod.Pipeline,
-    media: *video_source.StateMediaSet,
+    media: *video_source.SceneMediaSet,
     ring: *kiln.headless.readback.ReadbackRing,
     readback_path: ReadbackPath,
     opts: RenderOptions,
@@ -831,7 +905,7 @@ fn renderFrameRangeToPipe(
     io: std.Io,
     s: *const stage_mod.Stage,
     pipeline: *pipe_mod.Pipeline,
-    media: *video_source.StateMediaSet,
+    media: *video_source.SceneMediaSet,
     ring: *kiln.headless.readback.ReadbackRing,
     readback_path: ReadbackPath,
     mode: pipe_mod.RenderMode,
@@ -855,7 +929,7 @@ fn renderFrameRangeToPipe(
         if (progress) |p| p.emit(.frames, frame_idx - start_frame, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        try media.updateForEval(s.states, &eval);
+        try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
         const quality = pipe_mod.RenderQuality{
@@ -865,7 +939,7 @@ fn renderFrameRangeToPipe(
         };
 
         if (held_time_opt and mode == .film) {
-            const hashes = pipeline.computeFrameOpticalHashes(s, &eval, media.textures, mode, quality, transparent);
+            const hashes = pipeline.computeSceneOpticalHashes(s, &eval, media, mode, quality, transparent);
             if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
                 // Full-frame reuse (grain == 0 & Passes 1-4 identical): ZERO GPU work!
                 if (held_frame_bytes == null) {
@@ -887,7 +961,7 @@ fn renderFrameRangeToPipe(
 
         // Non-reused frame: invalidate any slice into `ring.flipped_buf` before pushing.
         held_frame_bytes = null;
-        const out = pipeline.renderFrame(s, &eval, media.textures, mode, quality, transparent);
+        const out = pipeline.renderScene(s, &eval, media, mode, quality, transparent);
         if (out.passes13_skipped) {
             held_passes_skipped.* += 1;
         }
@@ -915,7 +989,7 @@ fn renderPngSequence(
     allocator: std.mem.Allocator,
     s: *const stage_mod.Stage,
     pipeline: *pipe_mod.Pipeline,
-    media: *video_source.StateMediaSet,
+    media: *video_source.SceneMediaSet,
     opts: RenderOptions,
     width: u32,
     height: u32,
@@ -963,7 +1037,7 @@ fn renderPngSequence(
         if (opts.progress) |p| p.emit(.frames, out_idx, frame_count);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        try media.updateForEval(s.states, &eval);
+        try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
         const quality = pipe_mod.RenderQuality{
@@ -973,7 +1047,7 @@ fn renderPngSequence(
         };
 
         if (opts.held_time_opt and opts.mode == .film) {
-            const hashes = pipeline.computeFrameOpticalHashes(s, &eval, media.textures, opts.mode, quality, opts.transparent);
+            const hashes = pipeline.computeSceneOpticalHashes(s, &eval, media, opts.mode, quality, opts.transparent);
             if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
                 if (held_png == null) {
                     if (try ring.flushLast()) |flushed| {
@@ -1001,7 +1075,7 @@ fn renderPngSequence(
             held_png = null;
         }
 
-        const out = pipeline.renderFrame(s, &eval, media.textures, opts.mode, quality, opts.transparent);
+        const out = pipeline.renderScene(s, &eval, media, opts.mode, quality, opts.transparent);
         if (out.passes13_skipped) {
             held_passes_skipped.* += 1;
         }
@@ -1138,8 +1212,8 @@ fn runCachedSegments(
     s: *const stage_mod.Stage,
     caps: gl_mod.GlCaps,
     pipeline: *pipe_mod.Pipeline,
-    media: *video_source.StateMediaSet,
-    state_file_hashes: []const [32]u8,
+    media: *video_source.SceneMediaSet,
+    scene_file_hashes: *const SceneFileHashes,
     ring: *kiln.headless.readback.ReadbackRing,
     readback_path: ReadbackPath,
     opts: RenderOptions,
@@ -1192,9 +1266,8 @@ fn runCachedSegments(
             allocator,
             s,
             caps,
-            state_file_hashes,
-            media.textures[0].width,
-            media.textures[0].height,
+            media,
+            scene_file_hashes,
             plane_aspect,
             width,
             height,
@@ -1519,9 +1592,8 @@ fn computeSegmentCacheKey(
     allocator: std.mem.Allocator,
     s: *const stage_mod.Stage,
     caps: gl_mod.GlCaps,
-    state_file_hashes: []const [32]u8,
-    state0_w: u32,
-    state0_h: u32,
+    media: *const video_source.SceneMediaSet,
+    scene_file_hashes: *const SceneFileHashes,
     plane_aspect: f32,
     width: u32,
     height: u32,
@@ -1535,7 +1607,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v6"); // v6: animatable look overrides + deterministic shutter motion blur (#33)
+    h.putStr("dolly-seg-cache-v7"); // v7: multi-object stages, pose keyframes, shaped objects, look overrides & shutter blur (#33)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1559,8 +1631,9 @@ fn computeSegmentCacheKey(
     h.putU32(s.meta.seed);
     h.putU64(seg_start);
     h.putU64(seg_end - seg_start);
-    h.putU32(state0_w);
-    h.putU32(state0_h);
+    const prim0 = media.primaryTextures()[0];
+    h.putU32(prim0.width);
+    h.putU32(prim0.height);
 
     // Static stage, lens, surface, and film settings
     h.putStr(s.stage.background_mode);
@@ -1583,6 +1656,13 @@ fn computeSegmentCacheKey(
     h.putF32(s.surface.glass_roughness);
     h.putVec2(s.surface.light_pool_spread);
     h.putVec3(s.surface.light_pool_color);
+    h.putStr(s.surface.effectiveAlphaMode().toString());
+    if (scene_file_hashes.legacy_mask) |mh| {
+        h.putBool(true);
+        h.putBytes(&mh);
+    } else {
+        h.putBool(false);
+    }
 
     h.putF32(s.film.bloom_intensity);
     h.putF32(s.film.bloom_threshold);
@@ -1598,45 +1678,144 @@ fn computeSegmentCacheKey(
     h.putF32(shutter_angle);
     h.putU32(shutter_samples);
 
-    // Track which state indices are referenced by any frame (or shutter subframe) in this segment.
-    const used_states = try allocator.alloc(bool, s.states.len);
-    defer allocator.free(used_states);
-    @memset(used_states, false);
+    if (s.objects) |objs| {
+        h.putBool(true);
+        h.putU64(objs.len);
+        const obj_used = try allocator.alloc([]bool, objs.len);
+        var alloc_ok: usize = 0;
+        defer {
+            for (obj_used[0..alloc_ok]) |u| allocator.free(u);
+            allocator.free(obj_used);
+        }
+        for (objs, 0..) |*obj, oi| {
+            obj_used[oi] = try allocator.alloc(bool, obj.states.len);
+            @memset(obj_used[oi], false);
+            alloc_ok += 1;
 
-    // Hash canonical EvaluatedFrame bytes for every frame in `[seg_start, seg_end)`.
-    var frame_idx = seg_start;
-    while (frame_idx < seg_end) : (frame_idx += 1) {
-        const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        hashEvaluatedFrame(&h, &eval, used_states);
-
-        if (shutter_samples > 1) {
-            for (0..shutter_samples) |k| {
-                const tk = timeline_mod.shutterSubframeTimeInShot(
-                    s,
-                    t,
-                    s.meta.fps,
-                    shutter_angle,
-                    @intCast(k),
-                    shutter_samples,
-                );
-                const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
-                hashEvaluatedFrame(&h, &sub_eval, used_states);
+            const eff_surf = obj.effectiveSurface(s.surface);
+            h.putStr(obj.id);
+            h.putF32(obj.effectivePlaneWidth(s.stage));
+            h.putF32(obj.effectiveCornerRadiusPx(s.stage, s.surface));
+            h.putF32(obj.effectiveBezelMm(s.stage, s.surface));
+            h.putStr(obj.effectiveAlphaMode(s.surface).toString());
+            if (scene_file_hashes.objects[oi].mask) |mh| {
+                h.putBool(true);
+                h.putBytes(&mh);
+            } else {
+                h.putBool(false);
             }
+            const ref_tex = media.objects[oi].states.textures[0];
+            h.putU32(ref_tex.width);
+            h.putU32(ref_tex.height);
+            h.putU32(eff_surf.virtual_resolution[0]);
+            h.putU32(eff_surf.virtual_resolution[1]);
+            h.putStr(eff_surf.subpixel_layout);
+            h.putF32(eff_surf.subpixel_strength);
+            h.putF32(eff_surf.subpixel_peak);
+            h.putF32(eff_surf.pixel_gap);
+            h.putF32(eff_surf.glass_reflectivity);
+            h.putF32(eff_surf.glass_roughness);
+            h.putBool(obj.surface != null and obj.surface.?.subpixel_strength != null);
+            h.putBool(obj.surface != null and obj.surface.?.glass_reflectivity != null);
+            h.putBool(obj.surface != null and obj.surface.?.light_pool_intensity != null);
+            if (obj.surface) |ov| {
+                if (ov.light_pool_intensity) |lpi| h.putF32(lpi);
+            }
+        }
+
+        var frame_idx = seg_start;
+        while (frame_idx < seg_end) : (frame_idx += 1) {
+            const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
+            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            hashEvaluatedFrameBase(&h, &eval);
+            hashEvaluatedObjects(&h, objs, t, obj_used);
+
+            if (shutter_samples > 1) {
+                for (0..shutter_samples) |k| {
+                    const tk = timeline_mod.shutterSubframeTimeInShot(
+                        s,
+                        t,
+                        s.meta.fps,
+                        shutter_angle,
+                        @intCast(k),
+                        shutter_samples,
+                    );
+                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    hashEvaluatedFrameBase(&h, &sub_eval);
+                    hashEvaluatedObjects(&h, objs, tk, obj_used);
+                }
+            }
+        }
+
+        for (objs, 0..) |*obj, oi| {
+            for (obj_used[oi], 0..) |used, si| {
+                if (!used) continue;
+                h.putU64(oi);
+                h.putU64(si);
+                h.putBool(video_source.isVideoPath(obj.states[si].source));
+                h.putF64(obj.states[si].t_sec);
+                h.putBytes(&scene_file_hashes.objects[oi].states[si]);
+            }
+        }
+    } else {
+        h.putBool(false);
+        // Track which state indices are referenced by any frame (or shutter subframe) in this segment.
+        const used_states = try allocator.alloc(bool, s.states.len);
+        defer allocator.free(used_states);
+        @memset(used_states, false);
+
+        // Hash canonical EvaluatedFrame bytes for every frame in `[seg_start, seg_end)`.
+        var frame_idx = seg_start;
+        while (frame_idx < seg_end) : (frame_idx += 1) {
+            const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
+            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            hashEvaluatedFrame(&h, &eval, used_states);
+
+            if (shutter_samples > 1) {
+                for (0..shutter_samples) |k| {
+                    const tk = timeline_mod.shutterSubframeTimeInShot(
+                        s,
+                        t,
+                        s.meta.fps,
+                        shutter_angle,
+                        @intCast(k),
+                        shutter_samples,
+                    );
+                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    hashEvaluatedFrame(&h, &sub_eval, used_states);
+                }
+            }
+        }
+
+        // Hash active state media content hashes + video start times (`t_sec`) in deterministic order.
+        for (used_states, 0..) |used, idx| {
+            if (!used) continue;
+            h.putU64(idx);
+            h.putBool(video_source.isVideoPath(s.states[idx].source));
+            h.putF64(s.states[idx].t_sec);
+            h.putBytes(&scene_file_hashes.legacy_states[idx]);
         }
     }
 
-    // Hash active state media content hashes + video start times (`t_sec`) in deterministic order.
-    for (used_states, 0..) |used, idx| {
-        if (!used) continue;
-        h.putU64(idx);
-        h.putBool(video_source.isVideoPath(s.states[idx].source));
-        h.putF64(s.states[idx].t_sec);
-        h.putBytes(&state_file_hashes[idx]);
-    }
-
-    // In Stage mode, 3D gizmos sample the camera spline across the entire film duration.
+    // In Stage mode, 3D gizmos sample the camera spline (and object paths) across the entire film duration.
     if (mode == .stage) {
+        if (s.objects) |objs| {
+            for (objs) |*obj| {
+                h.putU64(obj.keyframes.len);
+                for (obj.keyframes) |okf| {
+                    h.putF64(okf.t_sec);
+                    h.putStr(okf.easing);
+                    if (okf.bezier) |b| {
+                        h.putBool(true);
+                        for (b) |v| h.putF32(v);
+                    } else {
+                        h.putBool(false);
+                    }
+                    h.putVec3(okf.pose.position);
+                    h.putVec3(okf.pose.rotation_deg);
+                }
+            }
+        }
         h.putF64(s.meta.duration_sec);
         h.putU32(s.meta.resolution[0]);
         h.putU32(s.meta.resolution[1]);
@@ -1707,7 +1886,7 @@ fn computeSegmentCacheKey(
     return h.final();
 }
 
-fn hashEvaluatedFrame(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFrame, used_states: []bool) void {
+fn hashEvaluatedFrameBase(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFrame) void {
     h.putU64(eval.frame_index);
     h.putF64(eval.time_sec);
     h.putVec3(eval.camera_pos);
@@ -1727,6 +1906,25 @@ fn hashEvaluatedFrame(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFrame,
     h.putF32(eval.glass_reflectivity);
     h.putF32(eval.chromatic_aberration);
     h.putF32(eval.axial_ca);
+}
+
+fn hashEvaluatedObjects(h: *CacheHasher, objs: []const stage_mod.StageObject, t: f64, obj_used: [][]bool) void {
+    for (objs, 0..) |*obj, oi| {
+        const oe = timeline_mod.evaluateObject(obj, t);
+        h.putVec3(oe.pose.position);
+        h.putVec3(oe.pose.rotation_deg);
+        h.putU64(oe.curr_state_idx);
+        h.putU64(oe.next_state_idx);
+        h.putF32(oe.transition_mix);
+        if (oe.curr_state_idx < obj_used[oi].len) obj_used[oi][oe.curr_state_idx] = true;
+        if (oe.transition_mix > 0.001 and oe.next_state_idx < obj_used[oi].len) {
+            obj_used[oi][oe.next_state_idx] = true;
+        }
+    }
+}
+
+fn hashEvaluatedFrame(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFrame, used_states: []bool) void {
+    hashEvaluatedFrameBase(h, eval);
     h.putU64(eval.curr_state_idx);
     h.putU64(eval.next_state_idx);
     h.putF32(eval.transition_mix);

@@ -153,12 +153,26 @@ pub const GizmoBatch = struct {
         self.line(ym, zp, col);
     }
 
+    /// Draws wireframes for every object in a multi-object stage (or the legacy origin plane),
+    /// plus animated object keyframe tracks in Stage mode.
     pub fn buildStageGizmos(
         self: *GizmoBatch,
         s: *const stage_mod.Stage,
         eval: *const timeline_mod.EvaluatedFrame,
         plane_w: f32,
         plane_h: f32,
+        film_aspect: f32,
+    ) void {
+        self.buildStageGizmosWithAspects(s, eval, plane_w, plane_h, &.{}, film_aspect);
+    }
+
+    pub fn buildStageGizmosWithAspects(
+        self: *GizmoBatch,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        plane_w: f32,
+        plane_h: f32,
+        object_aspects: []const f32,
         film_aspect: f32,
     ) void {
         self.clear();
@@ -175,8 +189,37 @@ pub const GizmoBatch = struct {
             self.line(.{ -2.7, floor_y, g + 1.5 }, .{ 2.7, floor_y, g + 1.5 }, c);
         }
 
-        // 2. UI plane outline frame (subtle white-blue bounding hairline)
-        self.rect3(.{ 0, 0, 0.002 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, plane_w * 0.5, plane_h * 0.5, .{ 0.45, 0.56, 0.72, 0.65 });
+        // 2. UI plane outline frame(s) (subtle white-blue bounding hairline)
+        if (s.objects) |objs| {
+            const obj_frame_col = [4]f32{ 0.45, 0.56, 0.72, 0.65 };
+            const obj_path_col = [4]f32{ 0.52, 0.84, 0.96, 0.72 };
+            for (objs, 0..) |*obj, oi| {
+                const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+                const ow = obj.effectivePlaneWidth(s.stage);
+                const asp = if (oi < object_aspects.len) object_aspects[oi] else (plane_w / @max(0.05, plane_h));
+                const oh = ow / @max(0.05, asp);
+                const center = cam_mod.Vec3{ oe.model[12], oe.model[13], oe.model[14] };
+                const rx = cam_mod.Vec3{ oe.model[0], oe.model[1], oe.model[2] };
+                const ry = cam_mod.Vec3{ oe.model[4], oe.model[5], oe.model[6] };
+                const offset_c = cam_mod.add(center, cam_mod.scale(oe.normal, 0.002));
+                self.rect3(offset_c, rx, ry, ow * 0.5, oh * 0.5, obj_frame_col);
+                if (obj.keyframes.len >= 2) {
+                    const psteps: usize = 24;
+                    var prev_p: cam_mod.Vec3 = undefined;
+                    for (0..psteps + 1) |si| {
+                        const tt = (s.meta.duration_sec * @as(f64, @floatFromInt(si))) / @as(f64, @floatFromInt(psteps));
+                        const p = timeline_mod.evaluateObject(obj, tt).pose.position;
+                        if (si > 0) self.line(prev_p, p, obj_path_col);
+                        prev_p = p;
+                    }
+                    for (obj.keyframes) |okf| {
+                        self.diamond(okf.pose.position, 0.022, obj_path_col);
+                    }
+                }
+            }
+        } else {
+            self.rect3(.{ 0, 0, 0.002 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, plane_w * 0.5, plane_h * 0.5, .{ 0.45, 0.56, 0.72, 0.65 });
+        }
 
         // 3. Active film camera frustum & focus-distance plane
         const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);

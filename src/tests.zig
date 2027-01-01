@@ -11367,3 +11367,753 @@ test "Interactive Showcase Pillar 1a: capture clip CLI flags, clip sync duration
     try std.testing.expect(saw_new_key);
     try std.testing.expectEqual(@as(usize, 2), beat_count); // click @ 0.5s and press @ 2.0s are isolated >= 200ms!
 }
+
+// ---- Issue #33: Multi-Object Stages, Object Pose Keyframes & Shaped Objects ----
+
+test "issue #33: schema v0.3 multi-object round-trip, validation, monotonic promotion, and pose clipping" {
+    const allocator = std.testing.allocator;
+
+    // 1. v0.3 multi-object stage with empty root `states`, object pose keyframes, surface overrides,
+    //    texture_alpha and mask round-trips cleanly.
+    const obj_states_a = [_]stage_mod.UiState{
+        .{ .id = "card_a_0", .t_sec = 0.0, .source = "frames/a.png" },
+    };
+    const obj_states_b = [_]stage_mod.UiState{
+        .{ .id = "logo_b_0", .t_sec = 0.0, .source = "frames/b.png" },
+    };
+    const obj_kfs_a = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "okf0", .t_sec = 0.0, .easing = "linear", .pose = .{ .position = .{ -0.4, 0.0, 0.2 }, .rotation_deg = .{ 0.0, -15.0, 0.0 } } },
+        .{ .id = "okf1", .t_sec = 2.0, .easing = "cubic_out", .bezier = .{ 0.25, 0.1, 0.25, 1.0 }, .pose = .{ .position = .{ 0.4, 0.1, 0.5 }, .rotation_deg = .{ 5.0, 15.0, 10.0 } } },
+    };
+    const objs = [_]stage_mod.StageObject{
+        .{
+            .id = "card_a",
+            .label = "Hero Card",
+            .pose = .{ .position = .{ -0.4, 0.0, 0.2 }, .rotation_deg = .{ 0.0, -15.0, 0.0 } },
+            .plane_width_m = 1.2,
+            .corner_radius_px = 18.0,
+            .bezel_mm = 4.0,
+            .states = &obj_states_a,
+            .keyframes = &obj_kfs_a,
+            .surface = .{ .subpixel_layout = "oled_stripe", .glass_reflectivity = 0.35, .light_pool_intensity = 0.6 },
+        },
+        .{
+            .id = "logo_b",
+            .pose = .{ .position = .{ 0.0, 0.0, 0.7 }, .rotation_deg = .{ 0.0, 0.0, 0.0 } },
+            .plane_width_m = 0.6,
+            .alpha_mode = "texture_alpha",
+            .mask = "frames/logo-mask.png",
+            .states = &obj_states_b,
+        },
+    };
+    var s = stage_mod.makePreset("multi-v3", .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s.states = &.{};
+    s.objects = &objs;
+    try s.validate();
+
+    const json1 = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(json1);
+    var parsed = try stage_mod.loadFromSlice(allocator, json1);
+    defer parsed.deinit();
+    const json2 = try stage_mod.serializeAlloc(allocator, parsed.stage());
+    defer allocator.free(json2);
+    try std.testing.expectEqualStrings(json1, json2);
+    try std.testing.expectEqual(@as(usize, 2), parsed.stage().objects.?.len);
+    // Shaped object defaults corner_radius_px & bezel_mm to 0 when omitted.
+    try std.testing.expectEqual(@as(f32, 0.0), parsed.stage().objects.?[1].effectiveCornerRadiusPx(s.stage, s.surface));
+    try std.testing.expectEqual(@as(f32, 0.0), parsed.stage().objects.?[1].effectiveBezelMm(s.stage, s.surface));
+
+    // 2. Monotonic schema version promotion: v0.3 never downgrades to v0.2!
+    var s_prom = parsed.stage().*;
+    s_prom.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
+    try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V3, s_prom.schema_version);
+    var s_v1 = stage_mod.makePreset("v1", .macro_reveal);
+    s_v1.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
+    try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V2, s_v1.schema_version);
+
+    // 3. pastEnd counts object states & object keyframes past duration.
+    const pe = stage_mod.pastEnd(&s, 1.0, 60);
+    try std.testing.expect(pe.keyframes >= 1);
+
+    // 4. Validation rejects malformed multi-object definitions.
+    {
+        var bad = s;
+        bad.objects = &.{};
+        try std.testing.expectError(error.EmptyObjects, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[1].id = "card_a";
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.DuplicateObjectId, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].id = "";
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.EmptyObjectId, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].pose.position[0] = std.math.nan(f32);
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.NonFiniteParameter, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].plane_width_m = 0.0;
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.InvalidObjectSize, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].alpha_mode = "bogus";
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.InvalidAlphaMode, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].mask = "";
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.InvalidMaskPath, bad.validate());
+    }
+    {
+        var bad_objs = objs;
+        bad_objs[0].states = &.{};
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.NoStates, bad.validate());
+    }
+    {
+        const bad_kfs = [_]stage_mod.ObjectKeyframe{
+            .{ .id = "k1", .t_sec = 2.0, .pose = .{} },
+            .{ .id = "k2", .t_sec = 1.0, .pose = .{} },
+        };
+        var bad_objs = objs;
+        bad_objs[0].keyframes = &bad_kfs;
+        var bad = s;
+        bad.objects = &bad_objs;
+        try std.testing.expectError(error.UnsortedKeyframes, bad.validate());
+    }
+
+    // 5. Object pose evaluation & identity matrix exactness.
+    const id_m = cam_mod.modelMatrixFromPose(.{ 0, 0, 0 }, .{ 0, 0, 0 });
+    const exact_id = cam_mod.identityMat4();
+    try std.testing.expectEqualSlices(f32, &exact_id, &id_m);
+
+    const oe0 = timeline_mod.evaluateObject(&objs[0], 0.0);
+    const oe1 = timeline_mod.evaluateObject(&objs[0], 1.0);
+    const oe2 = timeline_mod.evaluateObject(&objs[0], 2.0);
+    const oe3 = timeline_mod.evaluateObject(&objs[0], 3.5); // held past end
+    try std.testing.expectApproxEqAbs(@as(f32, -0.4), oe0.pose.position[0], 1e-5);
+    try std.testing.expect(oe1.pose.position[0] > oe0.pose.position[0] and oe1.pose.position[0] < oe2.pose.position[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), oe2.pose.position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(oe2.pose.position[0], oe3.pose.position[0], 1e-6);
+
+    // 6. Generalized CPU frustum clipping on rotated & translated 3D objects stays strictly inside GL clip volume.
+    const proj = cam_mod.perspective(cam_mod.verticalFovRad(50.0), 16.0 / 9.0, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+    const view = cam_mod.lookAtWithRoll(.{ 0.0, 0.0, 1.2 }, .{ 0.0, 0.0, 0.0 }, 0.0);
+    const test_poses = [_]stage_mod.ObjectPose{
+        .{ .position = .{ 0.0, 0.0, 1.15 }, .rotation_deg = .{ 25.0, 40.0, -15.0 } }, // straddles near plane
+        .{ .position = .{ 0.4, -0.1, 0.4 }, .rotation_deg = .{ -20.0, 45.0, 12.0 } }, // straddles right side plane
+        .{ .position = .{ 0.0, 0.0, -0.5 }, .rotation_deg = .{ 0.0, 180.0, 0.0 } }, // back-facing
+    };
+    for (test_poses) |tp| {
+        const m = cam_mod.modelMatrixFromPose(tp.position, tp.rotation_deg);
+        const mv = cam_mod.mulMat4F64ToF32(view, m);
+        const clipped = pipe_mod.clipPlaneQuadToFrustum(1.6, 0.9, &mv, &proj);
+        try std.testing.expect(clipped.count >= 3);
+        for (clipped.verts[0..clipped.count]) |v| {
+            const lx = v.x * 1.6;
+            const ly = v.y * 0.9;
+            const vx = mv[0] * lx + mv[4] * ly + mv[12];
+            const vy = mv[1] * lx + mv[5] * ly + mv[13];
+            const vz = mv[2] * lx + mv[6] * ly + mv[14];
+            const vw = mv[3] * lx + mv[7] * ly + mv[15];
+            const cx = proj[0] * vx + proj[4] * vy + proj[8] * vz + proj[12] * vw;
+            const cy = proj[1] * vx + proj[5] * vy + proj[9] * vz + proj[13] * vw;
+            const cz = proj[2] * vx + proj[6] * vy + proj[10] * vz + proj[14] * vw;
+            const cw = proj[3] * vx + proj[7] * vy + proj[11] * vz + proj[15] * vw;
+            try std.testing.expect(cw > 0.0);
+            try std.testing.expect(@abs(cx) <= cw);
+            try std.testing.expect(@abs(cy) <= cw);
+            try std.testing.expect(cz >= -cw and cz <= cw);
+        }
+    }
+}
+
+test "issue #33: multi-object depth occlusion, crossing planes, near bokeh bleed over sharp far plane, and determinism" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var base = stage_mod.makePreset("multi-occ", .macro_reveal);
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+
+    const red_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "red.png" });
+    defer allocator.free(red_path);
+    const blue_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "blue.png" });
+    defer allocator.free(blue_path);
+    const green_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "green.png" });
+    defer allocator.free(green_path);
+    try writeSolidTestPng(allocator, red_path, 128, 128, .{ 235, 35, 35, 255 });
+    try writeSolidTestPng(allocator, blue_path, 128, 128, .{ 35, 90, 240, 255 });
+    try writeSolidTestPng(allocator, green_path, 128, 128, .{ 35, 230, 80, 255 });
+
+    const kfs = [_]stage_mod.Keyframe{
+        .{
+            .id = "cam",
+            .t_sec = 0.0,
+            .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 }, .roll_deg = 0.0 },
+        },
+    };
+    const st_red = [_]stage_mod.UiState{.{ .id = "r0", .t_sec = 0.0, .source = "frames/red.png" }};
+    const st_blue = [_]stage_mod.UiState{.{ .id = "b0", .t_sec = 0.0, .source = "frames/blue.png" }};
+    const st_green = [_]stage_mod.UiState{.{ .id = "g0", .t_sec = 0.0, .source = "frames/green.png" }};
+
+    // Far red plane at z=0 (in focus at 2.0m); near blue plane at z=0.8 (depth=1.2m, heavily defocused) on left half.
+    const obj_far = stage_mod.StageObject{
+        .id = "far_red",
+        .pose = .{ .position = .{ 0.0, 0.0, 0.0 } },
+        .plane_width_m = 1.6,
+        .corner_radius_px = 0.0,
+        .bezel_mm = 0.0,
+        .states = &st_red,
+    };
+    const obj_near = stage_mod.StageObject{
+        .id = "near_blue",
+        .pose = .{ .position = .{ -0.25, 0.0, 0.8 } },
+        .plane_width_m = 0.50,
+        .corner_radius_px = 0.0,
+        .bezel_mm = 0.0,
+        .states = &st_blue,
+    };
+
+    var s = base;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.lens.focal_length_mm = 50.0;
+    s.lens.aperture_fstop = 1.2;
+    s.lens.focus_distance_m = 2.0;
+    s.lens.focus_point_uv = null;
+    s.lens.max_coc_px = 36.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.keyframes = &kfs;
+    s.states = &.{};
+
+    const rgba_a = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba_a);
+    const rgba_b = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba_b);
+
+    // Test BOTH array orders (`[far, near]` and `[near, far]`) to verify hardware depth occlusion is order-independent.
+    const orders = [_][2]stage_mod.StageObject{
+        .{ obj_far, obj_near },
+        .{ obj_near, obj_far },
+    };
+    for (orders) |ord| {
+        s.objects = &ord;
+        var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+        defer media.deinit(true);
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+        const out_a = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 64 }, false);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        pipeline.readbackRgba8(out_a.fbo, rgba_a);
+
+        // Determinism check
+        const out_b = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 64 }, false);
+        pipeline.readbackRgba8(out_b.fbo, rgba_b);
+        try std.testing.expectEqualSlices(u8, rgba_a, rgba_b);
+
+        // Center of near blue plane (left of center, x ~ 105, y = 90) must occlude far red plane.
+        const near_px = (90 * 320 + 105) * 4;
+        try std.testing.expect(@as(i32, rgba_a[near_px + 2]) > @as(i32, rgba_a[near_px + 0]) + 60);
+
+        // Pure far red plane on far right (x = 250, y = 90) must remain red.
+        const far_px = (90 * 320 + 250) * 4;
+        try std.testing.expect(@as(i32, rgba_a[far_px + 0]) > @as(i32, rgba_a[far_px + 2]) + 80);
+
+        // Right outside the near blue plane's right edge (around x = 160..172, y = 90):
+        // defocused near blue bokeh must bleed over the sharp far red plane (lifting B well above pure far red).
+        const pure_far_b: i32 = rgba_a[far_px + 2];
+        var bleed_found = false;
+        for (155..185) |x| {
+            const p = (90 * 320 + x) * 4;
+            if (rgba_a[p + 0] > 90 and @as(i32, rgba_a[p + 2]) > pure_far_b + 20) {
+                bleed_found = true;
+                break;
+            }
+        }
+        try std.testing.expect(bleed_found);
+
+        // Stage & Passes modes must also render cleanly with GL_NO_ERROR.
+        _ = pipeline.renderScene(&s, &eval, &media, .stage, .{ .dof_taps = 32 }, false);
+        _ = pipeline.renderScene(&s, &eval, &media, .passes, .{ .dof_taps = 32 }, false);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+    }
+
+    // Crossing / intersecting planes: +35 deg yaw (red) vs -35 deg yaw (green) intersecting at x=0!
+    // Left half of the screen has red closer; right half has green closer (or vice versa by right-handed Ry).
+    const cross_objs = [_]stage_mod.StageObject{
+        .{
+            .id = "cross_a",
+            .pose = .{ .position = .{ 0.0, 0.0, 0.0 }, .rotation_deg = .{ 0.0, 35.0, 0.0 } },
+            .plane_width_m = 1.4,
+            .corner_radius_px = 0.0,
+            .bezel_mm = 0.0,
+            .states = &st_red,
+        },
+        .{
+            .id = "cross_b",
+            .pose = .{ .position = .{ 0.0, 0.0, 0.0 }, .rotation_deg = .{ 0.0, -35.0, 0.0 } },
+            .plane_width_m = 1.4,
+            .corner_radius_px = 0.0,
+            .bezel_mm = 0.0,
+            .states = &st_green,
+        },
+    };
+    s.lens.aperture_fstop = 16.0;
+    s.objects = &cross_objs;
+    var cross_media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+    defer cross_media.deinit(true);
+    const cross_eval = timeline_mod.evaluate(&s, 0.0, 0, cross_media.planeAspect());
+    const cross_out = pipeline.renderScene(&s, &cross_eval, &cross_media, .film, .{ .dof_taps = 16 }, false);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+    pipeline.readbackRgba8(cross_out.fbo, rgba_a);
+
+    const left_px = (90 * 320 + 115) * 4;
+    const right_px = (90 * 320 + 205) * 4;
+    const left_is_red = @as(i32, rgba_a[left_px + 0]) > @as(i32, rgba_a[left_px + 1]) + 50;
+    const left_is_green = @as(i32, rgba_a[left_px + 1]) > @as(i32, rgba_a[left_px + 0]) + 50;
+    const right_is_red = @as(i32, rgba_a[right_px + 0]) > @as(i32, rgba_a[right_px + 1]) + 50;
+    const right_is_green = @as(i32, rgba_a[right_px + 1]) > @as(i32, rgba_a[right_px + 0]) + 50;
+    try std.testing.expect((left_is_red and right_is_green) or (left_is_green and right_is_red));
+}
+
+test "issue #33: object pose keyframe animation moves object monotonically with fixed camera" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var base = stage_mod.makePreset("obj-anim", .macro_reveal);
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+
+    const white_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "white.png" });
+    defer allocator.free(white_path);
+    try writeSolidTestPng(allocator, white_path, 128, 128, .{ 240, 240, 240, 255 });
+
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "fixed_cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const obj_kfs = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "start", .t_sec = 0.0, .easing = "linear", .pose = .{ .position = .{ -0.45, 0.0, 0.0 }, .rotation_deg = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "end", .t_sec = 1.0, .easing = "linear", .pose = .{ .position = .{ 0.45, 0.0, 0.0 }, .rotation_deg = .{ 0.0, 0.0, 25.0 } } },
+    };
+    const obj_states = [_]stage_mod.UiState{.{ .id = "w0", .t_sec = 0.0, .source = "frames/white.png" }};
+    const objs = [_]stage_mod.StageObject{
+        .{
+            .id = "mover",
+            .plane_width_m = 0.35,
+            .corner_radius_px = 0.0,
+            .bezel_mm = 0.0,
+            .states = &obj_states,
+            .keyframes = &obj_kfs,
+        },
+    };
+
+    var s = base;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s.meta.duration_sec = 1.0;
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.lens.focal_length_mm = 50.0;
+    s.lens.aperture_fstop = 8.0;
+    s.lens.focus_distance_m = 2.0;
+    s.lens.focus_point_uv = null;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.keyframes = &kfs;
+    s.states = &.{};
+    s.objects = &objs;
+
+    var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+    defer media.deinit(true);
+
+    const rgba = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba);
+    const rgba_mid2 = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba_mid2);
+
+    const times = [_]f64{ 0.0, 0.5, 1.0 };
+    var centroids: [3]f64 = undefined;
+    var hashes: [3][32]u8 = undefined;
+
+    for (times, 0..) |t, ti| {
+        const eval = timeline_mod.evaluate(&s, t, ti, media.planeAspect());
+        hashes[ti] = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, .{ .dof_taps = 16 }, false).pass13;
+        const out = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 16, .enable_held_skip = true }, false);
+        pipeline.readbackRgba8(out.fbo, rgba);
+        var sum_w: f64 = 0.0;
+        var sum_wx: f64 = 0.0;
+        for (0..180) |y| {
+            for (0..320) |x| {
+                const luma: f64 = @floatFromInt(rgba[(y * 320 + x) * 4]);
+                if (luma > 40.0) {
+                    sum_w += luma;
+                    sum_wx += luma * @as(f64, @floatFromInt(x));
+                }
+            }
+        }
+        try std.testing.expect(sum_w > 1000.0);
+        centroids[ti] = sum_wx / sum_w;
+        if (ti == 1) @memcpy(rgba_mid2, rgba);
+    }
+
+    // Monotonic left -> center -> right motion
+    try std.testing.expect(centroids[0] < 130.0);
+    try std.testing.expect(centroids[1] > centroids[0] + 25.0);
+    try std.testing.expect(centroids[2] > centroids[1] + 25.0);
+    try std.testing.expect(centroids[2] > 190.0);
+
+    // Held-time hashes must differ across moving frames
+    try std.testing.expect(!std.mem.eql(u8, &hashes[0], &hashes[1]));
+    try std.testing.expect(!std.mem.eql(u8, &hashes[1], &hashes[2]));
+
+    // Determinism at t=0.5
+    const eval_mid = timeline_mod.evaluate(&s, 0.5, 1, media.planeAspect());
+    const out_mid = pipeline.renderScene(&s, &eval_mid, &media, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_mid.fbo, rgba);
+    try std.testing.expectEqualSlices(u8, rgba_mid2, rgba);
+
+    // Deterministic shutter motion blur must also blur moving objects even when the camera is fixed!
+    s.meta.fps = 24;
+    s.film.shutter_angle_deg = 180.0;
+    s.film.shutter_samples = 8;
+    const eval_blur = timeline_mod.evaluate(&s, 0.5, 12, media.planeAspect());
+    const out_blur_a = pipeline.renderScene(&s, &eval_blur, &media, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_blur_a.fbo, rgba);
+    try std.testing.expect(!std.mem.eql(u8, rgba_mid2, rgba));
+    const rgba_blur_b = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba_blur_b);
+    const out_blur_b = pipeline.renderScene(&s, &eval_blur, &media, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_blur_b.fbo, rgba_blur_b);
+    try std.testing.expectEqualSlices(u8, rgba, rgba_blur_b);
+}
+
+test "issue #33: shaped objects via texture_alpha and mask (cutout holes reveal behind-plane, smooth transparent DoF)" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var base = stage_mod.makePreset("shaped", .macro_reveal);
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+
+    // 1. Solid orange behind-plane texture
+    const orange_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "orange.png" });
+    defer allocator.free(orange_path);
+    try writeSolidTestPng(allocator, orange_path, 128, 128, .{ 240, 130, 20, 255 });
+
+    // 2. Cyan donut RGBA PNG: transparent center hole (r < 0.22), opaque cyan ring (0.22 <= r <= 0.42), transparent outside (r > 0.42)
+    const donut_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "donut.png" });
+    defer allocator.free(donut_path);
+    {
+        const sz: u32 = 128;
+        const buf = try allocator.alloc(u8, sz * sz * 4);
+        defer allocator.free(buf);
+        for (0..sz) |y| {
+            for (0..sz) |x| {
+                const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(sz)) - 0.5;
+                const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(sz)) - 0.5;
+                const r = @sqrt(u * u + v * v);
+                const in_ring = r >= 0.20 and r <= 0.42;
+                const p = (y * sz + x) * 4;
+                buf[p + 0] = if (in_ring) 30 else 0;
+                buf[p + 1] = if (in_ring) 220 else 0;
+                buf[p + 2] = if (in_ring) 245 else 0;
+                buf[p + 3] = if (in_ring) 255 else 0;
+            }
+        }
+        try png_io.savePng(allocator, donut_path, sz, sz, buf, false);
+    }
+
+    // 3. Grayscale circular mask PNG (white circle r <= 0.35 on black background) + opaque purple fill PNG
+    const mask_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "circle-mask.png" });
+    defer allocator.free(mask_path);
+    const purple_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "purple.png" });
+    defer allocator.free(purple_path);
+    try writeSolidTestPng(allocator, purple_path, 128, 128, .{ 175, 40, 235, 255 });
+    {
+        const sz: u32 = 128;
+        const buf = try allocator.alloc(u8, sz * sz * 4);
+        defer allocator.free(buf);
+        for (0..sz) |y| {
+            for (0..sz) |x| {
+                const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(sz)) - 0.5;
+                const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(sz)) - 0.5;
+                const r = @sqrt(u * u + v * v);
+                const lum: u8 = if (r <= 0.35) 255 else 0;
+                const p = (y * sz + x) * 4;
+                buf[p + 0] = lum;
+                buf[p + 1] = lum;
+                buf[p + 2] = lum;
+                buf[p + 3] = 255;
+            }
+        }
+        try png_io.savePng(allocator, mask_path, sz, sz, buf, false);
+    }
+
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const st_orange = [_]stage_mod.UiState{.{ .id = "bg0", .t_sec = 0.0, .source = "frames/orange.png" }};
+    const st_donut = [_]stage_mod.UiState{.{ .id = "fg0", .t_sec = 0.0, .source = "frames/donut.png" }};
+    const st_purple = [_]stage_mod.UiState{.{ .id = "mp0", .t_sec = 0.0, .source = "frames/purple.png" }};
+
+    var s = base;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.lens.focal_length_mm = 50.0;
+    s.lens.aperture_fstop = 8.0;
+    s.lens.focus_distance_m = 1.7;
+    s.lens.focus_point_uv = null;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.keyframes = &kfs;
+    s.states = &.{};
+
+    const rgba = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(rgba);
+
+    // Subtest A: texture_alpha donut in front of orange plane -> center hole AND outside show orange; ring shows cyan!
+    {
+        const objs = [_]stage_mod.StageObject{
+            .{ .id = "behind", .pose = .{ .position = .{ 0.0, 0.0, 0.0 } }, .plane_width_m = 1.6, .corner_radius_px = 0.0, .bezel_mm = 0.0, .states = &st_orange },
+            .{ .id = "donut", .pose = .{ .position = .{ 0.0, 0.0, 0.5 } }, .plane_width_m = 0.70, .alpha_mode = "texture_alpha", .states = &st_donut },
+        };
+        s.objects = &objs;
+        var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+        defer media.deinit(true);
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+        const out = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 16 }, false);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        pipeline.readbackRgba8(out.fbo, rgba);
+
+        // Center (160, 90) is inside the donut hole -> behind orange plane must be visible!
+        const center = (90 * 320 + 160) * 4;
+        try std.testing.expect(@as(i32, rgba[center + 0]) > @as(i32, rgba[center + 2]) + 80);
+
+        // Ring sample (~30% of donut radius to the right of center: x ~ 190, y = 90) -> foreground cyan!
+        var found_cyan = false;
+        for (180..205) |x| {
+            const p = (90 * 320 + x) * 4;
+            if (@as(i32, rgba[p + 2]) > @as(i32, rgba[p + 0]) + 80) {
+                found_cyan = true;
+                break;
+            }
+        }
+        try std.testing.expect(found_cyan);
+
+        // Corner of donut's bounding quad (inside quad, outside outer radius, over behind orange plane)
+        const outside = (50 * 320 + 240) * 4;
+        try std.testing.expect(@as(i32, rgba[outside + 0]) > @as(i32, rgba[outside + 2]) + 80);
+    }
+
+    // Subtest B: static PNG `mask` on opaque purple plane over orange behind-plane!
+    {
+        const objs = [_]stage_mod.StageObject{
+            .{ .id = "behind", .pose = .{ .position = .{ 0.0, 0.0, 0.0 } }, .plane_width_m = 1.6, .corner_radius_px = 0.0, .bezel_mm = 0.0, .states = &st_orange },
+            .{ .id = "masked_circle", .pose = .{ .position = .{ 0.0, 0.0, 0.5 } }, .plane_width_m = 0.70, .mask = "frames/circle-mask.png", .states = &st_purple },
+        };
+        s.objects = &objs;
+        var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+        defer media.deinit(true);
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+        const out = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 16 }, false);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        pipeline.readbackRgba8(out.fbo, rgba);
+
+        // Center (inside mask circle) -> purple (B > G + 80)
+        const center = (90 * 320 + 160) * 4;
+        try std.testing.expect(@as(i32, rgba[center + 2]) > @as(i32, rgba[center + 1]) + 80);
+        // Outside mask circle (inside quad corner, over behind orange plane) -> orange (R > B + 80)
+        const outside = (50 * 320 + 240) * 4;
+        try std.testing.expect(@as(i32, rgba[outside + 0]) > @as(i32, rgba[outside + 2]) + 80);
+    }
+
+    // Subtest C: defocused donut shaped object in `--transparent` mode -> smooth blurred cutout alpha!
+    {
+        const objs = [_]stage_mod.StageObject{
+            .{ .id = "donut_solo", .pose = .{ .position = .{ 0.0, 0.0, 0.5 } }, .plane_width_m = 0.70, .alpha_mode = "texture_alpha", .states = &st_donut },
+        };
+        s.objects = &objs;
+        s.lens.aperture_fstop = 1.4;
+        s.lens.focus_distance_m = 2.6; // defocused!
+        s.lens.max_coc_px = 28.0;
+        var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+        defer media.deinit(true);
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+        const out = pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 64 }, true);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        pipeline.readbackRgba8(out.fbo, rgba);
+
+        // Far corner (0, 0) must be transparent (alpha == 0)
+        try std.testing.expectEqual(@as(u8, 0), rgba[3]);
+        // Center hole must have low alpha (well below solid ring peak)
+        const center_a = rgba[(90 * 320 + 160) * 4 + 3];
+        var peak_a: u8 = 0;
+        var soft_edge_px: usize = 0;
+        for (160..240) |x| {
+            const a = rgba[(90 * 320 + x) * 4 + 3];
+            if (a > peak_a) peak_a = a;
+            if (a >= 20 and a <= 235) soft_edge_px += 1;
+        }
+        try std.testing.expect(peak_a >= 200);
+        try std.testing.expect(center_a < 140);
+        try std.testing.expect(soft_edge_px >= 6);
+    }
+}
+
+test "issue #33: segment cache v6 caches multi-object render and invalidates on mask change" {
+    const allocator = std.testing.allocator;
+    {
+        var probe = try initEglOrSkip();
+        probe.deinit();
+    }
+
+    var base = stage_mod.makePreset("seg-multi", .macro_reveal);
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    const frames_dir = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames" });
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+
+    const a_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "a.png" });
+    defer allocator.free(a_path);
+    const b_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "b.png" });
+    defer allocator.free(b_path);
+    const mask_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "frames", "mask.png" });
+    defer allocator.free(mask_path);
+    try writeSolidTestPng(allocator, a_path, 64, 64, .{ 220, 60, 40, 255 });
+    try writeSolidTestPng(allocator, b_path, 64, 64, .{ 40, 180, 230, 255 });
+    try writeSolidTestPng(allocator, mask_path, 64, 64, .{ 255, 255, 255, 255 });
+
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "c0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    const st_a = [_]stage_mod.UiState{.{ .id = "a0", .t_sec = 0.0, .source = "frames/a.png" }};
+    const st_b = [_]stage_mod.UiState{.{ .id = "b0", .t_sec = 0.0, .source = "frames/b.png" }};
+    const objs = [_]stage_mod.StageObject{
+        .{ .id = "back", .pose = .{ .position = .{ 0.0, 0.0, 0.0 } }, .plane_width_m = 1.4, .states = &st_a },
+        .{ .id = "front", .pose = .{ .position = .{ 0.0, 0.0, 0.4 } }, .plane_width_m = 0.7, .mask = "frames/mask.png", .states = &st_b },
+    };
+    var s = base;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    s.meta.fps = 24;
+    s.meta.duration_sec = 0.5;
+    s.meta.resolution = .{ 480, 270 };
+    s.keyframes = &kfs;
+    s.states = &.{};
+    s.objects = &objs;
+    s.cues = &.{};
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    try stage_mod.saveAtomic(allocator, stage_path, &s);
+
+    const out_mp4 = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "out", "multi-cache.mp4" });
+    defer allocator.free(out_mp4);
+
+    // 1. Cold render -> 1 segment rendered, 0 cached.
+    const r1 = render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+    }) catch |err| return skipIfToolMissing(err);
+    try std.testing.expectEqual(@as(u64, 1), r1.segments_rendered);
+    try std.testing.expectEqual(@as(u64, 0), r1.segments_cached);
+
+    // 2. Warm render -> 0 rendered, 1 cached.
+    const r2 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+    });
+    try std.testing.expectEqual(@as(u64, 0), r2.segments_rendered);
+    try std.testing.expectEqual(@as(u64, 1), r2.segments_cached);
+
+    // 3. Modify ONLY the mask PNG -> must invalidate segment cache and re-render!
+    try writeSolidTestPng(allocator, mask_path, 64, 64, .{ 64, 64, 64, 255 });
+    const r3 = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = out_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 16,
+        .codec = .h264,
+        .use_cache = true,
+    });
+    try std.testing.expectEqual(@as(u64, 1), r3.segments_rendered);
+    try std.testing.expectEqual(@as(u64, 0), r3.segments_cached);
+}

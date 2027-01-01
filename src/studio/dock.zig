@@ -402,11 +402,12 @@ fn framesRow(app: *StudioApp, ui: *Ui, m: Metrics) void {
     const s = &app.session.current;
     const dur = s.meta.duration_sec;
 
+    const states = s.primaryStates();
     rowOpen(FRAMES_H);
     gutterOpen(col.surface, NAME_INDENT);
     ui_mod.label("Screens", col.ink2);
     ui_mod.spacer();
-    small(ui.fmt("{d}", .{s.states.len}), col.faint);
+    small(ui.fmt("{d}", .{states.len}), col.faint);
     ui_mod.close();
 
     const lane_id = laneOpen("tl.frames.lane", false, col.ground);
@@ -414,7 +415,7 @@ fn framesRow(app: *StudioApp, ui: *Ui, m: Metrics) void {
         .id = "timeline.screens",
         .role = .panel,
         .label = "Screens lane",
-        .value = ui.fmt("{d} screens", .{s.states.len}),
+        .value = ui.fmt("{d} screens", .{states.len}),
         .actions = .{ .click = true, .drag = true },
     });
 
@@ -431,10 +432,10 @@ fn framesRow(app: *StudioApp, ui: *Ui, m: Metrics) void {
     }
 
     const showing = app.eval.next_state_idx;
-    for (s.states, 0..) |st, i| {
+    for (states, 0..) |st, i| {
         if (i >= 24) break;
         const x0 = tx(m, st.t_sec, dur);
-        const x1 = if (i + 1 < s.states.len) tx(m, s.states[i + 1].t_sec, dur) else tx(m, dur, dur);
+        const x1 = if (i + 1 < states.len) tx(m, states[i + 1].t_sec, dur) else tx(m, dur, dur);
         const w = @max(4.0, x1 - x0 - 2.0);
         const span_id = clay_mod.idIndexed("tl.frame", @intCast(i));
         const show_thumb = (comptime builtin.target.os.tag != .macos) and

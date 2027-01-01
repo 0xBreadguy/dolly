@@ -3,6 +3,26 @@ const safe_fs = @import("safe_fs.zig");
 
 pub const SCHEMA_VERSION = "0.1";
 pub const SCHEMA_VERSION_V2 = "0.2";
+pub const SCHEMA_VERSION_V3 = "0.3";
+pub const MAX_OBJECTS: usize = 256;
+
+pub const AlphaMode = enum {
+    opaque_mode,
+    texture_alpha,
+
+    pub fn fromString(s: []const u8) !AlphaMode {
+        if (std.mem.eql(u8, s, "opaque")) return .opaque_mode;
+        if (std.mem.eql(u8, s, "texture_alpha")) return .texture_alpha;
+        return error.InvalidAlphaMode;
+    }
+
+    pub fn toString(self: AlphaMode) []const u8 {
+        return switch (self) {
+            .opaque_mode => "opaque",
+            .texture_alpha => "texture_alpha",
+        };
+    }
+};
 
 pub const BackgroundMode = enum {
     void,
@@ -263,6 +283,22 @@ pub const SurfaceSettings = struct {
     light_pool_pos: [3]f32 = .{ 0.12, 0.45, 0.85 },
     light_pool_spread: [2]f32 = .{ 0.80, 0.50 },
     light_pool_color: [3]f32 = .{ 1.0, 0.97, 0.93 },
+    /// Optional shaped-object coverage mode (`"opaque"` when omitted, or `"texture_alpha"`).
+    /// Kept optional so untouched v0.1/v0.2 stages stay byte-identical when re-serialized.
+    alpha_mode: ?[]const u8 = null,
+    /// Optional relative path to a static mask PNG multiplying surface coverage.
+    mask: ?[]const u8 = null,
+
+    pub fn effectiveAlphaMode(self: SurfaceSettings) AlphaMode {
+        if (self.alpha_mode) |m| {
+            return AlphaMode.fromString(m) catch .opaque_mode;
+        }
+        return .opaque_mode;
+    }
+
+    pub fn isShaped(self: SurfaceSettings) bool {
+        return self.effectiveAlphaMode() == .texture_alpha or self.mask != null;
+    }
 };
 
 pub const FilmSettings = struct {
@@ -337,6 +373,106 @@ pub const Keyframe = struct {
     bezier: ?[4]f32 = null,
     camera: CameraPose,
     overrides: ?KeyframeOverrides = null,
+};
+
+pub const ObjectPose = struct {
+    position: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// Right-handed Euler angles in degrees `[rx, ry, rz]` (pitch X, yaw Y, roll Z),
+    /// composed as `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)`.
+    rotation_deg: [3]f32 = .{ 0.0, 0.0, 0.0 },
+};
+
+pub const ObjectKeyframe = struct {
+    id: []const u8,
+    t_sec: f64,
+    easing: []const u8 = "ease_in_out",
+    bezier: ?[4]f32 = null,
+    pose: ObjectPose,
+};
+
+pub const ObjectSurfaceOverrides = struct {
+    virtual_resolution: ?[2]u32 = null,
+    subpixel_layout: ?[]const u8 = null,
+    subpixel_strength: ?f32 = null,
+    subpixel_peak: ?f32 = null,
+    pixel_gap: ?f32 = null,
+    glass_reflectivity: ?f32 = null,
+    glass_roughness: ?f32 = null,
+    light_pool_intensity: ?f32 = null,
+    alpha_mode: ?[]const u8 = null,
+    mask: ?[]const u8 = null,
+};
+
+pub const StageObject = struct {
+    id: []const u8,
+    label: ?[]const u8 = null,
+    pose: ObjectPose = .{},
+    plane_width_m: ?f32 = null,
+    corner_radius_px: ?f32 = null,
+    bezel_mm: ?f32 = null,
+    alpha_mode: ?[]const u8 = null,
+    mask: ?[]const u8 = null,
+    states: []const UiState = &.{},
+    keyframes: []const ObjectKeyframe = &.{},
+    surface: ?ObjectSurfaceOverrides = null,
+
+    pub fn effectiveAlphaMode(self: *const StageObject, base_surface: SurfaceSettings) AlphaMode {
+        if (self.alpha_mode) |m| return AlphaMode.fromString(m) catch .opaque_mode;
+        if (self.surface) |ov| {
+            if (ov.alpha_mode) |m| return AlphaMode.fromString(m) catch .opaque_mode;
+        }
+        return base_surface.effectiveAlphaMode();
+    }
+
+    pub fn effectiveMask(self: *const StageObject, base_surface: SurfaceSettings) ?[]const u8 {
+        if (self.mask) |m| return m;
+        if (self.surface) |ov| {
+            if (ov.mask) |m| return m;
+        }
+        return base_surface.mask;
+    }
+
+    pub fn isShaped(self: *const StageObject, base_surface: SurfaceSettings) bool {
+        return self.effectiveAlphaMode(base_surface) == .texture_alpha or self.effectiveMask(base_surface) != null;
+    }
+
+    pub fn effectivePlaneWidth(self: *const StageObject, base_stage: StageSettings) f32 {
+        return self.plane_width_m orelse base_stage.plane_width_m;
+    }
+
+    /// Shaped objects default to `0` corner radius unless explicitly specified on the object,
+    /// so logos/glyphs aren't forced into a rounded rectangle.
+    pub fn effectiveCornerRadiusPx(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (self.corner_radius_px) |cr| return cr;
+        if (self.isShaped(base_surface)) return 0.0;
+        return base_stage.corner_radius_px;
+    }
+
+    /// Shaped objects default to `0` bezel unless explicitly specified on the object.
+    pub fn effectiveBezelMm(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (self.bezel_mm) |bz| return bz;
+        if (self.isShaped(base_surface)) return 0.0;
+        return base_stage.bezel_mm;
+    }
+
+    pub fn effectiveSurface(self: *const StageObject, base: SurfaceSettings) SurfaceSettings {
+        var out = base;
+        if (self.surface) |ov| {
+            if (ov.virtual_resolution) |v| out.virtual_resolution = v;
+            if (ov.subpixel_layout) |v| out.subpixel_layout = v;
+            if (ov.subpixel_strength) |v| out.subpixel_strength = v;
+            if (ov.subpixel_peak) |v| out.subpixel_peak = v;
+            if (ov.pixel_gap) |v| out.pixel_gap = v;
+            if (ov.glass_reflectivity) |v| out.glass_reflectivity = v;
+            if (ov.glass_roughness) |v| out.glass_roughness = v;
+            if (ov.light_pool_intensity) |v| out.light_pool_intensity = v;
+            if (ov.alpha_mode) |v| out.alpha_mode = v;
+            if (ov.mask) |v| out.mask = v;
+        }
+        if (self.alpha_mode) |v| out.alpha_mode = v;
+        if (self.mask) |v| out.mask = v;
+        return out;
+    }
 };
 
 pub const AudioProvenance = struct {
@@ -527,9 +663,40 @@ pub const Stage = struct {
     surface: SurfaceSettings = .{},
     film: FilmSettings = .{},
     states: []const UiState = &.{},
+    /// Optional v0.3 multi-object scene list. Kept optional (`null` by default) so untouched
+    /// v0.1/v0.2 single-plane stages stay byte-identical on re-serialization.
+    objects: ?[]const StageObject = null,
     keyframes: []const Keyframe = &.{},
     audio: ?AudioSpec = null,
     cues: []const Cue = &.{},
+
+    pub fn hasObjects(self: *const Stage) bool {
+        return if (self.objects) |objs| objs.len > 0 else false;
+    }
+
+    /// Returns the primary object's state list: top-level `states` when non-empty, otherwise
+    /// `objects[0].states` for multi-object stages that omit root `states`.
+    pub fn primaryStates(self: *const Stage) []const UiState {
+        if (self.states.len > 0) return self.states;
+        if (self.objects) |objs| {
+            if (objs.len > 0) return objs[0].states;
+        }
+        return &.{};
+    }
+
+    fn schemaVersionRank(v: []const u8) u8 {
+        if (std.mem.eql(u8, v, SCHEMA_VERSION_V3)) return 3;
+        if (std.mem.eql(u8, v, SCHEMA_VERSION_V2)) return 2;
+        return 1;
+    }
+
+    /// Monotonically upgrades `schema_version` to at least `min_version` without ever downgrading
+    /// a newer stage (e.g. an audio edit on a v0.3 multi-object stage stays v0.3).
+    pub fn promoteSchemaVersion(self: *Stage, min_version: []const u8) void {
+        if (schemaVersionRank(self.schema_version) < schemaVersionRank(min_version)) {
+            self.schema_version = min_version;
+        }
+    }
 
     fn isFiniteVec2(v: [2]f32) bool {
         return std.math.isFinite(v[0]) and std.math.isFinite(v[1]);
@@ -549,7 +716,8 @@ pub const Stage = struct {
 
     pub fn validate(self: *const Stage) !void {
         if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION) and
-            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2))
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2) and
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V3))
         {
             return error.UnsupportedSchemaVersion;
         }
@@ -588,7 +756,76 @@ pub const Stage = struct {
         }
         _ = try BackgroundMode.fromString(self.stage.background_mode);
         _ = try SubpixelLayout.fromString(self.surface.subpixel_layout);
-        if (self.states.len == 0) return error.NoStates;
+        if (self.surface.alpha_mode) |am| _ = try AlphaMode.fromString(am);
+        if (self.surface.mask) |m| {
+            if (m.len == 0) return error.InvalidMaskPath;
+        }
+        if (self.objects) |objs| {
+            if (objs.len == 0) return error.EmptyObjects;
+            if (objs.len > MAX_OBJECTS) return error.TooManyObjects;
+            for (objs, 0..) |obj, oi| {
+                if (obj.id.len == 0) return error.EmptyObjectId;
+                for (objs[0..oi]) |prev| {
+                    if (std.mem.eql(u8, prev.id, obj.id)) return error.DuplicateObjectId;
+                }
+                if (!isFiniteVec3(obj.pose.position) or !isFiniteVec3(obj.pose.rotation_deg)) {
+                    return error.NonFiniteParameter;
+                }
+                if (obj.plane_width_m) |pw| {
+                    if (!std.math.isFinite(pw) or pw <= 0.0) return error.InvalidObjectSize;
+                }
+                if (obj.corner_radius_px) |cr| {
+                    if (!std.math.isFinite(cr) or cr < 0.0) return error.NonFiniteParameter;
+                }
+                if (obj.bezel_mm) |bz| {
+                    if (!std.math.isFinite(bz) or bz < 0.0) return error.NonFiniteParameter;
+                }
+                if (obj.alpha_mode) |am| _ = try AlphaMode.fromString(am);
+                if (obj.mask) |m| {
+                    if (m.len == 0) return error.InvalidMaskPath;
+                }
+                if (obj.surface) |ov| {
+                    if (ov.virtual_resolution) |vr| {
+                        if (vr[0] == 0 or vr[1] == 0) return error.InvalidResolution;
+                    }
+                    if (ov.subpixel_layout) |sl| _ = try SubpixelLayout.fromString(sl);
+                    if (ov.alpha_mode) |am| _ = try AlphaMode.fromString(am);
+                    if (ov.mask) |m| {
+                        if (m.len == 0) return error.InvalidMaskPath;
+                    }
+                    if (!isFiniteOptF32(ov.subpixel_strength) or !isFiniteOptF32(ov.subpixel_peak) or
+                        !isFiniteOptF32(ov.pixel_gap) or !isFiniteOptF32(ov.glass_reflectivity) or
+                        !isFiniteOptF32(ov.glass_roughness) or !isFiniteOptF32(ov.light_pool_intensity))
+                    {
+                        return error.NonFiniteParameter;
+                    }
+                }
+                if (obj.states.len == 0) return error.NoStates;
+                for (obj.states, 0..) |st, si| {
+                    _ = try TransitionKind.fromString(st.transition.type);
+                    if (!std.math.isFinite(st.transition.duration_sec) or st.transition.duration_sec < 0.0) return error.NonFiniteParameter;
+                    if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
+                    if (si > 0 and st.t_sec < obj.states[si - 1].t_sec) return error.UnsortedStates;
+                }
+                for (obj.keyframes, 0..) |okf, ki| {
+                    if (okf.id.len == 0) return error.EmptyKeyframeId;
+                    for (obj.keyframes[0..ki]) |prev_kf| {
+                        if (std.mem.eql(u8, prev_kf.id, okf.id)) return error.DuplicateKeyframeId;
+                    }
+                    _ = try EasingKind.fromString(okf.easing);
+                    if (!std.math.isFinite(okf.t_sec) or okf.t_sec < 0.0) return error.NegativeTimestamp;
+                    if (ki > 0 and okf.t_sec < obj.keyframes[ki - 1].t_sec) return error.UnsortedKeyframes;
+                    if (!isFiniteVec3(okf.pose.position) or !isFiniteVec3(okf.pose.rotation_deg)) {
+                        return error.NonFiniteParameter;
+                    }
+                    if (okf.bezier) |bz| {
+                        for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+                    }
+                }
+            }
+        } else if (self.states.len == 0) {
+            return error.NoStates;
+        }
         if (self.keyframes.len == 0) return error.NoKeyframes;
         for (self.states, 0..) |st, i| {
             _ = try TransitionKind.fromString(st.transition.type);
@@ -848,6 +1085,16 @@ pub fn pastEnd(s: *const Stage, duration_sec: f64, fps: u32) PastEnd {
     }
     for (s.states, 0..) |st, i| {
         if (i > 0 and firstFrameAtOrAfter(st.t_sec, fps) >= total) r.states += 1;
+    }
+    if (s.objects) |objs| {
+        for (objs) |obj| {
+            for (obj.states, 0..) |st, i| {
+                if (i > 0 and firstFrameAtOrAfter(st.t_sec, fps) >= total) r.states += 1;
+            }
+            for (obj.keyframes) |okf| {
+                if (okf.t_sec > terminal_end + eps) r.keyframes += 1;
+            }
+        }
     }
     for (s.cues) |c| {
         // An audio beat plays on the sample clock, which runs right up to `film_end`; every other

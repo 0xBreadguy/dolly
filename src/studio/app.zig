@@ -907,7 +907,7 @@ pub const StudioApp = struct {
             .add_score => {
                 self.session.checkpoint("Add a soundtrack");
                 const scored = stage_mod.makeScoredPreset(s.meta.name, .macro_reveal);
-                s.schema_version = stage_mod.SCHEMA_VERSION_V2;
+                s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
                 s.audio = scored.audio;
                 self.session.rebuild() catch {};
                 self.session.markDirty();
@@ -1255,7 +1255,7 @@ pub const StudioApp = struct {
                 .label = stem_base,
                 .source = .{ .wav = .{ .path = rel, .offset_sec = 0.0, .loop = false } },
             };
-            s.schema_version = stage_mod.SCHEMA_VERSION_V2;
+            s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
             aud.stems = next_stems;
             s.audio = aud;
             self.session.rebuild() catch {
@@ -2561,7 +2561,7 @@ pub const StudioApp = struct {
         if (self.selected_key) |i| {
             if (i >= self.session.current.keyframes.len) self.selected_key = null;
         }
-        self.passes.beginLayout(self.session.project_dir, self.session.current.states, self.session.sources_hash);
+        self.passes.beginLayout(self.session.project_dir, self.session.current.primaryStates(), self.session.sources_hash);
 
         const m = self.computeMetrics(layout.logical_w, layout.logical_h);
         self.metrics = m;
@@ -3057,9 +3057,9 @@ pub fn runInteractive(allocator: std.mem.Allocator, project_dir: []const u8) !vo
         }
 
         // Upload filmstrip thumbnails ONLY when the thumbnail fingerprint changes (before render snapshots revision).
-        const thumbs_fp = passes_mod.StudioPasses.thumbFingerprint(app.session.current.states, app.session.sources_hash);
+        const thumbs_fp = passes_mod.StudioPasses.thumbFingerprint(app.session.current.primaryStates(), app.session.sources_hash);
         if (app.passes.thumb_sources_hash != thumbs_fp) {
-            app.passes.syncThumbnails(&renderer.textures, app.session.project_dir, app.session.current.states, app.session.sources_hash);
+            app.passes.syncThumbnails(&renderer.textures, app.session.project_dir, app.session.current.primaryStates(), app.session.sources_hash);
             app.ui_dirty = true;
         }
 

@@ -18,7 +18,8 @@ dolly/
 ├── docs/mcp.md                    # Driving Dolly from an agent over MCP
 ├── schemas/
 │   ├── stage.v0.schema.json       # stage.json v0.1
-│   └── stage.v0.2.schema.json     # stage.json v0.2 (multi-stem audio, labelled cues)
+│   ├── stage.v0.2.schema.json     # stage.json v0.2 (multi-stem audio, labelled cues)
+│   └── stage.v0.3.schema.json     # stage.json v0.3 (multi-object stages, pose keyframes, shaped objects)
 └── src/
     ├── main.zig                   # CLI dispatcher (init, capture, open, render, bounce, audio, verify-cues, mcp, inspect)
     ├── tests.zig                  # Whole test suite (`zig build test`); GPU/ffmpeg tests skip unless DOLLY_TEST_STRICT=1
@@ -206,7 +207,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 
 ---
 
-## 3. Git-Native Project Format (`stage.json` v0.1 / v0.2)
+## 3. Git-Native Project Format (`stage.json` v0.1 / v0.2 / v0.3)
 
 A Dolly project is a self-contained folder that diffs cleanly in Git:
 
@@ -222,7 +223,12 @@ my-launch-film/
 └── out/                       # gitignored renders & verify-cues.json
 ```
 
-The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) (v0.1) and [schemas/stage.v0.2.schema.json](schemas/stage.v0.2.schema.json) (current).
+The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) (v0.1), [schemas/stage.v0.2.schema.json](schemas/stage.v0.2.schema.json) (v0.2), and [schemas/stage.v0.3.schema.json](schemas/stage.v0.3.schema.json) (v0.3 — multi-object stages, object pose keyframes, and shaped objects).
+
+### Multi-Object Stages, Object Pose Keyframes & Shaped Objects (v0.3)
+- **`objects[]`:** Optional array of up to `256` 3D planes rendered in Pass 1 through one shared camera, hardware `GL_DEPTH_TEST` (three-subpass GLES 3.0 / OpenGL 4.1 Core composite: interior depth prepass → back-to-front premultiplied OVER color/coverage → majority-coverage edge depth fill), and one shared DoF + Bloom + Composite pipeline. When `objects` is omitted (`null`), untouched v0.1/v0.2 stages stay byte-identical and take the single-plane fast path.
+- **Pose & Keyframes:** Each object owns `pose: { position: [x, y, z], rotation_deg: [rx, ry, rz] }` (right-handed Euler degrees composed in `f64` as `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)`) and optional `keyframes[]` animating `position` and `rotation_deg` using the same deterministic easing curves (`linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring`, `bezier`) as camera keyframes. Precomposed `model_view` is clipped on the CPU via `clipPlaneQuadToFrustum` (including float32 near/far error bounds) before GPU rasterization.
+- **Shaped Objects:** Optional `alpha_mode: "opaque" | "texture_alpha"` and optional static PNG `mask` on `surface` or per object drive `edgeAlpha` and `outCoverage` from texture alpha and linear `GL_R8` mask luminance (with RGB edge dilation into `alpha == 0` texels and alpha-weighted mipmaps on `texture_alpha` uploads, and `corner_radius_px`/`bezel_mm` defaulting to `0` on shaped objects unless explicitly set). Fully transparent fragments discard before depth write so behind-objects show cleanly through cutouts. Multi-object stages bypass the single-plane analytic `uFastPath` (`uInvZ = 0`) so DoF gathers exact per-pixel depths.
 
 ### Minimal Example `stage.json`
 ```json
@@ -426,8 +432,9 @@ Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound
 5. **Single Canonical Duration:** `meta.duration_sec` stays the only timeline length (no hidden `tail_sec` video-padding). To let a 5.5 s reverb tail ring out over black or a held frame, extend `meta.duration_sec` (`timeline.evaluate()` already clamps past the last keyframe). The verifier flags `tail_truncated` if energy in the final 100 ms exceeds `-50 dBFS` without `fade_out_sec`.
 6. **Determinism Boundary:** Bit-exact SHA-256 parity for identical target + build mode (and identical across `meta.fps ∈ {24, 30, 60}`), using `f64` phase accumulators, no fast-math, and fixed summation order. Cross-architecture verification uses a null-test residual `≤ -100 dBFS`.
 
-### 6.2 Schema Evolution (`stage.json` v0.1 → v0.2)
-- **Version Policy (land in M2):** Loader accepts an explicit version set (`0.1`, `0.2`) and upgrades legacy structures in memory; `saveAtomic` preserves `0.1` for untouched v0.1 projects and writes `0.2` when multi-stem audio is present.
+### 6.2 Schema Evolution (`stage.json` v0.1 → v0.2 → v0.3)
+- **Version Policy:** Loader accepts an explicit version set (`0.1`, `0.2`, `0.3`) and upgrades legacy structures in memory; `saveAtomic` preserves `0.1`/`0.2` for untouched older projects, and audio/multi-object edits promote `schema_version` monotonically (never downgrading `0.3` back to `0.2`).
+- **v0.3 Multi-Object & Shaped Fields:** `objects` (`?[]const StageObject`), `surface.alpha_mode` (`?[]const u8`), and `surface.mask` (`?[]const u8`) are optional (`null` by default) so untouched v0.1/v0.2 files re-serialize byte-identically (`WS-C` digests).
 - **Markers Are Cues (land in M2):** Add optional `label` to `cues[]` (and allow `kind: "marker"` with no `expect`) instead of introducing a parallel `markers[]` array that drifts from `cues[]`.
 - **Session vs. Persisted State:** `mute` is persisted on each stem; **`solo` is studio-session-only and is never written to `stage.json` or exported.**
 - **v0.2 `audio` Shape (legacy `{ path, offset_sec, gain_db }` upgrades to one `wav` stem in memory):**

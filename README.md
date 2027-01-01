@@ -22,7 +22,7 @@ Direct shots in the native desktop studio or let an AI agent frame, render, and 
 
 ## Why Dolly?
 
-- **Real macro optics, not CSS card tilts.** A 5-pass `RGBA16F` HDR shader pipeline renders real lens blur, anti-shimmer RGB LCD or OLED subpixels, glass sheen, bloom, and filmic grading with zero block compression on UI text.
+- **Real macro optics, not CSS card tilts.** A 5-pass `RGBA16F` HDR shader pipeline renders real lens blur, anti-shimmer RGB LCD or OLED subpixels, multi-object 3D stages with pose keyframes and alpha/mask-shaped cutouts, glass sheen, bloom, and filmic grading with zero block compression on UI text.
 - **One-window 60fps studio.** Frame your shot live, click anywhere to pull focus, inspect subpixels through the 6× Glass Witness loupe, edit keyframes and sound on one timeline, undo anything, and export 4K video in the background while you keep working.
 - **Sound built into the project.** Stems, hits, and camera-driven filter rides live alongside your keyframes, bounced by a deterministic 48 kHz Zig audio engine with EBU R128 loudness leveling and cue-sync verification.
 - **Scriptable, headless, and agent-ready.** Capture `@4x` frames straight from a live URL (`dolly capture`), film scripted Studio walkthroughs offscreen (`--record`), render headlessly over SSH or CI, verify every cut and audio onset with FFmpeg, or co-direct live from Claude Code or Codex over `dolly mcp`.
@@ -200,7 +200,7 @@ GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `
 - [`docs/mcp.md`](docs/mcp.md) covers MCP client configuration, live Co-Director controls, and tool schemas.
 - [`docs/recording.md`](docs/recording.md) covers scripted offscreen Studio recording (`--record`).
 - [`packaging/README.md`](packaging/README.md) covers release tarballs, Homebrew, and Arch AUR packaging.
-- [`schemas/stage.v0.2.schema.json`](schemas/stage.v0.2.schema.json) is the current `stage.json` format (projects written as [v0.1](schemas/stage.v0.schema.json) still load).
+- [`schemas/stage.v0.3.schema.json`](schemas/stage.v0.3.schema.json) is the current `stage.json` format (adds multi-object `objects[]`, per-object pose keyframes, and shaped objects via `alpha_mode` / `mask`; projects written as [v0.1](schemas/stage.v0.schema.json) and [v0.2](schemas/stage.v0.2.schema.json) still load and stay untouched).
 
 ## License
 

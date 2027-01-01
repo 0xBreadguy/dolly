@@ -684,6 +684,18 @@ pub const StateMediaSet = struct {
         stage_fps: u32,
         streaming: bool,
     ) !StateMediaSet {
+        return initWithOptions(allocator, project_dir, states, caps, stage_fps, streaming, false);
+    }
+
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        project_dir: []const u8,
+        states: []const stage_mod.UiState,
+        caps: gl_mod.GlCaps,
+        stage_fps: u32,
+        streaming: bool,
+        dilate_transparent_rgb: bool,
+    ) !StateMediaSet {
         var self = StateMediaSet{
             .allocator = allocator,
             .textures = try allocator.alloc(tex_mod.UiTexture, states.len),
@@ -736,7 +748,7 @@ pub const StateMediaSet = struct {
                 self.videos[i] = slot;
                 loaded_tex += 1;
             } else {
-                self.textures[i] = try tex_mod.UiTexture.uploadFromPng(allocator, full_path, caps);
+                self.textures[i] = try tex_mod.UiTexture.uploadFromPngWithOptions(allocator, full_path, caps, dilate_transparent_rgb);
                 loaded_tex += 1;
             }
 
@@ -807,10 +819,25 @@ pub const StateMediaSet = struct {
         states: []const stage_mod.UiState,
         eval: *const timeline_mod.EvaluatedFrame,
     ) !void {
-        try self.updateStateIndex(states, eval.curr_state_idx, eval.time_sec);
-        if (eval.next_state_idx != eval.curr_state_idx and eval.transition_mix > 0.0001) {
-            try self.updateStateIndex(states, eval.next_state_idx, eval.time_sec);
+        try self.updateForStateSelection(states, eval.curr_state_idx, eval.next_state_idx, eval.transition_mix, eval.time_sec);
+    }
+
+    pub fn updateForStateSelection(
+        self: *StateMediaSet,
+        states: []const stage_mod.UiState,
+        curr_idx: usize,
+        next_idx: usize,
+        transition_mix: f32,
+        stage_t_sec: f64,
+    ) !void {
+        try self.updateStateIndex(states, curr_idx, stage_t_sec);
+        if (next_idx != curr_idx and transition_mix > 0.0001) {
+            try self.updateStateIndex(states, next_idx, stage_t_sec);
         }
+    }
+
+    pub fn videoFrameForState(self: *const StateMediaSet, idx: usize) ?u64 {
+        return self.uploadedContentKey(idx);
     }
 
     fn updateStateIndex(
@@ -877,5 +904,156 @@ pub const StateMediaSet = struct {
         }
         slot.last_uploaded_frame = target_frame;
         slot.last_content_key = content_key;
+    }
+};
+
+/// Loaded GPU media for one renderable plane (its state textures/video streams + optional linear R8 mask).
+pub const ObjectMedia = struct {
+    states: StateMediaSet,
+    mask: ?tex_mod.UiTexture = null,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        project_dir: []const u8,
+        states: []const stage_mod.UiState,
+        alpha_mode: stage_mod.AlphaMode,
+        mask_rel_path: ?[]const u8,
+        caps: gl_mod.GlCaps,
+        stage_fps: u32,
+        streaming: bool,
+    ) !ObjectMedia {
+        const dilate = alpha_mode == .texture_alpha;
+        var st_media = try StateMediaSet.initWithOptions(allocator, project_dir, states, caps, stage_fps, streaming, dilate);
+        errdefer st_media.deinit(true);
+
+        var mask_tex: ?tex_mod.UiTexture = null;
+        if (mask_rel_path) |mrel| {
+            const full_mask = try std.Io.Dir.path.join(allocator, &.{ project_dir, mrel });
+            defer allocator.free(full_mask);
+            mask_tex = try tex_mod.UiTexture.uploadMaskFromPng(allocator, full_mask, caps);
+        }
+
+        return .{
+            .states = st_media,
+            .mask = mask_tex,
+        };
+    }
+
+    pub fn deinit(self: *ObjectMedia, gl_valid: bool) void {
+        self.states.deinit(gl_valid);
+        if (self.mask) |*m| {
+            if (gl_valid) m.deinit();
+            self.mask = null;
+        }
+    }
+};
+
+/// Scene-wide media manager supporting both legacy single-plane stages (`s.objects == null`)
+/// and v0.3 multi-object stages (`s.objects != null`).
+pub const SceneMediaSet = struct {
+    allocator: std.mem.Allocator,
+    legacy: ?ObjectMedia = null,
+    objects: []ObjectMedia = &.{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        project_dir: []const u8,
+        s: *const stage_mod.Stage,
+        caps: gl_mod.GlCaps,
+        streaming: bool,
+    ) !SceneMediaSet {
+        if (s.objects) |objs| {
+            var arr = try allocator.alloc(ObjectMedia, objs.len);
+            var loaded: usize = 0;
+            errdefer {
+                for (arr[0..loaded]) |*om| om.deinit(true);
+                allocator.free(arr);
+            }
+            for (objs, 0..) |*obj, i| {
+                arr[i] = try ObjectMedia.init(
+                    allocator,
+                    project_dir,
+                    obj.states,
+                    obj.effectiveAlphaMode(s.surface),
+                    obj.effectiveMask(s.surface),
+                    caps,
+                    s.meta.fps,
+                    streaming,
+                );
+                loaded += 1;
+            }
+            return .{
+                .allocator = allocator,
+                .legacy = null,
+                .objects = arr,
+            };
+        }
+
+        const leg = try ObjectMedia.init(
+            allocator,
+            project_dir,
+            s.states,
+            s.surface.effectiveAlphaMode(),
+            s.surface.mask,
+            caps,
+            s.meta.fps,
+            streaming,
+        );
+        return .{
+            .allocator = allocator,
+            .legacy = leg,
+            .objects = &.{},
+        };
+    }
+
+    pub fn deinit(self: *SceneMediaSet, gl_valid: bool) void {
+        if (self.legacy) |*leg| {
+            leg.deinit(gl_valid);
+            self.legacy = null;
+        }
+        if (self.objects.len > 0) {
+            for (self.objects) |*om| om.deinit(gl_valid);
+            self.allocator.free(self.objects);
+            self.objects = &.{};
+        }
+    }
+
+    pub fn planeAspect(self: *const SceneMediaSet) f32 {
+        if (self.legacy) |*leg| return leg.states.planeAspect();
+        if (self.objects.len > 0) return self.objects[0].states.planeAspect();
+        return 16.0 / 9.0;
+    }
+
+    pub fn primaryTextures(self: *const SceneMediaSet) []const tex_mod.UiTexture {
+        if (self.legacy) |*leg| return leg.states.textures;
+        if (self.objects.len > 0) return self.objects[0].states.textures;
+        return &.{};
+    }
+
+    pub fn hasMedia(self: *const SceneMediaSet) bool {
+        if (self.legacy) |*leg| return leg.states.textures.len > 0;
+        return self.objects.len > 0 and self.objects[0].states.textures.len > 0;
+    }
+
+    pub fn updateForEval(
+        self: *SceneMediaSet,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+    ) !void {
+        if (s.objects) |objs| {
+            for (objs, 0..) |*obj, i| {
+                if (i >= self.objects.len) break;
+                const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+                try self.objects[i].states.updateForStateSelection(
+                    obj.states,
+                    oe.curr_state_idx,
+                    oe.next_state_idx,
+                    oe.transition_mix,
+                    eval.time_sec,
+                );
+            }
+        } else if (self.legacy) |*leg| {
+            try leg.states.updateForEval(s.states, eval);
+        }
     }
 };

@@ -486,28 +486,68 @@ pub const StageSession = struct {
         return true;
     }
 
+    fn hashAssetPath(self: *const StageSession, io: std.Io, hasher: *std.hash.Wyhash, rel: []const u8) void {
+        hasher.update(rel);
+        hasher.update(&[_]u8{0});
+        const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, rel }) catch return;
+        defer self.allocator.free(full);
+        if (std.Io.Dir.cwd().statFile(io, full, .{})) |fstat| {
+            const mt: i64 = @truncate(fstat.mtime.nanoseconds);
+            hasher.update(std.mem.asBytes(&mt));
+            hasher.update(std.mem.asBytes(&fstat.size));
+        } else |_| {}
+    }
+
     fn refreshAssetMetadata(self: *StageSession) void {
         const io = safe_fs.defaultIo();
         var hasher = std.hash.Wyhash.init(0xD011_7001);
-        for (self.current.states, 0..) |st, i| {
-            hasher.update(st.source);
-            hasher.update(&[_]u8{0});
-            const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
-            defer self.allocator.free(full);
-            if (std.Io.Dir.cwd().statFile(io, full, .{})) |fstat| {
-                const mt: i64 = @truncate(fstat.mtime.nanoseconds);
-                hasher.update(std.mem.asBytes(&mt));
-                hasher.update(std.mem.asBytes(&fstat.size));
-            } else |_| {}
-            if (i == 0) {
-                const state0_hash = hasher.final();
-                if (state0_hash != self.cached_aspect_hash) {
-                    if (video_source.isVideoPath(st.source)) {
-                        if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
-                    } else {
-                        if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+        const am = self.current.surface.effectiveAlphaMode();
+        hasher.update(am.toString());
+        hasher.update(&[_]u8{0});
+        if (self.current.surface.mask) |m| self.hashAssetPath(io, &hasher, m);
+
+        if (self.current.objects) |objs| {
+            hasher.update(&[_]u8{1});
+            const n_objs: u64 = objs.len;
+            hasher.update(std.mem.asBytes(&n_objs));
+            for (objs, 0..) |*obj, oi| {
+                const oam = obj.effectiveAlphaMode(self.current.surface);
+                hasher.update(oam.toString());
+                hasher.update(&[_]u8{0});
+                if (obj.effectiveMask(self.current.surface)) |m| self.hashAssetPath(io, &hasher, m);
+                for (obj.states, 0..) |st, si| {
+                    self.hashAssetPath(io, &hasher, st.source);
+                    if (oi == 0 and si == 0) {
+                        const state0_hash = hasher.final();
+                        if (state0_hash != self.cached_aspect_hash) {
+                            const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
+                            defer self.allocator.free(full);
+                            if (video_source.isVideoPath(st.source)) {
+                                if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
+                            } else {
+                                if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                            }
+                            self.cached_aspect_hash = state0_hash;
+                        }
                     }
-                    self.cached_aspect_hash = state0_hash;
+                }
+            }
+        } else {
+            hasher.update(&[_]u8{0});
+            for (self.current.states, 0..) |st, i| {
+                self.hashAssetPath(io, &hasher, st.source);
+                if (i == 0) {
+                    const state0_hash = hasher.final();
+                    if (state0_hash != self.cached_aspect_hash) {
+                        const full = std.Io.Dir.path.join(self.allocator, &.{ self.project_dir, st.source }) catch continue;
+                        defer self.allocator.free(full);
+                        if (video_source.isVideoPath(st.source)) {
+                            if (video_source.probeVideoAspect(self.allocator, full)) |asp| self.plane_aspect = asp;
+                        } else {
+                            if (readPngAspect(full)) |asp| self.plane_aspect = asp;
+                        }
+                        self.cached_aspect_hash = state0_hash;
+                    }
                 }
             }
         }

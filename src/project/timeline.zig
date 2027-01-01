@@ -29,6 +29,105 @@ pub const EvaluatedFrame = struct {
     transition_mix: f32,
 };
 
+pub const EvaluatedObject = struct {
+    pose: stage_mod.ObjectPose,
+    model: cam_mod.Mat4,
+    normal: cam_mod.Vec3,
+    curr_state_idx: usize,
+    next_state_idx: usize,
+    transition_mix: f32,
+};
+
+pub const EvaluatedState = struct {
+    curr_state_idx: usize,
+    next_state_idx: usize,
+    transition_mix: f32,
+};
+
+/// Evaluates active state index & crossfade mix from a sorted `UiState` slice at continuous `time_sec`.
+pub fn evaluateStates(states: []const stage_mod.UiState, time_sec: f64) EvaluatedState {
+    if (states.len == 0) return .{ .curr_state_idx = 0, .next_state_idx = 0, .transition_mix = 0.0 };
+    var curr_idx: usize = 0;
+    var next_idx: usize = 0;
+    var mix: f32 = 0.0;
+    for (states, 0..) |st, i| {
+        if (time_sec >= st.t_sec) {
+            curr_idx = i;
+            next_idx = i;
+        }
+    }
+    if (curr_idx > 0) {
+        const st = states[curr_idx];
+        const tr_kind = stage_mod.TransitionKind.fromString(st.transition.type) catch .cut;
+        if (tr_kind == .crossfade and st.transition.duration_sec > 1e-6) {
+            const elapsed = time_sec - st.t_sec;
+            if (elapsed >= 0.0 and elapsed < st.transition.duration_sec) {
+                const frac = std.math.clamp(elapsed / st.transition.duration_sec, 0.0, 1.0);
+                const smooth = frac * frac * (3.0 - 2.0 * frac);
+                next_idx = curr_idx;
+                curr_idx = curr_idx - 1;
+                mix = @floatCast(smooth);
+            }
+        }
+    }
+    return .{
+        .curr_state_idx = curr_idx,
+        .next_state_idx = next_idx,
+        .transition_mix = mix,
+    };
+}
+
+/// Evaluates an object's pose keyframes (`position` & `rotation_deg` with the same deterministic
+/// easing curves as camera keyframes) and its active UI state at continuous `time_sec`.
+pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) EvaluatedObject {
+    const pose: stage_mod.ObjectPose = blk: {
+        const kfs = obj.keyframes;
+        if (kfs.len == 0) break :blk obj.pose;
+        var k0_idx: usize = 0;
+        var k1_idx: usize = 0;
+        if (kfs.len == 1 or time_sec <= kfs[0].t_sec) {
+            k0_idx = 0;
+            k1_idx = 0;
+        } else if (time_sec >= kfs[kfs.len - 1].t_sec) {
+            k0_idx = kfs.len - 1;
+            k1_idx = kfs.len - 1;
+        } else {
+            for (0..kfs.len - 1) |i| {
+                if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
+                    k0_idx = i;
+                    k1_idx = i + 1;
+                    break;
+                }
+            }
+        }
+        const kf0 = kfs[k0_idx];
+        const kf1 = kfs[k1_idx];
+        const span = kf1.t_sec - kf0.t_sec;
+        const raw_u: f64 = if (span > 1e-9) (time_sec - kf0.t_sec) / span else 0.0;
+        const ease_kind = stage_mod.EasingKind.fromString(kf1.easing) catch .ease_in_out;
+        const w: f32 = if (ease_kind == .hold)
+            (if (time_sec >= kf1.t_sec and k1_idx != k0_idx) @as(f32, 1.0) else @as(f32, 0.0))
+        else
+            @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
+        break :blk .{
+            .position = lerpVec3(kf0.pose.position, kf1.pose.position, w),
+            .rotation_deg = lerpVec3(kf0.pose.rotation_deg, kf1.pose.rotation_deg, w),
+        };
+    };
+
+    const model = cam_mod.modelMatrixFromPose(pose.position, pose.rotation_deg);
+    const normal = cam_mod.planeNormalFromModel(model);
+    const st = evaluateStates(obj.states, time_sec);
+    return .{
+        .pose = pose,
+        .model = model,
+        .normal = normal,
+        .curr_state_idx = st.curr_state_idx,
+        .next_state_idx = st.next_state_idx,
+        .transition_mix = st.transition_mix,
+    };
+}
+
 pub const Telemetry = struct {
     time_sec: f64,
     camera_speed: f32,
@@ -167,8 +266,9 @@ pub fn readPngAspect(path: []const u8) ?f32 {
 }
 
 pub fn resolveProjectPlaneAspect(allocator: std.mem.Allocator, project_dir: []const u8, s: *const stage_mod.Stage) f32 {
-    if (s.states.len == 0) return 16.0 / 9.0;
-    const src = s.states[0].source;
+    const primary = s.primaryStates();
+    if (primary.len == 0) return 16.0 / 9.0;
+    const src = primary[0].source;
     const full = std.Io.Dir.path.join(allocator, &.{ project_dir, src }) catch return 16.0 / 9.0;
     defer allocator.free(full);
     if (video_source.isVideoPath(src)) {
@@ -285,8 +385,9 @@ fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
     };
 }
 
-fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, plane_h: f32) f32 {
-    const pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
+fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, plane_h: f32, model_opt: ?cam_mod.Mat4) f32 {
+    const local_pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
+    const pt = if (model_opt) |m| cam_mod.transformPoint(m, local_pt) else local_pt;
     const fwd = cam_mod.normalize(cam_mod.sub(target, pos));
     const view_z = cam_mod.dot(cam_mod.sub(pt, pos), fwd);
     return @max(0.05, view_z);
@@ -328,8 +429,10 @@ pub fn evaluate(
     frame_index: u64,
     plane_aspect: f32,
 ) EvaluatedFrame {
-    const plane_w = s.stage.plane_width_m;
+    const primary_obj: ?*const stage_mod.StageObject = if (s.objects) |objs| (if (objs.len > 0) &objs[0] else null) else null;
+    const plane_w = if (primary_obj) |po| po.effectivePlaneWidth(s.stage) else s.stage.plane_width_m;
     const plane_h = plane_w / @max(0.1, plane_aspect);
+    const primary_model_now: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, time_sec).model else null;
 
     // 1. Keyframe camera & overrides interpolation
     const kfs = s.keyframes;
@@ -452,41 +555,21 @@ pub fn evaluate(
     // Continuous carried-forward focus resolution (zero pops across mixed uv/dist/default keyframes)
     const rf0 = resolveKeyframeFocus(s, k0_idx);
     const rf1 = resolveKeyframeFocus(s, k1_idx);
+    const primary_model_k0: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, kf0.t_sec).model else null;
+    const primary_model_k1: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, kf1.t_sec).model else null;
     const focus_dist: f32 = switch (rf0) {
         .uv => |uv0| switch (rf1) {
-            .uv => |uv1| viewDepthToPlaneUv(pos, target, .{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) }, plane_w, plane_h),
-            .dist => |d1| lerpF32(viewDepthToPlaneUv(kf0.camera.position, kf0.camera.target, uv0, plane_w, plane_h), d1, w),
+            .uv => |uv1| viewDepthToPlaneUv(pos, target, .{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) }, plane_w, plane_h, primary_model_now),
+            .dist => |d1| lerpF32(viewDepthToPlaneUv(kf0.camera.position, kf0.camera.target, uv0, plane_w, plane_h, primary_model_k0), d1, w),
         },
         .dist => |d0| switch (rf1) {
-            .uv => |uv1| lerpF32(d0, viewDepthToPlaneUv(kf1.camera.position, kf1.camera.target, uv1, plane_w, plane_h), w),
+            .uv => |uv1| lerpF32(d0, viewDepthToPlaneUv(kf1.camera.position, kf1.camera.target, uv1, plane_w, plane_h, primary_model_k1), w),
             .dist => |d1| lerpF32(d0, d1, w),
         },
     };
 
-    // 2. Active UI state & crossfade transition
-    var curr_idx: usize = 0;
-    var next_idx: usize = 0;
-    var mix: f32 = 0.0;
-    for (s.states, 0..) |st, i| {
-        if (time_sec >= st.t_sec) {
-            curr_idx = i;
-            next_idx = i;
-        }
-    }
-    if (curr_idx > 0) {
-        const st = s.states[curr_idx];
-        const tr_kind = stage_mod.TransitionKind.fromString(st.transition.type) catch .cut;
-        if (tr_kind == .crossfade and st.transition.duration_sec > 1e-6) {
-            const elapsed = time_sec - st.t_sec;
-            if (elapsed >= 0.0 and elapsed < st.transition.duration_sec) {
-                const frac = std.math.clamp(elapsed / st.transition.duration_sec, 0.0, 1.0);
-                const smooth = frac * frac * (3.0 - 2.0 * frac);
-                next_idx = curr_idx;
-                curr_idx = curr_idx - 1;
-                mix = @floatCast(smooth);
-            }
-        }
-    }
+    // 2. Active UI state & crossfade transition (primary object states if root `states` is empty)
+    const st_eval = evaluateStates(s.primaryStates(), time_sec);
 
     return .{
         .frame_index = frame_index,
@@ -508,8 +591,8 @@ pub fn evaluate(
         .glass_reflectivity = glass_refl,
         .chromatic_aberration = chrom_ab,
         .axial_ca = axial_ca,
-        .curr_state_idx = curr_idx,
-        .next_state_idx = next_idx,
-        .transition_mix = mix,
+        .curr_state_idx = st_eval.curr_state_idx,
+        .next_state_idx = st_eval.next_state_idx,
+        .transition_mix = st_eval.transition_mix,
     };
 }

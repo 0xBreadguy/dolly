@@ -313,7 +313,8 @@ pub fn writeTelemetryJsonFull(
             .hit_plane = pr.hit_plane,
         };
     } else null;
-    const state_id = s.states[eval.curr_state_idx].id;
+    const primary_states = s.primaryStates();
+    const state_id = if (eval.curr_state_idx < primary_states.len) primary_states[eval.curr_state_idx].id else "";
     const stem_count: usize = if (s.audio) |a| (if (a.stems) |st| st.len else if (a.path != null) 1 else 0) else 0;
 
     var warn_items: [4][]const u8 = undefined;
@@ -423,8 +424,15 @@ pub fn resolveSeekTarget(session: *const watcher_mod.StageSession, args: ?std.js
         return std.math.clamp(t, 0.0, s.meta.duration_sec);
     }
     if (getStr(args, "state_id")) |sid| {
-        for (s.states) |st| {
+        for (s.primaryStates()) |st| {
             if (std.mem.eql(u8, st.id, sid)) return st.t_sec;
+        }
+        if (s.objects) |objs| {
+            for (objs) |obj| {
+                for (obj.states) |st| {
+                    if (std.mem.eql(u8, st.id, sid)) return st.t_sec;
+                }
+            }
         }
         return error.StateNotFound;
     }
@@ -1051,7 +1059,7 @@ fn actSetStemParam(
     if (record_checkpoint) session.checkpointWithSource("edit audio stem", .agent);
     const prev_schema = session.current.schema_version;
     const prev_stems = aud_opt.*.?.stems;
-    session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    session.current.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
     aud_opt.*.?.stems = copy;
     session.forceSaveAndReload() catch |err| {
         session.current.schema_version = prev_schema;
@@ -1086,7 +1094,7 @@ fn actSetAudioMaster(
         session.status_label = prev_status;
         session.revision = prev_revision;
     }
-    session.current.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    session.current.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
     session.current.audio.?.master = m;
     session.markDirty();
     try session.flushSave();

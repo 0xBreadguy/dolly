@@ -176,8 +176,8 @@ fn frustumClipPlanes(
     const w_err = clipRowF32ErrorBound(3, plane_w, plane_h, view, proj);
     const k = 1.0 - xy_eps;
     var planes: [6]ClipPlane = undefined;
-    planes[0] = .{ .a = depth.a, .b = depth.b, .c = depth.c - near_m };
-    planes[1] = .{ .a = -depth.a, .b = -depth.b, .c = far_m - depth.c };
+    planes[0] = .{ .a = depth.a, .b = depth.b, .c = depth.c - near_m - w_err };
+    planes[1] = .{ .a = -depth.a, .b = -depth.b, .c = far_m - depth.c - w_err };
     for ([_]usize{ 0, 1 }, 0..) |row_i, i| {
         const row = clipRow(row_i, plane_w, plane_h, view, proj);
         // Absolute slack so the shader's own float32 error can't push |x| past w.
@@ -416,17 +416,21 @@ pub const Pipeline = struct {
     // Geometry
     plane_vao: gl.GLuint = 0,
     plane_vbo: gl.GLuint = 0,
+    plane_vbo_cap: usize = 0,
     empty_vao: gl.GLuint = 0,
     gizmos: gizmos_mod.GizmoBatch = .{},
 
     // Programs
     bg_prog: gl.GLuint = 0,
     win_prog: gl.GLuint = 0,
+    win_multi_prog: gl.GLuint = 0,
     tile_reduce_prog: gl.GLuint = 0,
     tile_build_prog: gl.GLuint = 0,
     tile_dilate_prog: gl.GLuint = 0,
     dof_prog: gl.GLuint = 0,
     dof_prog_transparent: gl.GLuint = 0,
+    dof_prog_multi: gl.GLuint = 0,
+    dof_prog_multi_transparent: gl.GLuint = 0,
     shutter_accum_prog: gl.GLuint = 0,
     bloom_pre_prog: gl.GLuint = 0,
     bloom_down_prog: gl.GLuint = 0,
@@ -539,12 +543,13 @@ pub const Pipeline = struct {
         self.passes_prog = try linkProg(program_cache, shaders.FULLSCREEN_VERT, shaders.PASSES_FRAG, "passes");
         self.line_prog = try linkProg(program_cache, gizmos_mod.LINE_VERT, gizmos_mod.LINE_FRAG, "gizmo_lines");
 
-        // Dynamic VBO sized for up to 3 near-plane-clipped triangles (9 vertices).
+        // Dynamic VBO starts sized for single-plane (42 verts) and grows lazily for multi-object stages.
         gl.glGenVertexArrays(1, &self.plane_vao);
         gl.glGenBuffers(1, &self.plane_vbo);
         gl.glBindVertexArray(self.plane_vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, MAX_CLIPPED_PLANE_VERTS * @sizeOf(PlaneVert), null, gl.GL_DYNAMIC_DRAW);
+        self.plane_vbo_cap = MAX_CLIPPED_PLANE_VERTS;
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.plane_vbo_cap * @sizeOf(PlaneVert)), null, gl.GL_DYNAMIC_DRAW);
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, @sizeOf(PlaneVert), null);
         gl.glEnableVertexAttribArray(1);
@@ -572,11 +577,14 @@ pub const Pipeline = struct {
             if (self.empty_vao != 0) gl.glDeleteVertexArrays(1, &self.empty_vao);
             if (self.bg_prog != 0) gl.glDeleteProgram(self.bg_prog);
             if (self.win_prog != 0) gl.glDeleteProgram(self.win_prog);
+            if (self.win_multi_prog != 0) gl.glDeleteProgram(self.win_multi_prog);
             if (self.tile_reduce_prog != 0) gl.glDeleteProgram(self.tile_reduce_prog);
             if (self.tile_build_prog != 0) gl.glDeleteProgram(self.tile_build_prog);
             if (self.tile_dilate_prog != 0) gl.glDeleteProgram(self.tile_dilate_prog);
             if (self.dof_prog != 0) gl.glDeleteProgram(self.dof_prog);
             if (self.dof_prog_transparent != 0) gl.glDeleteProgram(self.dof_prog_transparent);
+            if (self.dof_prog_multi != 0) gl.glDeleteProgram(self.dof_prog_multi);
+            if (self.dof_prog_multi_transparent != 0) gl.glDeleteProgram(self.dof_prog_multi_transparent);
             if (self.shutter_accum_prog != 0) gl.glDeleteProgram(self.shutter_accum_prog);
             if (self.bloom_pre_prog != 0) gl.glDeleteProgram(self.bloom_pre_prog);
             if (self.bloom_down_prog != 0) gl.glDeleteProgram(self.bloom_down_prog);
@@ -664,13 +672,10 @@ pub const Pipeline = struct {
         h13: *OpticalHasher,
         s: *const stage_mod.Stage,
         eval: *const timeline_mod.EvaluatedFrame,
-        state_textures: []const tex_mod.UiTexture,
+        media: *const video_source.SceneMediaSet,
         quality: RenderQuality,
         is_subframe: bool,
     ) void {
-        const curr_tex = state_textures[eval.curr_state_idx];
-        const next_tex = state_textures[eval.next_state_idx];
-
         const fov_y = cam_mod.verticalFovRad(eval.focal_length_mm);
         const half_tan_y = @tan(fov_y * 0.5);
         const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
@@ -682,23 +687,92 @@ pub const Pipeline = struct {
         h13.putVec3(eval.cyclorama_inner);
         h13.putVec3(eval.cyclorama_outer);
 
-        // Active & next state textures + video frame keys
-        h13.putU64(eval.curr_state_idx);
-        h13.putU32(curr_tex.id);
-        h13.putU32(curr_tex.width);
-        h13.putU32(curr_tex.height);
-        h13.putF32(eval.transition_mix);
-        h13.putU64(eval.next_state_idx);
-        h13.putU32(next_tex.id);
-        h13.putU32(next_tex.width);
-        h13.putU32(next_tex.height);
+        if (s.objects) |objs| {
+            var base_surf = s.surface;
+            base_surf.subpixel_strength = eval.subpixel_strength;
+            base_surf.glass_reflectivity = eval.glass_reflectivity;
+            for (objs, 0..) |*obj, oi| {
+                const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+                const om = media.objects[oi];
+                const state_textures = om.states.textures;
+                const curr_tex = state_textures[oe.curr_state_idx];
+                const next_tex = state_textures[oe.next_state_idx];
+                const eff_surf = obj.effectiveSurface(base_surf);
 
-        const curr_is_video = eval.curr_state_idx < s.states.len and video_source.isVideoPath(s.states[eval.curr_state_idx].source);
-        h13.putBool(curr_is_video);
-        if (curr_is_video) {
-            if (!is_subframe) {
-                if (quality.video_keys) |vk| {
-                    if (vk.curr_frame) |cf| {
+                h13.putU64(oi);
+                for (oe.model) |mval| h13.putF32(mval);
+                h13.putU64(oe.curr_state_idx);
+                h13.putU32(curr_tex.id);
+                h13.putU32(curr_tex.width);
+                h13.putU32(curr_tex.height);
+                h13.putF32(oe.transition_mix);
+                h13.putU64(oe.next_state_idx);
+                h13.putU32(next_tex.id);
+                h13.putU32(next_tex.width);
+                h13.putU32(next_tex.height);
+
+                const curr_is_video = oe.curr_state_idx < obj.states.len and video_source.isVideoPath(obj.states[oe.curr_state_idx].source);
+                h13.putBool(curr_is_video);
+                if (curr_is_video) {
+                    if (!is_subframe) {
+                        if (om.states.videoFrameForState(oe.curr_state_idx)) |cf| {
+                            h13.putBool(true);
+                            h13.putU64(cf);
+                        } else {
+                            h13.putBool(false);
+                            h13.putF64(eval.time_sec);
+                        }
+                    } else {
+                        h13.putBool(false);
+                        h13.putF64(eval.time_sec);
+                    }
+                }
+                const next_active = oe.transition_mix > 0.001 and oe.next_state_idx < obj.states.len;
+                const next_is_video = next_active and video_source.isVideoPath(obj.states[oe.next_state_idx].source);
+                h13.putBool(next_is_video);
+                if (next_is_video) {
+                    if (!is_subframe) {
+                        if (om.states.videoFrameForState(oe.next_state_idx)) |nf| {
+                            h13.putBool(true);
+                            h13.putU64(nf);
+                        } else {
+                            h13.putBool(false);
+                            h13.putF64(eval.time_sec);
+                        }
+                    } else {
+                        h13.putBool(false);
+                        h13.putF64(eval.time_sec);
+                    }
+                }
+
+                h13.putF32(eff_surf.subpixel_strength);
+                h13.putF32(eff_surf.glass_reflectivity);
+                const lp_int = if (obj.surface) |ov| (ov.light_pool_intensity orelse eval.light_pool_intensity) else eval.light_pool_intensity;
+                h13.putF32(lp_int);
+            }
+        } else {
+            const leg = media.legacy.?;
+            const state_textures = leg.states.textures;
+            const curr_tex = state_textures[eval.curr_state_idx];
+            const next_tex = state_textures[eval.next_state_idx];
+
+            // Active & next state textures + video frame keys
+            h13.putU64(eval.curr_state_idx);
+            h13.putU32(curr_tex.id);
+            h13.putU32(curr_tex.width);
+            h13.putU32(curr_tex.height);
+            h13.putF32(eval.transition_mix);
+            h13.putU64(eval.next_state_idx);
+            h13.putU32(next_tex.id);
+            h13.putU32(next_tex.width);
+            h13.putU32(next_tex.height);
+
+            const curr_is_video = eval.curr_state_idx < s.states.len and video_source.isVideoPath(s.states[eval.curr_state_idx].source);
+            h13.putBool(curr_is_video);
+            if (curr_is_video) {
+                if (!is_subframe) {
+                    const cf_opt = if (quality.video_keys) |vk| vk.curr_frame else leg.states.videoFrameForState(eval.curr_state_idx);
+                    if (cf_opt) |cf| {
                         h13.putBool(true);
                         h13.putU64(cf);
                     } else {
@@ -709,18 +783,14 @@ pub const Pipeline = struct {
                     h13.putBool(false);
                     h13.putF64(eval.time_sec);
                 }
-            } else {
-                h13.putBool(false);
-                h13.putF64(eval.time_sec);
             }
-        }
-        const next_active = eval.transition_mix > 0.001 and eval.next_state_idx < s.states.len;
-        const next_is_video = next_active and video_source.isVideoPath(s.states[eval.next_state_idx].source);
-        h13.putBool(next_is_video);
-        if (next_is_video) {
-            if (!is_subframe) {
-                if (quality.video_keys) |vk| {
-                    if (vk.next_frame) |nf| {
+            const next_active = eval.transition_mix > 0.001 and eval.next_state_idx < s.states.len;
+            const next_is_video = next_active and video_source.isVideoPath(s.states[eval.next_state_idx].source);
+            h13.putBool(next_is_video);
+            if (next_is_video) {
+                if (!is_subframe) {
+                    const nf_opt = if (quality.video_keys) |vk| vk.next_frame else leg.states.videoFrameForState(eval.next_state_idx);
+                    if (nf_opt) |nf| {
                         h13.putBool(true);
                         h13.putU64(nf);
                     } else {
@@ -731,10 +801,12 @@ pub const Pipeline = struct {
                     h13.putBool(false);
                     h13.putF64(eval.time_sec);
                 }
-            } else {
-                h13.putBool(false);
-                h13.putF64(eval.time_sec);
             }
+
+            // Animated surface & lighting
+            h13.putF32(eval.subpixel_strength);
+            h13.putF32(eval.glass_reflectivity);
+            h13.putF32(eval.light_pool_intensity);
         }
 
         // Camera pose & projection
@@ -746,11 +818,6 @@ pub const Pipeline = struct {
         h13.putVec3(cam_right);
         h13.putVec3(cam_up);
         h13.putVec3(cam_fwd);
-
-        // Animated surface & lighting
-        h13.putF32(eval.subpixel_strength);
-        h13.putF32(eval.glass_reflectivity);
-        h13.putF32(eval.light_pool_intensity);
         h13.putVec3(eval.light_pool_pos);
 
         // Lens & DoF (Pass 2a/2b/2c)
@@ -769,8 +836,12 @@ pub const Pipeline = struct {
         return @as(u32, @bitCast(if (a == 0.0) @as(f32, 0.0) else a)) == @as(u32, @bitCast(if (b == 0.0) @as(f32, 0.0) else b));
     }
 
-    fn subframePass12Equal(a: *const timeline_mod.EvaluatedFrame, b: *const timeline_mod.EvaluatedFrame) bool {
-        return vec3EqBits(a.camera_pos, b.camera_pos) and
+    fn subframePass12Equal(
+        s: *const stage_mod.Stage,
+        a: *const timeline_mod.EvaluatedFrame,
+        b: *const timeline_mod.EvaluatedFrame,
+    ) bool {
+        const base_eq = vec3EqBits(a.camera_pos, b.camera_pos) and
             vec3EqBits(a.camera_target, b.camera_target) and
             f32EqBits(a.roll_deg, b.roll_deg) and
             f32EqBits(a.focal_length_mm, b.focal_length_mm) and
@@ -787,13 +858,26 @@ pub const Pipeline = struct {
             a.curr_state_idx == b.curr_state_idx and
             a.next_state_idx == b.next_state_idx and
             f32EqBits(a.transition_mix, b.transition_mix);
+        if (!base_eq) return false;
+        if (s.objects) |objs| {
+            for (objs) |*obj| {
+                const oa = timeline_mod.evaluateObject(obj, a.time_sec);
+                const ob = timeline_mod.evaluateObject(obj, b.time_sec);
+                if (!vec3EqBits(oa.pose.position, ob.pose.position) or
+                    !vec3EqBits(oa.pose.rotation_deg, ob.pose.rotation_deg) or
+                    oa.curr_state_idx != ob.curr_state_idx or
+                    oa.next_state_idx != ob.next_state_idx or
+                    !f32EqBits(oa.transition_mix, ob.transition_mix))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /// Computes exact SHA-256 optical input digests for Passes 1–3 (`pass13`) and Pass 4
-    /// (`pass4`). When two consecutive `.film` frames share `pass13`, Passes 1–3 produce
-    /// mathematically identical HDR DoF + Bloom FBOs. When they also share `pass4` (which
-    /// requires `grain_amount <= 0.0001` or identical `frame_index`), Pass 4 output is
-    /// bit-identical as well.
+    /// (`pass4`). Legacy single-plane wrapper around `computeSceneOpticalHashes`.
     pub fn computeFrameOpticalHashes(
         self: *const Pipeline,
         s: *const stage_mod.Stage,
@@ -803,11 +887,38 @@ pub const Pipeline = struct {
         quality: RenderQuality,
         transparent_override: bool,
     ) FrameOpticalHashes {
+        var fake_media = video_source.SceneMediaSet{
+            .allocator = std.heap.page_allocator,
+            .legacy = .{
+                .states = .{
+                    .allocator = std.heap.page_allocator,
+                    .textures = @constCast(state_textures),
+                    .videos = &.{},
+                },
+                .mask = null,
+            },
+            .objects = &.{},
+        };
+        return self.computeSceneOpticalHashes(s, eval, &fake_media, mode, quality, transparent_override);
+    }
+
+    /// Computes exact SHA-256 optical input digests for Passes 1–3 (`pass13`) and Pass 4
+    /// (`pass4`) across both legacy single-plane and v0.3 multi-object stages.
+    pub fn computeSceneOpticalHashes(
+        self: *const Pipeline,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        mode: RenderMode,
+        quality: RenderQuality,
+        transparent_override: bool,
+    ) FrameOpticalHashes {
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
         const aspect: f32 = w_f / @max(1.0, h_f);
-        const plane_aspect = @as(f32, @floatFromInt(state_textures[0].width)) /
-            @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
+        const primary_tex0 = media.primaryTextures()[0];
+        const plane_aspect = @as(f32, @floatFromInt(primary_tex0.width)) /
+            @max(1.0, @as(f32, @floatFromInt(primary_tex0.height)));
 
         const bg_mode_enum: stage_mod.BackgroundMode = if (mode == .stage)
             .void
@@ -821,7 +932,6 @@ pub const Pipeline = struct {
             .transparent => 2,
         };
         const is_transparent: i32 = if (bg_mode_enum == .transparent) 1 else 0;
-        const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(s.surface.subpixel_layout) catch .rgb_stripe;
 
         var h13 = OpticalHasher.init();
         h13.putU32(self.width);
@@ -830,23 +940,70 @@ pub const Pipeline = struct {
         h13.putU32(@backingInt(mode));
         h13.putI32(bg_mode_i);
         h13.putI32(is_transparent);
-        h13.putF32(s.stage.plane_width_m);
-        h13.putF32(s.stage.corner_radius_px);
-        h13.putF32(s.stage.bezel_mm);
 
-        // Plane aspect derives from state_textures[0]
-        h13.putU32(state_textures[0].width);
-        h13.putU32(state_textures[0].height);
+        if (s.objects) |objs| {
+            h13.putBool(true);
+            h13.putU64(objs.len);
+            for (objs, 0..) |*obj, oi| {
+                const om = media.objects[oi];
+                const state_textures = om.states.textures;
+                const eff_surf = obj.effectiveSurface(s.surface);
+                const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(eff_surf.subpixel_layout) catch .rgb_stripe;
 
-        // Static surface, lens, and bloom settings
-        h13.putU32(s.surface.virtual_resolution[0]);
-        h13.putU32(s.surface.virtual_resolution[1]);
-        h13.putU32(@intCast(@backingInt(subpixel_layout_enum)));
-        h13.putF32(s.surface.subpixel_peak);
-        h13.putF32(s.surface.pixel_gap);
-        h13.putF32(s.surface.glass_roughness);
-        h13.putVec2(s.surface.light_pool_spread);
-        h13.putVec3(s.surface.light_pool_color);
+                h13.putU64(oi);
+                h13.putF32(obj.effectivePlaneWidth(s.stage));
+                h13.putF32(obj.effectiveCornerRadiusPx(s.stage, s.surface));
+                h13.putF32(obj.effectiveBezelMm(s.stage, s.surface));
+                h13.putBool(obj.effectiveAlphaMode(s.surface) == .texture_alpha);
+                if (om.mask) |mt| {
+                    h13.putBool(true);
+                    h13.putU32(mt.id);
+                    h13.putU32(mt.width);
+                    h13.putU32(mt.height);
+                } else {
+                    h13.putBool(false);
+                }
+                h13.putU32(state_textures[0].width);
+                h13.putU32(state_textures[0].height);
+                h13.putU32(eff_surf.virtual_resolution[0]);
+                h13.putU32(eff_surf.virtual_resolution[1]);
+                h13.putU32(@intCast(@backingInt(subpixel_layout_enum)));
+                h13.putF32(eff_surf.subpixel_peak);
+                h13.putF32(eff_surf.pixel_gap);
+                h13.putF32(eff_surf.glass_roughness);
+            }
+            h13.putVec2(s.surface.light_pool_spread);
+            h13.putVec3(s.surface.light_pool_color);
+        } else {
+            h13.putBool(false);
+            const leg = media.legacy.?;
+            const state_textures = leg.states.textures;
+            const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(s.surface.subpixel_layout) catch .rgb_stripe;
+
+            h13.putF32(s.stage.plane_width_m);
+            h13.putF32(s.stage.corner_radius_px);
+            h13.putF32(s.stage.bezel_mm);
+            h13.putBool(s.surface.effectiveAlphaMode() == .texture_alpha);
+            if (leg.mask) |mt| {
+                h13.putBool(true);
+                h13.putU32(mt.id);
+                h13.putU32(mt.width);
+                h13.putU32(mt.height);
+            } else {
+                h13.putBool(false);
+            }
+            h13.putU32(state_textures[0].width);
+            h13.putU32(state_textures[0].height);
+            h13.putU32(s.surface.virtual_resolution[0]);
+            h13.putU32(s.surface.virtual_resolution[1]);
+            h13.putU32(@intCast(@backingInt(subpixel_layout_enum)));
+            h13.putF32(s.surface.subpixel_peak);
+            h13.putF32(s.surface.pixel_gap);
+            h13.putF32(s.surface.glass_roughness);
+            h13.putVec2(s.surface.light_pool_spread);
+            h13.putVec3(s.surface.light_pool_color);
+        }
+
         h13.putF32(s.lens.max_coc_px);
         h13.putU32(@min(quality.dof_taps, 256));
         h13.putF32(s.film.bloom_threshold);
@@ -860,7 +1017,7 @@ pub const Pipeline = struct {
 
         if (shutter_samples <= 1) {
             h13.putBool(false);
-            hashPass12Eval(&h13, s, eval, state_textures, quality, false);
+            hashPass12Eval(&h13, s, eval, media, quality, false);
         } else {
             var sub_evals: [stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES]timeline_mod.EvaluatedFrame = undefined;
             var all_equal = true;
@@ -874,17 +1031,17 @@ pub const Pipeline = struct {
                     shutter_samples,
                 );
                 sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
-                if (k > 0 and !subframePass12Equal(&sub_evals[0], &sub_evals[k])) {
+                if (k > 0 and !subframePass12Equal(s, &sub_evals[0], &sub_evals[k])) {
                     all_equal = false;
                 }
             }
             if (all_equal) {
                 h13.putBool(false);
-                hashPass12Eval(&h13, s, eval, state_textures, quality, false);
+                hashPass12Eval(&h13, s, eval, media, quality, false);
             } else {
                 h13.putBool(true);
                 for (0..shutter_samples) |k| {
-                    hashPass12Eval(&h13, s, &sub_evals[k], state_textures, quality, true);
+                    hashPass12Eval(&h13, s, &sub_evals[k], media, quality, true);
                 }
             }
         }
@@ -1108,26 +1265,24 @@ pub const Pipeline = struct {
         self: *Pipeline,
         s: *const stage_mod.Stage,
         sample_eval: *const timeline_mod.EvaluatedFrame,
-        state_textures: []const tex_mod.UiTexture,
+        media: *const video_source.SceneMediaSet,
         quality: RenderQuality,
         is_stage: bool,
         stage_cam: gizmos_mod.StageCamera,
         bg_mode_i: i32,
         is_transparent: i32,
-        subpixel_layout_enum: stage_mod.SubpixelLayout,
+        is_multi_stage: bool,
+        legacy_shaped: bool,
+        show_shadow: i32,
         plane_w: f32,
         plane_h: f32,
         corner_norm: f32,
         corner_m: f32,
-        bezel_norm: f32,
         w_f: f32,
         h_f: f32,
         aspect: f32,
         coc_scale: f32,
     ) ?RenderOutput {
-        const curr_tex = state_textures[sample_eval.curr_state_idx];
-        const next_tex = state_textures[sample_eval.next_state_idx];
-
         const active_pos = if (is_stage) stage_cam.eye() else sample_eval.camera_pos;
         const active_target = if (is_stage) stage_cam.target else sample_eval.camera_target;
         const active_roll: f32 = if (is_stage) 0.0 else sample_eval.roll_deg;
@@ -1163,69 +1318,204 @@ pub const Pipeline = struct {
         setVec2(self.bg_prog, "uPlaneSize", .{ plane_w, plane_h });
         setFloat(self.bg_prog, "uCornerRadiusM", corner_m);
         setVec3(self.bg_prog, "uLightPoolPos", sample_eval.light_pool_pos);
+        setInt(self.bg_prog, "uShowShadow", show_shadow);
         gl.glBindVertexArray(self.empty_vao);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
-        // 1b: 3D UI Window plane (single quad; always write depth for Stage gizmo occlusion)
-        gl.glEnable(gl.GL_DEPTH_TEST);
-        gl.glDepthFunc(gl.GL_ALWAYS);
-        gl.glUseProgram(self.win_prog);
-        setVec2(self.win_prog, "uPlaneSize", .{ plane_w, plane_h });
-        setMat4(self.win_prog, "uView", &view);
-        setMat4(self.win_prog, "uProj", &proj);
+        // Build CPU-frustum-clipped geometry list for all visible object(s)
+        var draw_objs: [stage_mod.MAX_OBJECTS]DrawObject = undefined;
+        var vis_count: usize = 0;
+        var obj_aspects: [stage_mod.MAX_OBJECTS]f32 = undefined;
+        var obj_aspects_len: usize = 0;
+        var vbo_cursor: usize = 0;
 
-        gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex.id);
-        setInt(self.win_prog, "uFrameCurr", 0);
-        gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, next_tex.id);
-        setInt(self.win_prog, "uFrameNext", 1);
-        setFloat(self.win_prog, "uTransitionMix", sample_eval.transition_mix);
+        var base_surf = s.surface;
+        base_surf.subpixel_strength = sample_eval.subpixel_strength;
+        base_surf.glass_reflectivity = sample_eval.glass_reflectivity;
 
-        setVec2(self.win_prog, "uVirtualRes", .{
-            @floatFromInt(s.surface.virtual_resolution[0]),
-            @floatFromInt(s.surface.virtual_resolution[1]),
-        });
-        setInt(self.win_prog, "uSubpixelLayout", @intCast(@backingInt(subpixel_layout_enum)));
-        setFloat(self.win_prog, "uSubpixelStrength", sample_eval.subpixel_strength);
-        setFloat(self.win_prog, "uSubpixelPeak", s.surface.subpixel_peak);
-        setFloat(self.win_prog, "uPixelGap", s.surface.pixel_gap);
+        gl.glBindVertexArray(self.plane_vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
 
-        setVec3(self.win_prog, "uCamPos", active_pos);
-        setVec3(self.win_prog, "uCamRight", cam_right);
-        setVec3(self.win_prog, "uCamUp", cam_up);
-        setVec3(self.win_prog, "uCamFwd", cam_fwd);
-        setFloat(self.win_prog, "uHalfTanY", half_tan_y);
-        setFloat(self.win_prog, "uGlassReflectivity", sample_eval.glass_reflectivity);
-        setFloat(self.win_prog, "uGlassRoughness", s.surface.glass_roughness);
-        setFloat(self.win_prog, "uLightPoolIntensity", sample_eval.light_pool_intensity);
-        setVec3(self.win_prog, "uLightPoolPos", sample_eval.light_pool_pos);
-        setVec2(self.win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
-        setVec3(self.win_prog, "uLightPoolColor", s.surface.light_pool_color);
-        setFloat(self.win_prog, "uCornerRadiusNorm", corner_norm);
-        setFloat(self.win_prog, "uCornerRadiusM", corner_m);
-        setFloat(self.win_prog, "uBezelNorm", bezel_norm);
+        if (s.objects) |objs| {
+            const needed_cap = objs.len * MAX_CLIPPED_PLANE_VERTS;
+            if (needed_cap > self.plane_vbo_cap) {
+                self.plane_vbo_cap = stage_mod.MAX_OBJECTS * MAX_CLIPPED_PLANE_VERTS;
+                gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(self.plane_vbo_cap * @sizeOf(PlaneVert)), null, gl.GL_DYNAMIC_DRAW);
+            }
+            obj_aspects_len = objs.len;
+            for (objs, 0..) |*obj, oi| {
+                const om = media.objects[oi];
+                const tex0 = om.states.textures[0];
+                const o_asp = @as(f32, @floatFromInt(tex0.width)) / @max(1.0, @as(f32, @floatFromInt(tex0.height)));
+                obj_aspects[oi] = o_asp;
 
-        setInt(self.win_prog, "uBgMode", bg_mode_i);
-        setVec3(self.win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
-        setVec3(self.win_prog, "uCycInner", sample_eval.cyclorama_inner);
-        setVec3(self.win_prog, "uCycOuter", sample_eval.cyclorama_outer);
-        setVec2(self.win_prog, "uViewportRes", .{ w_f, h_f });
+                const oe = timeline_mod.evaluateObject(obj, sample_eval.time_sec);
+                const ow = obj.effectivePlaneWidth(s.stage);
+                const oh = ow / o_asp;
+                const mv = cam_mod.mulMat4F64ToF32(view, oe.model);
+                const clipped = clipPlaneQuadToFrustum(ow, oh, &mv, &proj);
+                if (clipped.count < 3) continue;
 
-        const clipped_quad = clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj);
-        if (clipped_quad.count >= 3) {
-            gl.glBindVertexArray(self.plane_vao);
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
-            gl.glBufferSubData(
-                gl.GL_ARRAY_BUFFER,
-                0,
-                @intCast(clipped_quad.count * @sizeOf(PlaneVert)),
-                &clipped_quad.verts,
-            );
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(clipped_quad.count));
+                gl.glBufferSubData(
+                    gl.GL_ARRAY_BUFFER,
+                    @intCast(vbo_cursor * @sizeOf(PlaneVert)),
+                    @intCast(clipped.count * @sizeOf(PlaneVert)),
+                    &clipped.verts,
+                );
+
+                const eff_surf = obj.effectiveSurface(base_surf);
+                const cr_px = obj.effectiveCornerRadiusPx(s.stage, s.surface);
+                const bz_mm = obj.effectiveBezelMm(s.stage, s.surface);
+                const o_corner_norm = cr_px / @max(1.0, @as(f32, @floatFromInt(eff_surf.virtual_resolution[1])));
+                const o_corner_m = o_corner_norm * oh;
+                const o_bezel_norm = (bz_mm * 0.001) / @max(0.05, oh);
+                const lp_int = if (obj.surface) |ov| (ov.light_pool_intensity orelse sample_eval.light_pool_intensity) else sample_eval.light_pool_intensity;
+                const center_depth: f64 = -@as(f64, mv[14]);
+
+                draw_objs[vis_count] = .{
+                    .obj_idx = oi,
+                    .model = oe.model,
+                    .model_view = mv,
+                    .normal = oe.normal,
+                    .plane_w = ow,
+                    .plane_h = oh,
+                    .corner_norm = o_corner_norm,
+                    .corner_m = o_corner_m,
+                    .bezel_norm = o_bezel_norm,
+                    .curr_tex = om.states.textures[oe.curr_state_idx],
+                    .next_tex = om.states.textures[oe.next_state_idx],
+                    .transition_mix = oe.transition_mix,
+                    .mask_tex = om.mask,
+                    .use_texture_alpha = obj.effectiveAlphaMode(s.surface) == .texture_alpha,
+                    .surface = eff_surf,
+                    .light_pool_intensity = lp_int,
+                    .center_view_depth = center_depth,
+                    .vbo_first = @intCast(vbo_cursor),
+                    .vbo_count = @intCast(clipped.count),
+                };
+                vbo_cursor += clipped.count;
+                vis_count += 1;
+            }
+        } else {
+            const leg = media.legacy.?;
+            const clipped = clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj);
+            if (clipped.count >= 3) {
+                gl.glBufferSubData(
+                    gl.GL_ARRAY_BUFFER,
+                    0,
+                    @intCast(clipped.count * @sizeOf(PlaneVert)),
+                    &clipped.verts,
+                );
+                const bezel_norm = (s.stage.bezel_mm * 0.001) / @max(0.05, plane_h);
+                draw_objs[0] = .{
+                    .obj_idx = 0,
+                    .model = cam_mod.identityMat4(),
+                    .model_view = view,
+                    .normal = .{ 0.0, 0.0, 1.0 },
+                    .plane_w = plane_w,
+                    .plane_h = plane_h,
+                    .corner_norm = corner_norm,
+                    .corner_m = corner_m,
+                    .bezel_norm = bezel_norm,
+                    .curr_tex = leg.states.textures[sample_eval.curr_state_idx],
+                    .next_tex = leg.states.textures[sample_eval.next_state_idx],
+                    .transition_mix = sample_eval.transition_mix,
+                    .mask_tex = leg.mask,
+                    .use_texture_alpha = s.surface.effectiveAlphaMode() == .texture_alpha,
+                    .surface = base_surf,
+                    .light_pool_intensity = sample_eval.light_pool_intensity,
+                    .center_view_depth = -@as(f64, view[14]),
+                    .vbo_first = 0,
+                    .vbo_count = @intCast(clipped.count),
+                };
+                vis_count = 1;
+            }
         }
-        gl.glDepthFunc(gl.GL_LESS);
-        gl.glDisable(gl.GL_DEPTH_TEST);
+
+        // 1b: Draw visible 3D UI plane(s)
+        if (vis_count > 0) {
+            const use_win_multi = is_multi_stage or legacy_shaped;
+            const active_win_prog: gl.GLuint = if (use_win_multi) blk_w: {
+                if (self.win_multi_prog == 0) {
+                    self.win_multi_prog = shaders.compileProgram(shaders.WINDOW_VERT_MULTI, shaders.WINDOW_FRAG_MULTI, "window_multi") catch self.win_prog;
+                }
+                break :blk_w self.win_multi_prog;
+            } else self.win_prog;
+            const active_is_multi = use_win_multi and active_win_prog == self.win_multi_prog;
+
+            gl.glUseProgram(active_win_prog);
+            setMat4(active_win_prog, "uProj", &proj);
+            setVec3(active_win_prog, "uCamPos", active_pos);
+            setVec3(active_win_prog, "uCamRight", cam_right);
+            setVec3(active_win_prog, "uCamUp", cam_up);
+            setVec3(active_win_prog, "uCamFwd", cam_fwd);
+            setFloat(active_win_prog, "uHalfTanY", half_tan_y);
+            setVec3(active_win_prog, "uLightPoolPos", sample_eval.light_pool_pos);
+            setVec2(active_win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
+            setVec3(active_win_prog, "uLightPoolColor", s.surface.light_pool_color);
+            setInt(active_win_prog, "uBgMode", bg_mode_i);
+            setVec3(active_win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
+            setVec3(active_win_prog, "uCycInner", sample_eval.cyclorama_inner);
+            setVec3(active_win_prog, "uCycOuter", sample_eval.cyclorama_outer);
+            setVec2(active_win_prog, "uViewportRes", .{ w_f, h_f });
+
+            if (vis_count == 1) {
+                // Single visible object fast path (bit-identical to legacy single-plane render)
+                gl.glEnable(gl.GL_DEPTH_TEST);
+                gl.glDepthFunc(gl.GL_ALWAYS);
+                gl.glDepthMask(gl.GL_TRUE);
+                gl.glDisable(gl.GL_BLEND);
+                gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+                self.bindAndDrawObject(active_win_prog, &draw_objs[0], 0, show_shadow, active_is_multi);
+            } else {
+                // Multi-object 3-draw Pass 1 (GLES 3.0 / OpenGL 4.1 Core compliant):
+                // Sort back-to-front by center view depth (deterministic tie-break by obj_idx).
+                const vis_slice = draw_objs[0..vis_count];
+                std.sort.insertion(DrawObject, vis_slice, {}, struct {
+                    fn lessThan(_: void, a: DrawObject, b: DrawObject) bool {
+                        if (a.center_view_depth != b.center_view_depth) {
+                            return a.center_view_depth > b.center_view_depth;
+                        }
+                        return a.obj_idx < b.obj_idx;
+                    }
+                }.lessThan);
+
+                // P1: Opaque interior depth prepass (resolves arbitrary crossing planes per pixel)
+                gl.glEnable(gl.GL_DEPTH_TEST);
+                gl.glDepthFunc(gl.GL_LESS);
+                gl.glDepthMask(gl.GL_TRUE);
+                gl.glDisable(gl.GL_BLEND);
+                gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_TRUE);
+                for (vis_slice) |*obj| {
+                    self.bindAndDrawObject(active_win_prog, obj, 1, 0, active_is_multi);
+                }
+
+                // P2: Back-to-front premultiplied OVER color + coverage composite (scene.a protected)
+                gl.glDepthFunc(gl.GL_LEQUAL);
+                gl.glDepthMask(gl.GL_FALSE);
+                gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_FALSE);
+                gl.glEnable(gl.GL_BLEND);
+                gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+                for (vis_slice) |*obj| {
+                    self.bindAndDrawObject(active_win_prog, obj, 2, 0, active_is_multi);
+                }
+
+                // P3: Majority-coverage semi-transparent edge depth fill (0.5 <= cov < 0.998)
+                gl.glDisable(gl.GL_BLEND);
+                gl.glDepthFunc(gl.GL_LESS);
+                gl.glDepthMask(gl.GL_TRUE);
+                gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_TRUE);
+                for (vis_slice) |*obj| {
+                    self.bindAndDrawObject(active_win_prog, obj, 3, 0, active_is_multi);
+                }
+
+                gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+            }
+            gl.glDepthFunc(gl.GL_LESS);
+            gl.glDepthMask(gl.GL_TRUE);
+            gl.glDisable(gl.GL_BLEND);
+            gl.glDisable(gl.GL_DEPTH_TEST);
+        }
 
         // -------------------------------------------------------------------
         // STAGE MODE FAST PATH: Grade Pass 1 -> Copy Depth -> 3D Director Gizmos
@@ -1262,7 +1552,7 @@ pub const Pipeline = struct {
             setFloat(self.comp_prog, "uAspect", aspect);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
-            // Blit depth buffer from Pass 1 so 3D gizmos occlude cleanly behind the UI plane
+            // Blit depth buffer from Pass 1 so 3D gizmos occlude cleanly behind all UI planes
             gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, self.scene_fbo);
             gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.final_fbo);
             gl.glBlitFramebuffer(
@@ -1281,7 +1571,7 @@ pub const Pipeline = struct {
 
             const film_aspect: f32 = @as(f32, @floatFromInt(s.meta.resolution[0])) /
                 @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
-            self.gizmos.buildStageGizmos(s, sample_eval, plane_w, plane_h, film_aspect);
+            self.gizmos.buildStageGizmosWithAspects(s, sample_eval, plane_w, plane_h, obj_aspects[0..obj_aspects_len], film_aspect);
             const vp_mat = cam_mod.mulMat4(proj, view);
             self.gizmos.draw(self.line_prog, &vp_mat);
             gl.glBindVertexArray(0);
@@ -1349,8 +1639,27 @@ pub const Pipeline = struct {
         // -------------------------------------------------------------------
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.dof_fbo);
         gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
-        const dof_prog = if (is_transparent != 0) self.dof_prog_transparent else self.dof_prog;
+        const dof_prog: gl.GLuint = if (is_multi_stage) blk_m: {
+            const slot = if (is_transparent != 0) &self.dof_prog_multi_transparent else &self.dof_prog_multi;
+            if (slot.* == 0) {
+                const src = if (is_transparent != 0) shaders.DOF_FRAG_MULTI_TRANSPARENT else shaders.DOF_FRAG_MULTI;
+                const lbl = if (is_transparent != 0) "dof_multi_transparent" else "dof_multi";
+                slot.* = shaders.compileProgram(shaders.FULLSCREEN_VERT, src, lbl) catch (if (is_transparent != 0) self.dof_prog_transparent else self.dof_prog);
+            }
+            break :blk_m slot.*;
+        } else if (is_transparent != 0)
+            self.dof_prog_transparent
+        else
+            self.dof_prog;
         gl.glUseProgram(dof_prog);
+
+        // Single-plane analytic fast path is ONLY valid when rendering a single unposed legacy
+        // plane at world z=0 without shaped cutouts; multi-object scenes always run the exact
+        // per-texel depth gather with uInvZ zeroed so multi-depth occlusion/bokeh stays exact.
+        const allow_analytic_inv_z = !is_multi_stage;
+        const pz: f64 = active_pos[2];
+        const inv_z_ok = allow_analytic_inv_z and @abs(pz) > 1e-4;
+        const fast_ok = !is_multi_stage and !legacy_shaped and flag_rad <= 16 and inv_z_ok;
 
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
@@ -1364,32 +1673,31 @@ pub const Pipeline = struct {
         gl.glActiveTexture(gl.GL_TEXTURE3);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.gather_tex);
         setInt(dof_prog, "uGatherTex", 3);
-        // Far taps (> 24 px) read the half-resolution level of the radiance copy.
-        if (!self.compact_dof and use_gather_mip1) {
+        // Far taps (> 24 px) read the half-resolution level of the radiance copy (fast path only).
+        if (fast_ok and !self.compact_dof and use_gather_mip1) {
             gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
         } else {
             gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
         }
         gl.glActiveTexture(gl.GL_TEXTURE0);
-        {
+        if (inv_z_ok) {
             // UI plane (world z = 0): 1/viewDepth is affine in screen uv.
             const tan_x: f64 = @as(f64, half_tan_y) * @as(f64, aspect);
             const tan_y: f64 = half_tan_y;
             const rz: f64 = cam_right[2];
             const uz: f64 = cam_up[2];
             const fz: f64 = cam_fwd[2];
-            const pz: f64 = active_pos[2];
-            const inv_z_ok = @abs(pz) > 1e-4;
-            const fast_ok = flag_rad <= 16 and inv_z_ok;
-            const kz: f64 = if (inv_z_ok) -1.0 / pz else 0.0;
+            const kz: f64 = -1.0 / pz;
             setVec3(dof_prog, "uInvZ", .{
                 @floatCast(kz * 2.0 * rz * tan_x),
                 @floatCast(kz * 2.0 * uz * tan_y),
                 @floatCast(kz * (fz - rz * tan_x - uz * tan_y)),
             });
-            setInt(dof_prog, "uFastPath", if (fast_ok) 1 else 0);
+        } else {
+            setVec3(dof_prog, "uInvZ", .{ 0.0, 0.0, 0.0 });
         }
+        setInt(dof_prog, "uFastPath", if (fast_ok) 1 else 0);
 
         setIvec2(dof_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
         setVec2(dof_prog, "uTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
@@ -1414,13 +1722,128 @@ pub const Pipeline = struct {
         transparent_override: bool,
         stage_cam_opt: ?gizmos_mod.StageCamera,
     ) RenderOutput {
+        var fake_media = video_source.SceneMediaSet{
+            .allocator = std.heap.page_allocator,
+            .legacy = .{
+                .states = .{
+                    .allocator = std.heap.page_allocator,
+                    .textures = @constCast(state_textures),
+                    .videos = &.{},
+                },
+                .mask = null,
+            },
+            .objects = &.{},
+        };
+        return self.renderSceneWithStageCam(s, eval, &fake_media, mode, quality, transparent_override, stage_cam_opt);
+    }
+
+    pub fn renderScene(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        mode: RenderMode,
+        quality: RenderQuality,
+        transparent_override: bool,
+    ) RenderOutput {
+        return self.renderSceneWithStageCam(s, eval, media, mode, quality, transparent_override, null);
+    }
+
+    const DrawObject = struct {
+        obj_idx: usize,
+        model: cam_mod.Mat4,
+        model_view: cam_mod.Mat4,
+        normal: cam_mod.Vec3,
+        plane_w: f32,
+        plane_h: f32,
+        corner_norm: f32,
+        corner_m: f32,
+        bezel_norm: f32,
+        curr_tex: tex_mod.UiTexture,
+        next_tex: tex_mod.UiTexture,
+        transition_mix: f32,
+        mask_tex: ?tex_mod.UiTexture,
+        use_texture_alpha: bool,
+        surface: stage_mod.SurfaceSettings,
+        light_pool_intensity: f32,
+        center_view_depth: f64,
+        vbo_first: gl.GLint,
+        vbo_count: gl.GLsizei,
+    };
+
+    fn bindAndDrawObject(
+        self: *const Pipeline,
+        prog: gl.GLuint,
+        obj: *const DrawObject,
+        pass_id: i32,
+        show_shadow: i32,
+        is_multi_prog: bool,
+    ) void {
+        _ = self;
+        const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(obj.surface.subpixel_layout) catch .rgb_stripe;
+        setVec2(prog, "uPlaneSize", .{ obj.plane_w, obj.plane_h });
+        if (is_multi_prog) {
+            setMat4(prog, "uModel", &obj.model);
+            setMat4(prog, "uModelView", &obj.model_view);
+            setVec3(prog, "uPlaneNormal", obj.normal);
+            setInt(prog, "uPass", pass_id);
+            setInt(prog, "uShowShadow", show_shadow);
+        } else {
+            setMat4(prog, "uView", &obj.model_view);
+        }
+
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, obj.curr_tex.id);
+        setInt(prog, "uFrameCurr", 0);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, obj.next_tex.id);
+        setInt(prog, "uFrameNext", 1);
+        if (is_multi_prog) {
+            gl.glActiveTexture(gl.GL_TEXTURE2);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, if (obj.mask_tex) |mt| mt.id else obj.curr_tex.id);
+            setInt(prog, "uMaskTex", 2);
+            setInt(prog, "uUseTextureAlpha", if (obj.use_texture_alpha) 1 else 0);
+            setInt(prog, "uHasMask", if (obj.mask_tex != null) 1 else 0);
+        }
+        setFloat(prog, "uTransitionMix", obj.transition_mix);
+
+        setVec2(prog, "uVirtualRes", .{
+            @floatFromInt(obj.surface.virtual_resolution[0]),
+            @floatFromInt(obj.surface.virtual_resolution[1]),
+        });
+        setInt(prog, "uSubpixelLayout", @intCast(@backingInt(subpixel_layout_enum)));
+        setFloat(prog, "uSubpixelStrength", obj.surface.subpixel_strength);
+        setFloat(prog, "uSubpixelPeak", obj.surface.subpixel_peak);
+        setFloat(prog, "uPixelGap", obj.surface.pixel_gap);
+        setFloat(prog, "uGlassReflectivity", obj.surface.glass_reflectivity);
+        setFloat(prog, "uGlassRoughness", obj.surface.glass_roughness);
+        setFloat(prog, "uLightPoolIntensity", obj.light_pool_intensity);
+        setFloat(prog, "uCornerRadiusNorm", obj.corner_norm);
+        setFloat(prog, "uCornerRadiusM", obj.corner_m);
+        setFloat(prog, "uBezelNorm", obj.bezel_norm);
+
+        gl.glDrawArrays(gl.GL_TRIANGLES, obj.vbo_first, obj.vbo_count);
+    }
+
+    pub fn renderSceneWithStageCam(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        mode: RenderMode,
+        quality: RenderQuality,
+        transparent_override: bool,
+        stage_cam_opt: ?gizmos_mod.StageCamera,
+    ) RenderOutput {
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
         const aspect: f32 = w_f / @max(1.0, h_f);
 
-        const plane_aspect = @as(f32, @floatFromInt(state_textures[0].width)) /
-            @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
-        const plane_w = s.stage.plane_width_m;
+        const is_multi_stage = s.hasObjects();
+        const primary_tex0 = media.primaryTextures()[0];
+        const plane_aspect = @as(f32, @floatFromInt(primary_tex0.width)) /
+            @max(1.0, @as(f32, @floatFromInt(primary_tex0.height)));
+        const plane_w = if (s.objects) |objs| objs[0].effectivePlaneWidth(s.stage) else s.stage.plane_width_m;
         const plane_h = plane_w / plane_aspect;
 
         const is_stage = (mode == .stage);
@@ -1438,11 +1861,11 @@ pub const Pipeline = struct {
             .transparent => 2,
         };
         const is_transparent: i32 = if (bg_mode_enum == .transparent) 1 else 0;
-        const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(s.surface.subpixel_layout) catch .rgb_stripe;
+        const legacy_shaped = !is_multi_stage and s.surface.isShaped();
+        const show_shadow: i32 = if (!is_multi_stage and !legacy_shaped) 1 else 0;
 
         const corner_norm = s.stage.corner_radius_px / @max(1.0, @as(f32, @floatFromInt(s.surface.virtual_resolution[1])));
         const corner_m = corner_norm * plane_h;
-        const bezel_norm = (s.stage.bezel_mm * 0.001) / @max(0.05, plane_h);
 
         // Defensive GL state reset (Kiln M2 safe; also clears prior-frame FBO texture bindings
         // on units 0..3 so no render target remains bound as a sampler during feedback passes).
@@ -1466,7 +1889,7 @@ pub const Pipeline = struct {
         var skip_passes_1_to_3 = false;
         var current_pass13_hash: ?[32]u8 = null;
         if (mode == .film and quality.enable_held_skip) {
-            const hashes = self.computeFrameOpticalHashes(s, eval, state_textures, mode, quality, transparent_override);
+            const hashes = self.computeSceneOpticalHashes(s, eval, media, mode, quality, transparent_override);
             current_pass13_hash = hashes.pass13;
             if (self.last_pass13_hash) |prev_hash| {
                 if (std.mem.eql(u8, &prev_hash, &hashes.pass13) and self.active_dof_tex != 0) {
@@ -1495,7 +1918,7 @@ pub const Pipeline = struct {
                         shutter_samples,
                     );
                     sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
-                    if (k > 0 and !subframePass12Equal(&sub_evals[0], &sub_evals[k])) {
+                    if (k > 0 and !subframePass12Equal(s, &sub_evals[0], &sub_evals[k])) {
                         all_equal = false;
                     }
                 }
@@ -1511,18 +1934,19 @@ pub const Pipeline = struct {
                         _ = self.renderSamplePasses1And2(
                             s,
                             &sub_evals[k],
-                            state_textures,
+                            media,
                             quality,
                             false,
                             stage_cam,
                             bg_mode_i,
                             is_transparent,
-                            subpixel_layout_enum,
+                            is_multi_stage,
+                            legacy_shaped,
+                            show_shadow,
                             plane_w,
                             plane_h,
                             corner_norm,
                             corner_m,
-                            bezel_norm,
                             w_f,
                             h_f,
                             aspect,
@@ -1570,18 +1994,19 @@ pub const Pipeline = struct {
                 if (self.renderSamplePasses1And2(
                     s,
                     eval,
-                    state_textures,
+                    media,
                     quality,
                     is_stage,
                     stage_cam,
                     bg_mode_i,
                     is_transparent,
-                    subpixel_layout_enum,
+                    is_multi_stage,
+                    legacy_shaped,
+                    show_shadow,
                     plane_w,
                     plane_h,
                     corner_norm,
                     corner_m,
-                    bezel_norm,
                     w_f,
                     h_f,
                     aspect,

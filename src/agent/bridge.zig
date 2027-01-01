@@ -1603,12 +1603,12 @@ pub const LiveStudioHost = struct {
 
         const eval = self.app.vp.currentEval();
         if (self.app.vp.media) |*m| {
-            try m.updateForEval(self.app.session.current.states, &eval);
+            try m.updateForEval(&self.app.session.current, &eval);
         }
-        const out = self.app.vp.pipeline.renderFrameWithStageCam(
+        const out = self.app.vp.pipeline.renderSceneWithStageCam(
             &self.app.session.current,
             &eval,
-            self.app.vp.media.?.textures,
+            &self.app.vp.media.?,
             mode,
             .{ .dof_taps = dof_taps },
             false,

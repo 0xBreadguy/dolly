@@ -968,11 +968,19 @@ fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
         s.surface.subpixel_layout,
         s.surface.subpixel_peak,
     });
-    try stdout.print("  tracks:  {d} state(s), {d} keyframe(s), {d} cue(s)\n", .{
-        s.states.len,
-        s.keyframes.len,
-        s.cues.len,
-    });
+    if (s.objects) |objs| {
+        try stdout.print("  tracks:  {d} object(s), {d} keyframe(s), {d} cue(s)\n", .{
+            objs.len,
+            s.keyframes.len,
+            s.cues.len,
+        });
+    } else {
+        try stdout.print("  tracks:  {d} state(s), {d} keyframe(s), {d} cue(s)\n", .{
+            s.states.len,
+            s.keyframes.len,
+            s.cues.len,
+        });
+    }
     try stdout.print("  gpu:     {s} ({s}) | RGBA16F={} | aniso={d:.0}x | max_tex={d}\n", .{
         caps.renderer,
         caps.version,

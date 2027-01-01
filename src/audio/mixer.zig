@@ -581,7 +581,7 @@ pub fn importAudioIntoProject(allocator: std.mem.Allocator, opts: AudioImportOpt
     defer loaded.deinit();
 
     var cur = loaded.stage().*;
-    cur.schema_version = stage_mod.SCHEMA_VERSION_V2;
+    cur.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
     var aud = cur.audio orelse stage_mod.AudioSpec{ .master = .{} };
     if (aud.master == null) aud.master = .{};
 

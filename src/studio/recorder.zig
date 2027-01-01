@@ -1817,9 +1817,9 @@ pub fn run(allocator: std.mem.Allocator, opts: RecordOptions) !RecordSummary {
         // 2. Step Studio simulation, layout, and GPU render into `egl.fbo`.
         _ = studio_app.StudioApp.updateCb(app, dt, t_sec, frame_idx);
         const thumbs_fp = app.passes.thumb_sources_hash;
-        const cur_fp = @import("passes.zig").StudioPasses.thumbFingerprint(app.session.current.states, app.session.sources_hash);
+        const cur_fp = @import("passes.zig").StudioPasses.thumbFingerprint(app.session.current.primaryStates(), app.session.sources_hash);
         if (thumbs_fp != cur_fp) {
-            app.passes.syncThumbnails(&renderer.textures, app.session.project_dir, app.session.current.states, app.session.sources_hash);
+            app.passes.syncThumbnails(&renderer.textures, app.session.project_dir, app.session.current.primaryStates(), app.session.sources_hash);
         }
 
         layout.beginLayout();

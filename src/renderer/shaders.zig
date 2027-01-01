@@ -33,9 +33,10 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\uniform vec2 uPlaneSize;
     \\uniform float uCornerRadiusM;
     \\uniform vec3 uLightPoolPos;
+    \\uniform int uShowShadow;
     \\
     \\layout(location = 0) out vec4 outScene;
-    \\layout(location = 1) out float outCoverage;
+    \\layout(location = 1) out vec4 outCoverage;
     \\layout(location = 2) out vec4 outGather;
     \\
     \\const float WALL_Z = -0.35;
@@ -49,7 +50,7 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\    if (uBgMode == 2) {
     \\        outScene = vec4(0.0, 0.0, 0.0, 100.0);
     \\        outGather = vec4(0.0);
-    \\        outCoverage = 0.0;
+    \\        outCoverage = vec4(0.0);
     \\        return;
     \\    }
     \\    vec2 ndc = vUv * 2.0 - 1.0;
@@ -64,41 +65,57 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\            wallDepth = max(0.05, dot(hit - uCamPos, uCamFwd));
     \\            if (uBgMode == 1) {
     \\                // World-space studio cyclorama + 3D parallax soft drop shadow behind the glass plane
-    \\                vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
-    \\                float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
-    \\                float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
     \\                float wallRad = length(hit.xy - vec2(0.0, 0.08));
     \\                col = mix(uCycInner, uCycOuter, smoothstep(0.0, 1.85, wallRad));
-    \\                col *= (1.0 - 0.62 * shadow);
+    \\                if (uShowShadow != 0) {
+    \\                    vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
+    \\                    float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
+    \\                    float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
+    \\                    col *= (1.0 - 0.62 * shadow);
+    \\                }
     \\            }
     \\        }
     \\    }
     \\    outScene = vec4(col, wallDepth);
     \\    outGather = vec4(col, 1.0);
-    \\    outCoverage = 0.0;
+    \\    outCoverage = vec4(0.0);
     \\}
 ;
 
-pub const WINDOW_VERT = GLSL_HEADER ++
+const WINDOW_VERT_BODY =
     \\layout(location = 0) in vec2 aPos; // Inflated [-0.515 .. +0.515] so straight edges get full AA ramp
     \\layout(location = 1) in vec2 aUv;  // [-0.015 .. +1.015], v=0 top
     \\uniform vec2 uPlaneSize;           // world width, height in meters
+    \\#if WINDOW_MULTI
+    \\uniform mat4 uModel;               // rigid local-to-world transform (identity for legacy plane)
+    \\uniform mat4 uModelView;           // precomposed f32 (view * model), shared with CPU frustum clipper
+    \\#else
     \\uniform mat4 uView;
+    \\#endif
     \\uniform mat4 uProj;
     \\out vec2 vUv;
     \\out vec3 vWorldPos;
     \\out float vViewDepth;
     \\void main() {
+    \\#if WINDOW_MULTI
+    \\    vec4 localPos = vec4(aPos.x * uPlaneSize.x, aPos.y * uPlaneSize.y, 0.0, 1.0);
+    \\    vec4 viewPos = uModelView * localPos;
+    \\    vWorldPos = (uModel * localPos).xyz;
+    \\#else
     \\    vec3 worldPos = vec3(aPos.x * uPlaneSize.x, aPos.y * uPlaneSize.y, 0.0);
     \\    vec4 viewPos = uView * vec4(worldPos, 1.0);
-    \\    vUv = aUv;
     \\    vWorldPos = worldPos;
+    \\#endif
+    \\    vUv = aUv;
     \\    vViewDepth = -viewPos.z;
     \\    gl_Position = uProj * viewPos;
     \\}
 ;
 
-pub const WINDOW_FRAG = GLSL_HEADER ++
+pub const WINDOW_VERT = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n" ++ WINDOW_VERT_BODY;
+pub const WINDOW_VERT_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n" ++ WINDOW_VERT_BODY;
+
+const WINDOW_FRAG_BODY =
     \\in vec2 vUv;
     \\in vec3 vWorldPos;
     \\in float vViewDepth;
@@ -106,6 +123,14 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uFrameCurr;     // GL_SRGB8_ALPHA8 -> hardware linear filtering!
     \\uniform sampler2D uFrameNext;
     \\uniform float uTransitionMix;
+    \\#if WINDOW_MULTI
+    \\uniform sampler2D uMaskTex;       // Optional linear GL_R8 cutout mask
+    \\uniform int uUseTextureAlpha;     // 0=opaque, 1=texture_alpha
+    \\uniform int uHasMask;             // 0=none, 1=multiply coverage by uMaskTex.r
+    \\uniform int uPass;                // 0=single-object legacy, 1=multi interior depth, 2=multi over color, 3=multi edge depth
+    \\uniform int uShowShadow;
+    \\uniform vec3 uPlaneNormal;        // world-space plane normal (unit vector)
+    \\#endif
     \\
     \\uniform vec2 uPlaneSize;
     \\uniform vec2 uVirtualRes;
@@ -136,7 +161,11 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\uniform vec2 uViewportRes;
     \\
     \\layout(location = 0) out vec4 outScene;
+    \\#if WINDOW_MULTI
+    \\layout(location = 1) out vec4 outCoverage;
+    \\#else
     \\layout(location = 1) out float outCoverage;
+    \\#endif
     \\layout(location = 2) out vec4 outGather;
     \\
     \\const float WALL_Z = -0.35;
@@ -235,11 +264,22 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\        float t = (WALL_Z - uCamPos.z) / rd.z;
     \\        if (t > 0.05) {
     \\            vec3 hit = uCamPos + rd * t;
+    \\            float wallRad = length(hit.xy - vec2(0.0, 0.08));
+    \\            vec3 col = mix(uCycInner, uCycOuter, smoothstep(0.0, 1.85, wallRad));
+    \\#if WINDOW_MULTI
+    \\            if (uShowShadow != 0) {
+    \\                vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
+    \\                float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
+    \\                float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
+    \\                col *= (1.0 - 0.62 * shadow);
+    \\            }
+    \\#else
     \\            vec2 shadowOff = vec2(-uLightPoolPos.x * 0.07, -0.055 - uLightPoolPos.y * 0.05);
     \\            float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
     \\            float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
-    \\            float wallRad = length(hit.xy - vec2(0.0, 0.08));
-    \\            return mix(uCycInner, uCycOuter, smoothstep(0.0, 1.85, wallRad)) * (1.0 - 0.62 * shadow);
+    \\            col *= (1.0 - 0.62 * shadow);
+    \\#endif
+    \\            return col;
     \\        }
     \\    }
     \\    return uCycOuter;
@@ -251,13 +291,44 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    vec2 halfExt = vec2(0.5 * planeAspect, 0.5);
     \\    float d = sdRoundedBox(boxP, halfExt, uCornerRadiusNorm);
     \\    float aa = max(fwidth(d), 0.0005);
-    \\    float edgeAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    \\    float rectAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\
-    \\    // Virtual display pixel grid + anti-shimmer pullback fade
+    \\    // Virtual display pixel grid + anti-shimmer pullback fade (derivatives strictly above discard)
     \\    vec2 px = vUv * uVirtualRes;
     \\    vec2 fw = max(fwidth(px), vec2(0.0005));
     \\    vec2 dUdx = dFdx(vUv);
     \\    vec2 dUdy = dFdy(vUv);
+    \\
+    \\#if WINDOW_MULTI
+    \\    vec2 clampedUv = clamp(vUv, vec2(0.0002), vec2(0.9998));
+    \\    float texAlpha = 1.0;
+    \\    if (uUseTextureAlpha != 0) {
+    \\        float a0 = textureGrad(uFrameCurr, clampedUv, dUdx, dUdy).a;
+    \\        float a1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, clampedUv, dUdx, dUdy).a : a0;
+    \\        texAlpha = mix(a0, a1, uTransitionMix);
+    \\    }
+    \\    float maskVal = (uHasMask != 0) ? textureGrad(uMaskTex, clampedUv, dUdx, dUdy).r : 1.0;
+    \\    float edgeAlpha = rectAlpha * texAlpha * maskVal;
+    \\
+    \\    // Multi-object depth-only prepass / edge-depth passes skip full surface shading.
+    \\    if (uPass == 1) {
+    \\        if (edgeAlpha < 0.998) discard;
+    \\        outScene = vec4(0.0, 0.0, 0.0, vViewDepth);
+    \\        outGather = vec4(0.0);
+    \\        outCoverage = vec4(1.0);
+    \\        return;
+    \\    }
+    \\    if (uPass == 3) {
+    \\        if (edgeAlpha < 0.5 || edgeAlpha >= 0.998) discard;
+    \\        outScene = vec4(0.0, 0.0, 0.0, vViewDepth);
+    \\        outGather = vec4(0.0);
+    \\        outCoverage = vec4(edgeAlpha, 0.0, 0.0, edgeAlpha);
+    \\        return;
+    \\    }
+    \\#else
+    \\    float edgeAlpha = rectAlpha;
+    \\#endif
+    \\
     \\    if (edgeAlpha <= 0.002) discard;
     \\    float pxFootprint = max(fw.x, fw.y);
     \\    float subpixelVis = 1.0 - smoothstep(0.10, 0.30, pxFootprint);
@@ -267,9 +338,22 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    vec2 snappedUv = (floor(px) + 0.5) / uVirtualRes;
     \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
     \\
+    \\#if WINDOW_MULTI
+    \\    vec4 tex0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy);
+    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy) : tex0;
+    \\    vec3 rawLin;
+    \\    if (uUseTextureAlpha != 0 && uTransitionMix > 0.001) {
+    \\        float aMix = mix(tex0.a, tex1.a, uTransitionMix);
+    \\        vec3 premul = mix(tex0.rgb * tex0.a, tex1.rgb * tex1.a, uTransitionMix);
+    \\        rawLin = (aMix > 1e-4) ? (premul / aMix) : vec3(0.0);
+    \\    } else {
+    \\        rawLin = mix(tex0.rgb, tex1.rgb, uTransitionMix);
+    \\    }
+    \\#else
     \\    vec3 lin0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy).rgb;
     \\    vec3 lin1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy).rgb : lin0;
     \\    vec3 rawLin = mix(lin0, lin1, uTransitionMix);
+    \\#endif
     \\
     \\    // Per-channel energy-conserving subpixel mask + peak pedestal:
     \\    // mean(maskedLin) == rawLin at every brightness & zoom level (zero focal seam, zero OLED tint).
@@ -292,8 +376,14 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\    }
     \\
     \\    // View-dependent studio softbox reflection + Schlick Fresnel glass sheen
+    \\#if WINDOW_MULTI
+    \\    vec3 N = normalize(uPlaneNormal);
+    \\    vec3 V = normalize(uCamPos - vWorldPos);
+    \\    if (dot(N, V) < 0.0) N = -N;
+    \\#else
     \\    vec3 N = vec3(0.0, 0.0, 1.0);
     \\    vec3 V = normalize(uCamPos - vWorldPos);
+    \\#endif
     \\    float ndotv = clamp(dot(N, V), 0.0, 1.0);
     \\    float om = 1.0 - ndotv;
     \\    float om2 = om * om;
@@ -310,6 +400,16 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\    vec3 radiance = panelLin + envRefl + glassGlow;
     \\
+    \\#if WINDOW_MULTI
+    \\    if (uPass == 2) {
+    \\        // Multi-object premultiplied Porter-Duff OVER blend (RGB only; scene.a depth masked off).
+    \\        outScene = vec4(radiance * edgeAlpha, edgeAlpha);
+    \\        outGather = vec4(radiance * edgeAlpha, edgeAlpha);
+    \\        outCoverage = vec4(edgeAlpha, 0.0, 0.0, edgeAlpha);
+    \\        return;
+    \\    }
+    \\#endif
+    \\
     \\    if (edgeAlpha < 0.998 && uBgMode != 2) {
     \\        vec3 bg = evalBackdrop(gl_FragCoord.xy / uViewportRes);
     \\        radiance = mix(bg, radiance, edgeAlpha);
@@ -319,9 +419,16 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\    outScene = vec4(radiance, vViewDepth);
     \\    outGather = vec4(radiance, 1.0);
+    \\#if WINDOW_MULTI
+    \\    outCoverage = vec4(edgeAlpha, 0.0, 0.0, edgeAlpha);
+    \\#else
     \\    outCoverage = edgeAlpha;
+    \\#endif
     \\}
 ;
+
+pub const WINDOW_FRAG = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n" ++ WINDOW_FRAG_BODY;
+pub const WINDOW_FRAG_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n" ++ WINDOW_FRAG_BODY;
 
 // Pass 2a (level 1): 4x4 depth/coverage reduction -> { minDepth, maxDepth, maxCoverage, minCoverage }.
 // Signed CoC is monotonic in depth, so per-tile CoC bounds follow exactly from depth bounds.
@@ -508,6 +615,59 @@ const DOF_FRAG_BODY =
     \\}
     \\
     \\// smoothstep(r - 1.5, r + 1.5, x) == S(clamp(x / 3 + 0.5 - r / 3)), S(t) = t*t*(3-2t).
+    \\#if DOF_MULTI_FG
+    \\void dofAccum(vec4 s, vec3 p, float cocK, float cocKF, vec2 caS3, vec2 cReach3, float nearA, float frontA,
+    \\              float maxRadius, float fTaps, bool centerEmpty,
+    \\              inout vec3 acc, inout vec2 totalW, inout float accCov, inout float totalCovW,
+    \\              inout vec3 fgAcc, inout vec2 fgW, inout vec2 fgArea, inout float fgCovAcc, inout float fgCovW) {
+    \\    float rP3 = p.z * (1.0 / 3.0);
+    \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
+    \\    vec2 centerReach = tc * tc * (3.0 - 2.0 * tc);
+    \\    if (DOF_TRANSPARENT != 0 && s.a >= 99.0) {
+    \\        acc += s.rgb * centerReach.xyx;
+    \\        totalW += centerReach;
+    \\        if (centerReach.y > 0.0001) {
+    \\            accCov += textureLod(uCoverageTex, p.xy, 0.0).r * centerReach.y;
+    \\            totalCovW += centerReach.y;
+    \\        }
+    \\        return;
+    \\    }
+    \\    float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\    vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
+    \\    vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
+    \\    if (DOF_TRANSPARENT != 0 && centerEmpty) {
+    \\        acc += s.rgb * sampleReach.xyx;
+    \\        totalW += sampleReach;
+    \\        if (sampleReach.y > 0.0001) {
+    \\            accCov += textureLod(uCoverageTex, p.xy, 0.0).r * sampleReach.y;
+    \\            totalCovW += sampleReach.y;
+    \\        }
+    \\        return;
+    \\    }
+    \\    if (sCoc < -0.5 && s.a < nearA) {
+    \\        // Near-field defocused foreground bleed: gather separately normalized by foreground CoC
+    \\        // disk area so bokeh transitions smoothly across silhouettes over sharp far planes.
+    \\        vec2 sRad = max(vec2(1.0), abs(sCoc) * (vec2(1.0) + uAxialCA * vec2(1.0, -1.0)));
+    \\        vec2 ratio = min(vec2(maxRadius) / sRad, vec2(4.0));
+    \\        vec2 areaScale = (ratio * ratio) / fTaps;
+    \\        fgAcc += s.rgb * sampleReach.xyx;
+    \\        fgW += sampleReach;
+    \\        fgArea += sampleReach * areaScale;
+    \\        if (DOF_TRANSPARENT != 0 && sampleReach.y > 0.0001) {
+    \\            fgCovAcc += textureLod(uCoverageTex, p.xy, 0.0).r * sampleReach.y;
+    \\            fgCovW += sampleReach.y;
+    \\        }
+    \\        return;
+    \\    }
+    \\    vec2 w = (s.a < frontA) ? (centerReach * sampleReach) : centerReach;
+    \\    acc += s.rgb * w.xyx;
+    \\    totalW += w;
+    \\    if (DOF_TRANSPARENT != 0 && w.y > 0.0001) {
+    \\        accCov += textureLod(uCoverageTex, p.xy, 0.0).r * w.y;
+    \\        totalCovW += w.y;
+    \\    }
+    \\}
+    \\#else
     \\void dofAccum(vec4 s, vec3 p, float cocK, float cocKF, vec2 caS3, vec2 cReach3, float nearA, float frontA,
     \\              bool centerEmpty, inout vec3 acc, inout vec2 totalW, inout float accCov, inout float totalCovW) {
     \\    float rP3 = p.z * (1.0 / 3.0);
@@ -537,6 +697,7 @@ const DOF_FRAG_BODY =
     \\        }
     \\    }
     \\}
+    \\#endif
     \\
     \\#if DOF_FAST_PATH
     \\const vec2 GA_ROT = vec2(-0.7373688780783197, 0.6754902942615238);
@@ -704,6 +865,13 @@ const DOF_FRAG_BODY =
     \\    vec2 totalW = vec2(1.0);
     \\    float accCov = centerCov;
     \\    float totalCovW = 1.0;
+    \\#if DOF_MULTI_FG
+    \\    vec3 fgAcc = vec3(0.0);
+    \\    vec2 fgW = vec2(0.0);
+    \\    vec2 fgArea = vec2(0.0);
+    \\    float fgCovAcc = 0.0;
+    \\    float fgCovW = 0.0;
+    \\#endif
     \\
     \\#if DOF_FAST_PATH
     \\    // Coherence-ordered traversal: start the golden-angle spiral at index m so that every
@@ -838,10 +1006,17 @@ const DOF_FRAG_BODY =
     \\        vec4 s1 = textureLod(uSceneTex, p1.xy, 0.0);
     \\        vec4 s2 = textureLod(uSceneTex, p2.xy, 0.0);
     \\        vec4 s3 = textureLod(uSceneTex, p3.xy, 0.0);
+    \\#if DOF_MULTI_FG
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\        dofAccum(s1, p1, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\        dofAccum(s2, p2, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\        dofAccum(s3, p3, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\#else
     \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\        dofAccum(s1, p1, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\        dofAccum(s2, p2, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\        dofAccum(s3, p3, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\#endif
     \\        i = i3 + 1; if (i >= localTaps) i = 0;
     \\        k += 4;
     \\    }
@@ -849,7 +1024,11 @@ const DOF_FRAG_BODY =
     \\        if (k >= localTaps) break;
     \\        vec3 p0 = dofTapPos(i, radJitter, fTaps, maxRadius, jA);
     \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
+    \\#if DOF_MULTI_FG
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\#else
     \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\#endif
     \\        i++; if (i >= localTaps) i = 0;
     \\        k++;
     \\    }
@@ -858,22 +1037,43 @@ const DOF_FRAG_BODY =
     \\        if (idx >= localTaps) break;
     \\        vec3 p0 = dofTapPos(idx, radJitter, fTaps, maxRadius, angleJitter);
     \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
+    \\#if DOF_MULTI_FG
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, maxRadius, fTaps, centerEmpty, acc, totalW, accCov, totalCovW, fgAcc, fgW, fgArea, fgCovAcc, fgCovW);
+    \\#else
     \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\#endif
     \\    }
     \\#endif
     \\
+    \\#if DOF_MULTI_FG
+    \\    vec3 bgCol = acc / totalW.xyx;
+    \\    vec2 fgAlpha = clamp(fgArea, vec2(0.0), vec2(1.0));
+    \\    vec3 fgCol = fgAcc / max(fgW.xyx, vec3(1e-5));
+    \\    outDof = vec4(mix(bgCol, fgCol, fgAlpha.xyx), normCoc);
+    \\    if (DOF_TRANSPARENT != 0) {
+    \\        float bgCov = accCov / totalCovW;
+    \\        float fgCov = (fgCovW > 1e-5) ? (fgCovAcc / fgCovW) : bgCov;
+    \\        outDofCov = mix(bgCov, fgCov, fgAlpha.y);
+    \\    } else {
+    \\        outDofCov = 1.0;
+    \\    }
+    \\#else
     \\    outDof = vec4(acc / totalW.xyx, normCoc);
     \\    outDofCov = (DOF_TRANSPARENT != 0) ? (accCov / totalCovW) : 1.0;
+    \\#endif
     \\}
 ;
 
 /// Opaque-background DoF (coverage gather compiled out).
-pub const DOF_FRAG = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 1\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 1\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
 /// Transparent-background DoF (also gathers straight-alpha plane coverage).
-pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 1\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 1\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
+/// Multi-object foreground-bleed-separated DoF variants (lazily linked only for multi-object stages).
+pub const DOF_FRAG_MULTI = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 1\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_MULTI_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 1\n" ++ DOF_FRAG_BODY;
 /// Compact single-loop DoF variants for Apple Software Renderer (avoids multi-second GLVM sync-JIT).
-pub const DOF_FRAG_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
-pub const DOF_FRAG_TRANSPARENT_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
+pub const DOF_FRAG_TRANSPARENT_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
 
 /// Deterministic linear HDR + coverage subframe accumulator for shutter motion blur.
 /// Runs only when `film.shutter_angle_deg > 0` and `shutter_samples > 1` on moving frames.

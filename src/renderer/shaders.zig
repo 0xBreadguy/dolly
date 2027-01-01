@@ -875,6 +875,33 @@ pub const DOF_FRAG_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#def
 pub const DOF_FRAG_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
 pub const DOF_FRAG_TRANSPARENT_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n" ++ DOF_FRAG_BODY;
 
+/// Deterministic linear HDR + coverage subframe accumulator for shutter motion blur.
+/// Runs only when `film.shutter_angle_deg > 0` and `shutter_samples > 1` on moving frames.
+pub const SHUTTER_ACCUM_FRAG = GLSL_HEADER ++
+    \\in vec2 vUv;
+    \\uniform sampler2D uPrevDof;
+    \\uniform sampler2D uPrevCov;
+    \\uniform sampler2D uCurrDof;
+    \\uniform sampler2D uCurrCov;
+    \\uniform int uFirst;
+    \\uniform float uScale;
+    \\layout(location = 0) out vec4 outDof;
+    \\layout(location = 1) out float outCov;
+    \\void main() {
+    \\    vec4 curDof = textureLod(uCurrDof, vUv, 0.0);
+    \\    float curCov = textureLod(uCurrCov, vUv, 0.0).r;
+    \\    if (uFirst != 0) {
+    \\        outDof = curDof * uScale;
+    \\        outCov = curCov * uScale;
+    \\    } else {
+    \\        vec4 prevDof = textureLod(uPrevDof, vUv, 0.0);
+    \\        float prevCov = textureLod(uPrevCov, vUv, 0.0).r;
+    \\        outDof = (prevDof + curDof) * uScale;
+    \\        outCov = (prevCov + curCov) * uScale;
+    \\    }
+    \\}
+;
+
 pub const BLOOM_PREFILTER_FRAG = GLSL_HEADER ++
     \\in vec2 vUv;
     \\uniform sampler2D uDofTex;

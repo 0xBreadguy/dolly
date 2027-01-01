@@ -99,7 +99,9 @@
         "grain_amount": { "type": "number", "minimum": 0, "maximum": 0.25 },
         "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0 },
         "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
-        "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 }
+        "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 },
+        "shutter_angle_deg": { "type": "number", "minimum": 0, "maximum": 360, "default": 0 },
+        "shutter_samples": { "type": "integer", "minimum": 1, "maximum": 16, "default": 8 }
       }
     },
     "states": {
@@ -157,7 +159,15 @@
               "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
               "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
               "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
-              "light_pool_pos": { "$ref": "#/$defs/vec3" }
+              "light_pool_pos": { "$ref": "#/$defs/vec3" },
+              "background_color": { "$ref": "#/$defs/rgb_linear" },
+              "cyclorama_inner": { "$ref": "#/$defs/rgb_linear" },
+              "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
+              "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+              "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+              "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+              "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
+              "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 }
             }
           }
         }

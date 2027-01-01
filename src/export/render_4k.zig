@@ -1542,7 +1542,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v5"); // v5: 16-tile 4K DoF dilation reach (#27) + continuous transparent edge alpha (#28)
+    h.putStr("dolly-seg-cache-v6"); // v6: animatable look overrides + deterministic shutter motion blur (#33)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1600,8 +1600,12 @@ fn computeSegmentCacheKey(
     h.putF32(s.film.grain_size);
     h.putF32(s.film.chromatic_aberration);
     h.putF32(s.film.axial_ca);
+    const shutter_angle = s.film.effectiveShutterAngleDeg();
+    const shutter_samples: u32 = if (mode == .stage) 1 else s.film.effectiveShutterSamples();
+    h.putF32(shutter_angle);
+    h.putU32(shutter_samples);
 
-    // Track which state indices are referenced by any frame in this segment.
+    // Track which state indices are referenced by any frame (or shutter subframe) in this segment.
     const used_states = try allocator.alloc(bool, s.states.len);
     defer allocator.free(used_states);
     @memset(used_states, false);
@@ -1611,24 +1615,21 @@ fn computeSegmentCacheKey(
     while (frame_idx < seg_end) : (frame_idx += 1) {
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
-        h.putU64(eval.frame_index);
-        h.putF64(eval.time_sec);
-        h.putVec3(eval.camera_pos);
-        h.putVec3(eval.camera_target);
-        h.putF32(eval.roll_deg);
-        h.putF32(eval.focal_length_mm);
-        h.putF32(eval.aperture_fstop);
-        h.putF32(eval.focus_distance_m);
-        h.putF32(eval.exposure_ev);
-        h.putF32(eval.light_pool_intensity);
-        h.putVec3(eval.light_pool_pos);
-        h.putU64(eval.curr_state_idx);
-        h.putU64(eval.next_state_idx);
-        h.putF32(eval.transition_mix);
+        hashEvaluatedFrame(&h, &eval, used_states);
 
-        if (eval.curr_state_idx < used_states.len) used_states[eval.curr_state_idx] = true;
-        if (eval.transition_mix > 0.001 and eval.next_state_idx < used_states.len) {
-            used_states[eval.next_state_idx] = true;
+        if (shutter_samples > 1) {
+            for (0..shutter_samples) |k| {
+                const tk = timeline_mod.shutterSubframeTime(
+                    t,
+                    s.meta.fps,
+                    s.meta.duration_sec,
+                    shutter_angle,
+                    @intCast(k),
+                    shutter_samples,
+                );
+                const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                hashEvaluatedFrame(&h, &sub_eval, used_states);
+            }
         }
     }
 
@@ -1688,6 +1689,22 @@ fn computeSegmentCacheKey(
                 if (ov.light_pool_intensity) |v| h.putF32(v);
                 h.putBool(ov.light_pool_pos != null);
                 if (ov.light_pool_pos) |v| h.putVec3(v);
+                h.putBool(ov.background_color != null);
+                if (ov.background_color) |v| h.putVec3(v);
+                h.putBool(ov.cyclorama_inner != null);
+                if (ov.cyclorama_inner) |v| h.putVec3(v);
+                h.putBool(ov.cyclorama_outer != null);
+                if (ov.cyclorama_outer) |v| h.putVec3(v);
+                h.putBool(ov.bloom_intensity != null);
+                if (ov.bloom_intensity) |v| h.putF32(v);
+                h.putBool(ov.subpixel_strength != null);
+                if (ov.subpixel_strength) |v| h.putF32(v);
+                h.putBool(ov.glass_reflectivity != null);
+                if (ov.glass_reflectivity) |v| h.putF32(v);
+                h.putBool(ov.chromatic_aberration != null);
+                if (ov.chromatic_aberration) |v| h.putF32(v);
+                h.putBool(ov.axial_ca != null);
+                if (ov.axial_ca) |v| h.putF32(v);
             } else {
                 h.putBool(false);
             }
@@ -1695,6 +1712,36 @@ fn computeSegmentCacheKey(
     }
 
     return h.final();
+}
+
+fn hashEvaluatedFrame(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFrame, used_states: []bool) void {
+    h.putU64(eval.frame_index);
+    h.putF64(eval.time_sec);
+    h.putVec3(eval.camera_pos);
+    h.putVec3(eval.camera_target);
+    h.putF32(eval.roll_deg);
+    h.putF32(eval.focal_length_mm);
+    h.putF32(eval.aperture_fstop);
+    h.putF32(eval.focus_distance_m);
+    h.putF32(eval.exposure_ev);
+    h.putF32(eval.light_pool_intensity);
+    h.putVec3(eval.light_pool_pos);
+    h.putVec3(eval.background_color);
+    h.putVec3(eval.cyclorama_inner);
+    h.putVec3(eval.cyclorama_outer);
+    h.putF32(eval.bloom_intensity);
+    h.putF32(eval.subpixel_strength);
+    h.putF32(eval.glass_reflectivity);
+    h.putF32(eval.chromatic_aberration);
+    h.putF32(eval.axial_ca);
+    h.putU64(eval.curr_state_idx);
+    h.putU64(eval.next_state_idx);
+    h.putF32(eval.transition_mix);
+
+    if (eval.curr_state_idx < used_states.len) used_states[eval.curr_state_idx] = true;
+    if (eval.transition_mix > 0.001 and eval.next_state_idx < used_states.len) {
+        used_states[eval.next_state_idx] = true;
+    }
 }
 
 /// Fast audio-only re-bounce and stream-copy remux (`-c:v copy`) onto an existing rendered video

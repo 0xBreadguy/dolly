@@ -64,11 +64,11 @@ Always follow **Look -> Direct -> Check -> Calibrate -> Render & Verify**:
 
 1. **Look first.** Call `get_stage` to read `stage.json` and the full parameter catalog (exact dotted names, ranges, current values). Call `snapshot` with `png_path` and **open the PNG** — telemetry alone does not tell you whether text is legible or framing works.
 2. **Direct.** `seek` to the target moment (`t_sec`, `frame`, `state_id`, `keyframe_id`, or `cue_id`), then use `act`:
-   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `film.bloom_intensity`, `surface.subpixel_layout`, `surface.pixel_gap`, etc.) + `value` (+ optional `apply_to_keyframes`).
+   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `film.bloom_intensity`, `film.shutter_angle_deg`, `film.shutter_samples`, `surface.subpixel_layout`, `surface.pixel_gap`, etc.) + `value` (+ optional `apply_to_keyframes`).
    - `click_to_focus`: `uv: [u, v]` in `0..1` **or** framing-independent `virtual_px: [x, y]` (UI-plane pixels) to focus onto the UI plane.
    - `set_loupe`: `enabled` (bool), `uv: [u, v]` **or** `virtual_px: [x, y]` — toggle and aim the 6× Glass Witness optical subpixel loupe deterministically without touching `stage.json`, returning `loupe` optical telemetry (`uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`).
    - `apply_preset`: `macro_reveal`, `cinematic_orbit`, `focus_rack`, or `hero_tilt`.
-   - `upsert_keyframe`: `id`, `t_sec`, `position`, `target`, `roll_deg`, `fov_deg`, `aperture_fstop`, `focus_distance_m`, `easing` (`linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring`).
+   - `upsert_keyframe`: `id`, `t_sec`, `position`, `target`, `roll_deg`, `fov_deg`, `aperture_fstop`, `focus_distance_m`, `focus_point_uv`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca`, `easing` (`linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring`).
    - `upsert_cue`: `id`, `t_sec`, `kind` (`state_cut`, `camera_hit`, `audio_beat`, `marker`), `label`, `tol_ms`, `state_id`, `stem_id`.
    - `set_meta`: strict JSON numbers `duration_sec` in `(0, 600]` and integer `fps` (`24`, `30`, or `60`); warns `timeline_past_duration` if timeline items fall past the rendered frame grid.
    - `set_stem_param` / `set_audio_master`: adjust mix, EQ, sends, normalization, ceiling.
@@ -87,7 +87,7 @@ Alongside Dolly's 6 domain tools, `dolly mcp` exposes 5 Kiln UI tools: `kiln_sna
 
 ## 4. Rules and gotchas
 
-- **Keyframes override base lens values.** If camera keyframes set `aperture_fstop`, `focus_distance_m`, or `fov_deg`, `set_param` updates the base value and warns `overridden_by_keyframes`. Pass `"apply_to_keyframes": true` when you want to override the whole shot (`click_to_focus` does this by default).
+- **Keyframes override base lens & look values.** If camera keyframes set `aperture_fstop`, `focus_distance_m`, `fov_deg`, `exposure_ev`, `light_pool_intensity`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, or `axial_ca`, `set_param` updates the base value and warns `overridden_by_keyframes`. Pass `"apply_to_keyframes": true` when you want to override the whole shot (`click_to_focus` does this by default).
 - **Prefer `virtual_px` for UI landmarks.** Both `click_to_focus` and `set_loupe` accept `virtual_px` (`[x, y]` in `surface.virtual_resolution`) so focus and loupe aim stay accurate as the camera moves.
 - **Different path rules for Dolly vs `kiln_*` tools.** Dolly's `snapshot` (`png_path`), `render` (`out_path`), and `verify_cues` (`media_path`, `report_path`) resolve relative to the MCP server's working directory — **always pass absolute paths**. Kiln's `kiln_snapshot` (`png`) and `kiln_export_frame` (`png`) are jailed to `<dir>/out` — **always pass relative filenames**.
 - **Never write `solo` to `stage.json`.** Solo is session-only; `set_stem_param` rejects it.

@@ -427,6 +427,7 @@ pub const Pipeline = struct {
     tile_dilate_prog: gl.GLuint = 0,
     dof_prog: gl.GLuint = 0,
     dof_prog_transparent: gl.GLuint = 0,
+    shutter_accum_prog: gl.GLuint = 0,
     bloom_pre_prog: gl.GLuint = 0,
     bloom_down_prog: gl.GLuint = 0,
     bloom_blur_prog: gl.GLuint = 0,
@@ -456,6 +457,13 @@ pub const Pipeline = struct {
     dof_fbo: gl.GLuint = 0,
     dof_tex: gl.GLuint = 0,
     dof_cov_tex: gl.GLuint = 0,
+
+    // Lazy-allocated shutter accumulation ping-pong targets (0 bytes when shutter_angle_deg == 0).
+    shutter_fbo: [2]gl.GLuint = .{ 0, 0 },
+    shutter_dof_tex: [2]gl.GLuint = .{ 0, 0 },
+    shutter_cov_tex: [2]gl.GLuint = .{ 0, 0 },
+    active_dof_tex: gl.GLuint = 0,
+    active_dof_cov_tex: gl.GLuint = 0,
 
     bloom_q_fbo: [2]gl.GLuint = .{ 0, 0 },
     bloom_q_tex: [2]gl.GLuint = .{ 0, 0 },
@@ -569,6 +577,7 @@ pub const Pipeline = struct {
             if (self.tile_dilate_prog != 0) gl.glDeleteProgram(self.tile_dilate_prog);
             if (self.dof_prog != 0) gl.glDeleteProgram(self.dof_prog);
             if (self.dof_prog_transparent != 0) gl.glDeleteProgram(self.dof_prog_transparent);
+            if (self.shutter_accum_prog != 0) gl.glDeleteProgram(self.shutter_accum_prog);
             if (self.bloom_pre_prog != 0) gl.glDeleteProgram(self.bloom_pre_prog);
             if (self.bloom_down_prog != 0) gl.glDeleteProgram(self.bloom_down_prog);
             if (self.bloom_blur_prog != 0) gl.glDeleteProgram(self.bloom_blur_prog);
@@ -603,6 +612,12 @@ pub const Pipeline = struct {
         if (self.dof_tex != 0) gl.glDeleteTextures(1, &self.dof_tex);
         if (self.dof_cov_tex != 0) gl.glDeleteTextures(1, &self.dof_cov_tex);
 
+        for (0..2) |i| {
+            if (self.shutter_fbo[i] != 0) gl.glDeleteFramebuffers(1, &self.shutter_fbo[i]);
+            if (self.shutter_dof_tex[i] != 0) gl.glDeleteTextures(1, &self.shutter_dof_tex[i]);
+            if (self.shutter_cov_tex[i] != 0) gl.glDeleteTextures(1, &self.shutter_cov_tex[i]);
+        }
+
         if (self.final_fbo != 0) gl.glDeleteFramebuffers(1, &self.final_fbo);
         if (self.final_tex != 0) gl.glDeleteTextures(1, &self.final_tex);
         if (self.final_depth_rb != 0) gl.glDeleteRenderbuffers(1, &self.final_depth_rb);
@@ -622,6 +637,11 @@ pub const Pipeline = struct {
         self.dof_fbo = 0;
         self.dof_tex = 0;
         self.dof_cov_tex = 0;
+        self.shutter_fbo = .{ 0, 0 };
+        self.shutter_dof_tex = .{ 0, 0 };
+        self.shutter_cov_tex = .{ 0, 0 };
+        self.active_dof_tex = 0;
+        self.active_dof_cov_tex = 0;
         self.bloom_q_fbo = .{ 0, 0 };
         self.bloom_q_tex = .{ 0, 0 };
         self.bloom_e_fbo = .{ 0, 0 };
@@ -638,6 +658,135 @@ pub const Pipeline = struct {
     /// reloaded or between independent export segments).
     pub fn invalidateHeldCache(self: *Pipeline) void {
         self.last_pass13_hash = null;
+    }
+
+    fn hashPass12Eval(
+        h13: *OpticalHasher,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        state_textures: []const tex_mod.UiTexture,
+        quality: RenderQuality,
+        is_subframe: bool,
+    ) void {
+        const curr_tex = state_textures[eval.curr_state_idx];
+        const next_tex = state_textures[eval.next_state_idx];
+
+        const fov_y = cam_mod.verticalFovRad(eval.focal_length_mm);
+        const half_tan_y = @tan(fov_y * 0.5);
+        const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+        const cam_right = cam_mod.Vec3{ view[0], view[4], view[8] };
+        const cam_up = cam_mod.Vec3{ view[1], view[5], view[9] };
+        const cam_fwd = cam_mod.Vec3{ -view[2], -view[6], -view[10] };
+
+        h13.putVec3(eval.background_color);
+        h13.putVec3(eval.cyclorama_inner);
+        h13.putVec3(eval.cyclorama_outer);
+
+        // Active & next state textures + video frame keys
+        h13.putU64(eval.curr_state_idx);
+        h13.putU32(curr_tex.id);
+        h13.putU32(curr_tex.width);
+        h13.putU32(curr_tex.height);
+        h13.putF32(eval.transition_mix);
+        h13.putU64(eval.next_state_idx);
+        h13.putU32(next_tex.id);
+        h13.putU32(next_tex.width);
+        h13.putU32(next_tex.height);
+
+        const curr_is_video = eval.curr_state_idx < s.states.len and video_source.isVideoPath(s.states[eval.curr_state_idx].source);
+        h13.putBool(curr_is_video);
+        if (curr_is_video) {
+            if (!is_subframe) {
+                if (quality.video_keys) |vk| {
+                    if (vk.curr_frame) |cf| {
+                        h13.putBool(true);
+                        h13.putU64(cf);
+                    } else {
+                        h13.putBool(false);
+                        h13.putF64(eval.time_sec);
+                    }
+                } else {
+                    h13.putBool(false);
+                    h13.putF64(eval.time_sec);
+                }
+            } else {
+                h13.putBool(false);
+                h13.putF64(eval.time_sec);
+            }
+        }
+        const next_active = eval.transition_mix > 0.001 and eval.next_state_idx < s.states.len;
+        const next_is_video = next_active and video_source.isVideoPath(s.states[eval.next_state_idx].source);
+        h13.putBool(next_is_video);
+        if (next_is_video) {
+            if (!is_subframe) {
+                if (quality.video_keys) |vk| {
+                    if (vk.next_frame) |nf| {
+                        h13.putBool(true);
+                        h13.putU64(nf);
+                    } else {
+                        h13.putBool(false);
+                        h13.putF64(eval.time_sec);
+                    }
+                } else {
+                    h13.putBool(false);
+                    h13.putF64(eval.time_sec);
+                }
+            } else {
+                h13.putBool(false);
+                h13.putF64(eval.time_sec);
+            }
+        }
+
+        // Camera pose & projection
+        h13.putVec3(eval.camera_pos);
+        h13.putVec3(eval.camera_target);
+        h13.putF32(eval.roll_deg);
+        h13.putF32(eval.focal_length_mm);
+        h13.putF32(half_tan_y);
+        h13.putVec3(cam_right);
+        h13.putVec3(cam_up);
+        h13.putVec3(cam_fwd);
+
+        // Animated surface & lighting
+        h13.putF32(eval.subpixel_strength);
+        h13.putF32(eval.glass_reflectivity);
+        h13.putF32(eval.light_pool_intensity);
+        h13.putVec3(eval.light_pool_pos);
+
+        // Lens & DoF (Pass 2a/2b/2c)
+        h13.putF32(eval.aperture_fstop);
+        h13.putF32(eval.focus_distance_m);
+        h13.putF32(eval.axial_ca);
+    }
+
+    fn vec3EqBits(a: [3]f32, b: [3]f32) bool {
+        return @as(u32, @bitCast(if (a[0] == 0.0) @as(f32, 0.0) else a[0])) == @as(u32, @bitCast(if (b[0] == 0.0) @as(f32, 0.0) else b[0])) and
+            @as(u32, @bitCast(if (a[1] == 0.0) @as(f32, 0.0) else a[1])) == @as(u32, @bitCast(if (b[1] == 0.0) @as(f32, 0.0) else b[1])) and
+            @as(u32, @bitCast(if (a[2] == 0.0) @as(f32, 0.0) else a[2])) == @as(u32, @bitCast(if (b[2] == 0.0) @as(f32, 0.0) else b[2]));
+    }
+
+    fn f32EqBits(a: f32, b: f32) bool {
+        return @as(u32, @bitCast(if (a == 0.0) @as(f32, 0.0) else a)) == @as(u32, @bitCast(if (b == 0.0) @as(f32, 0.0) else b));
+    }
+
+    fn subframePass12Equal(a: *const timeline_mod.EvaluatedFrame, b: *const timeline_mod.EvaluatedFrame) bool {
+        return vec3EqBits(a.camera_pos, b.camera_pos) and
+            vec3EqBits(a.camera_target, b.camera_target) and
+            f32EqBits(a.roll_deg, b.roll_deg) and
+            f32EqBits(a.focal_length_mm, b.focal_length_mm) and
+            f32EqBits(a.aperture_fstop, b.aperture_fstop) and
+            f32EqBits(a.focus_distance_m, b.focus_distance_m) and
+            f32EqBits(a.light_pool_intensity, b.light_pool_intensity) and
+            vec3EqBits(a.light_pool_pos, b.light_pool_pos) and
+            vec3EqBits(a.background_color, b.background_color) and
+            vec3EqBits(a.cyclorama_inner, b.cyclorama_inner) and
+            vec3EqBits(a.cyclorama_outer, b.cyclorama_outer) and
+            f32EqBits(a.subpixel_strength, b.subpixel_strength) and
+            f32EqBits(a.glass_reflectivity, b.glass_reflectivity) and
+            f32EqBits(a.axial_ca, b.axial_ca) and
+            a.curr_state_idx == b.curr_state_idx and
+            a.next_state_idx == b.next_state_idx and
+            f32EqBits(a.transition_mix, b.transition_mix);
     }
 
     /// Computes exact SHA-256 optical input digests for Passes 1–3 (`pass13`) and Pass 4
@@ -657,16 +806,8 @@ pub const Pipeline = struct {
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
         const aspect: f32 = w_f / @max(1.0, h_f);
-
-        const curr_tex = state_textures[eval.curr_state_idx];
-        const next_tex = state_textures[eval.next_state_idx];
-
-        const fov_y = cam_mod.verticalFovRad(eval.focal_length_mm);
-        const half_tan_y = @tan(fov_y * 0.5);
-        const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
-        const cam_right = cam_mod.Vec3{ view[0], view[4], view[8] };
-        const cam_up = cam_mod.Vec3{ view[1], view[5], view[9] };
-        const cam_fwd = cam_mod.Vec3{ -view[2], -view[6], -view[10] };
+        const plane_aspect = @as(f32, @floatFromInt(state_textures[0].width)) /
+            @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
 
         const bg_mode_enum: stage_mod.BackgroundMode = if (mode == .stage)
             .void
@@ -689,9 +830,6 @@ pub const Pipeline = struct {
         h13.putU32(@backingInt(mode));
         h13.putI32(bg_mode_i);
         h13.putI32(is_transparent);
-        h13.putVec3(s.stage.background_color);
-        h13.putVec3(s.stage.cyclorama_inner);
-        h13.putVec3(s.stage.cyclorama_outer);
         h13.putF32(s.stage.plane_width_m);
         h13.putF32(s.stage.corner_radius_px);
         h13.putF32(s.stage.bezel_mm);
@@ -700,85 +838,56 @@ pub const Pipeline = struct {
         h13.putU32(state_textures[0].width);
         h13.putU32(state_textures[0].height);
 
-        // Active & next state textures + video frame keys
-        h13.putU64(eval.curr_state_idx);
-        h13.putU32(curr_tex.id);
-        h13.putU32(curr_tex.width);
-        h13.putU32(curr_tex.height);
-        h13.putF32(eval.transition_mix);
-        h13.putU64(eval.next_state_idx);
-        h13.putU32(next_tex.id);
-        h13.putU32(next_tex.width);
-        h13.putU32(next_tex.height);
-
-        const curr_is_video = eval.curr_state_idx < s.states.len and video_source.isVideoPath(s.states[eval.curr_state_idx].source);
-        h13.putBool(curr_is_video);
-        if (curr_is_video) {
-            if (quality.video_keys) |vk| {
-                if (vk.curr_frame) |cf| {
-                    h13.putBool(true);
-                    h13.putU64(cf);
-                } else {
-                    h13.putBool(false);
-                    h13.putF64(eval.time_sec);
-                }
-            } else {
-                h13.putBool(false);
-                h13.putF64(eval.time_sec);
-            }
-        }
-        const next_active = eval.transition_mix > 0.001 and eval.next_state_idx < s.states.len;
-        const next_is_video = next_active and video_source.isVideoPath(s.states[eval.next_state_idx].source);
-        h13.putBool(next_is_video);
-        if (next_is_video) {
-            if (quality.video_keys) |vk| {
-                if (vk.next_frame) |nf| {
-                    h13.putBool(true);
-                    h13.putU64(nf);
-                } else {
-                    h13.putBool(false);
-                    h13.putF64(eval.time_sec);
-                }
-            } else {
-                h13.putBool(false);
-                h13.putF64(eval.time_sec);
-            }
-        }
-
-        // Camera pose & projection
-        h13.putVec3(eval.camera_pos);
-        h13.putVec3(eval.camera_target);
-        h13.putF32(eval.roll_deg);
-        h13.putF32(eval.focal_length_mm);
-        h13.putF32(half_tan_y);
-        h13.putVec3(cam_right);
-        h13.putVec3(cam_up);
-        h13.putVec3(cam_fwd);
-
-        // Surface & lighting
+        // Static surface, lens, and bloom settings
         h13.putU32(s.surface.virtual_resolution[0]);
         h13.putU32(s.surface.virtual_resolution[1]);
         h13.putU32(@intCast(@backingInt(subpixel_layout_enum)));
-        h13.putF32(s.surface.subpixel_strength);
         h13.putF32(s.surface.subpixel_peak);
         h13.putF32(s.surface.pixel_gap);
-        h13.putF32(s.surface.glass_reflectivity);
         h13.putF32(s.surface.glass_roughness);
-        h13.putF32(eval.light_pool_intensity);
-        h13.putVec3(eval.light_pool_pos);
         h13.putVec2(s.surface.light_pool_spread);
         h13.putVec3(s.surface.light_pool_color);
-
-        // Lens & DoF (Pass 2a/2b/2c)
-        h13.putF32(eval.aperture_fstop);
-        h13.putF32(eval.focus_distance_m);
         h13.putF32(s.lens.max_coc_px);
         h13.putU32(@min(quality.dof_taps, 256));
-        h13.putF32(s.film.axial_ca);
-
-        // Bloom (Pass 3)
         h13.putF32(s.film.bloom_threshold);
         h13.putF32(s.film.bloom_radius);
+
+        // Shutter configuration + per-subframe Pass 1-2 optical inputs
+        const shutter_angle = s.film.effectiveShutterAngleDeg();
+        const shutter_samples: u32 = if (mode == .stage) 1 else s.film.effectiveShutterSamples();
+        h13.putF32(shutter_angle);
+        h13.putU32(shutter_samples);
+
+        if (shutter_samples <= 1) {
+            h13.putBool(false);
+            hashPass12Eval(&h13, s, eval, state_textures, quality, false);
+        } else {
+            var sub_evals: [stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES]timeline_mod.EvaluatedFrame = undefined;
+            var all_equal = true;
+            for (0..shutter_samples) |k| {
+                const tk = timeline_mod.shutterSubframeTime(
+                    eval.time_sec,
+                    s.meta.fps,
+                    s.meta.duration_sec,
+                    shutter_angle,
+                    @intCast(k),
+                    shutter_samples,
+                );
+                sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
+                if (k > 0 and !subframePass12Equal(&sub_evals[0], &sub_evals[k])) {
+                    all_equal = false;
+                }
+            }
+            if (all_equal) {
+                h13.putBool(false);
+                hashPass12Eval(&h13, s, eval, state_textures, quality, false);
+            } else {
+                h13.putBool(true);
+                for (0..shutter_samples) |k| {
+                    hashPass12Eval(&h13, s, &sub_evals[k], state_textures, quality, true);
+                }
+            }
+        }
 
         const pass13 = h13.final();
 
@@ -787,13 +896,13 @@ pub const Pipeline = struct {
         const grain_frame_idx: u32 = if (has_grain) @truncate(eval.frame_index) else 0;
         var h4 = OpticalHasher.init();
         h4.putBytes(&pass13);
-        h4.putF32(s.film.bloom_intensity);
+        h4.putF32(eval.bloom_intensity);
         h4.putF32(eval.exposure_ev);
         h4.putF32(s.film.highlight_shoulder);
         h4.putF32(s.film.vignette);
         h4.putF32(s.film.grain_amount);
         h4.putF32(s.film.grain_size);
-        h4.putF32(s.film.chromatic_aberration);
+        h4.putF32(eval.chromatic_aberration);
         h4.putU32(grain_frame_idx);
         h4.putU32(s.meta.seed);
         h4.putI32(is_transparent);
@@ -936,6 +1045,365 @@ pub const Pipeline = struct {
         return self.renderFrameWithStageCam(s, eval, state_textures, mode, quality, transparent_override, null);
     }
 
+    fn ensureShutterResources(self: *Pipeline) bool {
+        if (self.shutter_accum_prog == 0) {
+            self.shutter_accum_prog = shaders.compileProgram(
+                shaders.FULLSCREEN_VERT,
+                shaders.SHUTTER_ACCUM_FRAG,
+                "shutter_accum",
+            ) catch |err| {
+                std.log.err("Failed to compile shutter accumulation shader: {}", .{err});
+                return false;
+            };
+        }
+        if (self.shutter_fbo[0] != 0) return true;
+
+        const w = self.width;
+        const h = self.height;
+        const draw_bufs_2 = [_]gl.GLenum{ gl.GL_COLOR_ATTACHMENT0, gl.GL_COLOR_ATTACHMENT1 };
+        var use_r16f = true;
+
+        for (0..2) |i| {
+            self.shutter_dof_tex[i] = createRenderTex(w, h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+            gl.glGenFramebuffers(1, &self.shutter_fbo[i]);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.shutter_fbo[i]);
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.shutter_dof_tex[i], 0);
+            gl.glDrawBuffers(2, &draw_bufs_2);
+
+            if (use_r16f) {
+                self.shutter_cov_tex[i] = createRenderTex(w, h, GL_R16F, gl.GL_RED, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+                gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT1, gl.GL_TEXTURE_2D, self.shutter_cov_tex[i], 0);
+                const err = gl.glGetError();
+                const st = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER);
+                if (err != gl.GL_NO_ERROR or st != gl.GL_FRAMEBUFFER_COMPLETE) {
+                    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT1, gl.GL_TEXTURE_2D, 0, 0);
+                    gl.glDeleteTextures(1, &self.shutter_cov_tex[i]);
+                    self.shutter_cov_tex[i] = 0;
+                    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+                    use_r16f = false;
+                }
+            }
+            if (!use_r16f) {
+                self.shutter_cov_tex[i] = createRenderTex(w, h, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+                gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT1, gl.GL_TEXTURE_2D, self.shutter_cov_tex[i], 0);
+                if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
+                    for (0..2) |j| {
+                        if (self.shutter_fbo[j] != 0) gl.glDeleteFramebuffers(1, &self.shutter_fbo[j]);
+                        if (self.shutter_dof_tex[j] != 0) gl.glDeleteTextures(1, &self.shutter_dof_tex[j]);
+                        if (self.shutter_cov_tex[j] != 0) gl.glDeleteTextures(1, &self.shutter_cov_tex[j]);
+                    }
+                    self.shutter_fbo = .{ 0, 0 };
+                    self.shutter_dof_tex = .{ 0, 0 };
+                    self.shutter_cov_tex = .{ 0, 0 };
+                    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
+                    return false;
+                }
+            }
+        }
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
+        return true;
+    }
+
+    fn renderSamplePasses1And2(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        sample_eval: *const timeline_mod.EvaluatedFrame,
+        state_textures: []const tex_mod.UiTexture,
+        quality: RenderQuality,
+        is_stage: bool,
+        stage_cam: gizmos_mod.StageCamera,
+        bg_mode_i: i32,
+        is_transparent: i32,
+        subpixel_layout_enum: stage_mod.SubpixelLayout,
+        plane_w: f32,
+        plane_h: f32,
+        corner_norm: f32,
+        corner_m: f32,
+        bezel_norm: f32,
+        w_f: f32,
+        h_f: f32,
+        aspect: f32,
+        coc_scale: f32,
+    ) ?RenderOutput {
+        const curr_tex = state_textures[sample_eval.curr_state_idx];
+        const next_tex = state_textures[sample_eval.next_state_idx];
+
+        const active_pos = if (is_stage) stage_cam.eye() else sample_eval.camera_pos;
+        const active_target = if (is_stage) stage_cam.target else sample_eval.camera_target;
+        const active_roll: f32 = if (is_stage) 0.0 else sample_eval.roll_deg;
+        const fov_y = if (is_stage) (42.0 * std.math.pi / 180.0) else cam_mod.verticalFovRad(sample_eval.focal_length_mm);
+        const half_tan_y = @tan(fov_y * 0.5);
+        const view = cam_mod.lookAtWithRoll(active_pos, active_target, active_roll);
+        const proj = cam_mod.perspective(fov_y, aspect, NEAR_PLANE_M, FAR_PLANE_M);
+        const cam_right = cam_mod.Vec3{ view[0], view[4], view[8] };
+        const cam_up = cam_mod.Vec3{ view[1], view[5], view[9] };
+        const cam_fwd = cam_mod.Vec3{ -view[2], -view[6], -view[10] };
+
+        // -------------------------------------------------------------------
+        // PASS 1: Scene HDR + World-Space Backdrop + Camera-Space Depth in Alpha
+        // -------------------------------------------------------------------
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.scene_fbo);
+        gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+        gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glDepthMask(gl.GL_TRUE);
+        kiln.gfx.gl.clearDepth(1.0);
+        gl.glClear(gl.GL_DEPTH_BUFFER_BIT);
+
+        gl.glUseProgram(self.bg_prog);
+        setInt(self.bg_prog, "uBgMode", bg_mode_i);
+        setVec3(self.bg_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
+        setVec3(self.bg_prog, "uCycInner", sample_eval.cyclorama_inner);
+        setVec3(self.bg_prog, "uCycOuter", sample_eval.cyclorama_outer);
+        setFloat(self.bg_prog, "uAspect", aspect);
+        setFloat(self.bg_prog, "uHalfTanY", half_tan_y);
+        setVec3(self.bg_prog, "uCamPos", active_pos);
+        setVec3(self.bg_prog, "uCamRight", cam_right);
+        setVec3(self.bg_prog, "uCamUp", cam_up);
+        setVec3(self.bg_prog, "uCamFwd", cam_fwd);
+        setVec2(self.bg_prog, "uPlaneSize", .{ plane_w, plane_h });
+        setFloat(self.bg_prog, "uCornerRadiusM", corner_m);
+        setVec3(self.bg_prog, "uLightPoolPos", sample_eval.light_pool_pos);
+        gl.glBindVertexArray(self.empty_vao);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+        // 1b: 3D UI Window plane (single quad; always write depth for Stage gizmo occlusion)
+        gl.glEnable(gl.GL_DEPTH_TEST);
+        gl.glDepthFunc(gl.GL_ALWAYS);
+        gl.glUseProgram(self.win_prog);
+        setVec2(self.win_prog, "uPlaneSize", .{ plane_w, plane_h });
+        setMat4(self.win_prog, "uView", &view);
+        setMat4(self.win_prog, "uProj", &proj);
+
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex.id);
+        setInt(self.win_prog, "uFrameCurr", 0);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, next_tex.id);
+        setInt(self.win_prog, "uFrameNext", 1);
+        setFloat(self.win_prog, "uTransitionMix", sample_eval.transition_mix);
+
+        setVec2(self.win_prog, "uVirtualRes", .{
+            @floatFromInt(s.surface.virtual_resolution[0]),
+            @floatFromInt(s.surface.virtual_resolution[1]),
+        });
+        setInt(self.win_prog, "uSubpixelLayout", @intCast(@backingInt(subpixel_layout_enum)));
+        setFloat(self.win_prog, "uSubpixelStrength", sample_eval.subpixel_strength);
+        setFloat(self.win_prog, "uSubpixelPeak", s.surface.subpixel_peak);
+        setFloat(self.win_prog, "uPixelGap", s.surface.pixel_gap);
+
+        setVec3(self.win_prog, "uCamPos", active_pos);
+        setVec3(self.win_prog, "uCamRight", cam_right);
+        setVec3(self.win_prog, "uCamUp", cam_up);
+        setVec3(self.win_prog, "uCamFwd", cam_fwd);
+        setFloat(self.win_prog, "uHalfTanY", half_tan_y);
+        setFloat(self.win_prog, "uGlassReflectivity", sample_eval.glass_reflectivity);
+        setFloat(self.win_prog, "uGlassRoughness", s.surface.glass_roughness);
+        setFloat(self.win_prog, "uLightPoolIntensity", sample_eval.light_pool_intensity);
+        setVec3(self.win_prog, "uLightPoolPos", sample_eval.light_pool_pos);
+        setVec2(self.win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
+        setVec3(self.win_prog, "uLightPoolColor", s.surface.light_pool_color);
+        setFloat(self.win_prog, "uCornerRadiusNorm", corner_norm);
+        setFloat(self.win_prog, "uCornerRadiusM", corner_m);
+        setFloat(self.win_prog, "uBezelNorm", bezel_norm);
+
+        setInt(self.win_prog, "uBgMode", bg_mode_i);
+        setVec3(self.win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
+        setVec3(self.win_prog, "uCycInner", sample_eval.cyclorama_inner);
+        setVec3(self.win_prog, "uCycOuter", sample_eval.cyclorama_outer);
+        setVec2(self.win_prog, "uViewportRes", .{ w_f, h_f });
+
+        const clipped_quad = clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj);
+        if (clipped_quad.count >= 3) {
+            gl.glBindVertexArray(self.plane_vao);
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
+            gl.glBufferSubData(
+                gl.GL_ARRAY_BUFFER,
+                0,
+                @intCast(clipped_quad.count * @sizeOf(PlaneVert)),
+                &clipped_quad.verts,
+            );
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(clipped_quad.count));
+        }
+        gl.glDepthFunc(gl.GL_LESS);
+        gl.glDisable(gl.GL_DEPTH_TEST);
+
+        // -------------------------------------------------------------------
+        // STAGE MODE FAST PATH: Grade Pass 1 -> Copy Depth -> 3D Director Gizmos
+        // -------------------------------------------------------------------
+        if (is_stage) {
+            gl.glBindVertexArray(self.empty_vao);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
+            gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+            gl.glUseProgram(self.comp_prog);
+
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+            setInt(self.comp_prog, "uDofTex", 0);
+            gl.glActiveTexture(gl.GL_TEXTURE1);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
+            setInt(self.comp_prog, "uDofCovTex", 1);
+            gl.glActiveTexture(gl.GL_TEXTURE2);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+            setInt(self.comp_prog, "uBloomTightTex", 2);
+            gl.glActiveTexture(gl.GL_TEXTURE3);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+            setInt(self.comp_prog, "uBloomWideTex", 3);
+
+            setFloat(self.comp_prog, "uBloomIntensity", 0.0);
+            setFloat(self.comp_prog, "uExposureEv", sample_eval.exposure_ev);
+            setFloat(self.comp_prog, "uHighlightShoulder", s.film.highlight_shoulder);
+            setFloat(self.comp_prog, "uVignette", 0.14);
+            setFloat(self.comp_prog, "uGrainAmount", 0.0);
+            setFloat(self.comp_prog, "uGrainSize", 1.0);
+            setFloat(self.comp_prog, "uChromaticAberration", 0.0);
+            setUint(self.comp_prog, "uFrameIndex", 0);
+            setUint(self.comp_prog, "uSeed", s.meta.seed);
+            setInt(self.comp_prog, "uTransparentBg", 0);
+            setFloat(self.comp_prog, "uAspect", aspect);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+            // Blit depth buffer from Pass 1 so 3D gizmos occlude cleanly behind the UI plane
+            gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, self.scene_fbo);
+            gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.final_fbo);
+            gl.glBlitFramebuffer(
+                0,
+                0,
+                @intCast(self.width),
+                @intCast(self.height),
+                0,
+                0,
+                @intCast(self.width),
+                @intCast(self.height),
+                gl.GL_DEPTH_BUFFER_BIT,
+                gl.GL_NEAREST,
+            );
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
+
+            const film_aspect: f32 = @as(f32, @floatFromInt(s.meta.resolution[0])) /
+                @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
+            self.gizmos.buildStageGizmos(s, sample_eval, plane_w, plane_h, film_aspect);
+            const vp_mat = cam_mod.mulMat4(proj, view);
+            self.gizmos.draw(self.line_prog, &vp_mat);
+            gl.glBindVertexArray(0);
+            return .{ .fbo = self.final_fbo, .tex = self.final_tex };
+        }
+
+        const max_coc_px = s.lens.max_coc_px * coc_scale;
+
+        // -------------------------------------------------------------------
+        // PASS 2a: 16x16 Tile CoC Classification
+        // -------------------------------------------------------------------
+        gl.glBindVertexArray(self.empty_vao);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_q_fbo);
+        gl.glViewport(0, 0, @intCast(self.tile_q_w), @intCast(self.tile_q_h));
+        gl.glUseProgram(self.tile_reduce_prog);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+        setInt(self.tile_reduce_prog, "uSceneTex", 0);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
+        setInt(self.tile_reduce_prog, "uCoverageTex", 1);
+        setIvec2(self.tile_reduce_prog, "uSceneSize", .{ @intCast(self.width), @intCast(self.height) });
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[0]);
+        gl.glViewport(0, 0, @intCast(self.tile_w), @intCast(self.tile_h));
+        gl.glUseProgram(self.tile_build_prog);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_q_tex);
+        setInt(self.tile_build_prog, "uReduceTex", 0);
+        setIvec2(self.tile_build_prog, "uReduceSize", .{ @intCast(self.tile_q_w), @intCast(self.tile_q_h) });
+        setFloat(self.tile_build_prog, "uViewportHeight", h_f);
+        setFloat(self.tile_build_prog, "uFocalLengthM", sample_eval.focal_length_mm * 0.001);
+        setFloat(self.tile_build_prog, "uApertureFstop", sample_eval.aperture_fstop);
+        setFloat(self.tile_build_prog, "uFocusDistanceM", sample_eval.focus_distance_m);
+        setFloat(self.tile_build_prog, "uMaxCocPx", max_coc_px);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+        // -------------------------------------------------------------------
+        // PASS 2b: Dilate Tile CoC Bounds (separable: horizontal -> tile[2], vertical -> tile[1])
+        // -------------------------------------------------------------------
+        const max_tap_reach = max_coc_px * (1.0 + @abs(sample_eval.axial_ca));
+        const tile_rad: i32 = @intFromFloat(@ceil(max_tap_reach / 16.0));
+        const use_gather_mip1 = max_tap_reach > 23.5;
+        gl.glUseProgram(self.tile_dilate_prog);
+        setInt(self.tile_dilate_prog, "uTileSrc", 0);
+        setIvec2(self.tile_dilate_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
+        setInt(self.tile_dilate_prog, "uTileRadius", @min(tile_rad, 16));
+        // Plane-interior flag must cover the full tap reach (+ bilinear footprint, wider on mip 1).
+        const flag_reach = max_tap_reach + (if (use_gather_mip1) @as(f32, 4.0) else @as(f32, 2.0));
+        const flag_rad: i32 = @intFromFloat(@ceil(flag_reach / 16.0));
+        setInt(self.tile_dilate_prog, "uFlagRadius", @min(flag_rad, 16));
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[2]);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[0]);
+        setIvec2(self.tile_dilate_prog, "uDir", .{ 1, 0 });
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[1]);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[2]);
+        setIvec2(self.tile_dilate_prog, "uDir", .{ 0, 1 });
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+        // -------------------------------------------------------------------
+        // PASS 2c: Tile-Accelerated Golden-Angle Spiral DoF
+        // -------------------------------------------------------------------
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.dof_fbo);
+        gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+        const dof_prog = if (is_transparent != 0) self.dof_prog_transparent else self.dof_prog;
+        gl.glUseProgram(dof_prog);
+
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
+        setInt(dof_prog, "uSceneTex", 0);
+        gl.glActiveTexture(gl.GL_TEXTURE1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
+        setInt(dof_prog, "uCoverageTex", 1);
+        gl.glActiveTexture(gl.GL_TEXTURE2);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[1]);
+        setInt(dof_prog, "uTileTex", 2);
+        gl.glActiveTexture(gl.GL_TEXTURE3);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.gather_tex);
+        setInt(dof_prog, "uGatherTex", 3);
+        // Far taps (> 24 px) read the half-resolution level of the radiance copy.
+        if (!self.compact_dof and use_gather_mip1) {
+            gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+        } else {
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+        }
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        {
+            // UI plane (world z = 0): 1/viewDepth is affine in screen uv.
+            const tan_x: f64 = @as(f64, half_tan_y) * @as(f64, aspect);
+            const tan_y: f64 = half_tan_y;
+            const rz: f64 = cam_right[2];
+            const uz: f64 = cam_up[2];
+            const fz: f64 = cam_fwd[2];
+            const pz: f64 = active_pos[2];
+            const inv_z_ok = @abs(pz) > 1e-4;
+            const fast_ok = flag_rad <= 16 and inv_z_ok;
+            const kz: f64 = if (inv_z_ok) -1.0 / pz else 0.0;
+            setVec3(dof_prog, "uInvZ", .{
+                @floatCast(kz * 2.0 * rz * tan_x),
+                @floatCast(kz * 2.0 * uz * tan_y),
+                @floatCast(kz * (fz - rz * tan_x - uz * tan_y)),
+            });
+            setInt(dof_prog, "uFastPath", if (fast_ok) 1 else 0);
+        }
+
+        setIvec2(dof_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
+        setVec2(dof_prog, "uTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
+        setFloat(dof_prog, "uViewportHeight", h_f);
+        setFloat(dof_prog, "uFocalLengthM", sample_eval.focal_length_mm * 0.001);
+        setFloat(dof_prog, "uApertureFstop", sample_eval.aperture_fstop);
+        setFloat(dof_prog, "uFocusDistanceM", sample_eval.focus_distance_m);
+        setFloat(dof_prog, "uMaxCocPx", max_coc_px);
+        setInt(dof_prog, "uTapCount", @intCast(@min(quality.dof_taps, 256)));
+        setFloat(dof_prog, "uAxialCA", sample_eval.axial_ca);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+        return null;
+    }
+
     pub fn renderFrameWithStageCam(
         self: *Pipeline,
         s: *const stage_mod.Stage,
@@ -950,8 +1418,6 @@ pub const Pipeline = struct {
         const h_f: f32 = @floatFromInt(self.height);
         const aspect: f32 = w_f / @max(1.0, h_f);
 
-        const curr_tex = state_textures[eval.curr_state_idx];
-        const next_tex = state_textures[eval.next_state_idx];
         const plane_aspect = @as(f32, @floatFromInt(state_textures[0].width)) /
             @max(1.0, @as(f32, @floatFromInt(state_textures[0].height)));
         const plane_w = s.stage.plane_width_m;
@@ -959,17 +1425,6 @@ pub const Pipeline = struct {
 
         const is_stage = (mode == .stage);
         const stage_cam = stage_cam_opt orelse gizmos_mod.StageCamera{};
-
-        const active_pos = if (is_stage) stage_cam.eye() else eval.camera_pos;
-        const active_target = if (is_stage) stage_cam.target else eval.camera_target;
-        const active_roll: f32 = if (is_stage) 0.0 else eval.roll_deg;
-        const fov_y = if (is_stage) (42.0 * std.math.pi / 180.0) else cam_mod.verticalFovRad(eval.focal_length_mm);
-        const half_tan_y = @tan(fov_y * 0.5);
-        const view = cam_mod.lookAtWithRoll(active_pos, active_target, active_roll);
-        const proj = cam_mod.perspective(fov_y, aspect, NEAR_PLANE_M, FAR_PLANE_M);
-        const cam_right = cam_mod.Vec3{ view[0], view[4], view[8] };
-        const cam_up = cam_mod.Vec3{ view[1], view[5], view[9] };
-        const cam_fwd = cam_mod.Vec3{ -view[2], -view[6], -view[10] };
 
         const bg_mode_enum: stage_mod.BackgroundMode = if (is_stage)
             .void
@@ -1006,15 +1461,15 @@ pub const Pipeline = struct {
         const coc_scale = h_f / 1080.0;
 
         // Held-Time 4K: when consecutive `.film` frames share the exact Passes 1–3 optical hash,
-        // `dof_tex`, `dof_cov_tex`, `bloom_q_tex[0]`, and `bloom_e_tex[0]` already hold the exact
-        // bit-identical HDR buffers — skip Passes 1–3 and jump directly to Pass 4 Composite/Grain.
+        // `active_dof_tex`, `active_dof_cov_tex`, `bloom_q_tex[0]`, and `bloom_e_tex[0]` already
+        // hold the exact bit-identical HDR buffers — skip Passes 1–3 and jump directly to Pass 4.
         var skip_passes_1_to_3 = false;
         var current_pass13_hash: ?[32]u8 = null;
         if (mode == .film and quality.enable_held_skip) {
             const hashes = self.computeFrameOpticalHashes(s, eval, state_textures, mode, quality, transparent_override);
             current_pass13_hash = hashes.pass13;
             if (self.last_pass13_hash) |prev_hash| {
-                if (std.mem.eql(u8, &prev_hash, &hashes.pass13)) {
+                if (std.mem.eql(u8, &prev_hash, &hashes.pass13) and self.active_dof_tex != 0) {
                     skip_passes_1_to_3 = true;
                 }
             }
@@ -1023,277 +1478,130 @@ pub const Pipeline = struct {
         }
 
         if (!skip_passes_1_to_3) {
-            // -------------------------------------------------------------------
-            // PASS 1: Scene HDR + World-Space Backdrop + Camera-Space Depth in Alpha
-            // -------------------------------------------------------------------
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.scene_fbo);
-            gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
-            gl.glDisable(gl.GL_DEPTH_TEST);
-            gl.glDepthMask(gl.GL_TRUE);
-            kiln.gfx.gl.clearDepth(1.0);
-            gl.glClear(gl.GL_DEPTH_BUFFER_BIT);
+            const shutter_angle = s.film.effectiveShutterAngleDeg();
+            const shutter_samples: u32 = if (is_stage) 1 else s.film.effectiveShutterSamples();
+            var used_shutter_accum = false;
 
-            gl.glUseProgram(self.bg_prog);
-            setInt(self.bg_prog, "uBgMode", bg_mode_i);
-            setVec3(self.bg_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else s.stage.background_color);
-            setVec3(self.bg_prog, "uCycInner", s.stage.cyclorama_inner);
-            setVec3(self.bg_prog, "uCycOuter", s.stage.cyclorama_outer);
-            setFloat(self.bg_prog, "uAspect", aspect);
-            setFloat(self.bg_prog, "uHalfTanY", half_tan_y);
-            setVec3(self.bg_prog, "uCamPos", active_pos);
-            setVec3(self.bg_prog, "uCamRight", cam_right);
-            setVec3(self.bg_prog, "uCamUp", cam_up);
-            setVec3(self.bg_prog, "uCamFwd", cam_fwd);
-            setVec2(self.bg_prog, "uPlaneSize", .{ plane_w, plane_h });
-            setFloat(self.bg_prog, "uCornerRadiusM", corner_m);
-            setVec3(self.bg_prog, "uLightPoolPos", eval.light_pool_pos);
-            gl.glBindVertexArray(self.empty_vao);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+            if (shutter_samples > 1) {
+                var sub_evals: [stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES]timeline_mod.EvaluatedFrame = undefined;
+                var all_equal = true;
+                for (0..shutter_samples) |k| {
+                    const tk = timeline_mod.shutterSubframeTime(
+                        eval.time_sec,
+                        s.meta.fps,
+                        s.meta.duration_sec,
+                        shutter_angle,
+                        @intCast(k),
+                        shutter_samples,
+                    );
+                    sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
+                    if (k > 0 and !subframePass12Equal(&sub_evals[0], &sub_evals[k])) {
+                        all_equal = false;
+                    }
+                }
 
-            // 1b: 3D UI Window plane (single quad; always write depth for Stage gizmo occlusion)
-            gl.glEnable(gl.GL_DEPTH_TEST);
-            gl.glDepthFunc(gl.GL_ALWAYS);
-            gl.glUseProgram(self.win_prog);
-            setVec2(self.win_prog, "uPlaneSize", .{ plane_w, plane_h });
-            setMat4(self.win_prog, "uView", &view);
-            setMat4(self.win_prog, "uProj", &proj);
+                if (!all_equal and self.ensureShutterResources()) {
+                    const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(shutter_samples));
+                    for (0..shutter_samples) |k| {
+                        for (0..4) |unit| {
+                            gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+                            gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+                        }
+                        gl.glActiveTexture(gl.GL_TEXTURE0);
+                        _ = self.renderSamplePasses1And2(
+                            s,
+                            &sub_evals[k],
+                            state_textures,
+                            quality,
+                            false,
+                            stage_cam,
+                            bg_mode_i,
+                            is_transparent,
+                            subpixel_layout_enum,
+                            plane_w,
+                            plane_h,
+                            corner_norm,
+                            corner_m,
+                            bezel_norm,
+                            w_f,
+                            h_f,
+                            aspect,
+                            coc_scale,
+                        );
 
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex.id);
-            setInt(self.win_prog, "uFrameCurr", 0);
-            gl.glActiveTexture(gl.GL_TEXTURE1);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, next_tex.id);
-            setInt(self.win_prog, "uFrameNext", 1);
-            setFloat(self.win_prog, "uTransitionMix", eval.transition_mix);
+                        const dst: usize = k & 1;
+                        const src: usize = 1 - dst;
+                        const is_last = (k + 1 == shutter_samples);
+                        gl.glBindVertexArray(self.empty_vao);
+                        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.shutter_fbo[dst]);
+                        gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+                        gl.glUseProgram(self.shutter_accum_prog);
 
-            setVec2(self.win_prog, "uVirtualRes", .{
-                @floatFromInt(s.surface.virtual_resolution[0]),
-                @floatFromInt(s.surface.virtual_resolution[1]),
-            });
-            setInt(self.win_prog, "uSubpixelLayout", @intCast(@backingInt(subpixel_layout_enum)));
-            setFloat(self.win_prog, "uSubpixelStrength", s.surface.subpixel_strength);
-            setFloat(self.win_prog, "uSubpixelPeak", s.surface.subpixel_peak);
-            setFloat(self.win_prog, "uPixelGap", s.surface.pixel_gap);
+                        gl.glActiveTexture(gl.GL_TEXTURE0);
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_tex);
+                        setInt(self.shutter_accum_prog, "uCurrDof", 0);
+                        gl.glActiveTexture(gl.GL_TEXTURE1);
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_cov_tex);
+                        setInt(self.shutter_accum_prog, "uCurrCov", 1);
+                        gl.glActiveTexture(gl.GL_TEXTURE2);
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, self.shutter_dof_tex[src]);
+                        setInt(self.shutter_accum_prog, "uPrevDof", 2);
+                        gl.glActiveTexture(gl.GL_TEXTURE3);
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, self.shutter_cov_tex[src]);
+                        setInt(self.shutter_accum_prog, "uPrevCov", 3);
+                        setInt(self.shutter_accum_prog, "uFirst", if (k == 0) 1 else 0);
+                        setFloat(self.shutter_accum_prog, "uScale", if (is_last) inv_n else 1.0);
+                        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+                    }
+                    for (0..4) |unit| {
+                        gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+                    }
+                    gl.glActiveTexture(gl.GL_TEXTURE0);
 
-            setVec3(self.win_prog, "uCamPos", active_pos);
-            setVec3(self.win_prog, "uCamRight", cam_right);
-            setVec3(self.win_prog, "uCamUp", cam_up);
-            setVec3(self.win_prog, "uCamFwd", cam_fwd);
-            setFloat(self.win_prog, "uHalfTanY", half_tan_y);
-            setFloat(self.win_prog, "uGlassReflectivity", s.surface.glass_reflectivity);
-            setFloat(self.win_prog, "uGlassRoughness", s.surface.glass_roughness);
-            setFloat(self.win_prog, "uLightPoolIntensity", eval.light_pool_intensity);
-            setVec3(self.win_prog, "uLightPoolPos", eval.light_pool_pos);
-            setVec2(self.win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
-            setVec3(self.win_prog, "uLightPoolColor", s.surface.light_pool_color);
-            setFloat(self.win_prog, "uCornerRadiusNorm", corner_norm);
-            setFloat(self.win_prog, "uCornerRadiusM", corner_m);
-            setFloat(self.win_prog, "uBezelNorm", bezel_norm);
-
-            setInt(self.win_prog, "uBgMode", bg_mode_i);
-            setVec3(self.win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else s.stage.background_color);
-            setVec3(self.win_prog, "uCycInner", s.stage.cyclorama_inner);
-            setVec3(self.win_prog, "uCycOuter", s.stage.cyclorama_outer);
-            setVec2(self.win_prog, "uViewportRes", .{ w_f, h_f });
-
-            const clipped_quad = clipPlaneQuadToFrustum(plane_w, plane_h, &view, &proj);
-            if (clipped_quad.count >= 3) {
-                gl.glBindVertexArray(self.plane_vao);
-                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.plane_vbo);
-                gl.glBufferSubData(
-                    gl.GL_ARRAY_BUFFER,
-                    0,
-                    @intCast(clipped_quad.count * @sizeOf(PlaneVert)),
-                    &clipped_quad.verts,
-                );
-                gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(clipped_quad.count));
-            }
-            gl.glDepthFunc(gl.GL_LESS);
-            gl.glDisable(gl.GL_DEPTH_TEST);
-
-            // -------------------------------------------------------------------
-            // STAGE MODE FAST PATH: Grade Pass 1 -> Copy Depth -> 3D Director Gizmos
-            // -------------------------------------------------------------------
-            if (is_stage) {
-                gl.glBindVertexArray(self.empty_vao);
-                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
-                gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
-                gl.glUseProgram(self.comp_prog);
-
-                gl.glActiveTexture(gl.GL_TEXTURE0);
-                gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-                setInt(self.comp_prog, "uDofTex", 0);
-                gl.glActiveTexture(gl.GL_TEXTURE1);
-                gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
-                setInt(self.comp_prog, "uDofCovTex", 1);
-                gl.glActiveTexture(gl.GL_TEXTURE2);
-                gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-                setInt(self.comp_prog, "uBloomTightTex", 2);
-                gl.glActiveTexture(gl.GL_TEXTURE3);
-                gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-                setInt(self.comp_prog, "uBloomWideTex", 3);
-
-                setFloat(self.comp_prog, "uBloomIntensity", 0.0);
-                setFloat(self.comp_prog, "uExposureEv", eval.exposure_ev);
-                setFloat(self.comp_prog, "uHighlightShoulder", s.film.highlight_shoulder);
-                setFloat(self.comp_prog, "uVignette", 0.14);
-                setFloat(self.comp_prog, "uGrainAmount", 0.0);
-                setFloat(self.comp_prog, "uGrainSize", 1.0);
-                setFloat(self.comp_prog, "uChromaticAberration", 0.0);
-                setUint(self.comp_prog, "uFrameIndex", 0);
-                setUint(self.comp_prog, "uSeed", s.meta.seed);
-                setInt(self.comp_prog, "uTransparentBg", 0);
-                setFloat(self.comp_prog, "uAspect", aspect);
-                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
-
-                // Blit depth buffer from Pass 1 so 3D gizmos occlude cleanly behind the UI plane
-                gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, self.scene_fbo);
-                gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.final_fbo);
-                gl.glBlitFramebuffer(
-                    0,
-                    0,
-                    @intCast(self.width),
-                    @intCast(self.height),
-                    0,
-                    0,
-                    @intCast(self.width),
-                    @intCast(self.height),
-                    gl.GL_DEPTH_BUFFER_BIT,
-                    gl.GL_NEAREST,
-                );
-                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
-
-                const film_aspect: f32 = @as(f32, @floatFromInt(s.meta.resolution[0])) /
-                    @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
-                self.gizmos.buildStageGizmos(s, eval, plane_w, plane_h, film_aspect);
-                const vp_mat = cam_mod.mulMat4(proj, view);
-                self.gizmos.draw(self.line_prog, &vp_mat);
-                gl.glBindVertexArray(0);
-                return .{ .fbo = self.final_fbo, .tex = self.final_tex };
+                    const final_slot: usize = (shutter_samples - 1) & 1;
+                    self.active_dof_tex = self.shutter_dof_tex[final_slot];
+                    self.active_dof_cov_tex = self.shutter_cov_tex[final_slot];
+                    used_shutter_accum = true;
+                }
             }
 
-            const max_coc_px = s.lens.max_coc_px * coc_scale;
-
-            // -------------------------------------------------------------------
-            // PASS 2a: 16x16 Tile CoC Classification
-            // -------------------------------------------------------------------
-            gl.glBindVertexArray(self.empty_vao);
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_q_fbo);
-            gl.glViewport(0, 0, @intCast(self.tile_q_w), @intCast(self.tile_q_h));
-            gl.glUseProgram(self.tile_reduce_prog);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-            setInt(self.tile_reduce_prog, "uSceneTex", 0);
-            gl.glActiveTexture(gl.GL_TEXTURE1);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
-            setInt(self.tile_reduce_prog, "uCoverageTex", 1);
-            setIvec2(self.tile_reduce_prog, "uSceneSize", .{ @intCast(self.width), @intCast(self.height) });
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
-
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[0]);
-            gl.glViewport(0, 0, @intCast(self.tile_w), @intCast(self.tile_h));
-            gl.glUseProgram(self.tile_build_prog);
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_q_tex);
-            setInt(self.tile_build_prog, "uReduceTex", 0);
-            setIvec2(self.tile_build_prog, "uReduceSize", .{ @intCast(self.tile_q_w), @intCast(self.tile_q_h) });
-            setFloat(self.tile_build_prog, "uViewportHeight", h_f);
-            setFloat(self.tile_build_prog, "uFocalLengthM", eval.focal_length_mm * 0.001);
-            setFloat(self.tile_build_prog, "uApertureFstop", eval.aperture_fstop);
-            setFloat(self.tile_build_prog, "uFocusDistanceM", eval.focus_distance_m);
-            setFloat(self.tile_build_prog, "uMaxCocPx", max_coc_px);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
-
-            // -------------------------------------------------------------------
-            // PASS 2b: Dilate Tile CoC Bounds (separable: horizontal -> tile[2], vertical -> tile[1])
-            // -------------------------------------------------------------------
-            const max_tap_reach = max_coc_px * (1.0 + @abs(s.film.axial_ca));
-            const tile_rad: i32 = @intFromFloat(@ceil(max_tap_reach / 16.0));
-            const use_gather_mip1 = max_tap_reach > 23.5;
-            gl.glUseProgram(self.tile_dilate_prog);
-            setInt(self.tile_dilate_prog, "uTileSrc", 0);
-            setIvec2(self.tile_dilate_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
-            setInt(self.tile_dilate_prog, "uTileRadius", @min(tile_rad, 16));
-            // Plane-interior flag must cover the full tap reach (+ bilinear footprint, wider on mip 1).
-            const flag_reach = max_tap_reach + (if (use_gather_mip1) @as(f32, 4.0) else @as(f32, 2.0));
-            const flag_rad: i32 = @intFromFloat(@ceil(flag_reach / 16.0));
-            setInt(self.tile_dilate_prog, "uFlagRadius", @min(flag_rad, 16));
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[2]);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[0]);
-            setIvec2(self.tile_dilate_prog, "uDir", .{ 1, 0 });
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[1]);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[2]);
-            setIvec2(self.tile_dilate_prog, "uDir", .{ 0, 1 });
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
-
-            // -------------------------------------------------------------------
-            // PASS 2c: Tile-Accelerated Golden-Angle Spiral DoF
-            // -------------------------------------------------------------------
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.dof_fbo);
-            gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
-            const dof_prog = if (is_transparent != 0) self.dof_prog_transparent else self.dof_prog;
-            gl.glUseProgram(dof_prog);
-
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
-            setInt(dof_prog, "uSceneTex", 0);
-            gl.glActiveTexture(gl.GL_TEXTURE1);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_cov_tex);
-            setInt(dof_prog, "uCoverageTex", 1);
-            gl.glActiveTexture(gl.GL_TEXTURE2);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[1]);
-            setInt(dof_prog, "uTileTex", 2);
-            gl.glActiveTexture(gl.GL_TEXTURE3);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.gather_tex);
-            setInt(dof_prog, "uGatherTex", 3);
-            // Far taps (> 24 px) read the half-resolution level of the radiance copy.
-            if (!self.compact_dof and use_gather_mip1) {
-                gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
-                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
-            } else {
-                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
+            if (!used_shutter_accum) {
+                if (self.renderSamplePasses1And2(
+                    s,
+                    eval,
+                    state_textures,
+                    quality,
+                    is_stage,
+                    stage_cam,
+                    bg_mode_i,
+                    is_transparent,
+                    subpixel_layout_enum,
+                    plane_w,
+                    plane_h,
+                    corner_norm,
+                    corner_m,
+                    bezel_norm,
+                    w_f,
+                    h_f,
+                    aspect,
+                    coc_scale,
+                )) |stage_out| {
+                    return stage_out;
+                }
+                self.active_dof_tex = self.dof_tex;
+                self.active_dof_cov_tex = self.dof_cov_tex;
             }
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            {
-                // UI plane (world z = 0): 1/viewDepth is affine in screen uv.
-                const tan_x: f64 = @as(f64, half_tan_y) * @as(f64, aspect);
-                const tan_y: f64 = half_tan_y;
-                const rz: f64 = cam_right[2];
-                const uz: f64 = cam_up[2];
-                const fz: f64 = cam_fwd[2];
-                const pz: f64 = active_pos[2];
-                const inv_z_ok = @abs(pz) > 1e-4;
-                const fast_ok = flag_rad <= 16 and inv_z_ok;
-                const kz: f64 = if (inv_z_ok) -1.0 / pz else 0.0;
-                setVec3(dof_prog, "uInvZ", .{
-                    @floatCast(kz * 2.0 * rz * tan_x),
-                    @floatCast(kz * 2.0 * uz * tan_y),
-                    @floatCast(kz * (fz - rz * tan_x - uz * tan_y)),
-                });
-                setInt(dof_prog, "uFastPath", if (fast_ok) 1 else 0);
-            }
-
-            setIvec2(dof_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
-            setVec2(dof_prog, "uTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
-            setFloat(dof_prog, "uViewportHeight", h_f);
-            setFloat(dof_prog, "uFocalLengthM", eval.focal_length_mm * 0.001);
-            setFloat(dof_prog, "uApertureFstop", eval.aperture_fstop);
-            setFloat(dof_prog, "uFocusDistanceM", eval.focus_distance_m);
-            setFloat(dof_prog, "uMaxCocPx", max_coc_px);
-            setInt(dof_prog, "uTapCount", @intCast(@min(quality.dof_taps, 256)));
-            setFloat(dof_prog, "uAxialCA", s.film.axial_ca);
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
             // -------------------------------------------------------------------
             // PASS 3: Dual-Tier Anti-Ghost Bloom (1/4 tight + 1/8 wide halation)
             // -------------------------------------------------------------------
+            gl.glBindVertexArray(self.empty_vao);
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.bloom_q_fbo[0]);
             gl.glViewport(0, 0, @intCast(self.bloom_q_w), @intCast(self.bloom_q_h));
             gl.glUseProgram(self.bloom_pre_prog);
             gl.glActiveTexture(gl.GL_TEXTURE0);
-            gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_tex);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self.active_dof_tex);
             setInt(self.bloom_pre_prog, "uDofTex", 0);
             setVec2(self.bloom_pre_prog, "uSrcTexelSize", .{ 1.0 / w_f, 1.0 / h_f });
             setFloat(self.bloom_pre_prog, "uThreshold", s.film.bloom_threshold);
@@ -1354,10 +1662,10 @@ pub const Pipeline = struct {
         gl.glUseProgram(self.comp_prog);
 
         gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.active_dof_tex);
         setInt(self.comp_prog, "uDofTex", 0);
         gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_cov_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.active_dof_cov_tex);
         setInt(self.comp_prog, "uDofCovTex", 1);
         gl.glActiveTexture(gl.GL_TEXTURE2);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.bloom_q_tex[0]);
@@ -1367,13 +1675,13 @@ pub const Pipeline = struct {
         setInt(self.comp_prog, "uBloomWideTex", 3);
 
         const has_grain = s.film.grain_amount > 0.0001;
-        setFloat(self.comp_prog, "uBloomIntensity", s.film.bloom_intensity);
+        setFloat(self.comp_prog, "uBloomIntensity", eval.bloom_intensity);
         setFloat(self.comp_prog, "uExposureEv", eval.exposure_ev);
         setFloat(self.comp_prog, "uHighlightShoulder", s.film.highlight_shoulder);
         setFloat(self.comp_prog, "uVignette", s.film.vignette);
         setFloat(self.comp_prog, "uGrainAmount", s.film.grain_amount);
         setFloat(self.comp_prog, "uGrainSize", s.film.grain_size * coc_scale);
-        setFloat(self.comp_prog, "uChromaticAberration", s.film.chromatic_aberration);
+        setFloat(self.comp_prog, "uChromaticAberration", eval.chromatic_aberration);
         // Key film grain by `eval.frame_index` when grain is active; when grain is disabled,
         // keep spatial +/-0.5 LSB anti-banding dither static (`0`) so held frames are bit-identical.
         setUint(self.comp_prog, "uFrameIndex", if (has_grain) @truncate(eval.frame_index) else 0);
@@ -1402,7 +1710,7 @@ pub const Pipeline = struct {
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
         setInt(self.passes_prog, "uSceneTex", 0);
         gl.glActiveTexture(gl.GL_TEXTURE1);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.dof_tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.active_dof_tex);
         setInt(self.passes_prog, "uDofTex", 1);
         gl.glActiveTexture(gl.GL_TEXTURE2);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.bloom_q_tex[0]);
@@ -1500,6 +1808,7 @@ fn linkProg(
 }
 
 const GL_R11F_G11F_B10F: gl.GLint = 0x8C3A;
+const GL_R16F: gl.GLint = 0x822D;
 const GL_TEXTURE_MAX_LEVEL: gl.GLenum = 0x813D;
 const GL_LINEAR_MIPMAP_NEAREST: gl.GLint = 0x2701;
 

@@ -52,6 +52,18 @@ pub const SCHEMA_ACT =
     "\"fov_deg\":{\"type\":\"number\"}," ++
     "\"aperture_fstop\":{\"type\":\"number\"}," ++
     "\"focus_distance_m\":{\"type\":\"number\"}," ++
+    "\"focus_point_uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2}," ++
+    "\"exposure_ev\":{\"type\":\"number\"}," ++
+    "\"light_pool_intensity\":{\"type\":\"number\"}," ++
+    "\"light_pool_pos\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"background_color\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"cyclorama_inner\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"cyclorama_outer\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"bloom_intensity\":{\"type\":\"number\"}," ++
+    "\"subpixel_strength\":{\"type\":\"number\"}," ++
+    "\"glass_reflectivity\":{\"type\":\"number\"}," ++
+    "\"chromatic_aberration\":{\"type\":\"number\"}," ++
+    "\"axial_ca\":{\"type\":\"number\"}," ++
     "\"kind\":{\"type\":\"string\"}," ++
     "\"tol_ms\":{\"type\":\"number\"}," ++
     "\"state_id\":{\"type\":\"string\"}," ++
@@ -117,6 +129,8 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "film.grain_amount", .kind = "number", .min = 0.0, .max = 0.25 },
     .{ .name = "film.chromatic_aberration", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "film.axial_ca", .kind = "number", .min = 0.0, .max = 0.3 },
+    .{ .name = "film.shutter_angle_deg", .kind = "number", .min = 0.0, .max = 360.0 },
+    .{ .name = "film.shutter_samples", .kind = "number", .min = 1.0, .max = 16.0 },
     .{ .name = "stage.background_mode", .kind = "enum(void|cyclorama|transparent)" },
     .{ .name = "stage.bezel_mm", .kind = "number", .min = 0.0, .max = 50.0 },
     .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
@@ -203,6 +217,48 @@ pub fn findOverridingKeyframeForParam(s: *const stage_mod.Stage, param: []const 
     } else if (std.mem.eql(u8, param, "lens.focal_length_mm")) {
         for (s.keyframes) |kf| {
             if (kf.camera.fov_deg != null) return kf.id;
+        }
+    } else if (std.mem.eql(u8, param, "film.exposure_ev")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.exposure_ev != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "surface.light_pool_intensity")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.light_pool_intensity != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "film.bloom_intensity")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.bloom_intensity != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "surface.subpixel_strength")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.subpixel_strength != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "surface.glass_reflectivity")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.glass_reflectivity != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "film.chromatic_aberration")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.chromatic_aberration != null) return kf.id;
+            }
+        }
+    } else if (std.mem.eql(u8, param, "film.axial_ca")) {
+        for (s.keyframes) |kf| {
+            if (kf.overrides) |ov| {
+                if (ov.axial_ca != null) return kf.id;
+            }
         }
     }
     return null;
@@ -694,7 +750,14 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
     const is_ap = std.mem.eql(u8, param, "lens.aperture_fstop");
     const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
     const is_fl = std.mem.eql(u8, param, "lens.focal_length_mm");
-    if (!is_ap and !is_foc and !is_fl) {
+    const is_ev = std.mem.eql(u8, param, "film.exposure_ev");
+    const is_lp = std.mem.eql(u8, param, "surface.light_pool_intensity");
+    const is_bloom = std.mem.eql(u8, param, "film.bloom_intensity");
+    const is_subpx = std.mem.eql(u8, param, "surface.subpixel_strength");
+    const is_glass = std.mem.eql(u8, param, "surface.glass_reflectivity");
+    const is_ca = std.mem.eql(u8, param, "film.chromatic_aberration");
+    const is_axial = std.mem.eql(u8, param, "film.axial_ca");
+    if (!is_ap and !is_foc and !is_fl and !is_ev and !is_lp and !is_bloom and !is_subpx and !is_glass and !is_ca and !is_axial) {
         session.markDirty();
         try session.flushSave();
         return;
@@ -710,6 +773,13 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
                 ov.focus_distance_m = null;
                 ov.focus_point_uv = null;
             }
+            if (is_ev) ov.exposure_ev = null;
+            if (is_lp) ov.light_pool_intensity = null;
+            if (is_bloom) ov.bloom_intensity = null;
+            if (is_subpx) ov.subpixel_strength = null;
+            if (is_glass) ov.glass_reflectivity = null;
+            if (is_ca) ov.chromatic_aberration = null;
+            if (is_axial) ov.axial_ca = null;
         }
     }
     const prev = session.current.keyframes;
@@ -718,6 +788,10 @@ fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *wat
         session.current.keyframes = prev;
         return err;
     };
+}
+
+fn clampRgbNonNeg(v: [3]f32) [3]f32 {
+    return .{ @max(0.0, v[0]), @max(0.0, v[1]), @max(0.0, v[2]) };
 }
 
 fn actUpsertKeyframe(
@@ -743,6 +817,54 @@ fn actUpsertKeyframe(
     }
     if (getFloat(args, "focus_distance_m")) |fd| {
         ov.focus_distance_m = std.math.clamp(@as(f32, @floatCast(fd)), 0.05, 50.0);
+        has_ov = true;
+    }
+    if (getVec2(args, "focus_point_uv")) |uv| {
+        ov.focus_point_uv = .{ std.math.clamp(uv[0], 0.0, 1.0), std.math.clamp(uv[1], 0.0, 1.0) };
+        has_ov = true;
+    }
+    if (getFloat(args, "exposure_ev")) |ev| {
+        ov.exposure_ev = std.math.clamp(@as(f32, @floatCast(ev)), -4.0, 4.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "light_pool_intensity")) |lp| {
+        ov.light_pool_intensity = std.math.clamp(@as(f32, @floatCast(lp)), 0.0, 4.0);
+        has_ov = true;
+    }
+    if (getVec3(args, "light_pool_pos")) |lpp| {
+        ov.light_pool_pos = lpp;
+        has_ov = true;
+    }
+    if (getVec3(args, "background_color")) |bg| {
+        ov.background_color = clampRgbNonNeg(bg);
+        has_ov = true;
+    }
+    if (getVec3(args, "cyclorama_inner")) |ci| {
+        ov.cyclorama_inner = clampRgbNonNeg(ci);
+        has_ov = true;
+    }
+    if (getVec3(args, "cyclorama_outer")) |co| {
+        ov.cyclorama_outer = clampRgbNonNeg(co);
+        has_ov = true;
+    }
+    if (getFloat(args, "bloom_intensity")) |bi| {
+        ov.bloom_intensity = std.math.clamp(@as(f32, @floatCast(bi)), 0.0, 2.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "subpixel_strength")) |ss| {
+        ov.subpixel_strength = std.math.clamp(@as(f32, @floatCast(ss)), 0.0, 1.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "glass_reflectivity")) |gr| {
+        ov.glass_reflectivity = std.math.clamp(@as(f32, @floatCast(gr)), 0.0, 1.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "chromatic_aberration")) |ca| {
+        ov.chromatic_aberration = std.math.clamp(@as(f32, @floatCast(ca)), 0.0, 1.0);
+        has_ov = true;
+    }
+    if (getFloat(args, "axial_ca")) |aca| {
+        ov.axial_ca = std.math.clamp(@as(f32, @floatCast(aca)), 0.0, 0.3);
         has_ov = true;
     }
 
@@ -1007,6 +1129,10 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.film.chromatic_aberration = std.math.clamp(num, 0.0, 1.0);
     } else if (std.mem.eql(u8, param, "film.axial_ca")) {
         s.film.axial_ca = std.math.clamp(num, 0.0, 0.3);
+    } else if (std.mem.eql(u8, param, "film.shutter_angle_deg")) {
+        s.film.shutter_angle_deg = std.math.clamp(num, 0.0, 360.0);
+    } else if (std.mem.eql(u8, param, "film.shutter_samples")) {
+        s.film.shutter_samples = @intFromFloat(std.math.clamp(@round(num), 1.0, @as(f32, @floatFromInt(stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES))));
     } else if (std.mem.eql(u8, param, "stage.bezel_mm")) {
         s.stage.bezel_mm = std.math.clamp(num, 0.0, 50.0);
     } else if (std.mem.eql(u8, param, "stage.corner_radius_px")) {

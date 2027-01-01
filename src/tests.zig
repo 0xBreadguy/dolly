@@ -2530,7 +2530,8 @@ test "Phase 3: Held-Time 4K is pixel-identical vs unskipped for grain > 0 and gr
 
             var s_axial = s;
             s_axial.film.axial_ca += 0.05;
-            const h_axial = pipeline.computeFrameOpticalHashes(&s_axial, &eval_base, media.textures, .film, .{ .dof_taps = 24 }, false);
+            const eval_axial = timeline_mod.evaluate(&s_axial, 0.0, 0, aspect);
+            const h_axial = pipeline.computeFrameOpticalHashes(&s_axial, &eval_axial, media.textures, .film, .{ .dof_taps = 24 }, false);
             try std.testing.expect(!std.mem.eql(u8, &h_base.pass13, &h_axial.pass13));
 
             var eval_exp = eval_base;
@@ -10310,5 +10311,536 @@ test "Property: audio mixer seeded multi-stem invariants (determinism, stem-null
         defer b3.deinit(allocator);
         try std.testing.expectEqualStrings(&b1.report.master_sha256, &b3.report.master_sha256);
         try std.testing.expectEqualSlices(f32, b1.stems[1].dry.samples, b3.stems[1].dry.samples);
+    }
+}
+
+test "Issue #33: animatable look overrides interpolation, fallback, round-trip, and MCP warnings" {
+    const allocator = std.testing.allocator;
+
+    var s = stage_mod.makePreset("look-overrides-33", .macro_reveal);
+    s.meta.duration_sec = 2.0;
+    s.stage.background_color = .{ 0.02, 0.03, 0.04 };
+    s.stage.cyclorama_inner = .{ 0.10, 0.11, 0.12 };
+    s.stage.cyclorama_outer = .{ 0.01, 0.02, 0.03 };
+    s.film.bloom_intensity = 0.20;
+    s.surface.subpixel_strength = 0.80;
+    s.surface.glass_reflectivity = 0.25;
+    s.film.chromatic_aberration = 0.10;
+    s.film.axial_ca = 0.05;
+
+    // 3 keyframes: kf0 sets all 8 overrides, kf1 sets all 8 to distinct values, kf2 omits overrides (falls back to base).
+    const kfs = [_]stage_mod.Keyframe{
+        .{
+            .id = "kf0",
+            .t_sec = 0.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } },
+            .overrides = .{
+                .background_color = .{ 0.0, 0.2, 0.8 },
+                .cyclorama_inner = .{ 0.2, 0.3, 0.4 },
+                .cyclorama_outer = .{ 0.05, 0.06, 0.07 },
+                .bloom_intensity = 0.10,
+                .subpixel_strength = 0.20,
+                .glass_reflectivity = 0.10,
+                .chromatic_aberration = 0.02,
+                .axial_ca = 0.01,
+            },
+        },
+        .{
+            .id = "kf1",
+            .t_sec = 1.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } },
+            .overrides = .{
+                .background_color = .{ 0.8, 0.4, 0.0 },
+                .cyclorama_inner = .{ 0.6, 0.5, 0.2 },
+                .cyclorama_outer = .{ 0.25, 0.16, 0.09 },
+                .bloom_intensity = 0.90,
+                .subpixel_strength = 1.00,
+                .glass_reflectivity = 0.70,
+                .chromatic_aberration = 0.42,
+                .axial_ca = 0.21,
+            },
+        },
+        .{
+            .id = "kf2",
+            .t_sec = 2.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } },
+            .overrides = null,
+        },
+    };
+    s.keyframes = &kfs;
+
+    // 1. Midpoint interpolation between kf0 and kf1 (linear t=0.5).
+    const e_mid = timeline_mod.evaluate(&s, 0.5, 30, 16.0 / 9.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), e_mid.background_color[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), e_mid.background_color[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), e_mid.background_color[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), e_mid.cyclorama_inner[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), e_mid.cyclorama_inner[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), e_mid.cyclorama_inner[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), e_mid.cyclorama_outer[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.11), e_mid.cyclorama_outer[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.08), e_mid.cyclorama_outer[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), e_mid.bloom_intensity, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.60), e_mid.subpixel_strength, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40), e_mid.glass_reflectivity, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.22), e_mid.chromatic_aberration, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.11), e_mid.axial_ca, 1e-5);
+
+    // 2. Fallback to base values at kf2 where overrides are omitted, and smooth transition at t=1.5.
+    const e_end = timeline_mod.evaluate(&s, 2.0, 120, 16.0 / 9.0);
+    try std.testing.expectApproxEqAbs(s.stage.background_color[0], e_end.background_color[0], 1e-5);
+    try std.testing.expectApproxEqAbs(s.stage.cyclorama_inner[0], e_end.cyclorama_inner[0], 1e-5);
+    try std.testing.expectApproxEqAbs(s.stage.cyclorama_outer[0], e_end.cyclorama_outer[0], 1e-5);
+    try std.testing.expectApproxEqAbs(s.film.bloom_intensity, e_end.bloom_intensity, 1e-5);
+    try std.testing.expectApproxEqAbs(s.surface.subpixel_strength, e_end.subpixel_strength, 1e-5);
+    try std.testing.expectApproxEqAbs(s.surface.glass_reflectivity, e_end.glass_reflectivity, 1e-5);
+    try std.testing.expectApproxEqAbs(s.film.chromatic_aberration, e_end.chromatic_aberration, 1e-5);
+    try std.testing.expectApproxEqAbs(s.film.axial_ca, e_end.axial_ca, 1e-5);
+
+    const e_back = timeline_mod.evaluate(&s, 1.5, 90, 16.0 / 9.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), e_back.bloom_intensity, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.90), e_back.subpixel_strength, 1e-5);
+
+    // 3. stage.json round-trip preserves all 8 overrides and v0.1 / v0.2 schema versions.
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var reloaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    defer reloaded.deinit();
+    try std.testing.expectEqualStrings("0.1", reloaded.stage().schema_version);
+    const rov = reloaded.stage().keyframes[0].overrides.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), rov.background_color.?[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), rov.cyclorama_inner.?[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.07), rov.cyclorama_outer.?[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), rov.bloom_intensity.?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), rov.subpixel_strength.?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), rov.glass_reflectivity.?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.02), rov.chromatic_aberration.?, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.01), rov.axial_ca.?, 1e-5);
+    try std.testing.expect(reloaded.stage().keyframes[2].overrides == null);
+
+    // v0.2 preservation with shutter fields
+    var s2 = stage_mod.makeScoredPreset("look-v2-33", .macro_reveal);
+    s2.film.shutter_angle_deg = 180.0;
+    s2.film.shutter_samples = 8;
+    const s2_bytes = try stage_mod.serializeAlloc(allocator, &s2);
+    defer allocator.free(s2_bytes);
+    var s2_loaded = try stage_mod.loadFromSlice(allocator, s2_bytes);
+    defer s2_loaded.deinit();
+    try std.testing.expectEqualStrings("0.2", s2_loaded.stage().schema_version);
+    try std.testing.expectApproxEqAbs(@as(f32, 180.0), s2_loaded.stage().film.shutter_angle_deg.?, 1e-5);
+    try std.testing.expectEqual(@as(u32, 8), s2_loaded.stage().film.shutter_samples.?);
+
+    // 4. Validation rejects invalid shutter settings and non-finite look overrides.
+    var bad_angle = s2;
+    bad_angle.film.shutter_angle_deg = 400.0;
+    try std.testing.expectError(error.InvalidShutterAngle, bad_angle.validate());
+    bad_angle.film.shutter_angle_deg = -1.0;
+    try std.testing.expectError(error.InvalidShutterAngle, bad_angle.validate());
+    var bad_samples = s2;
+    bad_samples.film.shutter_samples = 0;
+    try std.testing.expectError(error.InvalidShutterSamples, bad_samples.validate());
+    bad_samples.film.shutter_samples = 17;
+    try std.testing.expectError(error.InvalidShutterSamples, bad_samples.validate());
+
+    // 5. MCP `upsert_keyframe` + `set_param` (`overridden_by_keyframes` + `apply_to_keyframes` + `film.shutter_angle_deg`).
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    // `film.bloom_intensity` is overridden on kf0 -> warns overridden_by_keyframes.
+    try srv.handleJsonLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"film.bloom_intensity\",\"value\":0.45}}}",
+        &out.writer,
+    );
+    try std.testing.expect(std.mem.find(u8, out.written(), "overridden_by_keyframes") != null);
+
+    // Passing apply_to_keyframes: true clears the bloom_intensity overrides and silences the warning.
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"film.bloom_intensity\",\"value\":0.45,\"apply_to_keyframes\":true}}}",
+        &out.writer,
+    );
+    try std.testing.expect(std.mem.find(u8, out.written(), "overridden_by_keyframes") == null);
+    for (srv.session.current.keyframes) |kf| {
+        if (kf.overrides) |ov| try std.testing.expect(ov.bloom_intensity == null);
+    }
+
+    // `upsert_keyframe` accepts all new look override fields.
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"upsert_keyframe\",\"id\":\"kf_look\",\"t_sec\":1.5,\"background_color\":[0.5,0.2,0.1],\"cyclorama_inner\":[0.3,0.2,0.1],\"cyclorama_outer\":[0.04,0.03,0.02],\"bloom_intensity\":0.75,\"subpixel_strength\":0.4,\"glass_reflectivity\":0.6,\"chromatic_aberration\":0.3,\"axial_ca\":0.15}}}",
+        &out.writer,
+    );
+    var found_kf_look = false;
+    for (srv.session.current.keyframes) |kf| {
+        if (std.mem.eql(u8, kf.id, "kf_look")) {
+            found_kf_look = true;
+            const ov = kf.overrides.?;
+            try std.testing.expectApproxEqAbs(@as(f32, 0.5), ov.background_color.?[0], 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.75), ov.bloom_intensity.?, 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.4), ov.subpixel_strength.?, 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.6), ov.glass_reflectivity.?, 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.3), ov.chromatic_aberration.?, 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.15), ov.axial_ca.?, 1e-4);
+        }
+    }
+    try std.testing.expect(found_kf_look);
+
+    // `set_param` supports `film.shutter_angle_deg` and `film.shutter_samples`.
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"film.shutter_angle_deg\",\"value\":180}}}",
+        &out.writer,
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 180.0), srv.session.current.film.effectiveShutterAngleDeg(), 1e-4);
+    try std.testing.expectEqual(@as(u32, 8), srv.session.current.film.effectiveShutterSamples());
+
+    out.clearRetainingCapacity();
+    try srv.handleJsonLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"action\":\"set_param\",\"param\":\"film.shutter_samples\",\"value\":12}}}",
+        &out.writer,
+    );
+    try std.testing.expectEqual(@as(u32, 12), srv.session.current.film.effectiveShutterSamples());
+}
+
+test "Issue #33: GPU animatable backdrop and look overrides render smoothly and bust held-time hashes" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+
+    const caps = gl_mod.GlCaps.queryLive();
+    const w: u32 = 160;
+    const h: u32 = 96;
+    var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+    defer pipeline.deinit();
+
+    var s = stage_mod.makePreset("gpu-look-33", .macro_reveal);
+    s.meta.duration_sec = 1.0;
+    s.meta.fps = 24;
+    s.stage.background_mode = "void";
+    s.film.grain_amount = 0.0;
+    s.film.vignette = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.lens.max_coc_px = 0.0;
+
+    // Static camera pulled well back so corners clearly show the void backdrop.
+    const kfs = [_]stage_mod.Keyframe{
+        .{
+            .id = "k0",
+            .t_sec = 0.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 0.0, 0.0, 4.5 }, .target = .{ 0.0, 0.0, 0.0 } },
+            .overrides = .{
+                .background_color = .{ 0.02, 0.06, 0.45 },
+                .bloom_intensity = 0.0,
+                .subpixel_strength = 0.0,
+                .glass_reflectivity = 0.0,
+                .chromatic_aberration = 0.0,
+                .axial_ca = 0.0,
+            },
+        },
+        .{
+            .id = "k1",
+            .t_sec = 1.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 0.0, 0.0, 4.5 }, .target = .{ 0.0, 0.0, 0.0 } },
+            .overrides = .{
+                .background_color = .{ 0.48, 0.08, 0.02 },
+                .bloom_intensity = 0.85,
+                .subpixel_strength = 1.0,
+                .glass_reflectivity = 0.75,
+                .chromatic_aberration = 0.50,
+                .axial_ca = 0.20,
+            },
+        },
+    };
+    s.keyframes = &kfs;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02-command-palette.png" });
+    defer allocator.free(f2);
+    try writeSolidTestPng(allocator, f1, 160, 96, .{ 220, 220, 220, 255 });
+    try writeSolidTestPng(allocator, f2, 160, 96, .{ 220, 220, 220, 255 });
+
+    var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, s.states, caps, s.meta.fps, false);
+    defer media.deinit(true);
+    const aspect = media.planeAspect();
+
+    const buf0 = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf0);
+    const buf_mid = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf_mid);
+    const buf1 = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(buf1);
+
+    const e0 = timeline_mod.evaluate(&s, 0.0, 0, aspect);
+    const em = timeline_mod.evaluate(&s, 0.5, 12, aspect);
+    const e1 = timeline_mod.evaluate(&s, 1.0, 24, aspect);
+
+    // Held-time optical hash must NOT skip frames whose look overrides animate.
+    const out0 = pipeline.renderFrame(&s, &e0, media.textures, .film, .{ .dof_taps = 16, .enable_held_skip = true }, false);
+    try std.testing.expect(!out0.passes13_skipped);
+    pipeline.readbackRgba8(out0.fbo, buf0);
+
+    const outm = pipeline.renderFrame(&s, &em, media.textures, .film, .{ .dof_taps = 16, .enable_held_skip = true }, false);
+    try std.testing.expect(!outm.passes13_skipped);
+    pipeline.readbackRgba8(outm.fbo, buf_mid);
+
+    const out1 = pipeline.renderFrame(&s, &e1, media.textures, .film, .{ .dof_taps = 16, .enable_held_skip = true }, false);
+    try std.testing.expect(!out1.passes13_skipped);
+    pipeline.readbackRgba8(out1.fbo, buf1);
+
+    // Corner pixel (4, 4) is pure backdrop: blue-dominant at t=0, blended at t=0.5, red-dominant at t=1.
+    const c_idx = (4 * w + 4) * 4;
+    try std.testing.expect(buf0[c_idx + 2] > buf0[c_idx + 0] + 80);
+    try std.testing.expect(buf1[c_idx + 0] > buf1[c_idx + 2] + 80);
+    try std.testing.expect(buf_mid[c_idx + 0] > buf0[c_idx + 0] + 40);
+    try std.testing.expect(buf_mid[c_idx + 0] < buf1[c_idx + 0] - 20);
+    try std.testing.expect(buf_mid[c_idx + 2] < buf0[c_idx + 2] - 20);
+    try std.testing.expect(buf_mid[c_idx + 2] > buf1[c_idx + 2] + 40);
+
+    // Verify pass4-only overrides (bloom_intensity, chromatic_aberration) bust pass4 while keeping pass13 intact.
+    var e_bloom = e0;
+    e_bloom.bloom_intensity = 0.9;
+    const h0 = pipeline.computeFrameOpticalHashes(&s, &e0, media.textures, .film, .{ .dof_taps = 16 }, false);
+    const hb = pipeline.computeFrameOpticalHashes(&s, &e_bloom, media.textures, .film, .{ .dof_taps = 16 }, false);
+    try std.testing.expectEqualSlices(u8, &h0.pass13, &hb.pass13);
+    try std.testing.expect(!std.mem.eql(u8, &h0.pass4, &hb.pass4));
+
+    var e_ca = e0;
+    e_ca.chromatic_aberration = 0.8;
+    const hca = pipeline.computeFrameOpticalHashes(&s, &e_ca, media.textures, .film, .{ .dof_taps = 16 }, false);
+    try std.testing.expectEqualSlices(u8, &h0.pass13, &hca.pass13);
+    try std.testing.expect(!std.mem.eql(u8, &h0.pass4, &hca.pass4));
+}
+
+test "Issue #33: deterministic shutter motion blur (opaque, transparent alpha, static crispness, held-time)" {
+    const allocator = std.testing.allocator;
+
+    // 1. Unit checks on effective shutter defaults & centered subframe timestamps.
+    {
+        const f_def = stage_mod.FilmSettings{};
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), f_def.effectiveShutterAngleDeg(), 1e-6);
+        try std.testing.expectEqual(@as(u32, 1), f_def.effectiveShutterSamples());
+
+        const f_180 = stage_mod.FilmSettings{ .shutter_angle_deg = 180.0 };
+        try std.testing.expectApproxEqAbs(@as(f32, 180.0), f_180.effectiveShutterAngleDeg(), 1e-6);
+        try std.testing.expectEqual(@as(u32, 8), f_180.effectiveShutterSamples());
+
+        const f_zero_explicit = stage_mod.FilmSettings{ .shutter_angle_deg = 0.0, .shutter_samples = 12 };
+        try std.testing.expectEqual(@as(u32, 1), f_zero_explicit.effectiveShutterSamples());
+
+        // Centered around t=0.5 at 24fps, 180 deg -> dt = 0.5/24; mean of 8 subframes == 0.5.
+        var sum_t: f64 = 0.0;
+        for (0..8) |k| {
+            const tk = timeline_mod.shutterSubframeTime(0.5, 24, 2.0, 180.0, @intCast(k), 8);
+            sum_t += tk;
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 0.5), sum_t / 8.0, 1e-12);
+        // Clamped at boundaries.
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), timeline_mod.shutterSubframeTime(0.0, 24, 2.0, 180.0, 0, 8), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), timeline_mod.shutterSubframeTime(2.0, 24, 2.0, 180.0, 7, 8), 1e-12);
+    }
+
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+
+    const caps = gl_mod.GlCaps.queryLive();
+    const w: u32 = 256;
+    const h: u32 = 144;
+    var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+    defer pipeline.deinit();
+
+    var s = stage_mod.makePreset("shutter-blur-33", .macro_reveal);
+    s.meta.duration_sec = 1.0;
+    s.meta.fps = 24;
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.stage.corner_radius_px = 0.0;
+    s.stage.bezel_mm = 0.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.lens.max_coc_px = 0.0;
+
+    // Static hold [0.0, 0.5], then rapid horizontal pan [0.5, 1.0] (5 m/s -> ~0.1 m/frame at 24fps 180 deg).
+    const kfs = [_]stage_mod.Keyframe{
+        .{
+            .id = "hold_start",
+            .t_sec = 0.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ -1.2, 0.0, 3.2 }, .target = .{ -1.2, 0.0, 0.0 } },
+        },
+        .{
+            .id = "hold_end",
+            .t_sec = 0.5,
+            .easing = "linear",
+            .camera = .{ .position = .{ -1.2, 0.0, 3.2 }, .target = .{ -1.2, 0.0, 0.0 } },
+        },
+        .{
+            .id = "pan_end",
+            .t_sec = 1.0,
+            .easing = "linear",
+            .camera = .{ .position = .{ 1.8, 0.0, 3.2 }, .target = .{ 1.8, 0.0, 0.0 } },
+        },
+    };
+    s.keyframes = &kfs;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const f1 = try proj.path(&.{ "frames", "01-studio.png" });
+    defer allocator.free(f1);
+    const f2 = try proj.path(&.{ "frames", "02-command-palette.png" });
+    defer allocator.free(f2);
+    // Crisp solid cyan-white UI card so edge blur and transparent straight-alpha are unambiguous.
+    try writeSolidTestPng(allocator, f1, 160, 96, .{ 64, 200, 240, 255 });
+    try writeSolidTestPng(allocator, f2, 160, 96, .{ 64, 200, 240, 255 });
+
+    var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, s.states, caps, s.meta.fps, false);
+    defer media.deinit(true);
+    const aspect = media.planeAspect();
+
+    const n_bytes: usize = w * h * 4;
+    const sharp_buf = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(sharp_buf);
+    const blur_a = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(blur_a);
+    const blur_b = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(blur_b);
+
+    // Mid-pan frame (t = 18/24 = 0.75s, camera moving rapidly across the UI card).
+    const eval_pan = timeline_mod.evaluate(&s, 0.75, 18, aspect);
+
+    // 2. Sharp baseline (shutter_angle_deg = 0).
+    s.film.shutter_angle_deg = 0.0;
+    const out_sharp = pipeline.renderFrame(&s, &eval_pan, media.textures, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_sharp.fbo, sharp_buf);
+
+    // 3. Motion-blurred render (shutter_angle_deg = 180, shutter_samples = 8) twice -> bit-identical determinism!
+    s.film.shutter_angle_deg = 180.0;
+    s.film.shutter_samples = 8;
+    const out_blur_a = pipeline.renderFrame(&s, &eval_pan, media.textures, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_blur_a.fbo, blur_a);
+    const out_blur_b = pipeline.renderFrame(&s, &eval_pan, media.textures, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_blur_b.fbo, blur_b);
+    try std.testing.expectEqualSlices(u8, blur_a, blur_b);
+
+    // Count mid-row horizontal edge transition pixels (15 < B < 220) and max horizontal jump.
+    const row_y: usize = h / 2;
+    var sharp_mid_px: usize = 0;
+    var blur_mid_px: usize = 0;
+    var sharp_max_dx: i32 = 0;
+    var blur_max_dx: i32 = 0;
+    for (1..w) |x| {
+        const idx0 = (row_y * w + (x - 1)) * 4 + 2;
+        const idx1 = (row_y * w + x) * 4 + 2;
+        const sb = sharp_buf[idx1];
+        const bb = blur_a[idx1];
+        if (sb > 15 and sb < 220) sharp_mid_px += 1;
+        if (bb > 15 and bb < 220) blur_mid_px += 1;
+        const sdx = @as(i32, sb) - @as(i32, sharp_buf[idx0]);
+        const bdx = @as(i32, bb) - @as(i32, blur_a[idx0]);
+        sharp_max_dx = @max(sharp_max_dx, if (sdx < 0) -sdx else sdx);
+        blur_max_dx = @max(blur_max_dx, if (bdx < 0) -bdx else bdx);
+    }
+    try std.testing.expect(!std.mem.eql(u8, sharp_buf, blur_a));
+    // Shutter blur widens the moving edge transition and softens the single-pixel jump.
+    try std.testing.expect(blur_mid_px >= sharp_mid_px + 8);
+    try std.testing.expect(blur_max_dx < sharp_max_dx - 30);
+
+    // 4. Transparent alpha (`--transparent`): smooth motion-blurred alpha trail with ZERO dark/bright color fringe!
+    const alpha_buf = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(alpha_buf);
+    const out_alpha = pipeline.renderFrame(&s, &eval_pan, media.textures, .film, .{ .dof_taps = 16 }, true);
+    pipeline.readbackRgba8(out_alpha.fbo, alpha_buf);
+
+    var trail_px: usize = 0;
+    var interior_r: u8 = 0;
+    var interior_g: u8 = 0;
+    var interior_b: u8 = 0;
+    var found_interior = false;
+    for (0..w) |x| {
+        const idx = (row_y * w + x) * 4;
+        if (alpha_buf[idx + 3] == 255) {
+            interior_r = alpha_buf[idx + 0];
+            interior_g = alpha_buf[idx + 1];
+            interior_b = alpha_buf[idx + 2];
+            found_interior = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_interior);
+    for (0..w) |x| {
+        const idx = (row_y * w + x) * 4;
+        const a = alpha_buf[idx + 3];
+        if (a >= 30 and a <= 225) {
+            trail_px += 1;
+            // Straight-alpha RGB in the blurred trail must match the solid interior color (no dark fringe!).
+            const dr = @abs(@as(i32, alpha_buf[idx + 0]) - @as(i32, interior_r));
+            const dg = @abs(@as(i32, alpha_buf[idx + 1]) - @as(i32, interior_g));
+            const db = @abs(@as(i32, alpha_buf[idx + 2]) - @as(i32, interior_b));
+            try std.testing.expect(dr <= 6);
+            try std.testing.expect(dg <= 6);
+            try std.testing.expect(db <= 6);
+        }
+    }
+    try std.testing.expect(trail_px >= 8);
+
+    // 5. Static camera stays crisp (bit-identical to shutter_angle_deg = 0).
+    const eval_static = timeline_mod.evaluate(&s, 0.25, 6, aspect);
+    s.film.shutter_angle_deg = 0.0;
+    const out_st0 = pipeline.renderFrame(&s, &eval_static, media.textures, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_st0.fbo, sharp_buf);
+    s.film.shutter_angle_deg = 180.0;
+    s.film.shutter_samples = 8;
+    const out_st180 = pipeline.renderFrame(&s, &eval_static, media.textures, .film, .{ .dof_taps = 16 }, false);
+    pipeline.readbackRgba8(out_st180.fbo, blur_a);
+    try std.testing.expectEqualSlices(u8, sharp_buf, blur_a);
+
+    // 6. Held-time safety with shutter blur: never skips moving frames or boundary frames whose
+    //    centered shutter overlaps motion, while matching unskipped renders bit-for-bit.
+    pipeline.invalidateHeldCache();
+    const opt_buf = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(opt_buf);
+    const ref_buf = try allocator.alloc(u8, n_bytes);
+    defer allocator.free(ref_buf);
+    // Walk across the hold -> boundary (frame 12 at t=0.5s) -> moving pan (frames 13..16).
+    const check_frames = [_]u64{ 4, 5, 11, 12, 13, 14, 15 };
+    for (check_frames) |fi| {
+        const ev = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(fi, s.meta.fps), fi, aspect);
+        const out_opt = pipeline.renderFrame(&s, &ev, media.textures, .film, .{ .dof_taps = 16, .enable_held_skip = true }, false);
+        pipeline.readbackRgba8(out_opt.fbo, opt_buf);
+        if (fi == 5) {
+            // Frame 5 has identical static shutter window to frame 4 -> safe to skip.
+            try std.testing.expect(out_opt.passes13_skipped);
+        } else if (fi >= 12) {
+            // Frame 12 (boundary at t=0.5s) and moving frames 13..15 must NEVER skip!
+            try std.testing.expect(!out_opt.passes13_skipped);
+        }
+        // Verify bit-identical pixels vs unskipped render.
+        var ref_pipe = try pipe_mod.Pipeline.init(caps, w, h);
+        defer ref_pipe.deinit();
+        const out_ref = ref_pipe.renderFrame(&s, &ev, media.textures, .film, .{ .dof_taps = 16, .enable_held_skip = false }, false);
+        ref_pipe.readbackRgba8(out_ref.fbo, ref_buf);
+        try std.testing.expectEqualSlices(u8, ref_buf, opt_buf);
     }
 }

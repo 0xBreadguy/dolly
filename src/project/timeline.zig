@@ -15,6 +15,14 @@ pub const EvaluatedFrame = struct {
     exposure_ev: f32,
     light_pool_intensity: f32,
     light_pool_pos: [3]f32,
+    background_color: [3]f32,
+    cyclorama_inner: [3]f32,
+    cyclorama_outer: [3]f32,
+    bloom_intensity: f32,
+    subpixel_strength: f32,
+    glass_reflectivity: f32,
+    chromatic_aberration: f32,
+    axial_ca: f32,
     curr_state_idx: usize,
     next_state_idx: usize,
     transition_mix: f32,
@@ -90,6 +98,24 @@ pub fn resolveProjectPlaneAspect(allocator: std.mem.Allocator, project_dir: []co
 
 pub fn timeSecForFrame(frame_index: u64, fps: u32) f64 {
     return @as(f64, @floatFromInt(frame_index)) / @as(f64, @floatFromInt(fps));
+}
+
+/// Deterministic centered shutter subframe timestamp for sample `sample_idx` of `sample_count`.
+/// Uses fixed `(k + 0.5) / N` offsets across `dt = (shutter_angle_deg / 360.0) / fps`, clamped
+/// to `[0.0, duration_sec]`.
+pub fn shutterSubframeTime(
+    base_time_sec: f64,
+    fps: u32,
+    duration_sec: f64,
+    shutter_angle_deg: f32,
+    sample_idx: u32,
+    sample_count: u32,
+) f64 {
+    if (sample_count <= 1 or shutter_angle_deg <= 0.0) return base_time_sec;
+    const frame_dt: f64 = 1.0 / @as(f64, @floatFromInt(@max(@as(u32, 1), fps)));
+    const shutter_dt: f64 = (@as(f64, shutter_angle_deg) / 360.0) * frame_dt;
+    const u: f64 = (@as(f64, @floatFromInt(sample_idx)) + 0.5) / @as(f64, @floatFromInt(sample_count));
+    return std.math.clamp(base_time_sec + (u - 0.5) * shutter_dt, 0.0, @max(0.0, duration_sec));
 }
 
 pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
@@ -249,6 +275,47 @@ pub fn evaluate(
     const lp_pos1 = ov1.light_pool_pos orelse s.surface.light_pool_pos;
     const lp_pos = lerpVec3(lp_pos0, lp_pos1, w);
 
+    const bg_col = lerpVec3(
+        ov0.background_color orelse s.stage.background_color,
+        ov1.background_color orelse s.stage.background_color,
+        w,
+    );
+    const cyc_in = lerpVec3(
+        ov0.cyclorama_inner orelse s.stage.cyclorama_inner,
+        ov1.cyclorama_inner orelse s.stage.cyclorama_inner,
+        w,
+    );
+    const cyc_out = lerpVec3(
+        ov0.cyclorama_outer orelse s.stage.cyclorama_outer,
+        ov1.cyclorama_outer orelse s.stage.cyclorama_outer,
+        w,
+    );
+    const bloom_int = lerpF32(
+        ov0.bloom_intensity orelse s.film.bloom_intensity,
+        ov1.bloom_intensity orelse s.film.bloom_intensity,
+        w,
+    );
+    const subpx_str = lerpF32(
+        ov0.subpixel_strength orelse s.surface.subpixel_strength,
+        ov1.subpixel_strength orelse s.surface.subpixel_strength,
+        w,
+    );
+    const glass_refl = lerpF32(
+        ov0.glass_reflectivity orelse s.surface.glass_reflectivity,
+        ov1.glass_reflectivity orelse s.surface.glass_reflectivity,
+        w,
+    );
+    const chrom_ab = lerpF32(
+        ov0.chromatic_aberration orelse s.film.chromatic_aberration,
+        ov1.chromatic_aberration orelse s.film.chromatic_aberration,
+        w,
+    );
+    const axial_ca = lerpF32(
+        ov0.axial_ca orelse s.film.axial_ca,
+        ov1.axial_ca orelse s.film.axial_ca,
+        w,
+    );
+
     // Continuous carried-forward focus resolution (zero pops across mixed uv/dist/default keyframes)
     const rf0 = resolveKeyframeFocus(s, k0_idx);
     const rf1 = resolveKeyframeFocus(s, k1_idx);
@@ -300,6 +367,14 @@ pub fn evaluate(
         .exposure_ev = exposure,
         .light_pool_intensity = lp_int,
         .light_pool_pos = lp_pos,
+        .background_color = bg_col,
+        .cyclorama_inner = cyc_in,
+        .cyclorama_outer = cyc_out,
+        .bloom_intensity = bloom_int,
+        .subpixel_strength = subpx_str,
+        .glass_reflectivity = glass_refl,
+        .chromatic_aberration = chrom_ab,
+        .axial_ca = axial_ca,
         .curr_state_idx = curr_idx,
         .next_state_idx = next_idx,
         .transition_mix = mix,

@@ -342,12 +342,19 @@ pub const EqBand = struct {
 pub const AudioRide = struct {
     param: []const u8,
     from: []const u8,
+    /// Optional ride mode (`"absolute"` when omitted, or `"offset"`). Kept optional so existing
+    /// v0.2 stages stay byte-identical when re-serialized without an explicit `"mode"` field.
+    mode: ?[]const u8 = null,
     enabled: bool = true,
     in: [2]f32,
     out: [2]f32,
     curve: []const u8 = "lin",
     attack_sec: f32 = 0.15,
     release_sec: f32 = 0.60,
+
+    pub fn effectiveMode(self: AudioRide) []const u8 {
+        return self.mode orelse "absolute";
+    }
 };
 
 pub const AudioStem = struct {
@@ -611,6 +618,7 @@ pub const Stage = struct {
                 for (st.rides) |r| {
                     if (!isValidRideParam(r.param)) return error.InvalidRideParam;
                     if (!isValidRideSource(r.from)) return error.InvalidRideSource;
+                    if (!isValidRideMode(r.effectiveMode())) return error.InvalidRideMode;
                     if (!isValidRideCurve(r.curve)) return error.InvalidRideCurve;
                     if (!std.math.isFinite(r.in[0]) or !std.math.isFinite(r.in[1]) or
                         !std.math.isFinite(r.out[0]) or !std.math.isFinite(r.out[1]) or
@@ -634,6 +642,10 @@ pub const Stage = struct {
                 return error.InvalidAudioMaster;
             }
         }
+    }
+
+    pub fn isValidRideMode(m: []const u8) bool {
+        return std.mem.eql(u8, m, "absolute") or std.mem.eql(u8, m, "offset");
     }
 
     pub fn isValidRideParam(p: []const u8) bool {

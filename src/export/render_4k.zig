@@ -9,6 +9,7 @@ const png_io = @import("../renderer/png_io.zig");
 const video_source = @import("../renderer/video_source.zig");
 const audio_mixer = @import("../audio/mixer.zig");
 const audio_loud = @import("../audio/loudness.zig");
+const audio_wav = @import("../audio/wav.zig");
 
 pub const VideoCodec = enum {
     h264,
@@ -205,6 +206,59 @@ pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]con
     try argv.append(allocator, cfg.out_path);
 }
 
+pub const FrameRange = struct {
+    /// Inclusive first timeline frame index to render (becomes output frame 0).
+    start: u64 = 0,
+    /// Exclusive end timeline frame index (`null` means `stage.totalFrames()`).
+    end: ?u64 = null,
+};
+
+pub const ResolvedFrameRange = struct {
+    start: u64,
+    end: u64,
+
+    pub fn count(self: ResolvedFrameRange) u64 {
+        return self.end - self.start;
+    }
+};
+
+/// Parses `--frames` range specs: `a..b` (half-open `[a, b)`), `a..=b` (inclusive `[a, b]`),
+/// `a..` (`[a, total)`), `..b` (`[0, b)`), or `..=b` (`[0, b]`).
+pub fn parseFrameRange(spec: []const u8) !FrameRange {
+    const sep = std.mem.find(u8, spec, "..") orelse return error.InvalidFrameRange;
+    const lhs = spec[0..sep];
+    const rhs_raw = spec[sep + 2 ..];
+    const inclusive = std.mem.startsWith(u8, rhs_raw, "=");
+    const rhs = if (inclusive) rhs_raw[1..] else rhs_raw;
+
+    if (lhs.len == 0 and rhs.len == 0) return error.InvalidFrameRange;
+    if (inclusive and rhs.len == 0) return error.InvalidFrameRange;
+
+    const start: u64 = if (lhs.len > 0)
+        stage_mod.parseStrictUnsigned(u64, lhs) orelse return error.InvalidFrameRange
+    else
+        0;
+    const end: ?u64 = if (rhs.len > 0) blk: {
+        const parsed = stage_mod.parseStrictUnsigned(u64, rhs) orelse return error.InvalidFrameRange;
+        if (inclusive) {
+            break :blk std.math.add(u64, parsed, 1) catch return error.InvalidFrameRange;
+        }
+        break :blk parsed;
+    } else null;
+
+    if (end) |e| {
+        if (start >= e) return error.InvalidFrameRange;
+    }
+    return .{ .start = start, .end = end };
+}
+
+pub fn resolveFrameRange(range: ?FrameRange, total_frames: u64) !ResolvedFrameRange {
+    const r = range orelse return .{ .start = 0, .end = total_frames };
+    const end = r.end orelse total_frames;
+    if (r.start >= end or end > total_frames) return error.InvalidFrameRange;
+    return .{ .start = r.start, .end = end };
+}
+
 pub const RenderOptions = struct {
     project_dir: []const u8,
     out_path: []const u8,
@@ -214,6 +268,8 @@ pub const RenderOptions = struct {
     dof_taps: u32 = 256,
     still_sec: ?f64 = null,
     still_frame: ?u64 = null,
+    /// Optional sub-range of timeline frames to render (`frame_range.start` becomes output frame 0).
+    frame_range: ?FrameRange = null,
     codec: VideoCodec = .h264,
     transparent: bool = false,
     write_stems: bool = false,
@@ -409,6 +465,17 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         return error.InvalidOutputResolution;
     }
     const is_still = opts.still_sec != null or opts.still_frame != null;
+    if (is_still and opts.frame_range != null) {
+        return error.InvalidFrameRange;
+    }
+    if (!is_still and opts.frame_range != null and opts.use_cache) {
+        return error.FrameRangeIncompatibleWithCache;
+    }
+    const total_frames = s.totalFrames();
+    const resolved_range = if (is_still)
+        ResolvedFrameRange{ .start = 0, .end = total_frames }
+    else
+        try resolveFrameRange(opts.frame_range, total_frames);
     if (!is_still and opts.codec == .h264 and ((width & 1) != 0 or (height & 1) != 0)) {
         std.log.err("H.264 yuv420p requires even output dimensions (got {d}x{d}).", .{ width, height });
         return error.OddVideoDimensions;
@@ -504,13 +571,23 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         );
     }
 
-    const total_frames = s.totalFrames();
+    const start_frame = resolved_range.start;
+    const end_frame = resolved_range.end;
+    const frame_count = resolved_range.count();
+    const is_subrange = start_frame > 0 or end_frame < total_frames;
 
     // Deterministic audio bounce (48 kHz f32) shared across single-pass, cached-segment, and png-seq exports.
+    // For sub-range video renders, bounce the full timeline from t=0 (preserving reverb tails, camera-ride
+    // follower state, and master loudness) and mux the exact sample slice matching [start_frame, end_frame).
     var audio_master_wav: ?[]u8 = null;
     defer if (audio_master_wav) |p| allocator.free(p);
+    var temp_audio_slice_wav: ?[]u8 = null;
+    defer if (temp_audio_slice_wav) |p| {
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        allocator.free(p);
+    };
     if (s.audio != null) {
-        if (opts.progress) |p| p.emit(.audio, 0, total_frames);
+        if (opts.progress) |p| p.emit(.audio, 0, frame_count);
         const out_dir = std.Io.Dir.path.dirname(opts.out_path) orelse ".";
         const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
@@ -521,6 +598,28 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         defer bounced.deinit(allocator);
 
         audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
+        if (is_subrange and opts.codec != .png_seq) {
+            const s0: usize = @min(
+                bounced.master.frames,
+                @as(usize, @intFromFloat(@round(timeline_mod.timeSecForFrame(start_frame, s.meta.fps) * audio_wav.SAMPLE_RATE_F64))),
+            );
+            const s1: usize = @min(
+                bounced.master.frames,
+                @max(s0, @as(usize, @intFromFloat(@round(timeline_mod.timeSecForFrame(end_frame, s.meta.fps) * audio_wav.SAMPLE_RATE_F64)))),
+            );
+            const slice_frames = s1 - s0;
+            var slice_buf = try audio_wav.StereoBuffer.initZero(allocator, slice_frames);
+            defer slice_buf.deinit(allocator);
+            if (slice_frames > 0) {
+                @memcpy(slice_buf.samples, bounced.master.samples[s0 * 2 .. s1 * 2]);
+            }
+            const slice_name = try std.fmt.allocPrint(allocator, ".range-audio-{s}.wav", .{safe_fs.randomHex16()});
+            defer allocator.free(slice_name);
+            const slice_path = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, slice_name });
+            errdefer allocator.free(slice_path);
+            try audio_wav.writeWavF32(allocator, slice_path, &slice_buf);
+            temp_audio_slice_wav = slice_path;
+        }
     }
 
     // PNG sequence export using Kiln's stateful `PngStreamEncoder` (16-row damage band reuse).
@@ -535,7 +634,8 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             opts,
             width,
             height,
-            total_frames,
+            start_frame,
+            end_frame,
             plane_aspect,
             &held_passes_skipped,
             &held_full_reused,
@@ -543,7 +643,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         var summary = RenderSummary.init(
             width,
             height,
-            total_frames,
+            frame_count,
             timer.readMs(),
             .png_seq,
             caps.renderer,
@@ -597,6 +697,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             &segments_cached,
         );
     } else {
+        const mux_audio_wav: ?[]const u8 = temp_audio_slice_wav orelse audio_master_wav;
         try renderSingleVideoStream(
             allocator,
             io,
@@ -607,13 +708,13 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             readback_path,
             opts,
             pad_even,
-            0,
-            total_frames,
-            total_frames,
+            start_frame,
+            end_frame,
+            frame_count,
             plane_aspect,
             size_str,
             fps_str,
-            audio_master_wav,
+            mux_audio_wav,
             opts.out_path,
             null,
             null,
@@ -627,7 +728,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     var summary = RenderSummary.init(
         width,
         height,
-        total_frames,
+        frame_count,
         timer.readMs(),
         readback_path,
         caps.renderer,
@@ -758,7 +859,7 @@ fn renderFrameRangeToPipe(
 
     var frame_idx: u64 = start_frame;
     while (frame_idx < end_frame) : (frame_idx += 1) {
-        if (progress) |p| p.emit(.frames, frame_idx, total_frames);
+        if (progress) |p| p.emit(.frames, frame_idx - start_frame, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
         try media.updateForEval(s.states, &eval);
@@ -825,11 +926,13 @@ fn renderPngSequence(
     opts: RenderOptions,
     width: u32,
     height: u32,
-    total_frames: u64,
+    start_frame: u64,
+    end_frame: u64,
     plane_aspect: f32,
     held_passes_skipped: *u64,
     held_full_reused: *u64,
 ) !void {
+    const frame_count = end_frame - start_frame;
     const io = safe_fs.defaultIo();
     var out_dir = try std.Io.Dir.cwd().openDir(io, opts.out_path, .{ .iterate = true, .follow_symlinks = false });
     defer out_dir.close(io);
@@ -857,13 +960,14 @@ fn renderPngSequence(
     defer png_stream.deinit();
 
     var last_pass4_hash: ?[32]u8 = null;
-    var pending_frame_idx: ?u64 = null;
+    var pending_out_idx: ?u64 = null;
     var held_png: ?[]u8 = null;
     defer if (held_png) |b| allocator.free(b);
 
-    var frame_idx: u64 = 0;
-    while (frame_idx < total_frames) : (frame_idx += 1) {
-        if (opts.progress) |p| p.emit(.frames, frame_idx, total_frames);
+    var frame_idx: u64 = start_frame;
+    while (frame_idx < end_frame) : (frame_idx += 1) {
+        const out_idx = frame_idx - start_frame;
+        if (opts.progress) |p| p.emit(.frames, out_idx, frame_count);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
         const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
         try media.updateForEval(s.states, &eval);
@@ -880,16 +984,16 @@ fn renderPngSequence(
             if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
                 if (held_png == null) {
                     if (try ring.flushLast()) |flushed| {
-                        const prev_idx = pending_frame_idx.?;
+                        const prev_idx = pending_out_idx.?;
                         const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), flushed);
                         errdefer allocator.free(png_bytes);
                         try writeSequenceFramePng(allocator, stage_path, prev_idx, png_bytes);
-                        pending_frame_idx = null;
+                        pending_out_idx = null;
                         held_png = png_bytes;
                     }
                 }
                 if (held_png) |cached_png| {
-                    try writeSequenceFramePng(allocator, stage_path, frame_idx, cached_png);
+                    try writeSequenceFramePng(allocator, stage_path, out_idx, cached_png);
                     held_full_reused.* += 1;
                     continue;
                 }
@@ -909,16 +1013,16 @@ fn renderPngSequence(
             held_passes_skipped.* += 1;
         }
         if (try ring.pushAndPop(out.fbo)) |ready_bytes| {
-            const prev_idx = pending_frame_idx.?;
+            const prev_idx = pending_out_idx.?;
             const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), ready_bytes);
             defer allocator.free(png_bytes);
             try writeSequenceFramePng(allocator, stage_path, prev_idx, png_bytes);
         }
-        pending_frame_idx = frame_idx;
+        pending_out_idx = out_idx;
     }
 
     if (try ring.flushLast()) |last_bytes| {
-        const last_idx = pending_frame_idx.?;
+        const last_idx = pending_out_idx.?;
         const png_bytes = try png_stream.encodeBottomUp(allocator, @intCast(width), @intCast(height), last_bytes);
         defer allocator.free(png_bytes);
         try writeSequenceFramePng(allocator, stage_path, last_idx, png_bytes);
@@ -927,7 +1031,7 @@ fn renderPngSequence(
     // Pre-validate ALL destination paths BEFORE modifying `out_dir` so a symlink or directory
     // collision at a later frame can never leave a half-replaced previous delivery.
     var check_idx: u64 = 0;
-    while (check_idx < total_frames) : (check_idx += 1) {
+    while (check_idx < frame_count) : (check_idx += 1) {
         var name_buf: [32]u8 = undefined;
         const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{check_idx});
         if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |st| {
@@ -970,7 +1074,7 @@ fn renderPngSequence(
         }
     }
 
-    while (pub_idx < total_frames) : (pub_idx += 1) {
+    while (pub_idx < frame_count) : (pub_idx += 1) {
         var name_buf: [32]u8 = undefined;
         const fname = try std.fmt.bufPrint(&name_buf, "frame_{d:0>6}.png", .{pub_idx});
         if (out_dir.statFile(io, fname, .{ .follow_symlinks = false })) |_| {
@@ -984,7 +1088,7 @@ fn renderPngSequence(
         published_count = pub_idx + 1;
     }
 
-    // Prune stale `frame_DDDDDD.png` files with index >= total_frames (preserve all unrelated files).
+    // Prune stale `frame_DDDDDD.png` files with index >= frame_count (preserve all unrelated files).
     var stale_names: std.ArrayList([]u8) = .empty;
     defer {
         for (stale_names.items) |n| allocator.free(n);
@@ -994,7 +1098,7 @@ fn renderPngSequence(
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (parseSequenceFrameIndex(entry.name)) |idx| {
-            if (idx >= total_frames) {
+            if (idx >= frame_count) {
                 try stale_names.append(allocator, try allocator.dupe(u8, entry.name));
             }
         }
@@ -1009,7 +1113,7 @@ fn renderPngSequence(
     stage_dir.close(io);
     stage_open = false;
     out_dir.deleteTree(io, stage_dir_name) catch {};
-    if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
+    if (opts.progress) |p| p.emit(.encode, frame_count, frame_count);
 }
 
 fn parseSequenceFrameIndex(name: []const u8) ?u64 {
@@ -1438,7 +1542,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v4"); // v4: R11F_G11F_B10F plane-interior DoF + half-res far-field sampling
+    h.putStr("dolly-seg-cache-v5"); // v5: 16-tile 4K DoF dilation reach (#27) + continuous transparent edge alpha (#28)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.

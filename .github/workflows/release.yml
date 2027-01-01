@@ -32,17 +32,24 @@ env:
 
 jobs:
   prepare:
-    name: Resolve release version
+    name: Resolve release revision & contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
       publish: ${{ steps.meta.outputs.publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Validate tag against build.zig.zon
+      - name: Validate tag, resolve immutable SHA, and check contracts
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -50,6 +57,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           zon_version="$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' build.zig.zon | head -n 1)"
           if [[ -z "$zon_version" ]]; then
             echo "ERROR: could not read .version from build.zig.zon" >&2
@@ -59,9 +67,15 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             tag="$REF_NAME"
             publish="true"
+            sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
           else
             tag="${INPUT_TAG:-v${zon_version}}"
             publish="${INPUT_PUBLISH:-true}"
+            if git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null 2>&1; then
+              sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            else
+              sha="$(git rev-parse HEAD)"
+            fi
           fi
 
           if [[ "$tag" != "v${zon_version}" ]]; then
@@ -69,13 +83,52 @@ jobs:
             exit 1
           fi
 
+          python3 scripts/check-contracts.py
+
+          source_date_epoch="$(git log -1 --format=%ct "$sha")"
+
+          # Compute true SemVer is_prerelease and make_latest (prereleases never move latest;
+          # historical republishes never downgrade latest).
+          read -r is_prerelease make_latest < <(python3 - "$zon_version" <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "scripts")
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("cc", "scripts/check-contracts.py")
+          cc = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cc)
+          ver = sys.argv[1]
+          _, _, _, pre = cc.parse_semver(ver)
+          is_pre = bool(pre)
+          if is_pre:
+              print("true false")
+              sys.exit(0)
+          tags = subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
+          highest = None
+          for t in tags:
+              try:
+                  _, _, _, tp = cc.parse_semver(t)
+              except ValueError:
+                  continue
+              if tp:
+                  continue
+              if highest is None or cc.compare_semver(t, highest) > 0:
+                  highest = t
+          make_latest = highest is None or cc.compare_semver(ver, highest) >= 0
+          print(f"false {'true' if make_latest else 'false'}")
+          PY
+          )
+
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${zon_version}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${source_date_epoch}" >> "$GITHUB_OUTPUT"
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: ${tag} (publish=${publish})"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${make_latest}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: ${tag} @ ${sha} (publish=${publish}, prerelease=${is_prerelease}, latest=${make_latest})"
 
   build-linux:
-    name: Package Linux (${{ matrix.arch }})
+    name: Test & Package Linux (${{ matrix.arch }})
     needs: prepare
     strategy:
       fail-fast: false
@@ -88,9 +141,12 @@ jobs:
             arch: aarch64
             platform: linux-aarch64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
@@ -149,10 +205,20 @@ jobs:
       - name: zig fmt --check
         run: zig fmt --check build.zig build.zig.zon src
 
+      - name: Strict test suite on tagged revision
+        env:
+          DOLLY_TEST_STRICT: "1"
+        run: |
+          set -o pipefail
+          zig build test --summary all 2>&1 | tee "$RUNNER_TEMP/test-linux-${{ matrix.arch }}.log"
+          python3 scripts/check-contracts.py --verify-test-summary "$RUNNER_TEMP/test-linux-${{ matrix.arch }}.log" --min-tests 120
+
       - name: Build relocatable ReleaseFast binary
         run: zig build -Doptimize=ReleaseFast -Drelocatable=true -Dcpu=baseline
 
-      - name: Package tarball
+      - name: Package deterministic tarball & verify ELF ABI
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
         run: |
           packaging/scripts/package-release.sh \
             --tag "${{ needs.prepare.outputs.tag }}" \
@@ -160,7 +226,7 @@ jobs:
             --binary zig-out/bin/dolly \
             --out-dir dist
 
-      - name: Verify standalone archive without system SDL3
+      - name: Verify standalone archive without system SDL3 (clean env)
         run: |
           # Remove /usr/local SDL3 so smoke test proves bundled lib/libSDL3.so.0 works standalone.
           sudo rm -f /usr/local/lib/libSDL3*
@@ -171,11 +237,13 @@ jobs:
           tar -C "$extract_dir" -xzf "dist/dolly-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.tar.gz"
           bin="$extract_dir/dolly-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}/bin/dolly"
 
-          ldd "$bin"
-          "$bin" --version | grep -Fx "dolly ${{ needs.prepare.outputs.version }}"
-          "$bin" init "$RUNNER_TEMP/smoke-stage" --scored
-          "$bin" bounce "$RUNNER_TEMP/smoke-stage" --sound-sheet "$RUNNER_TEMP/smoke-stage/out/sound-sheet.png"
-          "$bin" render "$RUNNER_TEMP/smoke-stage" --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/smoke-stage/out/still.png"
+          env -u LD_LIBRARY_PATH ldd "$bin"
+          env -u LD_LIBRARY_PATH "$bin" --version | grep -Fx "dolly ${{ needs.prepare.outputs.version }}"
+          env -u LD_LIBRARY_PATH "$bin" init "$RUNNER_TEMP/smoke-stage" --scored
+          env -u LD_LIBRARY_PATH "$bin" bounce "$RUNNER_TEMP/smoke-stage" --sound-sheet "$RUNNER_TEMP/smoke-stage/out/sound-sheet.png"
+          env -u LD_LIBRARY_PATH "$bin" render "$RUNNER_TEMP/smoke-stage" --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/smoke-stage/out/still.png"
+          env -u LD_LIBRARY_PATH "$bin" open "$RUNNER_TEMP/smoke-stage" --verify-studio "$RUNNER_TEMP/smoke-stage/out/studio"
+          env -u LD_LIBRARY_PATH bash .github/scripts/record-smoke.sh "$bin" "$RUNNER_TEMP/smoke-stage"
 
       - name: Upload Linux archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -186,12 +254,15 @@ jobs:
           retention-days: 7
 
   build-macos:
-    name: Package macOS (arm64)
+    name: Test & Package macOS (arm64)
     needs: prepare
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
@@ -200,10 +271,20 @@ jobs:
       - name: Install libpng, SDL3, and ffmpeg via Homebrew
         run: brew install libpng sdl3 ffmpeg
 
+      - name: Strict test suite on tagged revision
+        env:
+          DOLLY_TEST_STRICT: "1"
+        run: |
+          set -o pipefail
+          zig build test --summary all 2>&1 | tee "$RUNNER_TEMP/test-macos.log"
+          python3 scripts/check-contracts.py --verify-test-summary "$RUNNER_TEMP/test-macos.log" --min-tests 120
+
       - name: Build ReleaseFast binary
         run: zig build -Doptimize=ReleaseFast -Drelocatable=true -Dcpu=baseline
 
-      - name: Package tarball
+      - name: Package deterministic tarball & verify Mach-O ABI
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
         run: |
           packaging/scripts/package-release.sh \
             --tag "${{ needs.prepare.outputs.tag }}" \
@@ -223,6 +304,7 @@ jobs:
           "$bin" bounce "$RUNNER_TEMP/smoke-stage" --sound-sheet "$RUNNER_TEMP/smoke-stage/out/sound-sheet.png"
           "$bin" render "$RUNNER_TEMP/smoke-stage" --1080p --still 0.0 --taps 32 --out "$RUNNER_TEMP/smoke-stage/out/still.png"
           "$bin" open "$RUNNER_TEMP/smoke-stage" --verify-studio "$RUNNER_TEMP/smoke-stage/out/studio"
+          bash .github/scripts/record-smoke.sh "$bin" "$RUNNER_TEMP/smoke-stage"
 
       - name: Upload macOS archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -233,14 +315,24 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Checksums, packaging & GitHub Release
+    name: Checksums, attestations & GitHub Release
     needs: [prepare, build-linux, build-macos]
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-macos.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
 
       - name: Download release archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -255,6 +347,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           (cd dist && LC_ALL=C sha256sum dolly-"${TAG}"-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           packaging/scripts/render-packages.sh \
@@ -285,11 +378,34 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify tag has not moved since prepare
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          now="$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs%2Ftags%2F${TAG}" --jq .sha)"
+          if [[ "$now" != "$SHA" ]]; then
+            echo "ERROR: tag '${TAG}' moved to ${now}, but ${SHA} was verified." >&2
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/dolly-*.tar.gz
+            dist/SHA256SUMS.txt
+
       - name: Publish assets to GitHub Release
         if: needs.prepare.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
         run: |
           assets=(
             dist/dolly-"${TAG}"-linux-x86_64.tar.gz
@@ -300,19 +416,23 @@ jobs:
             dist/PKGBUILD
             dist/SRCINFO
           )
+          flags=(--verify-tag "--prerelease=${IS_PRERELEASE}" "--latest=${MAKE_LATEST}")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" "${flags[@]}" --draft=false
           else
             gh release create "$TAG" "${assets[@]}" \
+              "${flags[@]}" \
               --title "Dolly ${TAG}" \
               --generate-notes
           fi
 
-      - name: Update Homebrew tap (optional)
-        if: needs.prepare.outputs.publish == 'true'
+      - name: Update Homebrew tap (optional, SemVer anti-rollback guarded)
+        if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.is_prerelease == 'false'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || '0xBreadguy/homebrew-tap' }}
         run: |
           if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
@@ -322,6 +442,17 @@ jobs:
           tap_dir="$RUNNER_TEMP/homebrew-tap"
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" "$tap_dir"
           mkdir -p "${tap_dir}/Formula"
+
+          # Guard against historical republishes downgrading Formula/dolly.rb.
+          rc=0
+          python3 scripts/check-contracts.py --check-semver-no-downgrade "${tap_dir}/Formula/dolly.rb" "${VERSION}" || rc=$?
+          if [[ "$rc" -eq 10 ]]; then
+            echo "Skipping Homebrew tap update: ${VERSION} is older than existing Formula/dolly.rb."
+            exit 0
+          elif [[ "$rc" -ne 0 ]]; then
+            exit "$rc"
+          fi
+
           cp dist/dolly.rb "${tap_dir}/Formula/dolly.rb"
           cd "$tap_dir"
           if git diff --quiet -- Formula/dolly.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/dolly.rb)" ]]; then

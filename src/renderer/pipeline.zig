@@ -1207,13 +1207,13 @@ pub const Pipeline = struct {
             // -------------------------------------------------------------------
             // PASS 2b: Dilate Tile CoC Bounds (separable: horizontal -> tile[2], vertical -> tile[1])
             // -------------------------------------------------------------------
-            const tile_rad: i32 = @intFromFloat(@ceil(max_coc_px / 16.0));
             const max_tap_reach = max_coc_px * (1.0 + @abs(s.film.axial_ca));
+            const tile_rad: i32 = @intFromFloat(@ceil(max_tap_reach / 16.0));
             const use_gather_mip1 = max_tap_reach > 23.5;
             gl.glUseProgram(self.tile_dilate_prog);
             setInt(self.tile_dilate_prog, "uTileSrc", 0);
             setIvec2(self.tile_dilate_prog, "uTileSize", .{ @intCast(self.tile_w), @intCast(self.tile_h) });
-            setInt(self.tile_dilate_prog, "uTileRadius", @min(tile_rad, 8));
+            setInt(self.tile_dilate_prog, "uTileRadius", @min(tile_rad, 16));
             // Plane-interior flag must cover the full tap reach (+ bilinear footprint, wider on mip 1).
             const flag_reach = max_tap_reach + (if (use_gather_mip1) @as(f32, 4.0) else @as(f32, 2.0));
             const flag_rad: i32 = @intFromFloat(@ceil(flag_reach / 16.0));
@@ -1264,8 +1264,9 @@ pub const Pipeline = struct {
                 const uz: f64 = cam_up[2];
                 const fz: f64 = cam_fwd[2];
                 const pz: f64 = active_pos[2];
-                const fast_ok = flag_rad <= 16 and @abs(pz) > 1e-4;
-                const kz: f64 = if (fast_ok) -1.0 / pz else 0.0;
+                const inv_z_ok = @abs(pz) > 1e-4;
+                const fast_ok = flag_rad <= 16 and inv_z_ok;
+                const kz: f64 = if (inv_z_ok) -1.0 / pz else 0.0;
                 setVec3(dof_prog, "uInvZ", .{
                     @floatCast(kz * 2.0 * rz * tan_x),
                     @floatCast(kz * 2.0 * uz * tan_y),

@@ -9396,3 +9396,893 @@ test "pipeline 4K DoF optimization: odd viewports, resize, transparent/opaque de
     }
     try std.testing.expect(max_diff <= 2);
 }
+
+test "MCP headless kiln_act surfaces flushSave failure and rolls back in-memory mutation" {
+    const allocator = std.testing.allocator;
+    const preset = stage_mod.makePreset("mcp-save-err", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+
+    // Warm up the headless Studio app and read the initial focal length.
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+    }
+    const app = srv.cpu_app.?;
+    const orig_focal = app.session.current.lens.focal_length_mm;
+
+    // Replace stage.json with a symlink to a copy holding identical bytes so `pollExternalReload`
+    // sees no external edit while `saveAtomic` (`writeFileAtomicNoSymlink`) fails closed even as root.
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage.json" });
+    defer allocator.free(stage_path);
+    const backing_path = try std.Io.Dir.path.join(allocator, &.{ proj.dir_path, "stage-backing.json" });
+    defer allocator.free(backing_path);
+    const io = safe_fs.defaultIo();
+    try std.Io.Dir.cwd().rename(stage_path, std.Io.Dir.cwd(), backing_path, io);
+    try std.Io.Dir.cwd().symLink(io, "stage-backing.json", stage_path, .{});
+
+    {
+        var r = try wsmCallTool(&srv, "kiln_act", "{\"action\":\"adjust\",\"target\":\"lens.focal_length\",\"delta\":10.0}");
+        defer r.deinit();
+        try std.testing.expect(std.mem.find(u8, r.text, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.find(u8, r.text, "SymlinkNotAllowed") != null);
+    }
+
+    // In-memory state must have rolled back cleanly and not stay dirty for subsequent reads.
+    try std.testing.expectApproxEqAbs(orig_focal, app.session.current.lens.focal_length_mm, 1e-4);
+    try std.testing.expect(!app.session.dirty);
+    try std.testing.expectEqual(@as(usize, 0), app.session.undo_stack.items.len);
+
+    // Subsequent read-only snapshot succeeds cleanly without failing on stale dirty state.
+    {
+        var r = try wsmCallTool(&srv, "kiln_snapshot", "{}");
+        defer r.deinit();
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.find(u8, r.text, "\"ok\":false") == null);
+    }
+
+    // Disk stage.json remains untouched.
+    var disk = try stage_mod.loadFromFile(allocator, stage_path);
+    defer disk.deinit();
+    try std.testing.expectApproxEqAbs(orig_focal, disk.stage().lens.focal_length_mm, 1e-4);
+}
+
+test "Issues #27 & #28: 4K DoF halo matches 1080p reach and transparent edge alpha falls off monotonically" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    const gl = gl_mod.c;
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    var pipeline = try pipe_mod.Pipeline.init(caps, 1920, 1080);
+    defer pipeline.deinit();
+
+    // Solid white UI plane texture matching the #27/#28 repro.
+    const tex_w: u32 = 128;
+    const tex_h: u32 = 72;
+    const white = try allocator.alloc(u8, tex_w * tex_h * 4);
+    defer allocator.free(white);
+    @memset(white, 255);
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tex_w, tex_h, white, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ui_tex};
+
+    const states = [_]stage_mod.UiState{.{
+        .id = "white",
+        .label = "White",
+        .t_sec = 0.0,
+        .source = "frames/white.png",
+        .transition = .{ .type = "cut", .duration_sec = 0.0 },
+    }};
+    var kfs = [_]stage_mod.Keyframe{.{
+        .id = "k",
+        .t_sec = 0.0,
+        .camera = .{ .position = .{ 0.0, 0.0, 0.6 }, .target = .{ 0.0, 0.0, 0.0 } },
+    }};
+    var s = stage_mod.makePreset("dof-27-28", .macro_reveal);
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.stage.plane_width_m = 0.12;
+    s.stage.corner_radius_px = 0.0;
+    s.stage.bezel_mm = 0.0;
+    s.lens.focal_length_mm = 85.0;
+    s.lens.aperture_fstop = 1.4;
+    s.lens.focus_distance_m = 3.0;
+    s.lens.max_coc_px = 96.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.states = &states;
+    s.keyframes = &kfs;
+
+    const Helper = struct {
+        fn rowStripMean(buf: []const u8, w: u32, h: u32, x: u32, channel: usize) f32 {
+            const cy = h / 2;
+            var sum: f32 = 0.0;
+            var count: f32 = 0.0;
+            var dy: i32 = -2;
+            while (dy <= 2) : (dy += 1) {
+                const y: u32 = @intCast(@as(i32, @intCast(cy)) + dy);
+                sum += @as(f32, @floatFromInt(buf[(y * w + x) * 4 + channel])) / 255.0;
+                count += 1.0;
+            }
+            return sum / count;
+        }
+    };
+
+    const fb_1080 = try allocator.alloc(u8, 1920 * 1080 * 4);
+    defer allocator.free(fb_1080);
+    const fb_1080_a = try allocator.alloc(u8, 1920 * 1080 * 4);
+    defer allocator.free(fb_1080_a);
+    const fb_2160 = try allocator.alloc(u8, 3840 * 2160 * 4);
+    defer allocator.free(fb_2160);
+    const fb_2160_a = try allocator.alloc(u8, 3840 * 2160 * 4);
+    defer allocator.free(fb_2160_a);
+
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const q = pipe_mod.RenderQuality{ .dof_taps = 256, .enable_held_skip = false };
+
+    // 1080p opaque + transparent
+    const o1 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+    pipeline.readbackRgba8(o1.fbo, fb_1080);
+    const t1 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(t1.fbo, fb_1080_a);
+
+    // 2160p opaque + transparent
+    try pipeline.resize(3840, 2160);
+    const o2 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+    pipeline.readbackRgba8(o2.fbo, fb_2160);
+    const t2 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(t2.fbo, fb_2160_a);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    // #27: 2160p outer halo (x = 496..512 in 1080p units, >128px out at 4K) must not be clipped to 0,
+    // and must match 1080p scaled 2x across the entire edge profile (476..640).
+    try std.testing.expect(Helper.rowStripMean(fb_2160, 3840, 2160, 500 * 2, 0) > 0.20);
+    var x: u32 = 476;
+    while (x <= 640) : (x += 4) {
+        const l1 = Helper.rowStripMean(fb_1080, 1920, 1080, x, 0);
+        const l2 = Helper.rowStripMean(fb_2160, 3840, 2160, x * 2, 0);
+        try std.testing.expect(@abs(l1 - l2) <= 0.035);
+    }
+
+    // #28 (near-field): transparent alpha must rise monotonically across the plane's left edge
+    // at both 1080p and 2160p with no cliff (previously dropped 0.84 -> 0.52 at x ~= 578),
+    // and 1080p vs 2160p alpha profiles must match.
+    var prev_a1 = Helper.rowStripMean(fb_1080_a, 1920, 1080, 470, 3);
+    var prev_a2 = Helper.rowStripMean(fb_2160_a, 3840, 2160, 470 * 2, 3);
+    try std.testing.expect(prev_a1 < 0.02);
+    try std.testing.expect(prev_a2 < 0.02);
+    x = 472;
+    while (x <= 680) : (x += 2) {
+        const a1 = Helper.rowStripMean(fb_1080_a, 1920, 1080, x, 3);
+        const a2 = Helper.rowStripMean(fb_2160_a, 3840, 2160, x * 2, 3);
+        try std.testing.expect(a1 >= prev_a1 - 0.02);
+        try std.testing.expect(a2 >= prev_a2 - 0.02);
+        try std.testing.expect(@abs(a1 - prev_a1) < 0.04);
+        try std.testing.expect(@abs(a2 - prev_a2) < 0.04);
+        try std.testing.expect(@abs(a1 - a2) <= 0.035);
+        prev_a1 = a1;
+        prev_a2 = a2;
+    }
+    try std.testing.expect(prev_a1 > 0.96);
+    try std.testing.expect(prev_a2 > 0.96);
+
+    // #28 (far-field): plane behind focus must also fall off smoothly with no edge cliff.
+    try pipeline.resize(1920, 1080);
+    s.lens.focus_distance_m = 0.28;
+    kfs[0].camera.position = .{ 0.0, 0.0, 0.6 };
+    const eval_far = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+    const tf = pipeline.renderFrame(&s, &eval_far, &state_textures, .film, q, true);
+    pipeline.readbackRgba8(tf.fbo, fb_1080_a);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    var prev_af = Helper.rowStripMean(fb_1080_a, 1920, 1080, 470, 3);
+    try std.testing.expect(prev_af < 0.02);
+    var saw_mid = false;
+    x = 472;
+    while (x <= 680) : (x += 2) {
+        const af = Helper.rowStripMean(fb_1080_a, 1920, 1080, x, 3);
+        try std.testing.expect(af >= prev_af - 0.02);
+        try std.testing.expect(@abs(af - prev_af) < 0.04);
+        if (af > 0.25 and af < 0.75) saw_mid = true;
+        prev_af = af;
+    }
+    try std.testing.expect(saw_mid);
+    try std.testing.expect(prev_af > 0.96);
+}
+
+test "Issue #30: camera ride offset mode matches equivalent absolute ride and override lint fires cleanly" {
+    const allocator = std.testing.allocator;
+
+    // 1. Validation & stage.json round-trip for `mode: "offset"` and invalid mode rejection.
+    {
+        var s = stage_mod.makeScoredPreset("ride-mode-rt", .macro_reveal);
+        const rides = [_]stage_mod.AudioRide{.{
+            .param = "gain_db",
+            .from = "camera.speed",
+            .mode = "offset",
+            .in = .{ 0.0, 2.0 },
+            .out = .{ 0.0, 6.0 },
+            .curve = "lin",
+        }};
+        const stems = [_]stage_mod.AudioStem{.{
+            .id = "drone",
+            .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+            .gain_db = -12.0,
+            .rides = &rides,
+        }};
+        s.audio.?.stems = &stems;
+
+        const bytes = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes);
+        var loaded = try stage_mod.loadFromSlice(allocator, bytes);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("offset", loaded.stage().audio.?.stems.?[0].rides[0].effectiveMode());
+
+        // Invalid ride mode must be rejected by validate().
+        var bad_ride = rides[0];
+        bad_ride.mode = "relative";
+        const bad_rides = [_]stage_mod.AudioRide{bad_ride};
+        var bad_stem = stems[0];
+        bad_stem.rides = &bad_rides;
+        const bad_stems = [_]stage_mod.AudioStem{bad_stem};
+        s.audio.?.stems = &bad_stems;
+        try std.testing.expectError(error.InvalidRideMode, s.validate());
+    }
+
+    // 2. Offset gain_db (-12 base + [0, 6]) must produce the exact same master_sha256 as absolute [-12, -6]
+    //    and emit zero `ride_overrides_base` lint flags; whereas non-default base + absolute ride MUST emit it.
+    var s_base = stage_mod.makeScoredPreset("ride-mode-eq", .macro_reveal);
+    s_base.audio.?.master.?.normalize = false;
+    var proj = try TestProject.init(&s_base);
+    defer proj.deinit();
+
+    const offset_rides = [_]stage_mod.AudioRide{
+        .{ .param = "gain_db", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ 0.0, 6.0 }, .curve = "lin" },
+        .{ .param = "lowpass_hz", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ 0.5, 2.0 }, .curve = "exp" },
+        .{ .param = "pan", .from = "camera.speed", .mode = "offset", .in = .{ 0.0, 2.0 }, .out = .{ -0.25, 0.25 }, .curve = "lin" },
+    };
+    const abs_equiv_rides = [_]stage_mod.AudioRide{
+        .{ .param = "gain_db", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ -12.0, -6.0 }, .curve = "lin" },
+        .{ .param = "lowpass_hz", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ 500.0, 2000.0 }, .curve = "exp" },
+        .{ .param = "pan", .from = "camera.speed", .mode = "absolute", .in = .{ 0.0, 2.0 }, .out = .{ 0.0, 0.5 }, .curve = "lin" },
+    };
+    const stems_off = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = -12.0,
+        .lowpass_hz = 1000.0,
+        .pan = 0.25,
+        .rides = &offset_rides,
+    }};
+    const stems_abs = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = 0.0,
+        .lowpass_hz = null,
+        .pan = 0.0,
+        .rides = &abs_equiv_rides,
+    }};
+    const stems_shadow = [_]stage_mod.AudioStem{.{
+        .id = "drone",
+        .source = .{ .tone = .{ .wave = "saw", .notes = &.{"A1"} } },
+        .gain_db = -12.0,
+        .lowpass_hz = 1000.0,
+        .pan = 0.25,
+        .rides = &abs_equiv_rides,
+    }};
+
+    var s_off = s_base;
+    s_off.audio.?.stems = &stems_off;
+    var b_off = try audio_mixer.bounce(allocator, &s_off, proj.dir_path, null, null);
+    defer b_off.deinit(allocator);
+    var b_off2 = try audio_mixer.bounce(allocator, &s_off, proj.dir_path, null, null);
+    defer b_off2.deinit(allocator);
+
+    var s_abs = s_base;
+    s_abs.audio.?.stems = &stems_abs;
+    var b_abs = try audio_mixer.bounce(allocator, &s_abs, proj.dir_path, null, null);
+    defer b_abs.deinit(allocator);
+
+    var s_shadow = s_base;
+    s_shadow.audio.?.stems = &stems_shadow;
+    var b_shadow = try audio_mixer.bounce(allocator, &s_shadow, proj.dir_path, null, null);
+    defer b_shadow.deinit(allocator);
+
+    // Determinism of offset mode + exact sample equivalence against equivalent absolute ride.
+    try std.testing.expectEqualStrings(&b_off.report.master_sha256, &b_off2.report.master_sha256);
+    try std.testing.expectEqual(b_abs.master.samples.len, b_off.master.samples.len);
+    var max_sample_diff: f32 = 0.0;
+    for (b_abs.master.samples, b_off.master.samples) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_sample_diff) max_sample_diff = d;
+    }
+    try std.testing.expect(max_sample_diff < 1e-6);
+    try std.testing.expectEqualStrings("offset", b_off.report.stems[0].rides[0].mode);
+    try std.testing.expectApproxEqAbs(@as(f32, -12.0), b_off.report.stems[0].rides[0].min_val, 0.25);
+
+    // Lint checks: neither `offset` nor default-base `absolute` triggers `ride_overrides_base`;
+    // shadowed non-default base + `absolute` triggers it for every shadowed param.
+    for (b_off.report.lint_flags) |f| try std.testing.expect(!std.mem.startsWith(u8, f, "ride_overrides_base:"));
+    for (b_abs.report.lint_flags) |f| try std.testing.expect(!std.mem.startsWith(u8, f, "ride_overrides_base:"));
+
+    var saw_gain = false;
+    var saw_lp = false;
+    var saw_pan = false;
+    for (b_shadow.report.lint_flags) |f| {
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.gain_db")) saw_gain = true;
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.lowpass_hz")) saw_lp = true;
+        if (std.mem.eql(u8, f, "ride_overrides_base:drone.pan")) saw_pan = true;
+    }
+    try std.testing.expect(saw_gain and saw_lp and saw_pan);
+}
+
+test "Issue #31: audio import records seed, appends/activates takes while preserving stem settings, and enforces 8-take cap" {
+    const allocator = std.testing.allocator;
+
+    const preset = stage_mod.makePreset("audio-import-31", .macro_reveal);
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    // Generate two distinct 0.25s stereo 48 kHz WAVs (220 Hz vs 440 Hz).
+    const src_a = try proj.path(&.{"src_a.wav"});
+    defer allocator.free(src_a);
+    const src_b = try proj.path(&.{"src_b.wav"});
+    defer allocator.free(src_b);
+    {
+        var buf_a = try audio_wav.StereoBuffer.initZero(allocator, 12000);
+        defer buf_a.deinit(allocator);
+        var buf_b = try audio_wav.StereoBuffer.initZero(allocator, 12000);
+        defer buf_b.deinit(allocator);
+        for (0..12000) |i| {
+            const t = @as(f64, @floatFromInt(i)) / audio_wav.SAMPLE_RATE_F64;
+            const va: f32 = @floatCast(0.35 * @sin(2.0 * std.math.pi * 220.0 * t));
+            const vb: f32 = @floatCast(0.35 * @sin(2.0 * std.math.pi * 440.0 * t));
+            buf_a.set(i, va, va);
+            buf_b.set(i, vb, vb);
+        }
+        try audio_wav.writeWavF32(allocator, src_a, &buf_a);
+        try audio_wav.writeWavF32(allocator, src_b, &buf_b);
+    }
+
+    // 1. Import base stem with --seed.
+    {
+        var res = audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_a,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .tool = "lyria-4",
+            .prompt = "warm analog synth",
+            .seed = 4201,
+        }) catch |err| return skipIfToolMissing(err);
+        defer res.deinit(allocator);
+        try std.testing.expectEqualStrings("music", res.stem_id);
+        try std.testing.expect(res.take_id == null);
+    }
+
+    // Customize stem gain/send so we can prove --take preserves them.
+    const stage_path = try proj.path(&.{"stage.json"});
+    defer allocator.free(stage_path);
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        var s = loaded.stage().*;
+        const stems = try allocator.dupe(stage_mod.AudioStem, s.audio.?.stems.?);
+        defer allocator.free(stems);
+        stems[0].gain_db = -7.5;
+        stems[0].send = 0.35;
+        s.audio.?.stems = stems;
+        try stage_mod.saveAtomic(allocator, stage_path, &s);
+    }
+
+    var bounce_base_hash: [64]u8 = undefined;
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(?u64, 4201), loaded.stage().audio.?.stems.?[0].source.wav.provenance.?.seed);
+        var b = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, null, null);
+        defer b.deinit(allocator);
+        bounce_base_hash = b.report.master_sha256;
+    }
+
+    // 2. Append take t1 (not activated) -> active_take stays null, gain/send preserved.
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .tool = "lyria-4",
+            .prompt = "brighter take",
+            .seed = 9001,
+            .take_id = "t1",
+            .activate = false,
+        });
+        defer res.deinit(allocator);
+        try std.testing.expectEqualStrings("audio/stems/music-t1.wav", res.rel_wav);
+    }
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        const st = loaded.stage().audio.?.stems.?[0];
+        try std.testing.expectApproxEqAbs(@as(f32, -7.5), st.gain_db, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.35), st.send, 1e-4);
+        try std.testing.expect(st.source.wav.active_take == null);
+        try std.testing.expectEqual(@as(usize, 1), st.source.wav.takes.len);
+        try std.testing.expectEqual(@as(?u64, 9001), st.source.wav.takes[0].provenance.?.seed);
+    }
+
+    // 3. Append take t2 with --activate -> active_take becomes t2, bounce audio actually changes!
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .seed = 9002,
+            .take_id = "t2",
+            .activate = true,
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(res.activated);
+    }
+    {
+        var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+        defer loaded.deinit();
+        const st = loaded.stage().audio.?.stems.?[0];
+        try std.testing.expectEqualStrings("t2", st.source.wav.active_take.?);
+        try std.testing.expectEqual(@as(usize, 2), st.source.wav.takes.len);
+        var b = try audio_mixer.bounce(allocator, loaded.stage(), proj.dir_path, null, null);
+        defer b.deinit(allocator);
+        try std.testing.expect(!std.mem.eql(u8, &bounce_base_hash, &b.report.master_sha256));
+    }
+
+    // 4. Fill up to 8 takes, verify replacing an existing take id succeeds at 8, and a 9th fails closed.
+    for ([_][]const u8{ "t3", "t4", "t5", "t6", "t7", "t8" }) |tid| {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_a,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .take_id = tid,
+        });
+        res.deinit(allocator);
+    }
+    // Re-importing existing take t8 is allowed (replaces in place, still 8 takes).
+    {
+        var res = try audio_mixer.importAudioIntoProject(allocator, .{
+            .src_file = src_b,
+            .project_dir = proj.dir_path,
+            .stem_id = "music",
+            .seed = 8888,
+            .take_id = "t8",
+        });
+        res.deinit(allocator);
+    }
+    // 9th distinct take fails closed with TooManyAudioTakes and does not create music-t9.wav.
+    try std.testing.expectError(error.TooManyAudioTakes, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .take_id = "t9",
+    }));
+    // Error paths: missing stem, unsafe take id, activate without take.
+    try std.testing.expectError(error.StemNotFound, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "nonexistent",
+        .take_id = "t1",
+    }));
+    try std.testing.expectError(error.InvalidTakeId, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .take_id = "../evil",
+    }));
+    try std.testing.expectError(error.ActivateRequiresTake, audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_a,
+        .project_dir = proj.dir_path,
+        .stem_id = "music",
+        .activate = true,
+    }));
+}
+
+test "Issue #32: --frames a..b parses ranges, matches mid-crossfade full-render frames, slices audio, and verifies cues" {
+    const allocator = std.testing.allocator;
+
+    // 1. Parser & resolver unit tests.
+    {
+        const r1 = try render_4k.parseFrameRange("600..900");
+        try std.testing.expectEqual(@as(u64, 600), r1.start);
+        try std.testing.expectEqual(@as(?u64, 900), r1.end);
+
+        const r2 = try render_4k.parseFrameRange("600..=899");
+        try std.testing.expectEqual(@as(u64, 600), r2.start);
+        try std.testing.expectEqual(@as(?u64, 900), r2.end);
+
+        const r3 = try render_4k.parseFrameRange("10..");
+        const res3 = try render_4k.resolveFrameRange(r3, 60);
+        try std.testing.expectEqual(@as(u64, 10), res3.start);
+        try std.testing.expectEqual(@as(u64, 60), res3.end);
+
+        const r4 = try render_4k.parseFrameRange("..30");
+        const res4 = try render_4k.resolveFrameRange(r4, 60);
+        try std.testing.expectEqual(@as(u64, 0), res4.start);
+        try std.testing.expectEqual(@as(u64, 30), res4.end);
+
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange(".."));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("10..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("20..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("-5..10"));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.parseFrameRange("10..= "));
+        try std.testing.expectError(error.InvalidFrameRange, render_4k.resolveFrameRange(r1, 800));
+    }
+
+    var egl = try initEglOrSkip();
+    egl.deinit();
+
+    // 2. Mid-crossfade PNG sequence parity: frames 28..44 of a 2.0s @ 30fps stage with a 0.4s crossfade
+    //    at t=1.0s (frames 30..42) must match the full render's frames 28..43 byte-for-byte.
+    var s = stage_mod.makeScoredPreset("range-32", .macro_reveal);
+    s.meta.fps = 30;
+    s.meta.duration_sec = 4.0;
+    s.meta.resolution = .{ 1280, 720 };
+    s.film.grain_amount = 0.0;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "s0", .label = "S0", .t_sec = 0.0, .source = "frames/01-studio.png", .transition = .{ .type = "cut", .duration_sec = 0.0 } },
+        .{ .id = "s1", .label = "S1", .t_sec = 2.0, .source = "frames/02-command-palette.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "m0", .label = "Start", .t_sec = 0.0, .kind = "marker" },
+        .{ .id = "cut_2s", .label = "Fade", .t_sec = 2.0, .kind = "state_cut", .expect = .{ .state_id = "s1", .luma_delta_min = 0.015, .tol_ms = 50.0 } },
+        .{ .id = "hit_2s", .label = "Hit", .t_sec = 2.0, .kind = "audio_beat", .expect = .{ .stem_id = "ticks", .tol_ms = 50.0 } },
+    };
+    s.states = &states;
+    s.cues = &cues;
+    // Update the starter hit stem to trigger on `cue:hit_2s`.
+    var stems_buf: [3]stage_mod.AudioStem = undefined;
+    @memcpy(&stems_buf, s.audio.?.stems.?[0..3]);
+    const hit_ats = [_][]const u8{"cue:hit_2s"};
+    stems_buf[0].source.hit.at = &hit_ats;
+    s.audio.?.stems = &stems_buf;
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    // Write two distinct high-contrast frames so crossfade & state_cut delta are unambiguous.
+    {
+        const fdir = try proj.path(&.{"frames"});
+        defer allocator.free(fdir);
+        try safe_fs.ensureDirPath(fdir);
+        const p1 = try allocator.alloc(u8, 64 * 36 * 4);
+        defer allocator.free(p1);
+        const p2 = try allocator.alloc(u8, 64 * 36 * 4);
+        defer allocator.free(p2);
+        for (0..64 * 36) |i| {
+            p1[i * 4 + 0] = 20;
+            p1[i * 4 + 1] = 35;
+            p1[i * 4 + 2] = 60;
+            p1[i * 4 + 3] = 255;
+            p2[i * 4 + 0] = 235;
+            p2[i * 4 + 1] = 225;
+            p2[i * 4 + 2] = 210;
+            p2[i * 4 + 3] = 255;
+        }
+        const f1 = try std.Io.Dir.path.join(allocator, &.{ fdir, "01-studio.png" });
+        defer allocator.free(f1);
+        const f2 = try std.Io.Dir.path.join(allocator, &.{ fdir, "02-command-palette.png" });
+        defer allocator.free(f2);
+        try png_io.savePng(allocator, f1, 64, 36, p1, false);
+        try png_io.savePng(allocator, f2, 64, 36, p2, false);
+    }
+
+    // Compare full png-seq frames 63..71 (starting mid-crossfade at t=2.10s!) against --frames 63..71.
+    const full_seq_dir = try proj.path(&.{ "out", "seq-full" });
+    defer allocator.free(full_seq_dir);
+    const sub_seq_dir = try proj.path(&.{ "out", "seq-sub" });
+    defer allocator.free(sub_seq_dir);
+
+    // Keep full png-seq fast: render frames 58..74 as reference, then 63..71 as mid-crossfade sub-range!
+    const ref_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = full_seq_dir,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .png_seq,
+        .frame_range = .{ .start = 58, .end = 74 },
+    });
+    try std.testing.expectEqual(@as(u64, 16), ref_sum.frames_rendered);
+
+    const sub_sum = try render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = sub_seq_dir,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .png_seq,
+        .frame_range = .{ .start = 63, .end = 71 },
+    });
+    try std.testing.expectEqual(@as(u64, 8), sub_sum.frames_rendered);
+
+    for (0..8) |i| {
+        const ref_name = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{i + 5});
+        defer allocator.free(ref_name);
+        const sub_name = try std.fmt.allocPrint(allocator, "frame_{d:0>6}.png", .{i});
+        defer allocator.free(sub_name);
+        const ref_p = try std.Io.Dir.path.join(allocator, &.{ full_seq_dir, ref_name });
+        defer allocator.free(ref_p);
+        const sub_p = try std.Io.Dir.path.join(allocator, &.{ sub_seq_dir, sub_name });
+        defer allocator.free(sub_p);
+        var ref_img = try png_io.loadPng(allocator, ref_p);
+        defer ref_img.deinit(allocator);
+        var sub_img = try png_io.loadPng(allocator, sub_p);
+        defer sub_img.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, ref_img.pixels, sub_img.pixels);
+    }
+
+    // 3. Video sub-range (frames 30..105 = 1.0s..3.5s @ 30fps -> 75 frames = 2.5s clip) with sliced audio
+    //    and scoped cue verification: cues at t=2.0s appear at clip t=1.0s and pass!
+    const clip_mp4 = try proj.path(&.{ "out", "range.mp4" });
+    defer allocator.free(clip_mp4);
+    const vid_sum = render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = clip_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .h264,
+        .frame_range = .{ .start = 30, .end = 105 },
+    }) catch |err| return skipIfToolMissing(err);
+    try std.testing.expectEqual(@as(u64, 75), vid_sum.frames_rendered);
+
+    var report = try verify_cues.verifyMediaRange(allocator, &s, clip_mp4, 30, 105);
+    defer report.deinit(allocator);
+    try std.testing.expect(report.stream.has_audio);
+    try std.testing.expectEqual(@as(u64, 75), report.stream.nb_frames);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), report.stream.duration_sec, 0.12);
+    // Out-of-range marker at t=0.0s is skipped; both t=2.0s cues are verified at clip t=1.0s!
+    try std.testing.expectEqual(@as(usize, 2), report.total_cues);
+    for (report.cues) |c| {
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), c.expected_t_sec, 1e-4);
+    }
+    try std.testing.expect(report.ok);
+
+    // Reject --frames + --cache cleanly.
+    try std.testing.expectError(error.FrameRangeIncompatibleWithCache, render_4k.run(allocator, .{
+        .project_dir = proj.dir_path,
+        .out_path = clip_mp4,
+        .width = 320,
+        .height = 180,
+        .dof_taps = 8,
+        .codec = .h264,
+        .use_cache = true,
+        .frame_range = .{ .start = 30, .end = 60 },
+    }));
+}
+
+test "Property: StageSession seeded state-machine preserves schema version, undo/redo, batch rollback, and zero solo persistence" {
+    const allocator = std.testing.allocator;
+
+    // Run against both a v0.1 stage and a v0.2 scored stage to prove schema preservation under edits.
+    const schemas = [_]bool{ false, true };
+    for (schemas) |is_scored| {
+        var preset = if (is_scored)
+            stage_mod.makeScoredPreset("prop-session", .macro_reveal)
+        else
+            stage_mod.makePreset("prop-session", .macro_reveal);
+        const orig_schema = preset.schema_version;
+
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        var sess = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer sess.deinit();
+
+        var prng = std.Random.DefaultPrng.init(if (is_scored) 0xD011_4001 else 0xD011_4000);
+        const rng = prng.random();
+
+        for (0..60) |step| {
+            const action = rng.intRangeAtMost(u8, 0, 5);
+            switch (action) {
+                0 => {
+                    // Direct user lens edit with checkpoint.
+                    sess.checkpointWithSource("user lens", .user);
+                    sess.current.lens.focal_length_mm = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 24, 135)));
+                    sess.current.lens.aperture_fstop = 1.4 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.4;
+                    sess.markDirty();
+                },
+                1 => {
+                    // Committed agent batch coalesces multiple edits into one `.agent` checkpoint.
+                    const undo_before = sess.undo_stack.items.len;
+                    sess.beginAgentBatch("prop batch");
+                    sess.checkpoint("e1");
+                    sess.current.film.exposure_ev = -1.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 20))) * 0.1;
+                    sess.markDirty();
+                    sess.checkpoint("e2");
+                    sess.current.film.bloom_intensity = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.1;
+                    sess.markDirty();
+                    _ = sess.endAgentBatch();
+                    try std.testing.expectEqual(watcher_mod.InputSource.agent, sess.lastUndoSource().?);
+                    if (undo_before < watcher_mod.StageSession.HISTORY_MAX) {
+                        try std.testing.expectEqual(undo_before + 1, sess.undo_stack.items.len);
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), sess.redo_stack.items.len);
+                },
+                2 => {
+                    // Rolled-back agent batch must restore exact serialized stage AND preserve redo history.
+                    const before_bytes = try stage_mod.serializeAlloc(allocator, &sess.current);
+                    defer allocator.free(before_bytes);
+                    const redo_before = sess.redo_stack.items.len;
+                    const undo_before = sess.undo_stack.items.len;
+
+                    sess.beginAgentBatch("rollback probe");
+                    sess.checkpoint("tmp");
+                    sess.current.lens.focal_length_mm = 199.0;
+                    sess.current.film.vignette = 0.99;
+                    sess.markDirty();
+                    try std.testing.expect(sess.rollbackAgentBatch());
+
+                    const after_bytes = try stage_mod.serializeAlloc(allocator, &sess.current);
+                    defer allocator.free(after_bytes);
+                    try std.testing.expectEqualStrings(before_bytes, after_bytes);
+                    try std.testing.expectEqual(redo_before, sess.redo_stack.items.len);
+                    try std.testing.expectEqual(undo_before, sess.undo_stack.items.len);
+                },
+                3 => {
+                    // Undo -> Redo round-trip must reproduce exact serialized stage bytes.
+                    if (sess.canUndo()) {
+                        const before_undo = try stage_mod.serializeAlloc(allocator, &sess.current);
+                        defer allocator.free(before_undo);
+                        try std.testing.expect(sess.undo() != null);
+                        try std.testing.expect(sess.redo() != null);
+                        const after_redo = try stage_mod.serializeAlloc(allocator, &sess.current);
+                        defer allocator.free(after_redo);
+                        try std.testing.expectEqualStrings(before_undo, after_redo);
+                    }
+                },
+                4 => {
+                    // Keep an undo step on the redo stack to stress redo preservation on step 2.
+                    if (sess.canUndo()) _ = sess.undo();
+                },
+                5 => {
+                    // Flush to disk and verify round-trip + schema version preservation + zero "solo".
+                    try sess.flushSave();
+                    const raw = try std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), sess.stage_path, allocator, .limited(8 * 1024 * 1024));
+                    defer allocator.free(raw);
+                    try std.testing.expect(std.mem.find(u8, raw, "\"solo\"") == null);
+                    var reloaded = try stage_mod.loadFromSlice(allocator, raw);
+                    defer reloaded.deinit();
+                    try std.testing.expectEqualStrings(orig_schema, reloaded.stage().schema_version);
+                    _ = step;
+                },
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "Property: audio mixer seeded multi-stem invariants (determinism, stem-null, ceiling, seed isolation)" {
+    const allocator = std.testing.allocator;
+    var base = stage_mod.makeScoredPreset("prop-audio", .macro_reveal);
+    base.meta.duration_sec = 0.6;
+    base.meta.fps = 30;
+    var proj = try TestProject.init(&base);
+    defer proj.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xD011_4002);
+    const rng = prng.random();
+    const waves = [_][]const u8{ "saw", "sine", "triangle" };
+    const noises = [_][]const u8{ "white", "pink", "brown" };
+
+    for (0..6) |case_idx| {
+        var s = base;
+        s.meta.seed = @intCast(1000 + case_idx * 97);
+        const norm = (case_idx % 2) == 0;
+        const ceiling: f32 = -1.5;
+        s.audio.?.master = .{
+            .normalize = norm,
+            .target_lufs = -16.0,
+            .gain_db = if (norm) 0.0 else -3.0,
+            .ceiling_dbtp = ceiling,
+            .highpass_hz = 25.0,
+            .fade_out_sec = 0.05,
+        };
+
+        const ride_mode: ?[]const u8 = if (case_idx % 2 == 0) "offset" else "absolute";
+        const r_gain = [_]stage_mod.AudioRide{.{
+            .param = "gain_db",
+            .from = "camera.speed",
+            .mode = ride_mode,
+            .in = .{ 0.0, 2.0 },
+            .out = if (case_idx % 2 == 0) .{ -2.0, 3.0 } else .{ -10.0, -4.0 },
+            .curve = "lin",
+        }};
+        const r_lp = [_]stage_mod.AudioRide{.{
+            .param = "lowpass_hz",
+            .from = "camera.distance_m",
+            .mode = ride_mode,
+            .in = .{ 0.2, 2.0 },
+            .out = if (case_idx % 2 == 0) .{ 0.5, 2.0 } else .{ 400.0, 2400.0 },
+            .curve = "exp",
+        }};
+
+        const gain1: f32 = -12.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 8)));
+        const gain2: f32 = -18.0 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 6)));
+        const send1: f32 = @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 5))) * 0.1;
+        const pan1: f32 = -0.5 + @as(f32, @floatFromInt(rng.intRangeAtMost(u32, 0, 10))) * 0.1;
+
+        const stems_2 = [_]stage_mod.AudioStem{
+            .{
+                .id = "tone_a",
+                .source = .{ .tone = .{ .wave = waves[case_idx % waves.len], .notes = &.{"A1"}, .start_sec = 0.0, .end_sec = 0.5, .attack_sec = 0.05, .release_sec = 0.1 } },
+                .lowpass_hz = 900.0,
+                .gain_db = gain1,
+                .pan = pan1,
+                .send = send1,
+                .rides = &r_gain,
+            },
+            .{
+                .id = "noise_b",
+                .source = .{ .noise = .{ .color = noises[case_idx % noises.len], .start_sec = 0.0, .end_sec = 0.5, .attack_sec = 0.05, .release_sec = 0.1 } },
+                .lowpass_hz = 1200.0,
+                .gain_db = gain2,
+                .send = 0.15,
+                .rides = &r_lp,
+            },
+        };
+        s.audio.?.stems = &stems_2;
+
+        var b1 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+        defer b1.deinit(allocator);
+        var b2 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+        defer b2.deinit(allocator);
+
+        // 1. Determinism: identical master_sha256.
+        try std.testing.expectEqualStrings(&b1.report.master_sha256, &b2.report.master_sha256);
+
+        // 2. Finite samples & stem-null invariant (`sum(dry) + reverb == pre_master`).
+        for (b1.master.samples) |v| try std.testing.expect(std.math.isFinite(v));
+        for (0..b1.pre_master.frames) |fi| {
+            var sum_l: f32 = b1.reverb_return.getL(fi);
+            var sum_r: f32 = b1.reverb_return.getR(fi);
+            for (b1.stems) |st| {
+                if (!st.mute) {
+                    sum_l += st.dry.getL(fi);
+                    sum_r += st.dry.getR(fi);
+                }
+            }
+            try std.testing.expectApproxEqAbs(b1.pre_master.getL(fi), sum_l, 1e-5);
+            try std.testing.expectApproxEqAbs(b1.pre_master.getR(fi), sum_r, 1e-5);
+        }
+
+        // 3. True-peak ceiling compliance.
+        try std.testing.expect(b1.report.master.true_peak_dbtp <= ceiling + 0.15);
+
+        // 4. Per-stem seed isolation: appending an extra muted noise stem must not perturb master or existing stems.
+        const stems_3 = [_]stage_mod.AudioStem{
+            stems_2[0],
+            stems_2[1],
+            .{
+                .id = "extra_muted",
+                .source = .{ .noise = .{ .color = "white", .start_sec = 0.0, .end_sec = 0.5 } },
+                .gain_db = -6.0,
+                .mute = true,
+            },
+        };
+        var s3 = s;
+        s3.audio.?.stems = &stems_3;
+        var b3 = try audio_mixer.bounce(allocator, &s3, proj.dir_path, null, null);
+        defer b3.deinit(allocator);
+        try std.testing.expectEqualStrings(&b1.report.master_sha256, &b3.report.master_sha256);
+        try std.testing.expectEqualSlices(f32, b1.stems[1].dry.samples, b3.stems[1].dry.samples);
+    }
+}

@@ -56,6 +56,17 @@ pub const RideCurve = enum {
     }
 };
 
+pub const RideMode = enum {
+    absolute,
+    offset,
+
+    pub fn fromString(s: []const u8) !RideMode {
+        if (std.mem.eql(u8, s, "absolute")) return .absolute;
+        if (std.mem.eql(u8, s, "offset")) return .offset;
+        return error.InvalidRideMode;
+    }
+};
+
 pub const SignalPercentiles = struct {
     min: f32 = 0.0,
     p50: f32 = 0.0,
@@ -154,7 +165,10 @@ pub const BakedRide = struct {
     param: RideParam,
     param_name: []const u8,
     from_name: []const u8,
+    mode: RideMode = .absolute,
+    mode_name: []const u8 = "absolute",
     enabled: bool,
+    overrides_base: bool = false,
     values: []f32,
     min_val: f32,
     max_val: f32,
@@ -190,12 +204,38 @@ pub fn bakeRide(
     track: *const TelemetryTrack,
     spec: stage_mod.AudioRide,
 ) !BakedRide {
+    return bakeRideForStem(allocator, track, spec, null);
+}
+
+/// Bakes one camera-ride automation curve for an optional `stem`, applying `mode: "offset"`
+/// relative to the stem's base value (additive for gain_db/pan/send and linear Hz filters;
+/// multiplicative ratio for `curve: "exp"` Hz filters) and flagging `"absolute"` rides that
+/// shadow a non-default base value on the stem.
+pub fn bakeRideForStem(
+    allocator: std.mem.Allocator,
+    track: *const TelemetryTrack,
+    spec: stage_mod.AudioRide,
+    stem: ?*const stage_mod.AudioStem,
+) !BakedRide {
     const param = try RideParam.fromString(spec.param);
     const src = try RideSource.fromString(spec.from);
+    const mode_name = spec.effectiveMode();
+    const mode = try RideMode.fromString(mode_name);
     const curve = try RideCurve.fromString(spec.curve);
     const raw = track.series(src);
     const values = try allocator.alloc(f32, raw.len);
     errdefer allocator.free(values);
+
+    const overrides_base: bool = if (stem) |st| blk: {
+        if (!spec.enabled or mode != .absolute) break :blk false;
+        break :blk switch (param) {
+            .gain_db => @abs(st.gain_db) > 1e-4,
+            .pan => @abs(st.pan) > 1e-4,
+            .send => @abs(st.send) > 1e-4,
+            .highpass_hz => st.highpass_hz != null,
+            .lowpass_hz => st.lowpass_hz != null,
+        };
+    } else false;
 
     const in_lo: f64 = spec.in[0];
     const in_hi: f64 = spec.in[1];
@@ -228,10 +268,29 @@ pub fn bakeRide(
             y += (norm - y) * alpha;
         }
 
-        const mapped: f64 = switch (curve) {
+        const raw_mapped: f64 = switch (curve) {
             .lin, .db => out_lo + (out_hi - out_lo) * y,
             .exp => out_lo * std.math.pow(f64, out_hi / out_lo, y),
         };
+        const mapped: f64 = if (mode == .offset and stem != null) blk: {
+            const st = stem.?;
+            break :blk switch (param) {
+                .gain_db => @as(f64, st.gain_db) + raw_mapped,
+                .pan => std.math.clamp(@as(f64, st.pan) + raw_mapped, -1.0, 1.0),
+                .send => std.math.clamp(@as(f64, st.send) + raw_mapped, 0.0, 2.0),
+                .lowpass_hz => {
+                    const base: f64 = st.lowpass_hz orelse 20_000.0;
+                    const eff = if (curve == .exp) base * raw_mapped else base + raw_mapped;
+                    break :blk std.math.clamp(eff, 20.0, 20_000.0);
+                },
+                .highpass_hz => {
+                    const base: f64 = st.highpass_hz orelse 20.0;
+                    const eff = if (curve == .exp) base * raw_mapped else base + raw_mapped;
+                    break :blk std.math.clamp(eff, 20.0, 20_000.0);
+                },
+            };
+        } else raw_mapped;
+
         values[i] = @floatCast(mapped);
         if (mapped < min_v) min_v = mapped;
         if (mapped > max_v) max_v = mapped;
@@ -246,7 +305,10 @@ pub fn bakeRide(
         .param = param,
         .param_name = spec.param,
         .from_name = spec.from,
+        .mode = mode,
+        .mode_name = mode_name,
         .enabled = spec.enabled,
+        .overrides_base = overrides_base,
         .values = values,
         .min_val = if (raw.len > 0) @floatCast(min_v) else 0.0,
         .max_val = if (raw.len > 0) @floatCast(max_v) else 0.0,

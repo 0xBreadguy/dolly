@@ -77,6 +77,7 @@ pub const LoudnessMetrics = struct {
 pub const RideReport = struct {
     param: []const u8,
     from: []const u8,
+    mode: []const u8 = "absolute",
     enabled: bool,
     min_val: f32,
     max_val: f32,

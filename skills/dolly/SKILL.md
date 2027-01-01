@@ -44,9 +44,9 @@ export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless
 | Studio | `dolly open <dir> [--verify-studio <out_dir>]` | Launch 60fps native Studio (one timeline for screens, keyframes, sound; syncs two-way with `stage.json`; occlusion-safe live MCP socket) |
 | Scripted recording | `dolly open <dir> --record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24\|30\|60] [--codec h264\|hevc10\|prores4444] [--audio\|--no-audio] [--log <file.jsonl>]` | Film the real Studio offscreen on a virtual clock driven by scripted human input (`human_click`, `human_drag`, `human_key`, etc.) and live MCP calls (`expect_error` lets you film refusals). Runs on a private stage copy; never mutates `stage.json` (see `docs/recording.md`) |
 | Render still | `dolly render <dir> --1080p --still 0.0 --taps 32 --out <dir>/out/still.png` | Fast visual check (`--mode film\|stage\|passes\|sound`; `--4k` for final) |
-| Render video | `dolly render <dir> --4k --codec h264 --out <dir>/out/film-4k.mp4` | Full film (`h264`, `hevc10`, `prores4444`, `png-seq`; `--transparent` on `prores4444`/`png-seq`; `--cache` for 1s closed-GOP segment caching; runs cue verification automatically when cues exist) |
+| Render video | `dolly render <dir> --4k --codec h264 [--frames a..b] --out <dir>/out/film-4k.mp4` | Full film or sub-range (`--frames a..b` half-open or `a..=b` inclusive, slicing audio and scoping cue verification; `h264`, `hevc10`, `prores4444`, `png-seq`; `--transparent` on `prores4444`/`png-seq`; `--cache` for 1s closed-GOP segment caching on full renders) |
 | Audio bounce | `dolly bounce <dir> [--stems] --sound-sheet <dir>/out/sound-sheet.png` | Deterministic 48 kHz `master.wav`, `out/audio/report.json` (LUFS, true peak, ride percentiles, lint flags), and readable waveform/ride sheet |
-| Import stem | `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` | Normalize any audio file to 48 kHz WAV under `audio/stems/` with SHA-256 provenance |
+| Import stem | `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]` | Normalize any audio file to 48 kHz WAV under `audio/stems/` with SHA-256/seed provenance, or append/activate a take (max 8) on an existing stem |
 | Verify export | `dolly verify-cues <dir> <media_path> [--out verify-cues.json]` | Independent FFmpeg frame-by-frame check of visual cuts/crossfades, audio onsets, and loudness against stage cues (exits non-zero on miss; requires constant-frame-rate video) |
 | Inspect | `dolly inspect <dir>` | Print stage summary and GPU capabilities |
 
@@ -64,7 +64,7 @@ Always follow **Look -> Direct -> Check -> Calibrate -> Render & Verify**:
 
 1. **Look first.** Call `get_stage` to read `stage.json` and the full parameter catalog (exact dotted names, ranges, current values). Call `snapshot` with `png_path` and **open the PNG** — telemetry alone does not tell you whether text is legible or framing works.
 2. **Direct.** `seek` to the target moment (`t_sec`, `frame`, `state_id`, `keyframe_id`, or `cue_id`), then use `act`:
-   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `film.bloom_intensity`, `screen.subpixel_pitch`, etc.) + `value` (+ optional `apply_to_keyframes`).
+   - `set_param`: dotted parameter name (`lens.aperture_fstop`, `film.bloom_intensity`, `surface.subpixel_layout`, `surface.pixel_gap`, etc.) + `value` (+ optional `apply_to_keyframes`).
    - `click_to_focus`: `uv: [u, v]` in `0..1` **or** framing-independent `virtual_px: [x, y]` (UI-plane pixels) to focus onto the UI plane.
    - `set_loupe`: `enabled` (bool), `uv: [u, v]` **or** `virtual_px: [x, y]` — toggle and aim the 6× Glass Witness optical subpixel loupe deterministically without touching `stage.json`, returning `loupe` optical telemetry (`uv`, `virtual_px`, `subpixel_vis`, `coc_px`, `depth_m`).
    - `apply_preset`: `macro_reveal`, `cinematic_orbit`, `focus_rack`, or `hero_tilt`.
@@ -74,7 +74,7 @@ Always follow **Look -> Direct -> Check -> Calibrate -> Render & Verify**:
    - `set_stem_param` / `set_audio_master`: adjust mix, EQ, sends, normalization, ceiling.
    - `set_mode` / `orbit_stage`: switch `film`/`stage`/`passes` or orbit the Stage director camera (session-only).
 3. **Check every pass.** Take `snapshot` PNGs in `mode: "film"`, `mode: "passes"` (6-up Scene / Depth / CoC / DoF / Bloom / Final), and `mode: "stage"` (3D camera frustum and path).
-4. **Calibrate sound from data.** Call `render` with `mode: "sound"` (or `dolly bounce --sound-sheet`). Read `report.json`: fix any lint flags (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`) and use the reported `camera.speed` / `camera.distance_m` percentiles to calibrate camera-ride input ranges instead of guessing.
+4. **Calibrate sound from data.** Call `render` with `mode: "sound"` (or `dolly bounce --sound-sheet`). Read `report.json`: fix any lint flags (`inaudible_stem`, `ride_stuck`, `ride_overrides_base`, `tail_truncated`, `clipping`) and use the reported `camera.speed` / `camera.distance_m` percentiles to calibrate camera-ride input ranges instead of guessing. Ride `out` ranges default to `"mode": "absolute"` (replacing the stem's base value); set `"mode": "offset"` to add a dB/pan/send/linear-Hz delta (or multiply a `curve: "exp"` filter ratio) on top of the stem's base value.
 5. **Render and verify.** Call `render` for the final still or film, and verify the delivered file with `verify_cues`.
 
 ### Studio UI tools (`kiln_*`)

@@ -119,6 +119,19 @@ pub fn verifyMedia(
     s: *const stage_mod.Stage,
     media_path: []const u8,
 ) !VerifyReport {
+    return verifyMediaRange(allocator, s, media_path, 0, s.totalFrames());
+}
+
+/// Like `verifyMedia`, scoped to a rendered timeline frame range `[range_start_frame, range_end_frame)`.
+/// Cues outside the clip (or right on its boundary) are skipped; in-range cues are shifted into clip time;
+/// full-timeline integrated LUFS gating is relaxed on sub-ranges while true-peak ceiling stays enforced.
+pub fn verifyMediaRange(
+    allocator: std.mem.Allocator,
+    s: *const stage_mod.Stage,
+    media_path: []const u8,
+    range_start_frame: u64,
+    range_end_frame: u64,
+) !VerifyReport {
     var stream = try probeStream(allocator, media_path);
     errdefer stream.deinit(allocator);
 
@@ -139,14 +152,31 @@ pub fn verifyMedia(
     const fps = if (stream.fps_mismatch) stream.fps else expected_fps;
     if (stream.width > 0) stream.nonuniform_timing = !ptsOnFrameGrid(pts, fps);
 
+    const total_frames = s.totalFrames();
+    const is_range = range_start_frame > 0 or range_end_frame < total_frames;
+    const offset_sec: f64 = @as(f64, @floatFromInt(range_start_frame)) / expected_fps;
+    const end_sec: f64 = @as(f64, @floatFromInt(range_end_frame)) / expected_fps;
+    const half_frame_sec: f64 = 0.5 / expected_fps;
+
     // Build list of cues to check: explicit stage.cues[], or auto-derived state transitions if empty
     var cue_specs: std.ArrayList(stage_mod.Cue) = .empty;
     defer cue_specs.deinit(allocator);
 
     if (s.cues.len > 0) {
-        try cue_specs.appendSlice(allocator, s.cues);
+        for (s.cues) |cue| {
+            if (is_range) {
+                const is_marker = std.mem.eql(u8, cue.kind, "marker") or (std.mem.eql(u8, cue.kind, "custom") and cue.expect == null);
+                if (is_marker) {
+                    if (cue.t_sec < offset_sec - 1e-6 or cue.t_sec >= end_sec - 1e-6) continue;
+                } else {
+                    if (cue.t_sec <= offset_sec + half_frame_sec or cue.t_sec >= end_sec - half_frame_sec) continue;
+                }
+            }
+            try cue_specs.append(allocator, cue);
+        }
     } else if (s.states.len > 1) {
         for (s.states[1..]) |st| {
+            if (is_range and (st.t_sec <= offset_sec + half_frame_sec or st.t_sec >= end_sec - half_frame_sec)) continue;
             try cue_specs.append(allocator, .{
                 .id = st.id,
                 .t_sec = st.t_sec,
@@ -168,7 +198,7 @@ pub fn verifyMedia(
     var max_abs_delta: f64 = 0.0;
 
     for (cue_specs.items, 0..) |cue, i| {
-        var res = try evaluateSingleCue(allocator, s, media_path, stream, fps, pts, cue);
+        var res = try evaluateSingleCue(allocator, s, media_path, stream, fps, pts, cue, offset_sec);
         if (stream.nonuniform_timing and isFrameTimedCue(cue.kind) and !std.mem.eql(u8, res.reason, "marker")) {
             res.passed = false;
             res.reason = "nonuniform_frame_timing";
@@ -200,7 +230,8 @@ pub fn verifyMedia(
                     const is_lossy = std.mem.eql(u8, stream.audio_codec, "aac") or std.mem.eql(u8, stream.audio_codec, "mp3");
                     const lufs_tol: f64 = if (is_lossy) 1.0 else 0.5;
                     const tp_ceiling: f64 = if (is_lossy) @max(-1.0, @as(f64, m.ceiling_dbtp) + 0.55) else @as(f64, m.ceiling_dbtp) + 0.1;
-                    const lufs_ok = (!m.normalize) or (@abs(eb.integrated_lufs - @as(f64, m.target_lufs)) <= lufs_tol);
+                    // Integrated LUFS target is normalized over the full timeline, not an arbitrary sub-range.
+                    const lufs_ok = is_range or (!m.normalize) or (@abs(eb.integrated_lufs - @as(f64, m.target_lufs)) <= lufs_tol);
                     const tp_ok = eb.true_peak_dbtp <= tp_ceiling;
                     lr.passed = lufs_ok and tp_ok;
                     lr.reason = if (!tp_ok)
@@ -293,16 +324,19 @@ fn evaluateSingleCue(
     fps: f64,
     pts: []const f64,
     cue: stage_mod.Cue,
+    time_offset_sec: f64,
 ) !CueResult {
     const expect = cue.expect orelse stage_mod.CueExpect{};
     const tol_ms = expect.tol_ms;
+    var clip_cue = cue;
+    clip_cue.t_sec = cue.t_sec - time_offset_sec;
 
     if (std.mem.eql(u8, cue.kind, "marker") or (std.mem.eql(u8, cue.kind, "custom") and cue.expect == null)) {
         return .{
             .id = cue.id,
             .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = cue.t_sec,
+            .expected_t_sec = clip_cue.t_sec,
+            .expected_peak_t_sec = clip_cue.t_sec,
             .tol_ms = tol_ms,
             .passed = true,
             .reason = "marker",
@@ -314,8 +348,8 @@ fn evaluateSingleCue(
             return .{
                 .id = cue.id,
                 .kind = cue.kind,
-                .expected_t_sec = cue.t_sec,
-                .expected_peak_t_sec = cue.t_sec,
+                .expected_t_sec = clip_cue.t_sec,
+                .expected_peak_t_sec = clip_cue.t_sec,
                 .tol_ms = tol_ms,
                 .passed = false,
                 .reason = "no_audio_stream_in_media",
@@ -323,15 +357,15 @@ fn evaluateSingleCue(
         }
         // Always measure the delivered file. A stem WAV lying next to it (`expect.stem_id`) is
         // not evidence: it can be stale or missing from the mix, so it never certifies a beat.
-        return verifyAudioBeat(allocator, media_path, cue, tol_ms);
+        return verifyAudioBeat(allocator, media_path, clip_cue, tol_ms);
     }
 
     if (std.mem.eql(u8, cue.kind, "camera_hit") or std.mem.eql(u8, cue.kind, "focus_lock")) {
         return .{
             .id = cue.id,
             .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = cue.t_sec,
+            .expected_t_sec = clip_cue.t_sec,
+            .expected_peak_t_sec = clip_cue.t_sec,
             .tol_ms = tol_ms,
             .passed = false,
             .reason = "unsupported_visual_cue_kind",
@@ -363,13 +397,11 @@ fn evaluateSingleCue(
         }
     }
     if (crossfade_dur <= 1e-6) crossfade_dur = 0.0;
-    // The renderer's state timeline on the frame grid (`Drawing`), so every transition is measured
-    // as it is drawn: a fade the next state cuts short, a state that only shows as the start of the
-    // next one's fade, or one a later state hides outright. The other states' transitions are
-    // masked out of this cue's measurement when they visibly happened (see `verifyVisualCue`).
+    // The renderer's state timeline on the frame grid (`Drawing`), shifted into clip time when
+    // verifying a sub-range render so every transition is measured as it is drawn.
     const marks = try allocator.alloc(Mark, s.states.len);
     defer allocator.free(marks);
-    for (s.states, marks) |st, *m| m.* = .{ .t_sec = st.t_sec, .fade_sec = renderedCrossfadeSec(st) };
+    for (s.states, marks) |st, *m| m.* = .{ .t_sec = st.t_sec - time_offset_sec, .fade_sec = renderedCrossfadeSec(st) };
     const first_buf = try allocator.alloc(i64, marks.len);
     defer allocator.free(first_buf);
     const end_buf = try allocator.alloc(i64, marks.len);
@@ -377,7 +409,7 @@ fn evaluateSingleCue(
     const stage_drawing = Drawing.init(marks, first_buf, end_buf, fps);
     // A cue on the first state (which has no transition) or on no state at all is measured as a
     // lone change at its own time.
-    const lone_marks = [2]Mark{ .{ .t_sec = 0.0, .fade_sec = 0.0 }, .{ .t_sec = cue.t_sec, .fade_sec = crossfade_dur } };
+    const lone_marks = [2]Mark{ .{ .t_sec = 0.0, .fade_sec = 0.0 }, .{ .t_sec = clip_cue.t_sec, .fade_sec = crossfade_dur } };
     var lone_first: [2]i64 = undefined;
     var lone_end: [2]i64 = undefined;
     const lone_drawing = Drawing.init(&lone_marks, &lone_first, &lone_end, fps);
@@ -395,8 +427,8 @@ fn evaluateSingleCue(
         return .{
             .id = cue.id,
             .kind = cue.kind,
-            .expected_t_sec = cue.t_sec,
-            .expected_peak_t_sec = cue.t_sec,
+            .expected_t_sec = clip_cue.t_sec,
+            .expected_peak_t_sec = clip_cue.t_sec,
             .tol_ms = tol_ms,
             .passed = false,
             .reason = "state_hidden_by_next_state",
@@ -414,18 +446,18 @@ fn evaluateSingleCue(
     // cue's clock: a cut on the first frame that shows the state (a cut between frames can only
     // appear on the next one), a crossfade where its drawn change is centred.
     const expected_peak = if (crossfade_dur > 0.0) blk: {
-        const p = own.drawing.profile(own.state) orelse break :blk cue.t_sec + 0.5 * crossfade_dur;
+        const p = own.drawing.profile(own.state) orelse break :blk clip_cue.t_sec + 0.5 * crossfade_dur;
         break :blk p.center_t_sec + own.shift_sec;
     } else if (own.drawing.span(own.state)) |sp|
         @as(f64, @floatFromInt(sp.first + 1)) / fps + own.shift_sec
     else
-        cue.t_sec;
+        clip_cue.t_sec;
     // Camera speed can only jump at keyframes, so they are the only places the crossfade
     // baseline may step (see `regionExcess`).
     const kf_times = try allocator.alloc(f64, s.keyframes.len);
     defer allocator.free(kf_times);
-    for (s.keyframes, kf_times) |kf, *t| t.* = kf.t_sec;
-    return verifyVisualCue(allocator, media_path, fps, cue, .{
+    for (s.keyframes, kf_times) |kf, *t| t.* = kf.t_sec - time_offset_sec;
+    return verifyVisualCue(allocator, media_path, fps, clip_cue, .{
         .expected_peak = expected_peak,
         .crossfade_dur = crossfade_dur,
         .own = own,

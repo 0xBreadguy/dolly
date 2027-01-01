@@ -338,7 +338,7 @@ pub const McpServer = struct {
 
     fn ensureHeadlessApp(self: *McpServer) !*studio_app.StudioApp {
         if (self.cpu_app == null) {
-            try self.session.flushSave();
+            if (self.session.dirty) try self.session.flushSave();
             // Same stage file as the session (a private copy under `--record`), never a fresh
             // `<project_dir>/stage.json`.
             const app = try studio_app.StudioApp.initWithStagePath(self.allocator, self.session.project_dir, self.session.stage_path);
@@ -460,6 +460,24 @@ pub const McpServer = struct {
         try writer.writeAll(buf.written());
     }
 
+    fn flushHeadlessAppSave(
+        self: *McpServer,
+        app: *studio_app.StudioApp,
+        is_act: bool,
+        batch_closed: *bool,
+    ) !void {
+        if (!app.session.dirty) return;
+        app.session.flushSave() catch |err| {
+            if (is_act and !batch_closed.*) {
+                _ = app.rollbackAgentBatch();
+                app.session.dirty = false;
+                batch_closed.* = true;
+            }
+            return err;
+        };
+        _ = self.session.pollExternalReload();
+    }
+
     fn handleInProcessKilnOp(self: *McpServer, line: []const u8, writer: *std.Io.Writer) anyerror!void {
         var is_act = false;
         var wants_png = false;
@@ -485,7 +503,7 @@ pub const McpServer = struct {
             return;
         }
 
-        try self.session.flushSave();
+        if (self.session.dirty) try self.session.flushSave();
         const gpu_drv: ?*kiln.headless.driver.HeadlessDriver = if (self.headless_gpu and self.gpu_init_error == null)
             self.ensureGpuDriver() catch |err| switch (err) {
                 error.HeadlessGpuInitFailed => null,
@@ -518,21 +536,20 @@ pub const McpServer = struct {
                 );
                 if (!ok) {
                     _ = app.rollbackAgentBatch();
+                    batch_closed = true;
                 } else {
+                    try self.flushHeadlessAppSave(app, true, &batch_closed);
                     app.endAgentBatch();
+                    batch_closed = true;
                 }
-                batch_closed = true;
             } else {
                 try drv.handleCommandJson(line, writer);
+                try self.flushHeadlessAppSave(app, false, &batch_closed);
             }
 
             self.gpu_driver_w = drv.egl.width;
             self.gpu_driver_h = drv.egl.height;
             self.gpu_driver_dpr = drv.dpr;
-            if (app.session.dirty) {
-                app.session.flushSave() catch {};
-                _ = self.session.pollExternalReload();
-            }
             self.playhead_sec = app.vp.playhead_sec;
             self.mode = app.vp.mode;
             self.loupe = .{
@@ -585,18 +602,17 @@ pub const McpServer = struct {
             );
             if (!ok) {
                 _ = app.rollbackAgentBatch();
+                batch_closed = true;
             } else {
+                try self.flushHeadlessAppSave(app, true, &batch_closed);
                 app.endAgentBatch();
+                batch_closed = true;
             }
-            batch_closed = true;
         } else {
             try drv.handleCommandJson(line, writer);
+            try self.flushHeadlessAppSave(app, false, &batch_closed);
         }
 
-        if (app.session.dirty) {
-            app.session.flushSave() catch {};
-            _ = self.session.pollExternalReload();
-        }
         self.playhead_sec = app.vp.playhead_sec;
         self.mode = app.vp.mode;
         self.loupe = .{
@@ -1044,6 +1060,23 @@ pub const McpServer = struct {
             if (fi < 0) return error.InvalidArgument;
             break :blk @intCast(fi);
         } else null;
+        const frame_range: ?render_4k.FrameRange = if (domain.hasKey(args, "frame_start") or domain.hasKey(args, "frame_end")) blk: {
+            if (still_sec != null or still_frame != null) return error.InvalidArgument;
+            const fs: u64 = if (domain.hasKey(args, "frame_start")) b2: {
+                const v = domain.getInt(args, "frame_start") orelse return error.InvalidArgument;
+                if (v < 0) return error.InvalidArgument;
+                break :b2 @intCast(v);
+            } else 0;
+            const fe: ?u64 = if (domain.hasKey(args, "frame_end")) b3: {
+                const v = domain.getInt(args, "frame_end") orelse return error.InvalidArgument;
+                if (v <= 0) return error.InvalidArgument;
+                break :b3 @intCast(v);
+            } else null;
+            if (fe) |e| {
+                if (fs >= e) return error.InvalidArgument;
+            }
+            break :blk .{ .start = fs, .end = fe };
+        } else null;
         const dof_taps = try domain.getClampedU32(args, "dof_taps", 256, 1, 256);
         const transparent: bool = domain.getBool(args, "transparent") orelse false;
         const codec: render_4k.VideoCodec = if (domain.getStr(args, "codec")) |c|
@@ -1091,6 +1124,7 @@ pub const McpServer = struct {
             .dof_taps = dof_taps,
             .still_sec = still_sec,
             .still_frame = still_frame,
+            .frame_range = frame_range,
             .codec = codec,
             .transparent = transparent,
             .write_stems = write_stems,
@@ -1122,7 +1156,8 @@ pub const McpServer = struct {
             else
                 (verify_stage.cues.len > 0 or verify_stage.states.len > 1 or verify_stage.audio != null);
             if (should_verify) {
-                if (verify_cues.verifyMedia(self.allocator, verify_stage, out_path)) |rep_val| {
+                const vr: render_4k.ResolvedFrameRange = render_4k.resolveFrameRange(frame_range, verify_stage.totalFrames()) catch .{ .start = 0, .end = verify_stage.totalFrames() };
+                if (verify_cues.verifyMediaRange(self.allocator, verify_stage, out_path, vr.start, vr.end)) |rep_val| {
                     var rep = rep_val;
                     defer rep.deinit(self.allocator);
                     try writer.writeAll(",\"cue_verification\":");

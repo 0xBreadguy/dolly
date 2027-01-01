@@ -567,6 +567,13 @@ fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         bounced.report.master_sha256[0..12],
     });
     try stdout.print("  report:   {s}/report.json ({d:.1} ms)\n", .{ audio_out_dir, elapsed_ms });
+    if (bounced.report.lint_flags.len > 0) {
+        try stdout.writeAll("  lint:    ");
+        for (bounced.report.lint_flags, 0..) |flag, fi| {
+            try stdout.print("{s}{s}", .{ if (fi == 0) " " else ", ", flag });
+        }
+        try stdout.writeByte('\n');
+    }
     if (sheet_png) |sp| {
         try stdout.print("  sheet:    {s}\n", .{sp});
     }
@@ -574,28 +581,35 @@ fn cmdBounce(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
 
 fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 2 or !std.mem.eql(u8, args[0], "import")) {
-        failExit(stderr, "Usage: dolly audio import <file> --into <dir> [--stem <id>] [--prompt \"...\"] [--tool \"...\"]\n", .{});
+        failExit(stderr, "Usage: dolly audio import <file> --into <dir> [--stem <id>] [--prompt \"...\"] [--tool \"...\"] [--seed <N>] [--take <id> [--activate]]\n", .{});
     }
     const src_file = args[1];
     var project_dir: ?[]const u8 = null;
     var stem_id: ?[]const u8 = null;
     var prompt_txt: ?[]const u8 = null;
     var tool_name: ?[]const u8 = null;
+    var seed_val: ?u64 = null;
+    var take_id: ?[]const u8 = null;
+    var activate = false;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
-        if ((std.mem.eql(u8, args[i], "--into") or std.mem.eql(u8, args[i], "--dir")) and i + 1 < args.len) {
-            i += 1;
-            project_dir = args[i];
-        } else if (std.mem.eql(u8, args[i], "--stem") and i + 1 < args.len) {
-            i += 1;
-            stem_id = args[i];
-        } else if (std.mem.eql(u8, args[i], "--prompt") and i + 1 < args.len) {
-            i += 1;
-            prompt_txt = args[i];
-        } else if (std.mem.eql(u8, args[i], "--tool") and i + 1 < args.len) {
-            i += 1;
-            tool_name = args[i];
+        if (std.mem.eql(u8, args[i], "--into") or std.mem.eql(u8, args[i], "--dir")) {
+            project_dir = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--stem")) {
+            stem_id = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--prompt")) {
+            prompt_txt = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--tool")) {
+            tool_name = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--seed")) {
+            const v = flagValue(args, &i, "audio import", stderr);
+            seed_val = stage_mod.parseStrictUnsigned(u64, v) orelse
+                failExit(stderr, "Invalid --seed '{s}': expected a non-negative integer.\n", .{v});
+        } else if (std.mem.eql(u8, args[i], "--take")) {
+            take_id = flagValue(args, &i, "audio import", stderr);
+        } else if (std.mem.eql(u8, args[i], "--activate")) {
+            activate = true;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly audio import`.\n", .{args[i]});
         }
@@ -603,82 +617,52 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
     const dir = project_dir orelse {
         failExit(stderr, "Missing --into <dir> for `dolly audio import`.\n", .{});
     };
-
-    const base_name = std.Io.Dir.path.stem(src_file);
-    const id = stem_id orelse base_name;
-    if (!audio_mixer.isSafePathSegment(id)) {
-        failExit(stderr, "Invalid stem id '{s}': must be a single path segment without '/', '\\', or '..'.\n", .{id});
+    if (activate and take_id == null) {
+        failExit(stderr, "`--activate` requires `--take <id>` in `dolly audio import`.\n", .{});
     }
-    var stems_dir_handle = try safe_fs.ensureSubdirNoSymlink(dir, &.{ "audio", "stems" });
-    stems_dir_handle.close(safe_fs.defaultIo());
-    const rel_wav = try std.fmt.allocPrint(allocator, "audio/stems/{s}.wav", .{id});
-    defer allocator.free(rel_wav);
-    const dst_wav = try std.Io.Dir.path.join(allocator, &.{ dir, rel_wav });
-    defer allocator.free(dst_wav);
-    try safe_fs.rejectSymlinkPath(dst_wav);
-
-    const sha_hex = try audio_wav.importWithFfmpeg(allocator, src_file, dst_wav);
-
-    const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
-    defer allocator.free(stage_path);
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
-    defer loaded.deinit();
-
-    var cur = loaded.stage().*;
-    cur.schema_version = stage_mod.SCHEMA_VERSION_V2;
-    var aud = cur.audio orelse stage_mod.AudioSpec{ .master = .{} };
-    if (aud.master == null) aud.master = .{};
-
-    var stems_list: std.ArrayList(stage_mod.AudioStem) = .empty;
-    defer stems_list.deinit(allocator);
-    if (aud.stems) |existing| {
-        try stems_list.appendSlice(allocator, existing);
-    } else if (aud.path) |legacy_path| {
-        try stems_list.append(allocator, .{
-            .id = "bed",
-            .label = "Bed",
-            .source = .{ .wav = .{ .path = legacy_path, .offset_sec = aud.legacyOffsetSec() } },
-            .gain_db = aud.legacyGainDb(),
-        });
-        aud.path = null;
-        aud.offset_sec = null;
-        aud.gain_db = null;
+    if (take_id != null and stem_id == null) {
+        failExit(stderr, "`--take <id>` requires `--stem <existing_stem_id>` in `dolly audio import`.\n", .{});
     }
 
-    const new_stem = stage_mod.AudioStem{
-        .id = id,
-        .label = id,
-        .color = "#8BB2D6",
-        .source = .{ .wav = .{
-            .path = rel_wav,
-            .provenance = .{
-                .tool = tool_name,
-                .prompt = prompt_txt,
-                .sha256 = &sha_hex,
-            },
-        } },
+    var res = audio_mixer.importAudioIntoProject(allocator, .{
+        .src_file = src_file,
+        .project_dir = dir,
+        .stem_id = stem_id,
+        .prompt = prompt_txt,
+        .tool = tool_name,
+        .seed = seed_val,
+        .take_id = take_id,
+        .activate = activate,
+    }) catch |err| switch (err) {
+        error.InvalidStemId => failExit(stderr, "Invalid stem id: must be a single path segment without '/', '\\', or '..'.\n", .{}),
+        error.InvalidTakeId => failExit(stderr, "Invalid take id: must be a single path segment without '/', '\\', or '..'.\n", .{}),
+        error.StemNotFound => failExit(stderr, "Stem '{s}' not found in {s}/stage.json; import the base stem first.\n", .{ stem_id orelse "", dir }),
+        error.StemNotWav => failExit(stderr, "Stem '{s}' is not a wav stem and cannot hold audio takes.\n", .{stem_id orelse ""}),
+        error.TooManyAudioTakes => failExit(stderr, "Stem '{s}' already has 8 takes (maximum allowed).\n", .{stem_id orelse ""}),
+        else => return err,
     };
+    defer res.deinit(allocator);
 
-    var replaced = false;
-    for (stems_list.items) |*st| {
-        if (std.mem.eql(u8, st.id, id)) {
-            st.* = new_stem;
-            replaced = true;
-            break;
-        }
+    if (res.take_id) |tid| {
+        try stdout.print("Imported 48 kHz f32 WAV take '{s}' on stem '{s}'{s} -> {s} (sha256={s})\n", .{
+            tid,
+            res.stem_id,
+            if (res.activated) " (active)" else "",
+            res.dst_wav,
+            res.sha256_hex[0..12],
+        });
+    } else {
+        try stdout.print("Imported 48 kHz f32 WAV stem '{s}' -> {s} (sha256={s})\n", .{
+            res.stem_id,
+            res.dst_wav,
+            res.sha256_hex[0..12],
+        });
     }
-    if (!replaced) try stems_list.append(allocator, new_stem);
-
-    aud.stems = stems_list.items;
-    cur.audio = aud;
-    try stage_mod.saveAtomic(allocator, stage_path, &cur);
-
-    try stdout.print("Imported 48 kHz f32 WAV stem '{s}' -> {s} (sha256={s})\n", .{ id, dst_wav, sha_hex[0..12] });
 }
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
@@ -688,6 +672,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var dof_taps: u32 = 256;
     var still_sec: ?f64 = null;
     var still_frame: ?u64 = null;
+    var frame_range: ?render_4k.FrameRange = null;
     var codec: render_4k.VideoCodec = .h264;
     var transparent = false;
     var write_stems = false;
@@ -734,6 +719,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         } else if (std.mem.eql(u8, arg, "--frame") and i + 1 < args.len) {
             i += 1;
             still_frame = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--frames")) {
+            const v = flagValue(args, &i, "render", stderr);
+            frame_range = render_4k.parseFrameRange(v) catch
+                failExit(stderr, "Invalid --frames '{s}': expected a..b (half-open), a..=b (inclusive), a.., or ..b with non-negative integers.\n", .{v});
         } else if (std.mem.eql(u8, arg, "--taps") and i + 1 < args.len) {
             i += 1;
             dof_taps = try std.fmt.parseInt(u32, args[i], 10);
@@ -781,6 +770,13 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly render`.\n", .{arg});
         }
+    }
+
+    if (frame_range != null) {
+        if (sound_sheet_mode) failExit(stderr, "Cannot combine --frames with --mode sound.\n", .{});
+        if (still_sec != null or still_frame != null) failExit(stderr, "Cannot combine --frames with --still or --frame.\n", .{});
+        if (remux_src != null) failExit(stderr, "Cannot combine --frames with --remux.\n", .{});
+        if (use_cache) failExit(stderr, "Cannot combine --frames with --cache or --cache-dir.\n", .{});
     }
 
     if (sound_sheet_mode) {
@@ -843,7 +839,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         failExit(stderr, "--verify-cues requires a video container (h264, hevc10, or prores4444), not png-seq.\n", .{});
     }
 
-    const summary = try render_4k.run(allocator, .{
+    const summary = render_4k.run(allocator, .{
         .project_dir = dir,
         .out_path = out_path,
         .width = width,
@@ -852,6 +848,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .dof_taps = dof_taps,
         .still_sec = still_sec,
         .still_frame = still_frame,
+        .frame_range = frame_range,
         .codec = codec,
         .transparent = transparent,
         .write_stems = write_stems,
@@ -859,7 +856,10 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .cache_dir = cache_dir,
         .stage_path = stage_file,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
-    });
+    }) catch |err| switch (err) {
+        error.InvalidFrameRange => failExit(stderr, "Invalid --frames range for this stage's total frame count.\n", .{}),
+        else => return err,
+    };
 
     const ms_per_frame = summary.elapsed_ms / @as(f64, @floatFromInt(@max(@as(u64, 1), summary.frames_rendered)));
     try stdout.print("Rendered {d} frame(s) @ {d}x{d} ({s}, {d}-tap DoF) -> {s}\n", .{
@@ -896,7 +896,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         const should_verify = verify_override orelse (loaded.stage().cues.len > 0 or loaded.stage().audio != null);
         if (should_verify) {
             if (report_progress) printExportProgress(null, .verify, 0, 0);
-            var report = try verify_cues.verifyMedia(allocator, loaded.stage(), out_path);
+            const vr = try render_4k.resolveFrameRange(frame_range, loaded.stage().totalFrames());
+            var report = try verify_cues.verifyMediaRange(allocator, loaded.stage(), out_path, vr.start, vr.end);
             defer report.deinit(allocator);
 
             const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";

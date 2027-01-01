@@ -65,8 +65,8 @@ That installs `dolly` (with bundled `SDL3`, `libpng` on macOS, and the agent ski
 Or download a standalone tarball (`macos-arm64`, `linux-x86_64`, or `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases) — you only need `ffmpeg` on `PATH` (plus standard Mesa EGL/GLES3 and `libpng16` on Linux):
 
 ```bash
-tar -xzf dolly-v0.3.1-macos-arm64.tar.gz
-./dolly-v0.3.1-macos-arm64/bin/dolly --version
+tar -xzf dolly-v0.4.0-macos-arm64.tar.gz
+./dolly-v0.4.0-macos-arm64/bin/dolly --version
 ```
 
 Each release also generates a Homebrew formula (`dolly.rb`) and Arch AUR `dolly-bin` `PKGBUILD`/`SRCINFO`; see [`packaging/README.md`](packaging/README.md).
@@ -115,9 +115,9 @@ Rendering doesn't need a display. `dolly render`, `bounce`, and `mcp` all run he
 | `dolly meta <dir>` | Reads or atomically updates `stage.json` metadata (`--duration`, `--fps 24\|30\|60`, `--seed`, `--name`) without touching keyframes or styles, warning on stderr if timeline items fall past the new end. |
 | `dolly capture <url> --dir <dir>` | Captures a live URL at `@3x`/`@4x` (`--scale`, `--size`, `--wait-ms`, `--gpu`) through headless Chromium, optionally running a multi-state `--script`. Unmodified starter sample frames are cleaned up automatically; user-edited frames are never touched. |
 | `dolly open <dir>` | Opens the 60fps native Studio with two-way `stage.json` sync and an occlusion-safe live MCP socket (plus an App Nap opt-out on macOS). Also supports `--verify-studio <out>` for headless Studio screenshots and `--record <script.json> --out <film.mp4>` for scripted offscreen recordings. |
-| `dolly render <dir>` | Deterministic virtual-clock render for stills (`--still`, `--frame`) or video at `--4k`/`--1080p`/`--size`, `--taps <1..256>`, `--mode film\|stage\|passes\|sound`, `--codec h264\|hevc10\|prores4444\|png-seq` (`--transparent` on `prores4444`/`png-seq`), `--cache`/`--cache-dir`, `--stems`, `--remux`, `--stage-file`, and `--progress`. Runs cue verification automatically when cues exist (`--verify-cues`/`--no-verify-cues`). |
+| `dolly render <dir>` | Deterministic virtual-clock render for stills (`--still`, `--frame`), frame ranges (`--frames a..b` or `a..=b`), or full video at `--4k`/`--1080p`/`--size`, `--taps <1..256>`, `--mode film\|stage\|passes\|sound`, `--codec h264\|hevc10\|prores4444\|png-seq` (`--transparent` on `prores4444`/`png-seq`), `--cache`/`--cache-dir`, `--stems`, `--remux`, `--stage-file`, and `--progress`. Runs cue verification automatically when cues exist (`--verify-cues`/`--no-verify-cues`). |
 | `dolly bounce <dir>` | Bounces the soundtrack to a deterministic 48 kHz `master.wav` (`--out`) with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet <png>` for a visual waveform and camera-ride sheet. |
-| `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` (`--stem`) and records its SHA-256 and provenance (`--prompt`, `--tool`). |
+| `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` (`--stem`, `--prompt`, `--tool`, `--seed`) or appends a take to an existing stem (`--take <id> [--activate]`, up to 8 takes). |
 | `dolly verify-cues <dir> <media>` | Independently checks a delivered constant-frame-rate MP4/MOV with FFmpeg against the stage's visual cuts/fades, audio onsets, and loudness targets. Writes `verify-cues.json` (`--out`) and exits non-zero on a miss. |
 | `dolly mcp <dir> [--attach \| --headless] [--gpu]` | Stdio MCP server (6 Dolly domain tools + 5 Kiln `kiln_*` UI tools). Auto-attaches live to an open `dolly open <dir>` window or falls back cleanly to headless mode (`--gpu` enables offscreen EGL/CGL Studio PNG captures). |
 | `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |

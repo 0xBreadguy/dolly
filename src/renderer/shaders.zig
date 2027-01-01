@@ -109,7 +109,7 @@ pub const WINDOW_FRAG = GLSL_HEADER ++
     \\
     \\uniform vec2 uPlaneSize;
     \\uniform vec2 uVirtualRes;
-    \\uniform int uSubpixelLayout;      // 0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_pentile
+    \\uniform int uSubpixelLayout;      // 0=none, 1=rgb_stripe, 2=bgr_stripe, 3=oled_stripe
     \\uniform float uSubpixelStrength;
     \\uniform float uSubpixelPeak;      // Energy-preserving peak pedestal (linear units, default 1.28)
     \\uniform float uPixelGap;
@@ -332,8 +332,8 @@ pub const DOF_TILE_REDUCE_FRAG = GLSL_HEADER ++
     \\out vec4 outReduce;
     \\void main() {
     \\    ivec2 base = ivec2(gl_FragCoord.xy) * 4;
-    \\    float minD = 1e30;
-    \\    float maxD = -1e30;
+    \\    float minD = 100.0;
+    \\    float maxD = 0.0;
     \\    float maxCov = 0.0;
     \\    float minCov = 1.0;
     \\    for (int y = 0; y < 4; ++y) {
@@ -341,8 +341,10 @@ pub const DOF_TILE_REDUCE_FRAG = GLSL_HEADER ++
     \\        for (int x = 0; x < 4; ++x) {
     \\            int px = min(base.x + x, uSceneSize.x - 1);
     \\            float depth = texelFetch(uSceneTex, ivec2(px, py), 0).a;
-    \\            minD = min(minD, depth);
-    \\            maxD = max(maxD, depth);
+    \\            if (depth < 99.0) {
+    \\                minD = min(minD, depth);
+    \\                maxD = max(maxD, depth);
+    \\            }
     \\            float cov = texelFetch(uCoverageTex, ivec2(px, py), 0).r;
     \\            maxCov = max(maxCov, cov);
     \\            minCov = min(minCov, cov);
@@ -376,8 +378,8 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\
     \\void main() {
     \\    ivec2 base = ivec2(gl_FragCoord.xy) * 4;
-    \\    float minD = 1e30;
-    \\    float maxD = -1e30;
+    \\    float minD = 100.0;
+    \\    float maxD = 0.0;
     \\    float maxCov = 0.0;
     \\    float minCov = 1.0;
     \\    for (int y = 0; y < 4; ++y) {
@@ -385,18 +387,24 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\        for (int x = 0; x < 4; ++x) {
     \\            int px = min(base.x + x, uReduceSize.x - 1);
     \\            vec4 r = texelFetch(uReduceTex, ivec2(px, py), 0);
-    \\            minD = min(minD, r.x);
-    \\            maxD = max(maxD, r.y);
+    \\            if (r.y > 0.0) {
+    \\                minD = min(minD, r.x);
+    \\                maxD = max(maxD, r.y);
+    \\            }
     \\            maxCov = max(maxCov, r.z);
     \\            minCov = min(minCov, r.w);
     \\        }
     \\    }
-    \\    float cocNear = computeSignedCocRadiusPx(minD);
-    \\    float cocFar = computeSignedCocRadiusPx(maxD);
-    \\    float maxAbs = max(abs(cocNear), abs(cocFar));
-    \\    float maxNear = max(0.0, -cocNear);
+    \\    float maxAbs = 0.0;
+    \\    float maxNear = 0.0;
+    \\    if (maxD > 0.0) {
+    \\        float cocNear = computeSignedCocRadiusPx(minD);
+    \\        float cocFar = computeSignedCocRadiusPx(maxD);
+    \\        maxAbs = max(abs(cocNear), abs(cocFar));
+    \\        maxNear = max(0.0, -cocNear);
+    \\    }
     \\    // w = plane-coverage bit + 2 * any-geometry bit (transparent backdrop depth is 100)
-    \\    float hasPlane = ((maxCov > 0.001) ? 1.0 : 0.0) + ((minD < 99.0) ? 2.0 : 0.0);
+    \\    float hasPlane = ((maxCov > 0.001) ? 1.0 : 0.0) + ((maxD > 0.0) ? 2.0 : 0.0);
     \\    outTile = vec4(maxAbs, maxNear, minCov, hasPlane);
     \\}
 ;
@@ -417,7 +425,7 @@ pub const DOF_TILE_DILATE_FRAG = GLSL_HEADER ++
     \\    float hasPlane = 0.0;
     \\    float hasGeom = 0.0;
     \\    float minCov = 1.0;
-    \\    int r = min(uTileRadius, 8);
+    \\    int r = min(uTileRadius, 16);
     \\    int rf = min(uFlagRadius, 16);
     \\    for (int d = -16; d <= 16; ++d) {
     \\        if (d < -max(r, rf) || d > max(r, rf)) continue;
@@ -501,15 +509,24 @@ const DOF_FRAG_BODY =
     \\
     \\// smoothstep(r - 1.5, r + 1.5, x) == S(clamp(x / 3 + 0.5 - r / 3)), S(t) = t*t*(3-2t).
     \\void dofAccum(vec4 s, vec3 p, float cocK, float cocKF, vec2 caS3, vec2 cReach3, float nearA, float frontA,
-    \\              inout vec3 acc, inout vec2 totalW, inout float accCov, inout float totalCovW) {
-    \\    float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\              bool centerEmpty, inout vec3 acc, inout vec2 totalW, inout float accCov, inout float totalCovW) {
     \\    float rP3 = p.z * (1.0 / 3.0);
-    \\    vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
-    \\    vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
     \\    vec2 tc = clamp(cReach3 - rP3, 0.0, 1.0);
     \\    vec2 centerReach = tc * tc * (3.0 - 2.0 * tc);
-    \\    vec2 w = (sCoc < -0.5 && s.a < nearA) ? sampleReach
-    \\           : ((s.a < frontA) ? centerReach * sampleReach : centerReach);
+    \\    vec2 w;
+    \\    if (DOF_TRANSPARENT != 0 && s.a >= 99.0) {
+    \\        w = centerReach;
+    \\    } else {
+    \\        float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\        vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
+    \\        vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
+    \\        if (DOF_TRANSPARENT != 0 && centerEmpty) {
+    \\            w = sampleReach;
+    \\        } else {
+    \\            w = (sCoc < -0.5 && s.a < nearA) ? sampleReach
+    \\              : ((s.a < frontA) ? centerReach * sampleReach : centerReach);
+    \\        }
+    \\    }
     \\    acc += s.rgb * w.xyx;
     \\    totalW += w;
     \\    if (DOF_TRANSPARENT != 0) {
@@ -611,12 +628,14 @@ const DOF_FRAG_BODY =
     \\void main() {
     \\    vec4 center = texture(uSceneTex, vUv);
     \\    float centerCov = (DOF_TRANSPARENT != 0) ? texture(uCoverageTex, vUv).r : 1.0;
-    \\    float centerCoc = computeSignedCocRadiusPx(center.a);
+    \\    bool centerEmpty = (DOF_TRANSPARENT != 0) && (center.a >= 99.0);
+    \\    float centerCoc = centerEmpty ? 0.0 : computeSignedCocRadiusPx(center.a);
     \\    float absCenterCoc = abs(centerCoc);
     \\    float normCoc = (uMaxCocPx > 0.001) ? (centerCoc / uMaxCocPx) : 0.0;
     \\
     \\    ivec2 tileCoord = clamp(ivec2(gl_FragCoord.xy) / 16, ivec2(0), uTileSize - ivec2(1));
     \\    vec4 tile = texelFetch(uTileTex, tileCoord, 0);
+    \\    float tileMaxAbs = tile.x;
     \\    float tileMaxNear = tile.y;
     \\    float tileHasPlane = (fract(tile.w * 0.5) > 0.25) ? 1.0 : 0.0;
     \\    // Transparent backdrop with no geometry anywhere in reach: every tap is exactly zero.
@@ -627,10 +646,29 @@ const DOF_FRAG_BODY =
     \\        return;
     \\    }
     \\
+    \\    if (centerEmpty) {
+    \\        // Empty transparent space has no physical surface at depth=100; evaluate the plane's
+    \\        // analytic CoC at vUv (bounded to actual geometry CoC in reach) so coverage and color
+    \\        // weights stay continuous across the plane's silhouette edge for near and far blur.
+    \\        float planeInvZ = dot(vUv, uInvZ.xy) + uInvZ.z;
+    \\        float bgAbsCoc = tileMaxAbs;
+    \\        float bgSign = (tileMaxNear > 0.0) ? -1.0 : 1.0;
+    \\        if (dot(uInvZ, uInvZ) > 0.0 && planeInvZ > 0.01) {
+    \\            float planeCoc = computeSignedCocRadiusPx(1.0 / planeInvZ);
+    \\            bgAbsCoc = clamp(abs(planeCoc), tileMaxNear, tileMaxAbs);
+    \\            bgSign = (planeCoc < 0.0) ? -1.0 : 1.0;
+    \\        }
+    \\        centerCoc = bgSign * bgAbsCoc;
+    \\        absCenterCoc = bgAbsCoc;
+    \\        normCoc = (uMaxCocPx > 0.001) ? (centerCoc / uMaxCocPx) : 0.0;
+    \\    }
+    \\
     \\    // Tile-safe early-out:
     \\    // 1. Pure smooth cyclorama background with zero UI plane inside blur radius
     \\    // 2. Sharp region with zero near-field bokeh bleed possible
-    \\    float maxRadius = max(absCenterCoc * (1.0 + uAxialCA), tileMaxNear);
+    \\    float maxRadius = centerEmpty
+    \\        ? (tileMaxAbs * (1.0 + uAxialCA))
+    \\        : max(absCenterCoc * (1.0 + uAxialCA), tileMaxNear * (1.0 + uAxialCA));
     \\    if (uMaxCocPx < 0.25 || uTapCount <= 1 || maxRadius < 0.35 || (tileHasPlane < 0.5 && DOF_TRANSPARENT == 0)) {
     \\        outDof = vec4(center.rgb, normCoc);
     \\        outDofCov = centerCov;
@@ -800,10 +838,10 @@ const DOF_FRAG_BODY =
     \\        vec4 s1 = textureLod(uSceneTex, p1.xy, 0.0);
     \\        vec4 s2 = textureLod(uSceneTex, p2.xy, 0.0);
     \\        vec4 s3 = textureLod(uSceneTex, p3.xy, 0.0);
-    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
-    \\        dofAccum(s1, p1, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
-    \\        dofAccum(s2, p2, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
-    \\        dofAccum(s3, p3, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s1, p1, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s2, p2, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s3, p3, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\        i = i3 + 1; if (i >= localTaps) i = 0;
     \\        k += 4;
     \\    }
@@ -811,7 +849,7 @@ const DOF_FRAG_BODY =
     \\        if (k >= localTaps) break;
     \\        vec3 p0 = dofTapPos(i, radJitter, fTaps, maxRadius, jA);
     \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
-    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\        i++; if (i >= localTaps) i = 0;
     \\        k++;
     \\    }
@@ -820,7 +858,7 @@ const DOF_FRAG_BODY =
     \\        if (idx >= localTaps) break;
     \\        vec3 p0 = dofTapPos(idx, radJitter, fTaps, maxRadius, angleJitter);
     \\        vec4 s0 = textureLod(uSceneTex, p0.xy, 0.0);
-    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, acc, totalW, accCov, totalCovW);
+    \\        dofAccum(s0, p0, cocK, cocKF, caS3, cReach3, nearA, frontA, centerEmpty, acc, totalW, accCov, totalCovW);
     \\    }
     \\#endif
     \\

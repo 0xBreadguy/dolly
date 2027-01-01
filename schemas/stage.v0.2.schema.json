@@ -351,6 +351,7 @@
                       "type": "string",
                       "enum": ["camera.speed", "camera.distance_m", "lens.focus_distance_m", "lens.aperture_fstop", "state.transition_mix"]
                     },
+                    "mode": { "type": "string", "enum": ["absolute", "offset"], "default": "absolute" },
                     "enabled": { "type": "boolean", "default": true },
                     "in": { "$ref": "#/$defs/vec2" },
                     "out": { "$ref": "#/$defs/vec2" },

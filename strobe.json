@@ -1,0 +1,7 @@
+{
+  "build": {
+    "command": "zig build -Doptimize=ReleaseFast",
+    "output": "zig-out/bin/dolly"
+  },
+  "unit": "ms"
+}

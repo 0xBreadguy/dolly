@@ -369,7 +369,7 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
   - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present on video container exports) and writes `verify-cues.json`.
 - `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
-- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]` *(M4)*
+- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]` *(M4)*
   - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
 - `dolly mcp <dir> [--attach | --headless] [--gpu]`
   - Native stdio JSON-RPC 2.0 MCP server unified on `kiln-agent`'s `McpServer` (isolated behind `src/agent/bridge.zig`). Auto-attaches to a running `dolly open <dir>` Studio window via its project-hash-scoped Unix socket (`dolly-<8hex>`) — routing Dolly domain edits directly into Studio's authoritative `StageSession` — or falls back cleanly to headless `in_process` mode with lazy GPU init (`--attach` requires live Studio; `--headless` forces headless; `--gpu` enables GPU-backed offscreen `HeadlessDriver` Studio rendering for `kiln_snapshot` PNGs and `kiln_export_frame`). Exposes Dolly's 6 `CustomTool`s plus Kiln's 5 built-in semantic tools (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `kiln_export_frame`):
@@ -465,6 +465,7 @@ Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound
         {
           "param": "lowpass_hz",
           "from": "camera.speed",
+          "mode": "absolute",
           "enabled": true,
           "in": [0.0, 2.5],
           "out": [70.0, 450.0],
@@ -499,7 +500,7 @@ Every `dolly bounce` / `dolly render` writes `out/audio/report.json` containing:
 - **Master & Per-Stem Metrics:** Integrated/short-term (10 Hz)/momentary LUFS, true peak (`dBTP`), LRA, crest factor, active ranges, DC/clip counts, and 5-band energy (`sub`, `low`, `mid`, `high`, `air`) per marker segment.
 - **Telemetry Percentiles:** Min / P50 / P90 / Max of each camera signal (`camera.speed`, `camera.distance_m`, etc.) so agents calibrate `rides[].in` ranges from real numbers rather than guessing blind.
 - **Ride Utilization & Hit Salience:** Per-ride actual `min`/`max`/`pct_clamped`, plus **per-hit salience** (stem energy vs. rest of mix in its dominant band at each onset) as the quantitative check for "are the ticks audible?".
-- **Lint Flags & Bounce Delta:** Structured warnings (`inaudible_stem`, `ride_stuck`, `tail_truncated`, `clipping`, `reverb_louder_than_dry`) plus `delta` against the previous bounce.
+- **Lint Flags & Bounce Delta:** Structured warnings (`inaudible_stem`, `ride_stuck`, `ride_overrides_base`, `tail_truncated`, `clipping`, `reverb_louder_than_dry`) plus `delta` against the previous bounce. Ride `mode` defaults to `"absolute"` (replacing the stem's base value, flagged by `ride_overrides_base:<stem>.<param>` when a non-default base is set); set `"mode": "offset"` to modulate relative to the stem's base value (additive dB/pan/send/linear-Hz delta, or multiplicative ratio for `curve: "exp"` filters).
 - **Sound Sheet PNG (`--mode sound`):** Headless composite of aligned waveforms, labelled markers, baked ride curves, and the short-term LUFS curve—the audio counterpart to `--mode passes` for multimodal inspection.
 
 ### 6.4 Kiln Studio UI Integration (`dolly open`)

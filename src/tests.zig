@@ -12602,3 +12602,731 @@ test "v0.5.1: object same-time cuts align on exact cut frame, shutter clamps acr
     defer loaded_bed.deinit();
     try std.testing.expectEqual(true, loaded_bed.stage().audio.?.master.?.normalize);
 }
+
+// ---------------------------------------------------------------------------
+// v0.6 foundation: schema v0.4, looks, object focus, crops, plates, shared media
+// ---------------------------------------------------------------------------
+
+const V4_STAGE_JSON =
+    \\{
+    \\  "schema_version": "0.4",
+    \\  "meta": { "name": "v4", "fps": 30, "duration_sec": 2.0, "resolution": [1920, 1080] },
+    \\  "lens": { "focus_object": "page", "focus_point_uv": [0.4, 0.6], "overscan_px": "auto" },
+    \\  "objects": [
+    \\    { "id": "page", "states": [
+    \\      { "id": "a", "t_sec": 0, "source": "frames/page.mov", "in_sec": 1.5, "rate": 0.5 }
+    \\    ] },
+    \\    { "id": "card", "uv_rect": [0.1, 0.2, 0.4, 0.5], "opacity": 0.9,
+    \\      "pose": { "position": [0, 0, 0.1], "opacity": 0.8 },
+    \\      "keyframes": [
+    \\        { "id": "k0", "t_sec": 0, "pose": { "uv_rect": [0, 0, 0.5, 0.5], "opacity": 0 } }
+    \\      ],
+    \\      "states": [ { "id": "a", "t_sec": 0, "source": "frames/page.mov" } ] },
+    \\    { "id": "title", "space": "screen", "states": [ { "id": "t", "t_sec": 0, "source": "frames/title.png" } ] }
+    \\  ],
+    \\  "keyframes": [
+    \\    { "id": "k0", "t_sec": 0, "camera": { "position": [0, 0, 2], "target": [0, 0, 0] }, "look": "warm" },
+    \\    { "id": "k1", "t_sec": 2, "camera": { "position": [0, 0, 1], "target": [0, 0, 0] },
+    \\      "overrides": { "focus_object": "card" } }
+    \\  ],
+    \\  "looks": [
+    \\    { "id": "warm", "exposure_ev": 0.5, "axial_ca": 0.25, "light_pool_pos": [0, 1, 1] },
+    \\    { "id": "unused", "axial_ca": 0.3 }
+    \\  ],
+    \\  "capture": { "url": "http://127.0.0.1:4173/@me", "script": "steps.json", "fps": 30, "color_scheme": "dark",
+    \\    "layers": [ { "id": "card", "selector": ".card", "mode": "crop" } ] },
+    \\  "anchors": [
+    \\    { "id": "cta", "object_id": "page", "selector": "#cta", "uv_bounds": [0.5, 0.5, 0.6, 0.55], "t_sec": 0.5 }
+    \\  ]
+    \\}
+;
+
+test "v0.6: schema v0.4 loads, round-trips, and leaves v0.1-v0.3 stages byte-identical" {
+    const allocator = std.testing.allocator;
+
+    var loaded = try stage_mod.loadFromSlice(allocator, V4_STAGE_JSON);
+    defer loaded.deinit();
+    const s = loaded.stage();
+    const json1 = try stage_mod.serializeAlloc(allocator, s);
+    defer allocator.free(json1);
+    var again = try stage_mod.loadFromSlice(allocator, json1);
+    defer again.deinit();
+    const json2 = try stage_mod.serializeAlloc(allocator, again.stage());
+    defer allocator.free(json2);
+    try std.testing.expectEqualStrings(json1, json2);
+
+    const objs = again.stage().objects.?;
+    try std.testing.expectEqual(@as(f64, 1.5), objs[0].states[0].effectiveInSec());
+    try std.testing.expectEqual(@as(f64, 0.5), objs[0].states[0].effectiveRate());
+    try std.testing.expectEqual(@as(f64, 0.0), objs[1].states[0].effectiveInSec());
+    try std.testing.expectEqual(@as(f64, 1.0), objs[1].states[0].effectiveRate());
+    try std.testing.expectEqual(stage_mod.ObjectSpace.world, objs[1].effectiveSpace());
+    try std.testing.expectEqual(stage_mod.ObjectSpace.screen, objs[2].effectiveSpace());
+    // A plate defaults to the full viewport width, its own alpha, and no corner radius or bezel.
+    try std.testing.expectEqual(@as(f32, 1.0), objs[2].effectivePlaneWidth(s.stage));
+    try std.testing.expectEqual(stage_mod.AlphaMode.texture_alpha, objs[2].effectiveAlphaMode(s.surface));
+    try std.testing.expectEqual(@as(f32, 0.0), objs[2].effectiveCornerRadiusPx(s.stage, s.surface));
+
+    // "auto" overscan must cover a look's axial_ca, but only looks that keyframes use.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), s.maxAxialCa(), 1e-6);
+
+    // v0.4 never downgrades, and older stages are not promoted or given new keys on save.
+    var prom = s.*;
+    prom.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
+    try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V4, prom.schema_version);
+
+    const states = [_]stage_mod.UiState{.{ .id = "a", .t_sec = 0.0, .source = "frames/a.png" }};
+    const okfs = [_]stage_mod.ObjectKeyframe{.{ .id = "k", .t_sec = 0.0, .pose = .{ .position = .{ 0.1, 0.0, 0.0 } } }};
+    const v3_objs = [_]stage_mod.StageObject{.{ .id = "o", .states = &states, .keyframes = &okfs }};
+    var v3 = stage_mod.makePreset("old", .focus_rack);
+    v3.schema_version = stage_mod.SCHEMA_VERSION_V3;
+    v3.objects = &v3_objs;
+    for ([_]stage_mod.Stage{
+        stage_mod.makePreset("old", .macro_reveal),
+        stage_mod.makeScoredPreset("old", .hero_tilt),
+        v3,
+    }) |old| {
+        const before = try stage_mod.serializeAlloc(allocator, &old);
+        defer allocator.free(before);
+        for ([_][]const u8{
+            "in_sec", "\"rate\"", "focus_object", "uv_rect", "opacity", "\"space\"",
+            "\"look", "capture",  "anchors",
+        }) |key| {
+            try std.testing.expect(std.mem.find(u8, before, key) == null);
+        }
+        var reloaded = try stage_mod.loadFromSlice(allocator, before);
+        defer reloaded.deinit();
+        try std.testing.expectEqualStrings(old.schema_version, reloaded.stage().schema_version);
+        const after = try stage_mod.serializeAlloc(allocator, reloaded.stage());
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "v0.6: schema v0.4 rejects malformed fields and dangling references" {
+    const allocator = std.testing.allocator;
+    const Case = struct { find: []const u8, put: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .find = "\"0.4\"", .put = "\"0.5\"", .err = error.UnsupportedSchemaVersion },
+        .{ .find = "\"in_sec\": 1.5", .put = "\"in_sec\": -0.1", .err = error.InvalidStateInSec },
+        .{ .find = "\"rate\": 0.5", .put = "\"rate\": 0", .err = error.InvalidStateRate },
+        .{ .find = "\"rate\": 0.5", .put = "\"rate\": 16.5", .err = error.InvalidStateRate },
+        .{ .find = "\"look\": \"warm\"", .put = "\"look\": \"cold\"", .err = error.UnknownLookId },
+        .{ .find = "\"id\": \"unused\"", .put = "\"id\": \"warm\"", .err = error.DuplicateLookId },
+        .{ .find = "\"id\": \"unused\"", .put = "\"id\": \"\"", .err = error.EmptyLookId },
+        .{ .find = "\"focus_object\": \"page\"", .put = "\"focus_object\": \"nope\"", .err = error.UnknownFocusObject },
+        .{ .find = "\"focus_object\": \"card\"", .put = "\"focus_object\": \"nope\"", .err = error.UnknownFocusObject },
+        .{ .find = "\"focus_object\": \"card\"", .put = "\"focus_object\": \"title\"", .err = error.FocusObjectIsScreenSpace },
+        .{ .find = "[0.1, 0.2, 0.4, 0.5]", .put = "[0.4, 0.2, 0.4, 0.5]", .err = error.InvalidUvRect },
+        .{ .find = "[0.1, 0.2, 0.4, 0.5]", .put = "[0.1, 0.2, 0.4, 1.5]", .err = error.InvalidUvRect },
+        .{ .find = "\"opacity\": 0.9", .put = "\"opacity\": 1.1", .err = error.InvalidOpacity },
+        .{ .find = "\"opacity\": 0 }", .put = "\"opacity\": -1 }", .err = error.InvalidOpacity },
+        .{ .find = "\"space\": \"screen\"", .put = "\"space\": \"hud\"", .err = error.InvalidObjectSpace },
+        .{ .find = "http://127.0.0.1", .put = "http://user:secret@127.0.0.1", .err = error.CaptureUrlHasCredentials },
+        .{ .find = "\"mode\": \"crop\"", .put = "\"mode\": \"mask\"", .err = error.InvalidCaptureLayerMode },
+        .{ .find = "\"script\":", .put = "\"cookies\":", .err = error.UnknownField },
+        .{ .find = "\"object_id\": \"page\"", .put = "\"object_id\": \"nope\"", .err = error.UnknownAnchorObject },
+        .{ .find = "[0.5, 0.5, 0.6, 0.55]", .put = "[0.5, 0.5, 0.6, 0.45]", .err = error.InvalidUvRect },
+    }) |case| {
+        const at = std.mem.find(u8, V4_STAGE_JSON, case.find) orelse return error.CaseTextNotFound;
+        const json = try std.mem.concat(allocator, u8, &.{ V4_STAGE_JSON[0..at], case.put, V4_STAGE_JSON[at + case.find.len ..] });
+        defer allocator.free(json);
+        if (stage_mod.loadFromSlice(allocator, json)) |ok| {
+            var l = ok;
+            l.deinit();
+            std.debug.print("accepted: {s}\n", .{case.put});
+            return error.ExpectedRejection;
+        } else |err| {
+            std.testing.expectEqual(case.err, err) catch |e| {
+                std.debug.print("case: {s}\n", .{case.put});
+                return e;
+            };
+        }
+    }
+
+    // JSON cannot spell NaN, but edits in memory can.
+    const looks = [_]stage_mod.NamedLook{.{ .id = "bad", .cyclorama_inner = .{ 0.0, std.math.nan(f32), 0.0 } }};
+    var s = stage_mod.makePreset("nan", .macro_reveal);
+    s.looks = &looks;
+    try std.testing.expectError(error.NonFiniteParameter, s.validate());
+}
+
+test "v0.6: named looks layer between the base stage and keyframe overrides" {
+    const looks = [_]stage_mod.NamedLook{
+        .{ .id = "warm", .exposure_ev = 1.0, .bloom_intensity = 0.8, .cyclorama_inner = .{ 0.4, 0.2, 0.1 } },
+    };
+    const cam = stage_mod.CameraPose{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "plain", .t_sec = 0.0, .camera = cam },
+        .{ .id = "warm", .t_sec = 1.0, .easing = "linear", .camera = cam, .look = "warm", .overrides = .{ .exposure_ev = 3.0 } },
+    };
+    var s = stage_mod.makePreset("looks", .macro_reveal);
+    s.looks = &looks;
+    s.keyframes = &kfs;
+    s.film.exposure_ev = 0.0;
+    s.film.bloom_intensity = 0.2;
+    s.film.vignette = 0.0;
+    try s.validate();
+
+    const mid = timeline_mod.evaluate(&s, 0.5, 30, 16.0 / 9.0);
+    const end = timeline_mod.evaluate(&s, 1.0, 60, 16.0 / 9.0);
+    // Override beats look; look beats base; fields the look leaves unset stay at the base value.
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), end.exposure_ev, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), end.bloom_intensity, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), end.cyclorama_inner[0], 1e-6);
+    try std.testing.expectEqual(s.lens.aperture_fstop, end.aperture_fstop);
+    // Both ends are layered before interpolation.
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), mid.exposure_ev, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mid.bloom_intensity, 1e-5);
+}
+
+test "v0.6: focus_object racks onto a moving, cropped secondary object" {
+    const st_a = [_]stage_mod.UiState{.{ .id = "a", .t_sec = 0.0, .source = "frames/a.png" }};
+    const st_b = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/b.png" }};
+    const card_kfs = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "0", .t_sec = 0.0, .pose = .{ .position = .{ 0.3, 0.0, 0.2 } } },
+        .{ .id = "1", .t_sec = 2.0, .easing = "linear", .pose = .{ .position = .{ 0.5, 0.2, 1.0 } } },
+    };
+    const card_uv = [4]f32{ 0.0, 0.0, 0.5, 0.25 };
+    const objs = [_]stage_mod.StageObject{
+        .{ .id = "page", .plane_width_m = 1.6, .states = &st_a },
+        .{ .id = "card", .plane_width_m = 0.8, .uv_rect = card_uv, .states = &st_b, .keyframes = &card_kfs },
+    };
+    // Tilted camera, so the focus point's height on the panel (and so its aspect) changes depth.
+    const cam = stage_mod.CameraPose{ .position = .{ 0.0, 1.0, 3.0 }, .target = .{ 0.0, 0.0, 0.0 } };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "page", .t_sec = 0.0, .camera = cam, .overrides = .{ .focus_point_uv = .{ 0.5, 0.5 } } },
+        .{ .id = "card", .t_sec = 1.0, .easing = "linear", .camera = cam, .overrides = .{ .focus_object = "card", .focus_point_uv = .{ 0.5, 0.1 } } },
+        .{ .id = "carried", .t_sec = 2.0, .easing = "linear", .camera = cam },
+    };
+    var s = stage_mod.makePreset("focus", .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.states = &.{};
+    s.cues = &.{};
+    s.meta.duration_sec = 2.0;
+    s.objects = &objs;
+    s.keyframes = &kfs;
+    try s.validate();
+
+    const Expected = struct {
+        // Independent of the implementation: project the 3D point onto the view axis.
+        fn depth(p: [3]f64) f32 {
+            const inv_len = 1.0 / @sqrt(@as(f64, 10.0));
+            return @floatCast((p[1] - 1.0) * -inv_len + (p[2] - 3.0) * -3.0 * inv_len);
+        }
+    };
+    // card source is 2:1, so its crop is 2 * (0.5 / 0.25) = 4:1 and the 0.8 m panel is 0.2 m tall.
+    const aspects = [_]f32{ 16.0 / 9.0, 2.0 };
+    const card_point = struct {
+        fn at(t: f64) [3]f64 {
+            const u = t / 2.0;
+            return .{ 0.3 + 0.2 * u, 0.2 * u + (0.5 - 0.1) * 0.2, 0.2 + 0.8 * u };
+        }
+    };
+    const eval0 = timeline_mod.evaluateWithAspects(&s, 0.0, 0, aspects[0], &aspects);
+    try std.testing.expectApproxEqAbs(Expected.depth(.{ 0.0, 0.0, 0.0 }), eval0.focus_distance_m, 1e-4);
+    // Still tracking the moving card after the rack, with focus carried by a keyframe that sets nothing.
+    for ([_]f64{ 1.0, 1.35, 2.0 }) |t| {
+        const ev = timeline_mod.evaluateWithAspects(&s, t, 0, aspects[0], &aspects);
+        try std.testing.expectApproxEqAbs(Expected.depth(card_point.at(t)), ev.focus_distance_m, 1e-4);
+    }
+    // Mid-rack sits halfway between both live targets.
+    const mid = timeline_mod.evaluateWithAspects(&s, 0.5, 0, aspects[0], &aspects);
+    const halfway = 0.5 * (Expected.depth(.{ 0.0, 0.0, 0.0 }) + Expected.depth(card_point.at(0.5)));
+    try std.testing.expectApproxEqAbs(halfway, mid.focus_distance_m, 1e-4);
+
+    // Naming the primary object changes nothing, bit for bit.
+    var implicit = s;
+    implicit.keyframes = kfs[0..1];
+    var explicit = implicit;
+    explicit.lens.focus_object = "page";
+    for ([_]f64{ 0.0, 0.7 }) |t| {
+        const a = timeline_mod.evaluate(&implicit, t, 0, 1.6);
+        const b = timeline_mod.evaluate(&explicit, t, 0, 1.6);
+        try std.testing.expectEqual(@as(u32, @bitCast(a.focus_distance_m)), @as(u32, @bitCast(b.focus_distance_m)));
+    }
+}
+
+test "v0.6: object uv_rect and opacity interpolate with fallbacks and survive overshoot" {
+    const states = [_]stage_mod.UiState{.{ .id = "a", .t_sec = 0.0, .source = "frames/a.png" }};
+    const kfs = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "0", .t_sec = 0.0, .pose = .{ .opacity = 0.0 } },
+        .{ .id = "1", .t_sec = 1.0, .easing = "linear", .pose = .{ .uv_rect = .{ 0.5, 0.5, 1.0, 1.0 } } },
+        .{ .id = "2", .t_sec = 2.0, .bezier = .{ 0.3, -2.0, 0.6, 3.0 }, .pose = .{ .uv_rect = .{ 0.0, 0.0, 0.01, 0.01 }, .opacity = 1.0 } },
+    };
+    var obj = stage_mod.StageObject{ .id = "o", .uv_rect = .{ 0.0, 0.0, 0.5, 0.5 }, .opacity = 0.8, .states = &states };
+
+    const still = timeline_mod.evaluateObject(&obj, 0.0);
+    try std.testing.expectEqual([4]f32{ 0.0, 0.0, 0.5, 0.5 }, still.uv_rect);
+    try std.testing.expectEqual(@as(f32, 0.8), still.opacity);
+    obj.pose = .{ .opacity = 0.4 };
+    try std.testing.expectEqual(@as(f32, 0.4), timeline_mod.evaluateObject(&obj, 0.0).opacity);
+
+    obj.keyframes = &kfs;
+    try std.testing.expect(!timeline_mod.evaluateObject(&obj, 0.0).isVisible());
+    const mid = timeline_mod.evaluateObject(&obj, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), mid.uv_rect[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), mid.uv_rect[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), mid.opacity, 1e-6);
+
+    for (0..101) |i| {
+        const oe = timeline_mod.evaluateObject(&obj, 1.0 + @as(f64, @floatFromInt(i)) / 100.0);
+        const r = oe.uv_rect;
+        try std.testing.expect(r[0] >= 0.0 and r[1] >= 0.0 and r[2] <= 1.0 and r[3] <= 1.0);
+        try std.testing.expect(r[2] > r[0] and r[3] > r[1]);
+        try std.testing.expect(oe.opacity >= 0.0 and oe.opacity <= 1.0);
+    }
+}
+
+test "v0.6: shutter subframes work for objects without pose keyframes" {
+    // Regression: `for (1..0)` underflowed, so release builds looped forever.
+    const states = [_]stage_mod.UiState{.{ .id = "a", .t_sec = 0.0, .source = "frames/a.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "still", .states = &states }};
+    var s = stage_mod.makePreset("shutter", .macro_reveal);
+    s.objects = &objs;
+    const t = timeline_mod.shutterSubframeTimeInShot(&s, 1.0, 60, 180.0, 0, 8);
+    try std.testing.expectEqual(timeline_mod.shutterSubframeTime(1.0, 60, s.meta.duration_sec, 180.0, 0, 8), t);
+}
+
+/// Writes a 30 fps clip whose frames are all different.
+fn writeTestClip(allocator: std.mem.Allocator, path: []const u8, codec: []const u8) !void {
+    const res = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{
+            "ffmpeg", "-y",    "-v", "error",
+            "-f",     "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2",
+            "-c:v",   codec,   path,
+        },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch |err| return skipIfToolMissing(err);
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    try std.testing.expect(res.term == .exited and res.term.exited == 0);
+}
+
+/// World scene settings with no lighting, grain or lens effects, so colors can be asserted.
+fn flatTestStage(name: []const u8, kfs: []const stage_mod.Keyframe) stage_mod.Stage {
+    var s = stage_mod.makePreset(name, .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.meta.fps = 30;
+    s.meta.duration_sec = 1.0;
+    s.meta.resolution = .{ 480, 270 };
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.stage.corner_radius_px = 0.0;
+    s.stage.bezel_mm = 0.0;
+    s.lens.focal_length_mm = 50.0;
+    s.lens.aperture_fstop = 16.0;
+    s.lens.focus_distance_m = 2.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.vignette = 0.0;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.0;
+    s.film.axial_ca = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.states = &.{};
+    s.cues = &.{};
+    s.keyframes = kfs;
+    return s;
+}
+
+const FLAT_TEST_CAMERA = [_]stage_mod.Keyframe{
+    .{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+};
+
+test "v0.6: in_sec and rate pick the exact clip frame, and objects sharing a clip decode it once" {
+    const allocator = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const mov = try proj.path(&.{ "frames", "clip.mov" });
+    defer allocator.free(mov);
+    const mp4 = try proj.path(&.{ "frames", "clip.mp4" });
+    defer allocator.free(mp4);
+    try writeTestClip(allocator, mov, "png");
+    try writeTestClip(allocator, mp4, "mpeg4");
+
+    const offset_state = stage_mod.UiState{ .id = "c", .t_sec = 0.5, .source = "x", .in_sec = 0.25, .rate = 2.0 };
+    try std.testing.expectEqual(@as(f64, 0.25), video_source.stateLocalTimeForState(0.1, &offset_state));
+    try std.testing.expectEqual(@as(f64, 1.25), video_source.stateLocalTimeForState(1.0, &offset_state));
+
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    const info = try video_source.probeVideo(allocator, mov);
+    var oracle = try video_source.PngMovIndex.init(allocator, mov, info);
+    defer oracle.deinit();
+    const px = try allocator.alloc(u8, info.frameBytes());
+    defer allocator.free(px);
+
+    for ([_][]const u8{ "frames/clip.mov", "frames/clip.mp4" }) |src| {
+        const is_png = std.mem.eql(u8, src, "frames/clip.mov");
+        const normal = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = src }};
+        const shifted = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = src, .in_sec = 0.5, .rate = 2.0 }};
+        const objs = [_]stage_mod.StageObject{
+            .{ .id = "page", .states = &normal },
+            .{ .id = "crop", .uv_rect = .{ 0.0, 0.0, 0.5, 0.5 }, .states = &normal },
+            .{ .id = "ahead", .states = &shifted },
+            .{ .id = "hidden", .opacity = 0.0, .states = &.{.{ .id = "c", .t_sec = 0.0, .source = src, .in_sec = 1.1 }} },
+        };
+        var s = flatTestStage("share", &FLAT_TEST_CAMERA);
+        s.objects = &objs;
+        try s.validate();
+
+        for ([_]bool{ true, false }) |streaming| {
+            var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, streaming);
+            defer media.deinit(true);
+            const pool = media.pool.?;
+            try std.testing.expectEqual(@as(usize, 1), pool.clips.items.len);
+            try std.testing.expectEqual(@as(usize, 4), media.object_aspects.len);
+
+            var uploads: u64 = 0;
+            for ([_]u64{ 0, 1, 2, 6 }) |f| {
+                const ev = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(f, 30), f, media.planeAspect());
+                try media.updateForEval(&s, &ev);
+                const page = &media.objects[0].states;
+                const crop = &media.objects[1].states;
+                const ahead = &media.objects[2].states;
+
+                // Same file at the same clip time: one texture. Different time: its own texture.
+                try std.testing.expectEqual(page.textures[0].id, crop.textures[0].id);
+                try std.testing.expect(page.textures[0].id != ahead.textures[0].id);
+                // Two distinct frames on screen cost two uploads, not three; the hidden object costs none.
+                try std.testing.expectEqual(uploads + 2, pool.upload_count);
+                uploads = pool.upload_count;
+
+                // ahead = frame 15 + 2f, in every mode.
+                const want = [_]u64{ f, 15 + 2 * f };
+                for ([_]*const video_source.StateMediaSet{ page, ahead }, want) |set, frame| {
+                    const key = if (is_png) (try oracle.decodePacketInto(@intCast(frame), px, false)).content_key else frame;
+                    try std.testing.expectEqual(key, set.uploadedContentKey(0).?);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), pool.clips.items[0].frames.items.len);
+
+            // Updating the same instant again is free.
+            const same = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(6, 30), 6, media.planeAspect());
+            try media.updateForEval(&s, &same);
+            try std.testing.expectEqual(uploads, pool.upload_count);
+
+            // Past the clip's end both tracks hold its last frame, so they meet on one texture even
+            // though each has its own, and separate again afterwards.
+            if (is_png) {
+                const page = &media.objects[0].states;
+                const ahead = &media.objects[2].states;
+                const last = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(59, 30), 59, media.planeAspect());
+                try media.updateForEval(&s, &last);
+                try std.testing.expectEqual(uploads + 1, pool.upload_count);
+                try std.testing.expectEqual(page.textures[0].id, ahead.textures[0].id);
+                const back = timeline_mod.evaluate(&s, timeline_mod.timeSecForFrame(10, 30), 10, media.planeAspect());
+                try media.updateForEval(&s, &back);
+                try std.testing.expect(page.textures[0].id != ahead.textures[0].id);
+                try std.testing.expectEqual((try oracle.decodePacketInto(10, px, false)).content_key, page.uploadedContentKey(0).?);
+                try std.testing.expectEqual((try oracle.decodePacketInto(35, px, false)).content_key, ahead.uploadedContentKey(0).?);
+            }
+        }
+    }
+
+    // Cached frames replace each other correctly when scrubbing back and forth over held content.
+    const states = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = "frames/clip.mov" }};
+    var legacy = flatTestStage("scrub", &FLAT_TEST_CAMERA);
+    legacy.states = &states;
+    var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, legacy.states, caps, 30, false);
+    defer media.deinit(true);
+    for ([_]u64{ 3, 9, 3, 9, 4, 3 }) |f| {
+        const ev = timeline_mod.evaluate(&legacy, timeline_mod.timeSecForFrame(f, 30), f, media.planeAspect());
+        try media.updateForEval(legacy.states, &ev);
+        const want = try oracle.decodePacketInto(@intCast(f), px, false);
+        try std.testing.expectEqual(want.content_key, media.uploadedContentKey(0).?);
+    }
+}
+
+test "v0.6: uv_rect crops the source, opacity fades it, and opacity 0 leaves no trace" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const base_path = try proj.path(&.{ "frames", "base.png" });
+    defer allocator.free(base_path);
+    try writeSolidTestPng(allocator, base_path, 64, 36, .{ 128, 128, 128, 255 });
+    // Red page with a blue block in the lower right quarter.
+    const page_path = try proj.path(&.{ "frames", "page.png" });
+    defer allocator.free(page_path);
+    {
+        const px = try allocator.alloc(u8, 128 * 64 * 4);
+        defer allocator.free(px);
+        for (0..64) |y| {
+            for (0..128) |x| {
+                const blue = x >= 64 and y >= 32;
+                px[(y * 128 + x) * 4 ..][0..4].* = if (blue) .{ 20, 40, 230, 255 } else .{ 230, 30, 20, 255 };
+            }
+        }
+        try png_io.savePng(allocator, page_path, 128, 64, px, false);
+    }
+
+    const st_base = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/base.png" }};
+    const st_page = [_]stage_mod.UiState{.{ .id = "p", .t_sec = 0.0, .source = "frames/page.png" }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "base", .plane_width_m = 3.0, .states = &st_base },
+        .{ .id = "crop", .plane_width_m = 0.4, .pose = .{ .position = .{ 0.0, 0.0, 0.1 } }, .uv_rect = .{ 0.5, 0.5, 1.0, 1.0 }, .states = &st_page },
+    };
+    var s = flatTestStage("crop", &FLAT_TEST_CAMERA);
+    s.objects = &objs;
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+    const quality = pipe_mod.RenderQuality{ .dof_taps = 16 };
+
+    const shot = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(shot);
+    const ref = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(ref);
+    const center = (90 * 320 + 160) * 4;
+
+    pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .film, quality, false).fbo, shot);
+    const h_crop = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, false).pass13;
+    // The cropped panel is all blue: no red leaks in from across the crop edge.
+    var blue_px: usize = 0;
+    for (0..320 * 180) |i| {
+        const p = shot[i * 4 ..][0..4];
+        try std.testing.expect(p[0] <= @as(u16, p[2]) + 6);
+        if (p[2] > @as(u16, p[0]) + 120) blue_px += 1;
+    }
+    // 2:1 source cropped to a 2:1 quarter, so the 0.4 m panel is 0.2 m tall: about 79 x 39 px here.
+    try std.testing.expect(blue_px > 2700 and blue_px < 3300);
+    const full_blue: i32 = shot[center + 2];
+
+    // Half opacity sits between the panel and what is behind it.
+    objs[1].opacity = 0.5;
+    pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .film, quality, false).fbo, shot);
+    const half_red: i32 = shot[center];
+    const half_blue: i32 = shot[center + 2];
+    const h_half = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, false).pass13;
+
+    // Zero opacity matches a stage without the object, including depth (Passes view).
+    objs[1].opacity = 0.0;
+    const h_hidden = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, false).pass13;
+    for ([_]pipe_mod.RenderMode{ .film, .passes }) |mode| {
+        pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, mode, quality, false).fbo, shot);
+        var alone = s;
+        alone.objects = objs[0..1];
+        var alone_media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &alone, caps, false);
+        defer alone_media.deinit(true);
+        pipeline.readbackRgba8(pipeline.renderScene(&alone, &eval, &alone_media, mode, quality, false).fbo, ref);
+        try std.testing.expectEqualSlices(u8, ref, shot);
+        if (mode == .film) {
+            try std.testing.expect(half_red < @as(i32, ref[center]) - 10 and half_red > 30);
+            try std.testing.expect(half_blue > @as(i32, ref[center + 2]) + 10 and half_blue < full_blue - 10);
+        }
+    }
+
+    try std.testing.expect(!std.mem.eql(u8, &h_crop, &h_half));
+    try std.testing.expect(!std.mem.eql(u8, &h_half, &h_hidden));
+    objs[1].opacity = 1.0;
+    objs[1].uv_rect = .{ 0.5, 0.5, 1.0, 0.9 };
+    const h_recrop = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, false).pass13;
+    try std.testing.expect(!std.mem.eql(u8, &h_crop, &h_recrop));
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "v0.6: screen plates composite crisply over the film, skip DoF, and keep output alpha correct" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const Plate = struct { name: []const u8, rgba: [4]u8 };
+    for ([_]Plate{
+        .{ .name = "gray.png", .rgba = .{ 120, 120, 120, 255 } },
+        .{ .name = "solid.png", .rgba = .{ 200, 100, 50, 255 } },
+        .{ .name = "glass.png", .rgba = .{ 40, 200, 90, 128 } },
+    }) |pl| {
+        const path = try std.Io.Dir.path.join(allocator, &.{ frames_dir, pl.name });
+        defer allocator.free(path);
+        try writeSolidTestPng(allocator, path, 80, 40, pl.rgba);
+    }
+
+    const st_gray = [_]stage_mod.UiState{.{ .id = "g", .t_sec = 0.0, .source = "frames/gray.png" }};
+    const st_solid = [_]stage_mod.UiState{.{ .id = "s", .t_sec = 0.0, .source = "frames/solid.png" }};
+    const st_glass = [_]stage_mod.UiState{.{ .id = "l", .t_sec = 0.0, .source = "frames/glass.png" }};
+    var objs = [_]stage_mod.StageObject{
+        // Listed first but drawn on top, because of its higher z_order.
+        .{ .id = "glass", .space = "screen", .plane_width_m = 0.25, .pose = .{ .position = .{ 0.0, 0.0, 2.0 } }, .states = &st_glass },
+        .{ .id = "world", .plane_width_m = 0.5, .states = &st_gray },
+        // 80x40 output pixels at x 120..200, y 70..110 from the bottom, shifted right by 40 px.
+        .{ .id = "solid", .space = "screen", .plane_width_m = 0.25, .pose = .{ .position = .{ 0.25, 0.0, 1.0 } }, .states = &st_solid },
+    };
+    var s = flatTestStage("plates", &FLAT_TEST_CAMERA);
+    // Heavily defocused world: any DoF on the plates would show up as soft edges.
+    s.lens.aperture_fstop = 1.0;
+    s.lens.focus_distance_m = 0.5;
+    s.objects = &objs;
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+    const quality = pipe_mod.RenderQuality{ .dof_taps = 16, .enable_held_skip = true };
+
+    const shot = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(shot);
+    const bare = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(bare);
+    const expectPx = struct {
+        fn f(buf: []const u8, x: usize, y: usize, want: [4]u8) !void {
+            const got = buf[(y * 320 + x) * 4 ..][0..4];
+            for (got, want) |g, w| {
+                if (@abs(@as(i32, g) - @as(i32, w)) > 2) {
+                    std.debug.print("({d},{d}) got {any} want {any}\n", .{ x, y, got.*, want });
+                    return error.TestUnexpectedPixel;
+                }
+            }
+        }
+    }.f;
+    const solid = [4]u8{ 200, 100, 50, 255 };
+    // glass over solid, blended on display values: a = 128/255.
+    const glass_on_solid = [4]u8{ 120, 150, 70, 255 };
+
+    for ([_]bool{ false, true }) |transparent| {
+        objs[0].opacity = 0.0;
+        objs[2].opacity = 0.0;
+        pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .film, quality, transparent).fbo, bare);
+        const h_bare = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, transparent);
+        objs[0].opacity = null;
+        objs[2].opacity = null;
+        const out = pipeline.renderScene(&s, &eval, &media, .film, quality, transparent);
+        // Plates are not part of Passes 1-3, so the held-frame cache stays valid...
+        try std.testing.expect(out.passes13_skipped);
+        pipeline.readbackRgba8(out.fbo, shot);
+        // ...but they do change the finished frame's digest.
+        const h_plates = pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, quality, transparent);
+        try std.testing.expectEqualSlices(u8, &h_bare.pass13, &h_plates.pass13);
+        try std.testing.expect(!std.mem.eql(u8, &h_bare.pass4, &h_plates.pass4));
+
+        // Exact authored color right up to the last pixel, and untouched film one pixel further out.
+        for ([_]usize{ 70, 90, 109 }) |y| {
+            try expectPx(shot, 205, y, solid);
+            try expectPx(shot, 239, y, solid);
+            try expectPx(shot, 165, y, glass_on_solid);
+            const beyond = (y * 320 + 240) * 4;
+            try std.testing.expectEqualSlices(u8, bare[beyond..][0..4], shot[beyond..][0..4]);
+        }
+        try std.testing.expectEqualSlices(u8, bare[(69 * 320 + 205) * 4 ..][0..4], shot[(69 * 320 + 205) * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, bare[(110 * 320 + 205) * 4 ..][0..4], shot[(110 * 320 + 205) * 4 ..][0..4]);
+
+        // Glass alone over the film (x 120..160).
+        const gp = (72 * 320 + 121) * 4;
+        const a_s: f32 = 128.0 / 255.0;
+        const a_d = @as(f32, @floatFromInt(bare[gp + 3])) / 255.0;
+        const a_o = a_s + a_d * (1.0 - a_s);
+        var want: [4]u8 = undefined;
+        for ([_]f32{ 40.0, 200.0, 90.0 }, 0..) |c, i| {
+            want[i] = @intFromFloat(@round((c * a_s + @as(f32, @floatFromInt(bare[gp + i])) * a_d * (1.0 - a_s)) / a_o));
+        }
+        want[3] = @intFromFloat(@round(a_o * 255.0));
+        try expectPx(shot, 121, 72, want);
+    }
+
+    // Over empty transparent film the plate keeps its own straight color and alpha.
+    objs[0].pose.position = .{ -0.7, 0.7, 2.0 };
+    pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .film, quality, true).fbo, shot);
+    try expectPx(shot, 48, 153, .{ 40, 200, 90, 128 });
+
+    // The 3D director view shows neither the plates nor gizmos for them.
+    pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .stage, quality, false).fbo, shot);
+    objs[0].pose.position = .{ 0.3, 0.1, 5.0 };
+    objs[2].opacity = 0.0;
+    pipeline.readbackRgba8(pipeline.renderScene(&s, &eval, &media, .stage, quality, false).fbo, bare);
+    try std.testing.expectEqualSlices(u8, bare, shot);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "v0.6: segment cache misses when any v0.4 input changes" {
+    const allocator = std.testing.allocator;
+    {
+        var probe = try initEglOrSkip();
+        probe.deinit();
+    }
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const clip = try proj.path(&.{ "frames", "clip.mov" });
+    defer allocator.free(clip);
+    try writeTestClip(allocator, clip, "png");
+    const out_mp4 = try proj.path(&.{ "out", "film.mp4" });
+    defer allocator.free(out_mp4);
+
+    var st_clip = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = "frames/clip.mov" }};
+    const st_plate = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = "frames/clip.mov", .in_sec = 1.0 }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "page", .states = &st_clip },
+        .{ .id = "card", .plane_width_m = 0.4, .pose = .{ .position = .{ 0.0, 0.0, 0.5 } }, .states = &st_plate },
+        .{ .id = "plate", .space = "screen", .plane_width_m = 0.2, .states = &st_plate },
+    };
+    var looks = [_]stage_mod.NamedLook{.{ .id = "l", .exposure_ev = 0.1 }};
+    var kfs = FLAT_TEST_CAMERA;
+    kfs[0].look = "l";
+    var s = flatTestStage("seg", &kfs);
+    s.meta.duration_sec = 0.2;
+    s.lens.aperture_fstop = 1.4;
+    s.objects = &objs;
+    s.looks = &looks;
+
+    const H = struct {
+        fn cached(st: *const stage_mod.Stage, dir: []const u8, out: []const u8) !u64 {
+            const path = try std.Io.Dir.path.join(allocator_, &.{ dir, "stage.json" });
+            defer allocator_.free(path);
+            try stage_mod.saveAtomic(allocator_, path, st);
+            const r = try render_4k.run(allocator_, .{
+                .project_dir = dir,
+                .out_path = out,
+                .width = 320,
+                .height = 180,
+                .dof_taps = 16,
+                .codec = .h264,
+                .use_cache = true,
+            });
+            return r.segments_cached;
+        }
+        const allocator_ = std.testing.allocator;
+    };
+    try std.testing.expectEqual(@as(u64, 0), H.cached(&s, proj.dir_path, out_mp4) catch |err| return skipIfToolMissing(err));
+    try std.testing.expectEqual(@as(u64, 1), try H.cached(&s, proj.dir_path, out_mp4));
+
+    for (0..8) |change| {
+        switch (change) {
+            0 => st_clip[0].in_sec = 0.5,
+            1 => st_clip[0].rate = 0.5,
+            2 => looks[0].exposure_ev = 0.6,
+            3 => s.lens.focus_object = "card",
+            4 => objs[1].uv_rect = .{ 0.0, 0.0, 0.5, 0.5 },
+            5 => objs[1].opacity = 0.5,
+            6 => objs[2].pose.position = .{ 0.5, 0.5, 0.0 },
+            else => objs[1].space = "screen",
+        }
+        if (change == 7) s.lens.focus_object = null;
+        try std.testing.expectEqual(@as(u64, 0), try H.cached(&s, proj.dir_path, out_mp4));
+    }
+}

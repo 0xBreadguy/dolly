@@ -610,7 +610,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             @intFromFloat(@round(@max(0.0, opts.still_sec.?) * @as(f64, @floatFromInt(s.meta.fps))));
         const time_sec: f64 = opts.still_sec orelse timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
 
-        const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, time_sec, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
         const out = pipeline.renderScene(
             s,
@@ -928,7 +928,7 @@ fn renderFrameRangeToPipe(
     while (frame_idx < end_frame) : (frame_idx += 1) {
         if (progress) |p| p.emit(.frames, frame_idx - start_frame, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
@@ -1036,7 +1036,7 @@ fn renderPngSequence(
         const out_idx = frame_idx - start_frame;
         if (opts.progress) |p| p.emit(.frames, out_idx, frame_count);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
@@ -1607,7 +1607,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v8"); // v8: render overscan margin (#29)
+    h.putStr("dolly-seg-cache-v9"); // v9: schema v0.4 (clip in/rate, crops, opacity, screen plates, looks)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1695,6 +1695,7 @@ fn computeSegmentCacheKey(
 
             const eff_surf = obj.effectiveSurface(s.surface);
             h.putStr(obj.id);
+            h.putStr(obj.effectiveSpace().toString());
             h.putF32(obj.effectivePlaneWidth(s.stage));
             h.putF32(obj.effectiveCornerRadiusPx(s.stage, s.surface));
             h.putF32(obj.effectiveBezelMm(s.stage, s.surface));
@@ -1727,7 +1728,7 @@ fn computeSegmentCacheKey(
         var frame_idx = seg_start;
         while (frame_idx < seg_end) : (frame_idx += 1) {
             const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
             hashEvaluatedFrameBase(&h, &eval);
             hashEvaluatedObjects(&h, objs, t, obj_used);
 
@@ -1741,7 +1742,7 @@ fn computeSegmentCacheKey(
                         @intCast(k),
                         shutter_samples,
                     );
-                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    const sub_eval = timeline_mod.evaluateWithAspects(s, tk, frame_idx, plane_aspect, media.object_aspects);
                     hashEvaluatedFrameBase(&h, &sub_eval);
                     hashEvaluatedObjects(&h, objs, tk, obj_used);
                 }
@@ -1755,6 +1756,8 @@ fn computeSegmentCacheKey(
                 h.putU64(si);
                 h.putBool(video_source.isVideoPath(obj.states[si].source));
                 h.putF64(obj.states[si].t_sec);
+                h.putF64(obj.states[si].effectiveInSec());
+                h.putF64(obj.states[si].effectiveRate());
                 h.putBytes(&scene_file_hashes.objects[oi].states[si]);
             }
         }
@@ -1769,7 +1772,7 @@ fn computeSegmentCacheKey(
         var frame_idx = seg_start;
         while (frame_idx < seg_end) : (frame_idx += 1) {
             const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
             hashEvaluatedFrame(&h, &eval, used_states);
 
             if (shutter_samples > 1) {
@@ -1782,18 +1785,20 @@ fn computeSegmentCacheKey(
                         @intCast(k),
                         shutter_samples,
                     );
-                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    const sub_eval = timeline_mod.evaluateWithAspects(s, tk, frame_idx, plane_aspect, media.object_aspects);
                     hashEvaluatedFrame(&h, &sub_eval, used_states);
                 }
             }
         }
 
-        // Hash active state media content hashes + video start times (`t_sec`) in deterministic order.
+        // Hash active state media content hashes + video timing (`t_sec`, `in_sec`, `rate`) in deterministic order.
         for (used_states, 0..) |used, idx| {
             if (!used) continue;
             h.putU64(idx);
             h.putBool(video_source.isVideoPath(s.states[idx].source));
             h.putF64(s.states[idx].t_sec);
+            h.putF64(s.states[idx].effectiveInSec());
+            h.putF64(s.states[idx].effectiveRate());
             h.putBytes(&scene_file_hashes.legacy_states[idx]);
         }
     }
@@ -1829,8 +1834,9 @@ fn computeSegmentCacheKey(
         } else {
             h.putBool(false);
         }
+        h.putStr(s.lens.focus_object orelse "");
         h.putU64(s.keyframes.len);
-        for (s.keyframes) |kf| {
+        for (s.keyframes) |*kf| {
             h.putF64(kf.t_sec);
             h.putStr(kf.easing);
             if (kf.bezier) |b| {
@@ -1848,8 +1854,11 @@ fn computeSegmentCacheKey(
             } else {
                 h.putBool(false);
             }
-            if (kf.overrides) |ov| {
+            // Named looks are hashed by the values they resolve to, not by id.
+            if (kf.overrides != null or kf.look != null) {
+                const ov = s.effectiveOverrides(kf);
                 h.putBool(true);
+                h.putStr(ov.focus_object orelse "");
                 h.putBool(ov.focus_distance_m != null);
                 if (ov.focus_distance_m) |v| h.putF32(v);
                 h.putBool(ov.focus_point_uv != null);
@@ -1914,6 +1923,8 @@ fn hashEvaluatedObjects(h: *CacheHasher, objs: []const stage_mod.StageObject, t:
         const oe = timeline_mod.evaluateObject(obj, t);
         h.putVec3(oe.pose.position);
         h.putVec3(oe.pose.rotation_deg);
+        for (oe.uv_rect) |v| h.putF32(v);
+        h.putF32(oe.opacity);
         h.putU64(oe.curr_state_idx);
         h.putU64(oe.next_state_idx);
         h.putF32(oe.transition_mix);

@@ -38,6 +38,11 @@ pub fn stateLocalTime(stage_t_sec: f64, state_t_sec: f64) f64 {
     return @max(0.0, stage_t_sec - state_t_sec);
 }
 
+/// Clip time shown by `st` at stage time `stage_t_sec`: `in_sec + max(0, t - t_sec) * rate`.
+pub fn stateLocalTimeForState(stage_t_sec: f64, st: *const stage_mod.UiState) f64 {
+    return st.effectiveInSec() + stateLocalTime(stage_t_sec, st.t_sec) * st.effectiveRate();
+}
+
 /// Converts a state-local timestamp into a deterministic 0-based frame index at `target_fps`.
 pub fn videoFrameIndex(local_t_sec: f64, target_fps: f64) u64 {
     const fps = @max(1.0, target_fps);
@@ -418,6 +423,8 @@ pub const PngMovIndex = struct {
         if (allow_skip_same and self.last_decoded_hash == pkt_hash) {
             return .{ .content_key = pkt_hash, .reused_previous = true };
         }
+        // Cleared first: a failed decode may leave `dst_rgba` partly overwritten.
+        self.last_decoded_hash = null;
         try png_io.loadPngFromMemoryInto(slice, self.info.width, self.info.height, dst_rgba);
         self.last_decoded_hash = pkt_hash;
         return .{ .content_key = pkt_hash, .reused_previous = false };
@@ -426,7 +433,7 @@ pub const PngMovIndex = struct {
 
 /// Byte-bounded CPU LRU cache of decoded RGBA8 frames for snappy interactive Studio scrubbing.
 pub const FrameLruCache = struct {
-    pub const MAX_BYTES: usize = 128 * 1024 * 1024; // 128 MiB per video slot (~4 4K frames, ~16 1080p frames)
+    pub const MAX_BYTES: usize = 128 * 1024 * 1024; // 128 MiB per clip (~4 4K frames, ~16 1080p frames)
     pub const MAX_ENTRIES: usize = 32;
 
     pub const Entry = struct {
@@ -647,23 +654,270 @@ pub const VideoStream = struct {
     }
 };
 
-const VideoStateSlot = struct {
-    path: []u8,
-    info: VideoInfo,
-    streaming: bool,
-    png_index: ?PngMovIndex = null,
+/// One GPU texture of a clip, holding one decoded frame.
+const ClipFrame = struct {
+    tex: tex_mod.UiTexture,
+    /// Sequential `ffmpeg` decoder feeding this texture (clips without a `PngMovIndex` only). Each
+    /// texture has its own so states playing one clip at different times never fight over a seek.
     stream: ?VideoStream = null,
+    uploaded_frame: ?u64 = null,
+    content_key: ?u64 = null,
+    /// `MediaPool.update_id` that last selected this texture; it must not be overwritten until the
+    /// next update because another state draws it in the same frame.
+    used_by_update: u64 = 0,
+    /// A state decodes into this texture by preference.
+    has_home: bool = false,
+};
+
+/// One video file, opened once however many states and objects show it.
+pub const VideoClip = struct {
+    path: []u8,
+    dilate_rgb: bool,
+    streaming: bool,
+    stream_fps: u32,
+    caps: gl_mod.GlCaps,
+    info: VideoInfo,
+    png_index: ?PngMovIndex = null,
+    /// Holds the frame `png_index` decoded last.
     scratch_buf: ?[]u8 = null,
     lru: ?FrameLruCache = null,
-    last_uploaded_frame: ?u64 = null,
-    last_content_key: ?u64 = null,
+    /// One texture per distinct frame on screen at once (never empty).
+    frames: std.ArrayList(ClipFrame) = .empty,
 
-    fn deinit(self: *VideoStateSlot, allocator: std.mem.Allocator) void {
+    fn open(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        caps: gl_mod.GlCaps,
+        stream_fps: u32,
+        streaming: bool,
+        dilate_rgb: bool,
+    ) !*VideoClip {
+        const info = try probeVideo(allocator, path);
+        const self = try allocator.create(VideoClip);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .path = try allocator.dupe(u8, path),
+            .dilate_rgb = dilate_rgb,
+            .streaming = streaming,
+            .stream_fps = stream_fps,
+            .caps = caps,
+            .info = info,
+        };
+        errdefer self.release(allocator, true);
+
+        // Fast zero-spawn path for lossless all-intra PNG-in-MOV/MKV clips
+        if (info.is_png_codec) {
+            if (PngMovIndex.init(allocator, path, info)) |idx| {
+                self.png_index = idx;
+                self.scratch_buf = try allocator.alloc(u8, info.frameBytes());
+            } else |_| {}
+        }
+        if (!streaming) self.lru = FrameLruCache.init(allocator, info.frameBytes());
+        _ = try self.addFrame(allocator);
+        return self;
+    }
+
+    fn release(self: *VideoClip, allocator: std.mem.Allocator, gl_valid: bool) void {
+        for (self.frames.items) |*f| {
+            if (f.stream) |*st| st.deinit();
+            if (gl_valid) f.tex.deinit();
+        }
+        self.frames.deinit(allocator);
         if (self.png_index) |*pi| pi.deinit();
-        if (self.stream) |*st| st.deinit();
         if (self.scratch_buf) |b| allocator.free(b);
         if (self.lru) |*c| c.deinit();
         allocator.free(self.path);
+    }
+
+    fn addFrame(self: *VideoClip, allocator: std.mem.Allocator) !usize {
+        try self.frames.ensureUnusedCapacity(allocator, 1);
+        var frame = ClipFrame{ .tex = try tex_mod.UiTexture.initStorage(self.info.width, self.info.height, self.caps) };
+        errdefer frame.tex.deinit();
+        if (self.png_index == null) {
+            frame.stream = try VideoStream.init(allocator, self.path, self.info, self.stream_fps);
+        }
+        self.frames.appendAssumeCapacity(frame);
+        return self.frames.items.len - 1;
+    }
+
+    /// Source frame index shown at clip time `local_t`.
+    fn targetFrame(self: *const VideoClip, local_t: f64) u64 {
+        if (self.png_index) |*pi| return @intCast(pi.packetIndexForLocalTime(local_t));
+        return videoFrameIndex(local_t, @floatFromInt(self.stream_fps));
+    }
+};
+
+fn textureAspect(tex: tex_mod.UiTexture) f32 {
+    return @as(f32, @floatFromInt(tex.width)) / @max(1.0, @as(f32, @floatFromInt(tex.height)));
+}
+
+/// A state's view of a pooled `VideoClip`.
+const VideoStateRef = struct {
+    clip: *VideoClip,
+    /// Texture this state decodes into when no other texture already holds its frame.
+    home: ?usize = null,
+    /// Texture holding this state's current frame.
+    active: usize = 0,
+};
+
+/// Owns every state texture and video decoder of a scene, keyed by file, so objects cropping the
+/// same page or clip share one probe, one frame index, one decode and one upload per frame.
+/// Heap-allocated by its owner because `StateMediaSet`s hold a pointer to it.
+pub const MediaPool = struct {
+    const StillImage = struct {
+        path: []u8,
+        dilate_rgb: bool,
+        tex: tex_mod.UiTexture,
+    };
+
+    allocator: std.mem.Allocator,
+    clips: std.ArrayList(*VideoClip) = .empty,
+    images: std.ArrayList(StillImage) = .empty,
+    update_id: u64 = 0,
+    /// Frames decoded (or read back from the CPU cache) and uploaded to a texture.
+    upload_count: u64 = 0,
+
+    fn create(allocator: std.mem.Allocator) !*MediaPool {
+        const self = try allocator.create(MediaPool);
+        self.* = .{ .allocator = allocator };
+        return self;
+    }
+
+    fn destroy(self: *MediaPool, gl_valid: bool) void {
+        const allocator = self.allocator;
+        for (self.clips.items) |clip| {
+            clip.release(allocator, gl_valid);
+            allocator.destroy(clip);
+        }
+        self.clips.deinit(allocator);
+        for (self.images.items) |*img| {
+            if (gl_valid) img.tex.deinit();
+            allocator.free(img.path);
+        }
+        self.images.deinit(allocator);
+        allocator.destroy(self);
+    }
+
+    /// Starts one frame's worth of state updates. Textures selected before this may be reused.
+    fn beginUpdate(self: *MediaPool) void {
+        self.update_id += 1;
+    }
+
+    fn acquireImage(self: *MediaPool, path: []const u8, caps: gl_mod.GlCaps, dilate_rgb: bool) !tex_mod.UiTexture {
+        for (self.images.items) |*img| {
+            if (img.dilate_rgb == dilate_rgb and std.mem.eql(u8, img.path, path)) return img.tex;
+        }
+        try self.images.ensureUnusedCapacity(self.allocator, 1);
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        const tex = try tex_mod.UiTexture.uploadFromPngWithOptions(self.allocator, path, caps, dilate_rgb);
+        self.images.appendAssumeCapacity(.{ .path = path_copy, .dilate_rgb = dilate_rgb, .tex = tex });
+        return tex;
+    }
+
+    fn acquireClip(
+        self: *MediaPool,
+        path: []const u8,
+        caps: gl_mod.GlCaps,
+        stream_fps: u32,
+        streaming: bool,
+        dilate_rgb: bool,
+    ) !*VideoClip {
+        for (self.clips.items) |clip| {
+            if (clip.dilate_rgb == dilate_rgb and clip.streaming == streaming and
+                clip.stream_fps == stream_fps and std.mem.eql(u8, clip.path, path)) return clip;
+        }
+        try self.clips.ensureUnusedCapacity(self.allocator, 1);
+        const clip = try VideoClip.open(self.allocator, path, caps, stream_fps, streaming, dilate_rgb);
+        self.clips.appendAssumeCapacity(clip);
+        return clip;
+    }
+
+    /// Points `ref` at a texture holding the clip frame for `local_t`, decoding only when no
+    /// texture of the clip already holds that frame.
+    fn resolveFrame(self: *MediaPool, ref: *VideoStateRef, local_t: f64) !tex_mod.UiTexture {
+        const clip = ref.clip;
+        const target = clip.targetFrame(local_t);
+
+        // Prefer the state's own texture so an unchanged frame keeps its texture id.
+        const own = ref.home orelse ref.active;
+        if (clip.frames.items[own].uploaded_frame == target) return self.select(ref, own);
+        for (clip.frames.items, 0..) |*f, i| {
+            if (f.uploaded_frame == target) return self.select(ref, i);
+        }
+
+        const dst = try self.textureForDecode(ref);
+        try self.decodeInto(clip, &clip.frames.items[dst], target, local_t);
+        return self.select(ref, dst);
+    }
+
+    fn select(self: *MediaPool, ref: *VideoStateRef, idx: usize) tex_mod.UiTexture {
+        const frame = &ref.clip.frames.items[idx];
+        frame.used_by_update = self.update_id;
+        ref.active = idx;
+        return frame.tex;
+    }
+
+    /// The state's own texture unless another state is drawing it this frame; otherwise a texture
+    /// nobody owns, or a new one. Bounded by the number of states sharing the clip.
+    fn textureForDecode(self: *MediaPool, ref: *VideoStateRef) !usize {
+        const clip = ref.clip;
+        if (ref.home) |h| {
+            if (clip.frames.items[h].used_by_update != self.update_id) return h;
+        } else {
+            for (clip.frames.items, 0..) |*f, i| {
+                if (f.has_home or f.used_by_update == self.update_id) continue;
+                f.has_home = true;
+                ref.home = i;
+                return i;
+            }
+        }
+        // Home is borrowed this frame by a state showing the frame it still holds.
+        if (ref.home != null) {
+            for (clip.frames.items, 0..) |*f, i| {
+                if (!f.has_home and f.used_by_update != self.update_id) return i;
+            }
+        }
+        const added = try clip.addFrame(self.allocator);
+        if (ref.home == null) {
+            clip.frames.items[added].has_home = true;
+            ref.home = added;
+        }
+        return added;
+    }
+
+    fn decodeInto(self: *MediaPool, clip: *VideoClip, frame: *ClipFrame, target: u64, local_t: f64) !void {
+        if (clip.lru) |*cache| {
+            if (cache.get(target)) |entry| {
+                return self.upload(frame, target, entry.content_key, entry.pixels);
+            }
+        }
+        if (clip.png_index) |*pi| {
+            const buf = clip.scratch_buf.?;
+            const dec = try pi.decodePacketInto(@intCast(target), buf, true);
+            try self.upload(frame, target, dec.content_key, buf);
+            if (!dec.reused_previous) {
+                if (clip.lru) |*cache| cache.put(target, dec.content_key, buf) catch {};
+            }
+            return;
+        }
+        const stream = &frame.stream.?;
+        const bytes = try stream.frameForLocalTimeEx(local_t, !clip.streaming);
+        const content_key = stream.current_frame_idx;
+        try self.upload(frame, target, content_key, bytes);
+        if (clip.lru) |*cache| cache.put(target, content_key, bytes) catch {};
+    }
+
+    /// Uploads unless the texture already shows the same content (held UI frames).
+    fn upload(self: *MediaPool, frame: *ClipFrame, target: u64, content_key: u64, rgba: []const u8) !void {
+        if (frame.content_key != content_key) {
+            frame.uploaded_frame = null;
+            frame.content_key = null;
+            try frame.tex.updateRgba(rgba);
+            self.upload_count += 1;
+        }
+        frame.uploaded_frame = target;
+        frame.content_key = content_key;
     }
 };
 
@@ -672,9 +926,12 @@ const VideoStateSlot = struct {
 /// and `dolly open` (`viewport_bridge`).
 pub const StateMediaSet = struct {
     allocator: std.mem.Allocator,
+    /// Texture currently shown by each state. Borrowed from `pool`; never delete these directly.
     textures: []tex_mod.UiTexture = &.{},
-    videos: []?VideoStateSlot = &.{},
-    stream_fps: u32 = 60,
+    videos: []?VideoStateRef = &.{},
+    pool: ?*MediaPool = null,
+    /// Set when this set was created on its own instead of inside a `SceneMediaSet`.
+    owns_pool: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -684,11 +941,15 @@ pub const StateMediaSet = struct {
         stage_fps: u32,
         streaming: bool,
     ) !StateMediaSet {
-        return initWithOptions(allocator, project_dir, states, caps, stage_fps, streaming, false);
+        const pool = try MediaPool.create(allocator);
+        errdefer pool.destroy(true);
+        var self = try initInPool(pool, project_dir, states, caps, stage_fps, streaming, false);
+        self.owns_pool = true;
+        return self;
     }
 
-    pub fn initWithOptions(
-        allocator: std.mem.Allocator,
+    fn initInPool(
+        pool: *MediaPool,
         project_dir: []const u8,
         states: []const stage_mod.UiState,
         caps: gl_mod.GlCaps,
@@ -696,104 +957,55 @@ pub const StateMediaSet = struct {
         streaming: bool,
         dilate_transparent_rgb: bool,
     ) !StateMediaSet {
-        var self = StateMediaSet{
-            .allocator = allocator,
-            .textures = try allocator.alloc(tex_mod.UiTexture, states.len),
-            .videos = try allocator.alloc(?VideoStateSlot, states.len),
-            .stream_fps = @max(@as(u32, 1), stage_fps),
-        };
-        @memset(self.videos, null);
-        var loaded_tex: usize = 0;
-        errdefer {
-            for (self.textures[0..loaded_tex]) |*t| t.deinit();
-            for (self.videos) |*v| {
-                if (v.*) |*slot| slot.deinit(allocator);
-            }
-            allocator.free(self.textures);
-            allocator.free(self.videos);
-        }
+        const allocator = pool.allocator;
+        const textures = try allocator.alloc(tex_mod.UiTexture, states.len);
+        errdefer allocator.free(textures);
+        const videos = try allocator.alloc(?VideoStateRef, states.len);
+        errdefer allocator.free(videos);
+        @memset(videos, null);
 
         for (states, 0..) |st, i| {
             const full_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, st.source });
             defer allocator.free(full_path);
 
             if (isVideoPath(st.source)) {
-                const info = try probeVideo(allocator, full_path);
-                var tex = try tex_mod.UiTexture.initStorage(info.width, info.height, caps);
-                errdefer tex.deinit();
-
-                const path_copy = try allocator.dupe(u8, full_path);
-                errdefer allocator.free(path_copy);
-
-                var slot = VideoStateSlot{
-                    .path = path_copy,
-                    .info = info,
-                    .streaming = streaming,
-                };
-                // Fast zero-spawn path for lossless all-intra PNG-in-MOV/MKV clips
-                if (info.is_png_codec) {
-                    if (PngMovIndex.init(allocator, full_path, info)) |idx| {
-                        slot.png_index = idx;
-                        slot.scratch_buf = try allocator.alloc(u8, info.frameBytes());
-                    } else |_| {}
-                }
-                if (slot.png_index == null) {
-                    slot.stream = try VideoStream.init(allocator, full_path, info, self.stream_fps);
-                }
-                if (!streaming) {
-                    slot.lru = FrameLruCache.init(allocator, info.frameBytes());
-                }
-
-                self.textures[i] = tex;
-                self.videos[i] = slot;
-                loaded_tex += 1;
+                const clip = try pool.acquireClip(full_path, caps, @max(@as(u32, 1), stage_fps), streaming, dilate_transparent_rgb);
+                videos[i] = .{ .clip = clip };
+                textures[i] = clip.frames.items[0].tex;
             } else {
-                self.textures[i] = try tex_mod.UiTexture.uploadFromPngWithOptions(allocator, full_path, caps, dilate_transparent_rgb);
-                loaded_tex += 1;
+                textures[i] = try pool.acquireImage(full_path, caps, dilate_transparent_rgb);
             }
 
-            if (i > 0) {
-                const asp0 = @as(f32, @floatFromInt(self.textures[0].width)) /
-                    @max(1.0, @as(f32, @floatFromInt(self.textures[0].height)));
-                const aspi = @as(f32, @floatFromInt(self.textures[i].width)) /
-                    @max(1.0, @as(f32, @floatFromInt(self.textures[i].height)));
-                if (@abs(aspi - asp0) > 0.02) {
-                    std.log.err("State '{s}' aspect ({d}x{d}) does not match state 0 ({d}x{d}).", .{
-                        st.id,
-                        self.textures[i].width,
-                        self.textures[i].height,
-                        self.textures[0].width,
-                        self.textures[0].height,
-                    });
-                    return error.MismatchedStateDimensions;
-                }
+            if (i > 0 and @abs(textureAspect(textures[i]) - textureAspect(textures[0])) > 0.02) {
+                std.log.err("State '{s}' aspect ({d}x{d}) does not match state 0 ({d}x{d}).", .{
+                    st.id,
+                    textures[i].width,
+                    textures[i].height,
+                    textures[0].width,
+                    textures[0].height,
+                });
+                return error.MismatchedStateDimensions;
             }
         }
 
-        return self;
+        return .{ .allocator = allocator, .textures = textures, .videos = videos, .pool = pool };
     }
 
     pub fn deinit(self: *StateMediaSet, gl_valid: bool) void {
-        if (self.textures.len > 0) {
-            if (gl_valid) {
-                for (self.textures) |*t| t.deinit();
-            }
-            self.allocator.free(self.textures);
-            self.textures = &.{};
+        if (self.textures.len > 0) self.allocator.free(self.textures);
+        if (self.videos.len > 0) self.allocator.free(self.videos);
+        self.textures = &.{};
+        self.videos = &.{};
+        if (self.owns_pool) {
+            if (self.pool) |pool| pool.destroy(gl_valid);
         }
-        if (self.videos.len > 0) {
-            for (self.videos) |*v| {
-                if (v.*) |*slot| slot.deinit(self.allocator);
-            }
-            self.allocator.free(self.videos);
-            self.videos = &.{};
-        }
+        self.pool = null;
+        self.owns_pool = false;
     }
 
     pub fn planeAspect(self: *const StateMediaSet) f32 {
         if (self.textures.len == 0) return 16.0 / 9.0;
-        return @as(f32, @floatFromInt(self.textures[0].width)) /
-            @max(1.0, @as(f32, @floatFromInt(self.textures[0].height)));
+        return textureAspect(self.textures[0]);
     }
 
     pub fn hasVideoStates(self: *const StateMediaSet) bool {
@@ -808,8 +1020,9 @@ pub const StateMediaSet = struct {
     /// Held-Time 4K skips Passes 1–3 automatically.
     pub fn uploadedContentKey(self: *const StateMediaSet, idx: usize) ?u64 {
         if (idx >= self.videos.len) return null;
-        const slot = self.videos[idx] orelse return null;
-        return slot.last_content_key orelse slot.last_uploaded_frame;
+        const ref = self.videos[idx] orelse return null;
+        const frame = &ref.clip.frames.items[ref.active];
+        return frame.content_key orelse frame.uploaded_frame;
     }
 
     /// Ensures any video textures referenced by `eval` (`curr_state_idx`, plus `next_state_idx`
@@ -819,10 +1032,11 @@ pub const StateMediaSet = struct {
         states: []const stage_mod.UiState,
         eval: *const timeline_mod.EvaluatedFrame,
     ) !void {
+        if (self.owns_pool) self.pool.?.beginUpdate();
         try self.updateForStateSelection(states, eval.curr_state_idx, eval.next_state_idx, eval.transition_mix, eval.time_sec);
     }
 
-    pub fn updateForStateSelection(
+    fn updateForStateSelection(
         self: *StateMediaSet,
         states: []const stage_mod.UiState,
         curr_idx: usize,
@@ -847,63 +1061,8 @@ pub const StateMediaSet = struct {
         stage_t_sec: f64,
     ) !void {
         if (idx >= self.videos.len or idx >= states.len) return;
-        const slot = &(self.videos[idx] orelse return);
-        const local_t = stateLocalTime(stage_t_sec, states[idx].t_sec);
-
-        if (slot.png_index) |*pi| {
-            const pkt_idx = pi.packetIndexForLocalTime(local_t);
-            const target_frame: u64 = @intCast(pkt_idx);
-            if (slot.last_uploaded_frame == target_frame) return;
-
-            if (slot.lru) |*cache| {
-                if (cache.get(target_frame)) |entry| {
-                    if (slot.last_content_key != entry.content_key) {
-                        try self.textures[idx].updateRgba(entry.pixels);
-                    }
-                    slot.last_uploaded_frame = target_frame;
-                    slot.last_content_key = entry.content_key;
-                    return;
-                }
-            }
-
-            const buf = slot.scratch_buf.?;
-            const allow_skip = slot.last_content_key != null;
-            const dec = try pi.decodePacketInto(pkt_idx, buf, allow_skip);
-            if (!dec.reused_previous or slot.last_content_key != dec.content_key) {
-                if (!dec.reused_previous) {
-                    try self.textures[idx].updateRgba(buf);
-                    if (slot.lru) |*cache| {
-                        cache.put(target_frame, dec.content_key, buf) catch {};
-                    }
-                }
-            }
-            slot.last_uploaded_frame = target_frame;
-            slot.last_content_key = dec.content_key;
-            return;
-        }
-
-        const target_frame = videoFrameIndex(local_t, @floatFromInt(self.stream_fps));
-        if (slot.last_uploaded_frame == target_frame) return;
-
-        if (slot.lru) |*cache| {
-            if (cache.get(target_frame)) |entry| {
-                try self.textures[idx].updateRgba(entry.pixels);
-                slot.last_uploaded_frame = target_frame;
-                slot.last_content_key = entry.content_key;
-                return;
-            }
-        }
-
-        const bytes = try slot.stream.?.frameForLocalTimeEx(local_t, !slot.streaming);
-        const content_key = slot.stream.?.current_frame_idx;
-        if (slot.last_content_key != content_key) {
-            try self.textures[idx].updateRgba(bytes);
-        }
-        if (slot.lru) |*cache| {
-            cache.put(target_frame, content_key, bytes) catch {};
-        }
-        slot.last_uploaded_frame = target_frame;
-        slot.last_content_key = content_key;
+        const ref = &(self.videos[idx] orelse return);
+        self.textures[idx] = try self.pool.?.resolveFrame(ref, stateLocalTimeForState(stage_t_sec, &states[idx]));
     }
 };
 
@@ -912,8 +1071,8 @@ pub const ObjectMedia = struct {
     states: StateMediaSet,
     mask: ?tex_mod.UiTexture = null,
 
-    pub fn init(
-        allocator: std.mem.Allocator,
+    fn init(
+        pool: *MediaPool,
         project_dir: []const u8,
         states: []const stage_mod.UiState,
         alpha_mode: stage_mod.AlphaMode,
@@ -922,8 +1081,9 @@ pub const ObjectMedia = struct {
         stage_fps: u32,
         streaming: bool,
     ) !ObjectMedia {
+        const allocator = pool.allocator;
         const dilate = alpha_mode == .texture_alpha;
-        var st_media = try StateMediaSet.initWithOptions(allocator, project_dir, states, caps, stage_fps, streaming, dilate);
+        var st_media = try StateMediaSet.initInPool(pool, project_dir, states, caps, stage_fps, streaming, dilate);
         errdefer st_media.deinit(true);
 
         var mask_tex: ?tex_mod.UiTexture = null;
@@ -949,11 +1109,14 @@ pub const ObjectMedia = struct {
 };
 
 /// Scene-wide media manager supporting both legacy single-plane stages (`s.objects == null`)
-/// and v0.3 multi-object stages (`s.objects != null`).
+/// and multi-object stages (`s.objects != null`). All objects share one `MediaPool`.
 pub const SceneMediaSet = struct {
     allocator: std.mem.Allocator,
     legacy: ?ObjectMedia = null,
     objects: []ObjectMedia = &.{},
+    /// Source width/height per object, for `timeline.evaluateWithAspects`.
+    object_aspects: []f32 = &.{},
+    pool: ?*MediaPool = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -962,7 +1125,12 @@ pub const SceneMediaSet = struct {
         caps: gl_mod.GlCaps,
         streaming: bool,
     ) !SceneMediaSet {
+        const pool = try MediaPool.create(allocator);
+        errdefer pool.destroy(true);
+
         if (s.objects) |objs| {
+            const aspects = try allocator.alloc(f32, objs.len);
+            errdefer allocator.free(aspects);
             var arr = try allocator.alloc(ObjectMedia, objs.len);
             var loaded: usize = 0;
             errdefer {
@@ -971,7 +1139,7 @@ pub const SceneMediaSet = struct {
             }
             for (objs, 0..) |*obj, i| {
                 arr[i] = try ObjectMedia.init(
-                    allocator,
+                    pool,
                     project_dir,
                     obj.states,
                     obj.effectiveAlphaMode(s.surface),
@@ -981,16 +1149,18 @@ pub const SceneMediaSet = struct {
                     streaming,
                 );
                 loaded += 1;
+                aspects[i] = arr[i].states.planeAspect();
             }
             return .{
                 .allocator = allocator,
-                .legacy = null,
                 .objects = arr,
+                .object_aspects = aspects,
+                .pool = pool,
             };
         }
 
         const leg = try ObjectMedia.init(
-            allocator,
+            pool,
             project_dir,
             s.states,
             s.surface.effectiveAlphaMode(),
@@ -1002,7 +1172,7 @@ pub const SceneMediaSet = struct {
         return .{
             .allocator = allocator,
             .legacy = leg,
-            .objects = &.{},
+            .pool = pool,
         };
     }
 
@@ -1015,6 +1185,14 @@ pub const SceneMediaSet = struct {
             for (self.objects) |*om| om.deinit(gl_valid);
             self.allocator.free(self.objects);
             self.objects = &.{};
+        }
+        if (self.object_aspects.len > 0) {
+            self.allocator.free(self.object_aspects);
+            self.object_aspects = &.{};
+        }
+        if (self.pool) |pool| {
+            pool.destroy(gl_valid);
+            self.pool = null;
         }
     }
 
@@ -1040,10 +1218,14 @@ pub const SceneMediaSet = struct {
         s: *const stage_mod.Stage,
         eval: *const timeline_mod.EvaluatedFrame,
     ) !void {
+        if (self.pool) |pool| pool.beginUpdate();
         if (s.objects) |objs| {
+            // Shutter subframes can show an object that is hidden at the frame's own time.
+            const skip_hidden = s.film.effectiveShutterSamples() <= 1;
             for (objs, 0..) |*obj, i| {
                 if (i >= self.objects.len) break;
                 const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+                if (skip_hidden and !oe.isVisible()) continue;
                 try self.objects[i].states.updateForStateSelection(
                     obj.states,
                     oe.curr_state_idx,

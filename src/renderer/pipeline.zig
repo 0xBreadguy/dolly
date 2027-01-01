@@ -415,6 +415,18 @@ pub fn resolveOverscanPx(
     return @min(m_raw, max_margin);
 }
 
+/// Half a source texel expressed in panel uv, so bilinear taps at a crop's border don't pull in
+/// neighbouring page content. Zero for the full texture, where `CLAMP_TO_EDGE` does that job.
+fn cropUvInset(uv_rect: [4]f32, tex: tex_mod.UiTexture) [2]f32 {
+    if (stage_mod.isFullUvRect(uv_rect)) return .{ 0.0, 0.0 };
+    const tex_w: f32 = @floatFromInt(@max(@as(u32, 1), tex.width));
+    const tex_h: f32 = @floatFromInt(@max(@as(u32, 1), tex.height));
+    return .{
+        @min(0.5, 0.5 / (tex_w * (uv_rect[2] - uv_rect[0]))),
+        @min(0.5, 0.5 / (tex_h * (uv_rect[3] - uv_rect[1]))),
+    };
+}
+
 /// Fixed multi-pass GLES 3.1/3.2 / OpenGL 4.1 Core HDR Render Graph:
 /// Pass 1:   Scene HDR (RGBA16F RGB + Camera-space depth in Alpha, + R8 coverage MRT)
 /// Pass 2a:  16x16 Tile CoC classification (maxAbsCoc, maxNearCoc, hasPlane)
@@ -422,6 +434,7 @@ pub fn resolveOverscanPx(
 /// Pass 2c:  Tile-accelerated Golden-angle spiral DoF (IGN jitter + axial CA -> RGBA16F)
 /// Pass 3:   Dual-tier Bloom (1/4-res Karis prefilter + 1/4 & 1/8 tight separable Gaussian)
 /// Pass 4:   Filmic Composite & Grade (straight-alpha un-premultiply for transparent -> RGBA8)
+/// Pass 4b:  Screen-space plates (`space == "screen"`) over the graded film, in Film and Passes modes
 /// Pass 5:   Viewport Mode Router (Film | Stage 3D Director View + Gizmos | 3x2 Passes Grid)
 pub const Pipeline = struct {
     width: u32 = 0,
@@ -461,6 +474,8 @@ pub const Pipeline = struct {
     bloom_blur_prog: gl.GLuint = 0,
     comp_prog: gl.GLuint = 0,
     passes_prog: gl.GLuint = 0,
+    /// Linked on first use by stages with `space == "screen"` objects.
+    screen_plate_prog: gl.GLuint = 0,
     line_prog: gl.GLuint = 0,
 
     // FBOs & attachments
@@ -616,6 +631,7 @@ pub const Pipeline = struct {
             if (self.bloom_blur_prog != 0) gl.glDeleteProgram(self.bloom_blur_prog);
             if (self.comp_prog != 0) gl.glDeleteProgram(self.comp_prog);
             if (self.passes_prog != 0) gl.glDeleteProgram(self.passes_prog);
+            if (self.screen_plate_prog != 0) gl.glDeleteProgram(self.screen_plate_prog);
             if (self.line_prog != 0) gl.glDeleteProgram(self.line_prog);
         }
         self.* = .{};
@@ -725,57 +741,15 @@ pub const Pipeline = struct {
             base_surf.glass_reflectivity = eval.glass_reflectivity;
             for (objs, 0..) |*obj, oi| {
                 const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
-                const om = media.objects[oi];
-                const state_textures = om.states.textures;
-                const curr_tex = state_textures[oe.curr_state_idx];
-                const next_tex = state_textures[oe.next_state_idx];
+                // Screen plates never touch Passes 1-3; `hashScreenPlates` covers them for Pass 4.
+                const drawn = obj.effectiveSpace() == .world and oe.isVisible();
+                h13.putU64(oi);
+                h13.putBool(drawn);
+                if (!drawn) continue;
                 const eff_surf = obj.effectiveSurface(base_surf);
 
-                h13.putU64(oi);
                 for (oe.model) |mval| h13.putF32(mval);
-                h13.putU64(oe.curr_state_idx);
-                h13.putU32(curr_tex.id);
-                h13.putU32(curr_tex.width);
-                h13.putU32(curr_tex.height);
-                h13.putF32(oe.transition_mix);
-                h13.putU64(oe.next_state_idx);
-                h13.putU32(next_tex.id);
-                h13.putU32(next_tex.width);
-                h13.putU32(next_tex.height);
-
-                const curr_is_video = oe.curr_state_idx < obj.states.len and video_source.isVideoPath(obj.states[oe.curr_state_idx].source);
-                h13.putBool(curr_is_video);
-                if (curr_is_video) {
-                    if (!is_subframe) {
-                        if (om.states.videoFrameForState(oe.curr_state_idx)) |cf| {
-                            h13.putBool(true);
-                            h13.putU64(cf);
-                        } else {
-                            h13.putBool(false);
-                            h13.putF64(eval.time_sec);
-                        }
-                    } else {
-                        h13.putBool(false);
-                        h13.putF64(eval.time_sec);
-                    }
-                }
-                const next_active = oe.transition_mix > 0.001 and oe.next_state_idx < obj.states.len;
-                const next_is_video = next_active and video_source.isVideoPath(obj.states[oe.next_state_idx].source);
-                h13.putBool(next_is_video);
-                if (next_is_video) {
-                    if (!is_subframe) {
-                        if (om.states.videoFrameForState(oe.next_state_idx)) |nf| {
-                            h13.putBool(true);
-                            h13.putU64(nf);
-                        } else {
-                            h13.putBool(false);
-                            h13.putF64(eval.time_sec);
-                        }
-                    } else {
-                        h13.putBool(false);
-                        h13.putF64(eval.time_sec);
-                    }
-                }
+                hashObjectContent(h13, obj, &oe, &media.objects[oi], eval.time_sec, is_subframe);
 
                 h13.putF32(eff_surf.subpixel_strength);
                 h13.putF32(eff_surf.glass_reflectivity);
@@ -858,6 +832,59 @@ pub const Pipeline = struct {
         h13.putF32(eval.axial_ca);
     }
 
+    /// What an object shows: its crop, opacity, active textures and exact video frames.
+    fn hashObjectContent(
+        h: *OpticalHasher,
+        obj: *const stage_mod.StageObject,
+        oe: *const timeline_mod.EvaluatedObject,
+        om: *const video_source.ObjectMedia,
+        time_sec: f64,
+        is_subframe: bool,
+    ) void {
+        for (oe.uv_rect) |v| h.putF32(v);
+        h.putF32(oe.opacity);
+        h.putF32(oe.transition_mix);
+        const next_active = oe.transition_mix > 0.001 and oe.next_state_idx < obj.states.len;
+        for ([_]usize{ oe.curr_state_idx, oe.next_state_idx }, [_]bool{ oe.curr_state_idx < obj.states.len, next_active }) |si, active| {
+            const tex = om.states.textures[si];
+            h.putU64(si);
+            h.putU32(tex.id);
+            h.putU32(tex.width);
+            h.putU32(tex.height);
+            const is_video = active and video_source.isVideoPath(obj.states[si].source);
+            h.putBool(is_video);
+            if (!is_video) continue;
+            const frame_key: ?u64 = if (is_subframe) null else om.states.videoFrameForState(si);
+            h.putBool(frame_key != null);
+            if (frame_key) |k| h.putU64(k) else h.putF64(time_sec);
+        }
+    }
+
+    /// Everything `drawScreenPlates` reads, for the Pass 4 (finished frame) digest.
+    fn hashScreenPlates(
+        h: *OpticalHasher,
+        s: *const stage_mod.Stage,
+        media: *const video_source.SceneMediaSet,
+        time_sec: f64,
+    ) void {
+        const objs = s.objects orelse return;
+        for (objs, 0..) |*obj, oi| {
+            if (obj.effectiveSpace() != .screen) continue;
+            const oe = timeline_mod.evaluateObject(obj, time_sec);
+            if (!oe.isVisible()) continue;
+            const om = &media.objects[oi];
+            h.putU64(oi);
+            h.putVec3(oe.pose.position);
+            h.putF32(oe.pose.rotation_deg[2]);
+            h.putF32(obj.effectivePlaneWidth(s.stage));
+            h.putF32(obj.effectiveCornerRadiusPx(s.stage, s.surface));
+            h.putU32(obj.effectiveSurface(s.surface).virtual_resolution[1]);
+            h.putBool(obj.effectiveAlphaMode(s.surface) == .texture_alpha);
+            h.putU32(if (om.mask) |mt| mt.id else 0);
+            hashObjectContent(h, obj, &oe, om, time_sec, false);
+        }
+    }
+
     fn vec3EqBits(a: [3]f32, b: [3]f32) bool {
         return @as(u32, @bitCast(if (a[0] == 0.0) @as(f32, 0.0) else a[0])) == @as(u32, @bitCast(if (b[0] == 0.0) @as(f32, 0.0) else b[0])) and
             @as(u32, @bitCast(if (a[1] == 0.0) @as(f32, 0.0) else a[1])) == @as(u32, @bitCast(if (b[1] == 0.0) @as(f32, 0.0) else b[1])) and
@@ -893,9 +920,14 @@ pub const Pipeline = struct {
         if (!base_eq) return false;
         if (s.objects) |objs| {
             for (objs) |*obj| {
+                // Screen plates are composited after the shutter accumulation.
+                if (obj.effectiveSpace() == .screen) continue;
                 const oa = timeline_mod.evaluateObject(obj, a.time_sec);
                 const ob = timeline_mod.evaluateObject(obj, b.time_sec);
-                if (!vec3EqBits(oa.pose.position, ob.pose.position) or
+                if (!oa.isVisible() and !ob.isVisible()) continue;
+                if (!f32EqBits(oa.opacity, ob.opacity) or
+                    !std.mem.eql(f32, &oa.uv_rect, &ob.uv_rect) or
+                    !vec3EqBits(oa.pose.position, ob.pose.position) or
                     !vec3EqBits(oa.pose.rotation_deg, ob.pose.rotation_deg) or
                     oa.curr_state_idx != ob.curr_state_idx or
                     oa.next_state_idx != ob.next_state_idx or
@@ -977,6 +1009,7 @@ pub const Pipeline = struct {
             h13.putBool(true);
             h13.putU64(objs.len);
             for (objs, 0..) |*obj, oi| {
+                if (obj.effectiveSpace() == .screen) continue;
                 const om = media.objects[oi];
                 const state_textures = om.states.textures;
                 const eff_surf = obj.effectiveSurface(s.surface);
@@ -1063,7 +1096,7 @@ pub const Pipeline = struct {
                     @intCast(k),
                     shutter_samples,
                 );
-                sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
+                sub_evals[k] = timeline_mod.evaluateWithAspects(s, tk, eval.frame_index, plane_aspect, media.object_aspects);
                 if (k > 0 and !subframePass12Equal(s, &sub_evals[0], &sub_evals[k])) {
                     all_equal = false;
                 }
@@ -1097,6 +1130,7 @@ pub const Pipeline = struct {
         h4.putU32(s.meta.seed);
         h4.putI32(is_transparent);
         h4.putF32(aspect);
+        hashScreenPlates(&h4, s, media, eval.time_sec);
 
         return .{
             .pass13 = pass13,
@@ -1414,10 +1448,12 @@ pub const Pipeline = struct {
             for (objs, 0..) |*obj, oi| {
                 const om = media.objects[oi];
                 const tex0 = om.states.textures[0];
-                const o_asp = @as(f32, @floatFromInt(tex0.width)) / @max(1.0, @as(f32, @floatFromInt(tex0.height)));
-                obj_aspects[oi] = o_asp;
-
+                const tex_asp = @as(f32, @floatFromInt(tex0.width)) / @max(1.0, @as(f32, @floatFromInt(tex0.height)));
                 const oe = timeline_mod.evaluateObject(obj, sample_eval.time_sec);
+                const o_asp = stage_mod.croppedAspect(tex_asp, oe.uv_rect);
+                obj_aspects[oi] = o_asp;
+                if (obj.effectiveSpace() == .screen or !oe.isVisible()) continue;
+
                 const ow = obj.effectivePlaneWidth(s.stage);
                 const oh = ow / o_asp;
                 const mv = cam_mod.mulMat4F64ToF32(view, oe.model);
@@ -1457,6 +1493,9 @@ pub const Pipeline = struct {
                     .use_texture_alpha = obj.effectiveAlphaMode(s.surface) == .texture_alpha,
                     .surface = eff_surf,
                     .light_pool_intensity = lp_int,
+                    .uv_rect = oe.uv_rect,
+                    .uv_inset = cropUvInset(oe.uv_rect, om.states.textures[oe.curr_state_idx]),
+                    .opacity = oe.opacity,
                     .center_view_depth = center_depth,
                     .vbo_first = @intCast(vbo_cursor),
                     .vbo_count = @intCast(clipped.count),
@@ -1837,6 +1876,9 @@ pub const Pipeline = struct {
         use_texture_alpha: bool,
         surface: stage_mod.SurfaceSettings,
         light_pool_intensity: f32,
+        uv_rect: [4]f32 = stage_mod.FULL_UV_RECT,
+        uv_inset: [2]f32 = .{ 0.0, 0.0 },
+        opacity: f32 = 1.0,
         center_view_depth: f64,
         vbo_first: gl.GLint,
         vbo_count: gl.GLsizei,
@@ -1875,6 +1917,9 @@ pub const Pipeline = struct {
             setInt(prog, "uMaskTex", 2);
             setInt(prog, "uUseTextureAlpha", if (obj.use_texture_alpha) 1 else 0);
             setInt(prog, "uHasMask", if (obj.mask_tex != null) 1 else 0);
+            setVec4(prog, "uUvRect", obj.uv_rect);
+            setVec2(prog, "uUvInset", obj.uv_inset);
+            setFloat(prog, "uOpacity", obj.opacity);
         }
         setFloat(prog, "uTransitionMix", obj.transition_mix);
 
@@ -1894,6 +1939,135 @@ pub const Pipeline = struct {
         setFloat(prog, "uBezelNorm", obj.bezel_norm);
 
         gl.glDrawArrays(gl.GL_TRIANGLES, obj.vbo_first, obj.vbo_count);
+    }
+
+    const ScreenPlate = struct {
+        obj_idx: usize,
+        eval: timeline_mod.EvaluatedObject,
+    };
+
+    /// Pass 4b: draws visible `space == "screen"` objects into `final_fbo` after the grade, ordered
+    /// by `pose.position[2]` (higher on top, ties by object order). Plates bypass DoF, bloom, grade,
+    /// grain and shutter blur.
+    fn drawScreenPlates(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        media: *const video_source.SceneMediaSet,
+        time_sec: f64,
+        transparent: bool,
+    ) void {
+        const objs = s.objects orelse return;
+        var plates: [stage_mod.MAX_OBJECTS]ScreenPlate = undefined;
+        var count: usize = 0;
+        for (objs, 0..) |*obj, oi| {
+            if (obj.effectiveSpace() != .screen) continue;
+            const oe = timeline_mod.evaluateObject(obj, time_sec);
+            if (!oe.isVisible()) continue;
+            plates[count] = .{ .obj_idx = oi, .eval = oe };
+            count += 1;
+        }
+        if (count == 0) return;
+        // Insertion sort is stable, so equal z keeps object order.
+        std.sort.insertion(ScreenPlate, plates[0..count], {}, struct {
+            fn lessThan(_: void, a: ScreenPlate, b: ScreenPlate) bool {
+                return a.eval.pose.position[2] < b.eval.pose.position[2];
+            }
+        }.lessThan);
+
+        if (self.screen_plate_prog == 0) {
+            self.screen_plate_prog = shaders.compileProgram(shaders.SCREEN_PLATE_VERT, shaders.SCREEN_PLATE_FRAG, "screen_plate") catch |err| {
+                std.log.err("Failed to compile screen plate shader: {}", .{err});
+                return;
+            };
+        }
+        const prog = self.screen_plate_prog;
+        const w_f: f32 = @floatFromInt(self.width);
+        const h_f: f32 = @floatFromInt(self.height);
+
+        gl.glBindVertexArray(self.empty_vao);
+        gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+        gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glUseProgram(prog);
+        setInt(prog, "uFrameCurr", 0);
+        setInt(prog, "uFrameNext", 1);
+        setInt(prog, "uMaskTex", 2);
+        setInt(prog, "uDstTex", 3);
+        setInt(prog, "uStraightDst", if (transparent) 1 else 0);
+        if (transparent) {
+            gl.glDisable(gl.GL_BLEND);
+        } else {
+            gl.glEnable(gl.GL_BLEND);
+            gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        }
+
+        for (plates[0..count]) |*plate| {
+            const obj = &objs[plate.obj_idx];
+            const oe = &plate.eval;
+            const om = &media.objects[plate.obj_idx];
+            const tex0 = om.states.textures[0];
+            const curr_tex = om.states.textures[oe.curr_state_idx];
+            const next_tex = om.states.textures[oe.next_state_idx];
+            const tex_asp = @as(f32, @floatFromInt(tex0.width)) / @max(1.0, @as(f32, @floatFromInt(tex0.height)));
+
+            const plate_w = obj.effectivePlaneWidth(s.stage) * w_f;
+            const plate_h = plate_w / stage_mod.croppedAspect(tex_asp, oe.uv_rect);
+            if (!(plate_w > 0.0) or !(plate_h > 0.0)) continue;
+            const roll = oe.pose.rotation_deg[2] * (std.math.pi / 180.0);
+            const cos_r: f32 = if (roll == 0.0) 1.0 else @cos(roll);
+            const sin_r: f32 = if (roll == 0.0) 0.0 else @sin(roll);
+            const vres_h: f32 = @floatFromInt(@max(@as(u32, 1), obj.effectiveSurface(s.surface).virtual_resolution[1]));
+
+            if (transparent) {
+                // Straight-alpha OVER has to read the frame it writes, so sample a copy. `passes_tex`
+                // has the same size and format, and Pass 5 repaints it afterwards.
+                gl.glActiveTexture(gl.GL_TEXTURE3);
+                gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+                gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, self.final_fbo);
+                gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.passes_fbo);
+                gl.glBlitFramebuffer(
+                    0,
+                    0,
+                    @intCast(self.width),
+                    @intCast(self.height),
+                    0,
+                    0,
+                    @intCast(self.width),
+                    @intCast(self.height),
+                    gl.GL_COLOR_BUFFER_BIT,
+                    gl.GL_NEAREST,
+                );
+                gl.glBindTexture(gl.GL_TEXTURE_2D, self.passes_tex);
+            }
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
+
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex.id);
+            gl.glActiveTexture(gl.GL_TEXTURE1);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, next_tex.id);
+            gl.glActiveTexture(gl.GL_TEXTURE2);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, if (om.mask) |mt| mt.id else curr_tex.id);
+
+            setVec2(prog, "uCenter", .{ oe.pose.position[0], oe.pose.position[1] });
+            setVec2(prog, "uAxisX", .{ plate_w * cos_r / w_f, plate_w * sin_r / h_f });
+            setVec2(prog, "uAxisY", .{ -plate_h * sin_r / w_f, plate_h * cos_r / h_f });
+            setVec2(prog, "uInflate", .{ 1.0 + 2.0 / plate_w, 1.0 + 2.0 / plate_h });
+            setVec2(prog, "uPlatePx", .{ plate_w, plate_h });
+            setFloat(prog, "uCornerPx", obj.effectiveCornerRadiusPx(s.stage, s.surface) / vres_h * plate_h);
+            setVec4(prog, "uUvRect", oe.uv_rect);
+            setVec2(prog, "uUvInset", cropUvInset(oe.uv_rect, curr_tex));
+            setFloat(prog, "uOpacity", oe.opacity);
+            setFloat(prog, "uTransitionMix", oe.transition_mix);
+            setInt(prog, "uUseTextureAlpha", if (obj.effectiveAlphaMode(s.surface) == .texture_alpha) 1 else 0);
+            setInt(prog, "uHasMask", if (om.mask != null) 1 else 0);
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        }
+
+        gl.glDisable(gl.GL_BLEND);
+        for (0..4) |unit| {
+            gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+        }
+        gl.glActiveTexture(gl.GL_TEXTURE0);
     }
 
     pub fn renderSceneWithStageCam(
@@ -2002,7 +2176,7 @@ pub const Pipeline = struct {
                         @intCast(k),
                         shutter_samples,
                     );
-                    sub_evals[k] = timeline_mod.evaluate(s, tk, eval.frame_index, plane_aspect);
+                    sub_evals[k] = timeline_mod.evaluateWithAspects(s, tk, eval.frame_index, plane_aspect, media.object_aspects);
                     if (k > 0 and !subframePass12Equal(s, &sub_evals[0], &sub_evals[k])) {
                         all_equal = false;
                     }
@@ -2212,6 +2386,8 @@ pub const Pipeline = struct {
         setVec2(self.comp_prog, "uCropOffset", crop_offset);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
+        self.drawScreenPlates(s, media, eval.time_sec, is_transparent != 0);
+
         if (mode == .film) {
             gl.glBindVertexArray(0);
             return .{
@@ -2405,6 +2581,11 @@ fn setVec2(prog: gl.GLuint, name: [:0]const u8, v: [2]f32) void {
 fn setVec3(prog: gl.GLuint, name: [:0]const u8, v: [3]f32) void {
     const loc = gl.glGetUniformLocation(prog, name.ptr);
     if (loc >= 0) gl.glUniform3f(loc, v[0], v[1], v[2]);
+}
+
+fn setVec4(prog: gl.GLuint, name: [:0]const u8, v: [4]f32) void {
+    const loc = gl.glGetUniformLocation(prog, name.ptr);
+    if (loc >= 0) gl.glUniform4f(loc, v[0], v[1], v[2], v[3]);
 }
 
 fn setMat4(prog: gl.GLuint, name: [:0]const u8, m: *const cam_mod.Mat4) void {

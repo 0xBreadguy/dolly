@@ -127,6 +127,9 @@ const WINDOW_FRAG_BODY =
     \\uniform sampler2D uMaskTex;       // Optional linear GL_R8 cutout mask
     \\uniform int uUseTextureAlpha;     // 0=opaque, 1=texture_alpha
     \\uniform int uHasMask;             // 0=none, 1=multiply coverage by uMaskTex.r
+    \\uniform vec4 uUvRect;             // Source crop (u0, v0, u1, v1); (0, 0, 1, 1) = whole texture
+    \\uniform vec2 uUvInset;            // Half a source texel in panel uv when cropped, else 0
+    \\uniform float uOpacity;
     \\uniform int uPass;                // 0=single-object legacy, 1=multi interior depth, 2=multi over color, 3=multi edge depth
     \\uniform int uShowShadow;
     \\uniform vec3 uPlaneNormal;        // world-space plane normal (unit vector)
@@ -300,15 +303,21 @@ const WINDOW_FRAG_BODY =
     \\    vec2 dUdy = dFdy(vUv);
     \\
     \\#if WINDOW_MULTI
-    \\    vec2 clampedUv = clamp(vUv, vec2(0.0002), vec2(0.9998));
+    \\    // Corners, mask and the subpixel grid stay in panel uv; only source sampling is cropped.
+    \\    vec2 uvLo = max(vec2(0.0002), uUvInset);
+    \\    vec2 uvHi = min(vec2(0.9998), vec2(1.0) - uUvInset);
+    \\    vec2 uvSpan = uUvRect.zw - uUvRect.xy;
+    \\    vec2 dTdx = dUdx * uvSpan;
+    \\    vec2 dTdy = dUdy * uvSpan;
+    \\    vec2 clampedUv = mix(uUvRect.xy, uUvRect.zw, clamp(vUv, uvLo, uvHi));
     \\    float texAlpha = 1.0;
     \\    if (uUseTextureAlpha != 0) {
-    \\        float a0 = textureGrad(uFrameCurr, clampedUv, dUdx, dUdy).a;
-    \\        float a1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, clampedUv, dUdx, dUdy).a : a0;
+    \\        float a0 = textureGrad(uFrameCurr, clampedUv, dTdx, dTdy).a;
+    \\        float a1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, clampedUv, dTdx, dTdy).a : a0;
     \\        texAlpha = mix(a0, a1, uTransitionMix);
     \\    }
-    \\    float maskVal = (uHasMask != 0) ? textureGrad(uMaskTex, clampedUv, dUdx, dUdy).r : 1.0;
-    \\    float edgeAlpha = rectAlpha * texAlpha * maskVal;
+    \\    float maskVal = (uHasMask != 0) ? textureGrad(uMaskTex, clamp(vUv, vec2(0.0002), vec2(0.9998)), dUdx, dUdy).r : 1.0;
+    \\    float edgeAlpha = rectAlpha * texAlpha * maskVal * uOpacity;
     \\
     \\    // Multi-object depth-only prepass / edge-depth passes skip full surface shading.
     \\    if (uPass == 1) {
@@ -336,11 +345,10 @@ const WINDOW_FRAG_BODY =
     \\    // Snap sampling toward virtual pixel centers when magnified so each emitter cell is crisp
     \\    // while keeping continuous derivatives for clean hardware trilinear + anisotropic mip selection.
     \\    vec2 snappedUv = (floor(px) + 0.5) / uVirtualRes;
-    \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
-    \\
     \\#if WINDOW_MULTI
-    \\    vec4 tex0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy);
-    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy) : tex0;
+    \\    vec2 sampleUv = mix(uUvRect.xy, uUvRect.zw, clamp(mix(vUv, snappedUv, subpixelVis * 0.85), uvLo, uvHi));
+    \\    vec4 tex0 = textureGrad(uFrameCurr, sampleUv, dTdx, dTdy);
+    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dTdx, dTdy) : tex0;
     \\    vec3 rawLin;
     \\    if (uUseTextureAlpha != 0 && uTransitionMix > 0.001) {
     \\        float aMix = mix(tex0.a, tex1.a, uTransitionMix);
@@ -350,6 +358,7 @@ const WINDOW_FRAG_BODY =
     \\        rawLin = mix(tex0.rgb, tex1.rgb, uTransitionMix);
     \\    }
     \\#else
+    \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
     \\    vec3 lin0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy).rgb;
     \\    vec3 lin1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy).rgb : lin0;
     \\    vec3 rawLin = mix(lin0, lin1, uTransitionMix);
@@ -1293,6 +1302,86 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\    }
     \\
     \\    outColor = vec4(srgb, alpha);
+    \\}
+;
+
+/// Screen-space plate quad: two triangles from `gl_VertexID`, no vertex buffer.
+pub const SCREEN_PLATE_VERT = GLSL_HEADER ++
+    \\uniform vec2 uCenter;  // NDC
+    \\uniform vec2 uAxisX;   // NDC half-extent vectors (rolled, aspect-corrected)
+    \\uniform vec2 uAxisY;
+    \\uniform vec2 uInflate; // Extra margin for the anti-aliased edge, as a multiple of each half-extent
+    \\out vec2 vUv;          // Panel uv, v = 0 at the top
+    \\void main() {
+    \\    vec2 corner = vec2((gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4) ? 1.0 : -1.0,
+    \\                       (gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5) ? 1.0 : -1.0);
+    \\    corner *= uInflate;
+    \\    vUv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    \\    gl_Position = vec4(uCenter + uAxisX * corner.x + uAxisY * corner.y, 0.0, 1.0);
+    \\}
+;
+
+/// Composites one screen-space plate over the graded film, in display (sRGB) space like a design
+/// tool would. Opaque films use fixed-function blending; transparent films hold straight alpha,
+/// which needs the destination in the shader (`uDstTex`).
+pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++
+    \\in vec2 vUv;
+    \\uniform sampler2D uFrameCurr;
+    \\uniform sampler2D uFrameNext;
+    \\uniform sampler2D uMaskTex;
+    \\uniform sampler2D uDstTex;
+    \\uniform float uTransitionMix;
+    \\uniform int uUseTextureAlpha;
+    \\uniform int uHasMask;
+    \\uniform int uStraightDst;
+    \\uniform vec4 uUvRect;
+    \\uniform vec2 uUvInset;
+    \\uniform float uOpacity;
+    \\uniform vec2 uPlatePx;       // Plate size in output pixels
+    \\uniform float uCornerPx;
+    \\out vec4 outColor;
+    \\
+    \\vec3 linearToSrgb(vec3 lin) {
+    \\    vec3 c = clamp(lin, 0.0, 1.0);
+    \\    vec3 lo = c * 12.92;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    \\    return mix(lo, hi, step(vec3(0.0031308), c));
+    \\}
+    \\
+    \\void main() {
+    \\    vec2 dUdx = dFdx(vUv);
+    \\    vec2 dUdy = dFdy(vUv);
+    \\    vec2 span = uUvRect.zw - uUvRect.xy;
+    \\    vec2 uv = mix(uUvRect.xy, uUvRect.zw, clamp(vUv, uUvInset, vec2(1.0) - uUvInset));
+    \\    vec4 tex0 = textureGrad(uFrameCurr, uv, dUdx * span, dUdy * span);
+    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, uv, dUdx * span, dUdy * span) : tex0;
+    \\    vec3 lin = mix(tex0.rgb, tex1.rgb, uTransitionMix);
+    \\    float texAlpha = 1.0;
+    \\    if (uUseTextureAlpha != 0) {
+    \\        texAlpha = mix(tex0.a, tex1.a, uTransitionMix);
+    \\        if (uTransitionMix > 0.001 && texAlpha > 1e-4) {
+    \\            lin = mix(tex0.rgb * tex0.a, tex1.rgb * tex1.a, uTransitionMix) / texAlpha;
+    \\        }
+    \\    }
+    \\
+    \\    // One-pixel box-filtered edge: pixel-aligned plates stay perfectly sharp.
+    \\    float r = min(uCornerPx, 0.5 * min(uPlatePx.x, uPlatePx.y));
+    \\    vec2 q = abs((vUv - 0.5) * uPlatePx) - 0.5 * uPlatePx + vec2(r);
+    \\    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\    float cov = clamp(0.5 - d, 0.0, 1.0);
+    \\    float mask = (uHasMask != 0) ? textureGrad(uMaskTex, clamp(vUv, 0.0, 1.0), dUdx, dUdy).r : 1.0;
+    \\    float a = clamp(cov * texAlpha * mask * uOpacity, 0.0, 1.0);
+    \\    if (a <= 0.0) discard;
+    \\    vec3 srgb = linearToSrgb(lin);
+    \\
+    \\    if (uStraightDst != 0) {
+    \\        vec4 dst = texelFetch(uDstTex, ivec2(gl_FragCoord.xy), 0);
+    \\        float dstA = dst.a * (1.0 - a);
+    \\        float outA = a + dstA;
+    \\        outColor = vec4((srgb * a + dst.rgb * dstA) / max(outA, 1e-5), outA);
+    \\        return;
+    \\    }
+    \\    outColor = vec4(srgb, a);
     \\}
 ;
 

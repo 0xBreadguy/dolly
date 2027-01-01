@@ -9,6 +9,7 @@ const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
 const edit_mod = @import("../project/edit.zig");
+const audio_mod = @import("../audio/modulation.zig");
 
 pub const OpticalProbe = struct {
     uv: [2]f32,
@@ -83,6 +84,74 @@ pub fn probeAtUv(
         .depth_m = hit.distance_m,
         .hit_plane = hit.inside_plane,
     };
+}
+
+/// Objects at or below this opacity can't be clicked: nothing of them is on screen.
+pub const PICK_MIN_OPACITY: f32 = 0.001;
+
+/// What a click on the picture focuses on.
+pub const FocusPick = struct {
+    /// View depth of the clicked point.
+    distance_m: f32,
+    /// Point on the panel that was hit, or `null` when the click missed every panel.
+    uv: ?[2]f32,
+    /// Index into `s.objects` of the panel that was hit (`null` on single-plane stages).
+    object: ?usize,
+};
+
+/// Finds the frontmost visible panel under a viewport point. Screen plates have no depth and
+/// hidden objects aren't on screen, so neither can take focus. Flush panels tie in depth; the
+/// later one wins because the renderer draws it on top.
+pub fn pickFocus(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+    viewport_aspect: f32,
+    uv: [2]f32,
+) ?FocusPick {
+    if (s.objects) |objs| {
+        var best: ?FocusPick = null;
+        for (objs, 0..) |*obj, oi| {
+            if (obj.effectiveSpace() == .screen) continue;
+            const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+            if (oe.opacity <= PICK_MIN_OPACITY) continue;
+            const tex_aspect = if (oi < object_aspects.len) object_aspects[oi] else plane_aspect;
+            const ow = obj.effectivePlaneWidth(s.stage);
+            const oh = ow / stage_mod.croppedAspect(@max(0.1, tex_aspect), oe.uv_rect);
+            const hit = cam_mod.raycastTransformedPlane(
+                eval.camera_pos,
+                eval.camera_target,
+                eval.roll_deg,
+                eval.focal_length_mm,
+                viewport_aspect,
+                uv,
+                oe.model,
+                ow,
+                oh,
+            ) orelse continue;
+            if (!hit.inside_plane) continue;
+            if (best) |b| {
+                if (hit.distance_m > b.distance_m + 1e-5 * b.distance_m) continue;
+            }
+            best = .{ .distance_m = hit.distance_m, .uv = hit.plane_uv, .object = oi };
+        }
+        if (best) |b| return b;
+    }
+    const plane_w = s.stage.plane_width_m;
+    const hit = cam_mod.raycastUiPlane(
+        eval.camera_pos,
+        eval.camera_target,
+        eval.roll_deg,
+        eval.focal_length_mm,
+        viewport_aspect,
+        uv,
+        plane_w,
+        plane_w / @max(0.1, plane_aspect),
+    ) orelse return null;
+    // Multi-object stages draw no panel at the origin, so a miss there is only a distance.
+    const on_plane = hit.inside_plane and s.objects == null;
+    return .{ .distance_m = hit.distance_m, .uv = if (on_plane) hit.plane_uv else null, .object = null };
 }
 
 /// Aspect (w/h) of the delivered film, from `meta.resolution`.
@@ -243,6 +312,10 @@ pub const DollyViewport = struct {
     loaded_revision: u64 = 0,
     loaded_sources_hash: u64 = 0,
     plane_aspect: f32 = 16.0 / 9.0,
+    /// Source aspects read from disk, for the time before (or without) GL media.
+    /// Valid while `cpu_aspects_hash` equals `session.sources_hash`.
+    cpu_aspects: []f32 = &.{},
+    cpu_aspects_hash: u64 = 0,
     last_eval: timeline_mod.EvaluatedFrame = undefined,
     has_eval: bool = false,
     last_vp_aspect: f32 = 16.0 / 9.0,
@@ -261,7 +334,7 @@ pub const DollyViewport = struct {
             .session = session,
             .plane_aspect = session.plane_aspect,
         };
-        const ev = timeline_mod.evaluate(&session.current, 0.0, 0, self.plane_aspect);
+        const ev = timeline_mod.evaluateWithAspects(&session.current, 0.0, 0, self.plane_aspect, self.objectAspects());
         self.focus_spring = kiln.motion.Spring.init(ev.focus_distance_m);
         self.last_eval = ev;
         self.has_eval = true;
@@ -270,6 +343,24 @@ pub const DollyViewport = struct {
 
     pub fn deinit(self: *DollyViewport) void {
         self.releaseGl(true);
+        self.allocator.free(self.cpu_aspects);
+        self.cpu_aspects = &.{};
+    }
+
+    /// Source aspect of every `objects[i]`, so preview focus matches export on stages whose
+    /// objects have different aspects. Empty on single-plane stages.
+    pub fn objectAspects(self: *DollyViewport) []const f32 {
+        const objs = self.session.current.objects orelse return &.{};
+        if (self.media) |*m| {
+            if (m.object_aspects.len == objs.len and self.loaded_sources_hash == self.session.sources_hash) return m.object_aspects;
+        }
+        if (self.cpu_aspects.len != objs.len or self.cpu_aspects_hash != self.session.sources_hash) {
+            const next = audio_mod.resolveObjectAspects(self.allocator, self.session.project_dir, &self.session.current, self.plane_aspect) catch return &.{};
+            self.allocator.free(self.cpu_aspects);
+            self.cpu_aspects = next;
+            self.cpu_aspects_hash = self.session.sources_hash;
+        }
+        return self.cpu_aspects;
     }
 
     pub fn hooks(self: *DollyViewport) kiln.gfx.viewport.ViewportHooks {
@@ -374,7 +465,7 @@ pub const DollyViewport = struct {
     pub fn currentEval(self: *DollyViewport) timeline_mod.EvaluatedFrame {
         const s = &self.session.current;
         const fidx: u64 = @intFromFloat(@round(self.playhead_sec * @as(f64, @floatFromInt(s.meta.fps))));
-        var eval = timeline_mod.evaluate(s, self.playhead_sec, fidx, self.plane_aspect);
+        var eval = timeline_mod.evaluateWithAspects(s, self.playhead_sec, fidx, self.plane_aspect, self.objectAspects());
         if (self.focus_override_active) {
             eval.focus_distance_m = @max(0.05, self.focus_spring.value);
         }
@@ -542,49 +633,15 @@ pub const DollyViewport = struct {
                         self.triggerGhostReticle(input.uv);
                     }
                     const eval = self.currentEval();
-                    const hit_opt: ?cam_mod.FocusHit = blk_hit: {
-                        if (self.session.current.objects) |objs| {
-                            var best: ?cam_mod.FocusHit = null;
-                            for (objs, 0..) |*obj, oi| {
-                                const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
-                                const ow = obj.effectivePlaneWidth(self.session.current.stage);
-                                const o_asp = if (self.media) |*m|
-                                    (if (oi < m.objects.len) m.objects[oi].states.planeAspect() else self.plane_aspect)
-                                else
-                                    self.plane_aspect;
-                                const oh = ow / @max(0.1, o_asp);
-                                if (cam_mod.raycastTransformedPlane(
-                                    eval.camera_pos,
-                                    eval.camera_target,
-                                    eval.roll_deg,
-                                    eval.focal_length_mm,
-                                    self.last_vp_aspect,
-                                    input.uv,
-                                    oe.model,
-                                    ow,
-                                    oh,
-                                )) |h| {
-                                    if (h.inside_plane) {
-                                        if (best == null or h.distance_m < best.?.distance_m) best = h;
-                                    }
-                                }
-                            }
-                            if (best != null) break :blk_hit best;
-                        }
-                        const plane_w = self.session.current.stage.plane_width_m;
-                        const plane_h = plane_w / @max(0.1, self.plane_aspect);
-                        break :blk_hit cam_mod.raycastUiPlane(
-                            eval.camera_pos,
-                            eval.camera_target,
-                            eval.roll_deg,
-                            eval.focal_length_mm,
-                            self.last_vp_aspect,
-                            input.uv,
-                            plane_w,
-                            plane_h,
-                        );
-                    };
-                    if (hit_opt) |hit| {
+                    const pick = pickFocus(
+                        &self.session.current,
+                        &eval,
+                        self.plane_aspect,
+                        self.objectAspects(),
+                        self.last_vp_aspect,
+                        input.uv,
+                    );
+                    if (pick) |hit| {
                         self.focus_spring.setTarget(hit.distance_m, false);
                         self.focus_override_active = true;
                         self.last_click_uv = input.uv;
@@ -593,19 +650,27 @@ pub const DollyViewport = struct {
 
                         // Save the new focus. One undo step takes the whole click back.
                         self.session.checkpointWithSource("Set focus", input.source);
-                        const uv: ?[2]f32 = if (hit.inside_plane) hit.plane_uv else null;
-                        if (edit_mod.isAnimated(&self.session.current, .focus)) {
+                        const s = &self.session.current;
+                        // The primary object is the default target, so it stays un-named.
+                        const object: ?[]const u8 = if (hit.object) |oi|
+                            (if (edit_mod.primaryFocusObject(s) == oi) null else s.objects.?[oi].id)
+                        else
+                            null;
+                        if (edit_mod.isAnimated(s, .focus)) {
                             // Focus changes over time here, so the click belongs to the
                             // keyframe at the playhead (added if there is none).
                             const t = self.playhead_sec;
-                            if (edit_mod.setAnimatedFocusPoint(self.session, t, uv, hit.distance_m)) |res| {
+                            const point: ?edit_mod.FocusPoint = if (hit.uv) |uv| .{ .object = object, .uv = uv } else null;
+                            if (edit_mod.setAnimatedFocusPoint(self.session, t, point, hit.distance_m)) |res| {
                                 self.focus_edit = res;
                             } else |_| {
                                 self.session.discardCheckpoint();
                             }
                         } else {
-                            self.session.current.lens.focus_distance_m = hit.distance_m;
-                            self.session.current.lens.focus_point_uv = uv;
+                            s.lens.focus_distance_m = hit.distance_m;
+                            s.lens.focus_point_uv = hit.uv;
+                            s.lens.focus_object = object;
+                            if (object != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
                             self.session.markDirty();
                         }
                         return true;

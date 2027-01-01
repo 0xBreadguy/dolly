@@ -56,7 +56,14 @@ pub fn bounce(
     const total_samples = wav_mod.samplesForStage(s);
     const plane_aspect = plane_aspect_opt orelse timeline_mod.resolveProjectPlaneAspect(allocator, project_dir, s);
 
-    var tel_track = try mod_mod.TelemetryTrack.bake(allocator, s, total_samples, plane_aspect);
+    // Probing sources can spawn `ffprobe`, so skip it when focus never leaves the primary object.
+    const object_aspects: []const f32 = if (mod_mod.focusNeedsObjectAspects(s))
+        try mod_mod.resolveObjectAspects(allocator, project_dir, s, plane_aspect)
+    else
+        &.{};
+    defer allocator.free(object_aspects);
+
+    var tel_track = try mod_mod.TelemetryTrack.bakeWithAspects(allocator, s, total_samples, plane_aspect, object_aspects);
     errdefer tel_track.deinit(allocator);
 
     // Resolve effective stem list + master + reverb config (upgrading legacy v0.1 single-bed in memory)

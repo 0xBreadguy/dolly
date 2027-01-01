@@ -133,13 +133,15 @@ const Drag = union(enum) {
     key_move: struct { idx: usize, start_x: f32, moved: bool = false, expected_undo_len: usize = 0 },
 };
 
-/// Cached 96-bin normalized camera curves keyed by `(stage.revision, duration, lane_w, plane_aspect)`.
+/// Cached 96-bin normalized camera curves keyed by `(stage.revision, duration, lane_w, plane_aspect,
+/// object aspects)`.
 pub const CurveCache = struct {
     valid: bool = false,
     revision: u64 = 0,
     duration_sec: f64 = 0.0,
     lane_w: f32 = 0.0,
     plane_aspect: f32 = 0.0,
+    object_aspects_hash: u64 = 0,
     eval_rebuilds: u64 = 0,
     dist: [passes_mod.GRAPH_BINS]f32 = @splat(0.45),
     aper: [passes_mod.GRAPH_BINS]f32 = @splat(0.45),
@@ -442,14 +444,18 @@ pub const StudioApp = struct {
         const dur = s.meta.duration_sec;
         const rev = self.session.revision;
         const asp = self.session.plane_aspect;
+        const object_aspects = self.vp.objectAspects();
+        const oa_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(object_aspects));
         const c = &self.curve_cache;
-        if (c.valid and c.revision == rev and c.duration_sec == dur and c.lane_w == lane_w and c.plane_aspect == asp) {
+        if (c.valid and c.revision == rev and c.duration_sec == dur and c.lane_w == lane_w and c.plane_aspect == asp and
+            c.object_aspects_hash == oa_hash)
+        {
             return c;
         }
         const fps: f64 = @floatFromInt(@max(@as(u32, 1), s.meta.fps));
         for (0..passes_mod.GRAPH_BINS) |i| {
             const t = dur * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(passes_mod.GRAPH_BINS - 1));
-            const ev = timeline_mod.evaluate(s, t, @intFromFloat(@round(t * fps)), asp);
+            const ev = timeline_mod.evaluateWithAspects(s, t, @intFromFloat(@round(t * fps)), asp, object_aspects);
             const dx = ev.camera_pos[0] - ev.camera_target[0];
             const dy = ev.camera_pos[1] - ev.camera_target[1];
             const dz = ev.camera_pos[2] - ev.camera_target[2];
@@ -465,6 +471,7 @@ pub const StudioApp = struct {
         c.duration_sec = dur;
         c.lane_w = lane_w;
         c.plane_aspect = asp;
+        c.object_aspects_hash = oa_hash;
         c.eval_rebuilds += 1;
         return c;
     }
@@ -571,6 +578,8 @@ pub const StudioApp = struct {
                     .focus_dist => {
                         s.lens.focus_distance_m = v;
                         s.lens.focus_point_uv = null;
+                        // A named object without a point means its centre, which would win.
+                        s.lens.focus_object = null;
                         self.vp.focus_override_active = false;
                     },
                     .max_coc => s.lens.max_coc_px = v,

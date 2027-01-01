@@ -1,6 +1,7 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
+const video_source = @import("../renderer/video_source.zig");
 const wav_mod = @import("wav.zig");
 
 /// Control-rate block size: 64 samples @ 48 kHz = 750 Hz exact control rate,
@@ -82,6 +83,62 @@ pub const TelemetryPercentiles = struct {
     transition_mix: SignalPercentiles = .{},
 };
 
+/// True when some focus target sits on an object other than `objects[0]`. Only then does camera
+/// evaluation depend on the other objects' source aspects.
+pub fn focusNeedsObjectAspects(s: *const stage_mod.Stage) bool {
+    const objs = s.objects orelse return false;
+    // Unnamed focus points use the first world-space object.
+    if (objs.len > 0 and objs[0].effectiveSpace() == .screen) return true;
+    if (s.lens.focus_object) |id| {
+        if ((s.findObjectIndex(id) orelse 0) != 0) return true;
+    }
+    for (s.keyframes) |kf| {
+        const ov = kf.overrides orelse continue;
+        const id = ov.focus_object orelse continue;
+        if ((s.findObjectIndex(id) orelse 0) != 0) return true;
+    }
+    return false;
+}
+
+/// Source width/height of every `s.objects[i]`, read from the files on disk without a GL context.
+/// Equals `SceneMediaSet.object_aspects`, so headless audio and CPU-only hosts evaluate focus
+/// exactly like export. Each distinct source is probed once. Caller frees the slice.
+pub fn resolveObjectAspects(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    s: *const stage_mod.Stage,
+    plane_aspect: f32,
+) ![]f32 {
+    const objs = s.objects orelse return allocator.alloc(f32, 0);
+    const out = try allocator.alloc(f32, objs.len);
+    errdefer allocator.free(out);
+    next: for (objs, 0..) |*obj, i| {
+        out[i] = plane_aspect;
+        if (i == 0 or obj.states.len == 0) continue;
+        const src = obj.states[0].source;
+        for (objs[0..i], 0..) |*prev, j| {
+            if (prev.states.len > 0 and std.mem.eql(u8, prev.states[0].source, src)) {
+                out[i] = out[j];
+                continue :next;
+            }
+        }
+        const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, src });
+        defer allocator.free(full);
+        const probed = if (video_source.isVideoPath(src))
+            video_source.probeVideoAspect(allocator, full)
+        else
+            timeline_mod.readPngAspect(full);
+        if (probed) |asp| {
+            out[i] = asp;
+        } else if (obj.surface) |ov| {
+            if (ov.virtual_resolution) |vr| {
+                out[i] = @as(f32, @floatFromInt(vr[0])) / @max(1.0, @as(f32, @floatFromInt(vr[1])));
+            }
+        }
+    }
+    return out;
+}
+
 /// Precomputed 750 Hz camera/lens telemetry track over `[0, duration]` baked from `t = 0`.
 pub const TelemetryTrack = struct {
     n_points: usize,
@@ -97,6 +154,18 @@ pub const TelemetryTrack = struct {
         s: *const stage_mod.Stage,
         total_audio_samples: usize,
         plane_aspect: f32,
+    ) !TelemetryTrack {
+        return bakeWithAspects(allocator, s, total_audio_samples, plane_aspect, &.{});
+    }
+
+    /// `object_aspects` makes `lens.focus_distance_m` rides follow the focus plane export draws
+    /// when focus sits on a secondary object (see `timeline.evaluateWithAspects`).
+    pub fn bakeWithAspects(
+        allocator: std.mem.Allocator,
+        s: *const stage_mod.Stage,
+        total_audio_samples: usize,
+        plane_aspect: f32,
+        object_aspects: []const f32,
     ) !TelemetryTrack {
         const n_blocks = (total_audio_samples + CONTROL_BLOCK - 1) / CONTROL_BLOCK;
         const n_points = n_blocks + 1;
@@ -117,7 +186,11 @@ pub const TelemetryTrack = struct {
             const tel = timeline_mod.telemetry(s, t, plane_aspect);
             speed[i] = tel.camera_speed;
             dist[i] = tel.camera_distance_m;
-            focus[i] = tel.focus_distance_m;
+            // Of the telemetry signals, only focus depends on object aspects.
+            focus[i] = if (object_aspects.len == 0)
+                tel.focus_distance_m
+            else
+                timeline_mod.evaluateWithAspects(s, tel.time_sec, 0, plane_aspect, object_aspects).focus_distance_m;
             ap[i] = tel.aperture_fstop;
             mix[i] = tel.transition_mix;
         }

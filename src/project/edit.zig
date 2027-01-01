@@ -259,6 +259,7 @@ fn captureKeyframe(
             .target = ev.camera_target,
             .roll_deg = ev.roll_deg,
             .fov_deg = fov,
+            .arc = if (next_idx) |i| s.keyframes[i].camera.arc else null,
         },
         .overrides = if (has_ov) ov else null,
         .look = look_id,

@@ -751,6 +751,7 @@ pub const Pipeline = struct {
                 for (oe.model) |mval| h13.putF32(mval);
                 hashObjectContent(h13, obj, &oe, &media.objects[oi], eval.time_sec, is_subframe);
 
+                h13.putF32(oe.exposure_ev);
                 h13.putF32(eff_surf.subpixel_strength);
                 h13.putF32(eff_surf.glass_reflectivity);
                 const lp_int = if (obj.surface) |ov| (ov.light_pool_intensity orelse eval.light_pool_intensity) else eval.light_pool_intensity;
@@ -926,6 +927,7 @@ pub const Pipeline = struct {
                 const ob = timeline_mod.evaluateObject(obj, b.time_sec);
                 if (!oa.isVisible() and !ob.isVisible()) continue;
                 if (!f32EqBits(oa.opacity, ob.opacity) or
+                    !f32EqBits(oa.exposure_ev, ob.exposure_ev) or
                     !std.mem.eql(f32, &oa.uv_rect, &ob.uv_rect) or
                     !vec3EqBits(oa.pose.position, ob.pose.position) or
                     !vec3EqBits(oa.pose.rotation_deg, ob.pose.rotation_deg) or
@@ -1496,6 +1498,7 @@ pub const Pipeline = struct {
                     .uv_rect = oe.uv_rect,
                     .uv_inset = cropUvInset(oe.uv_rect, om.states.textures[oe.curr_state_idx]),
                     .opacity = oe.opacity,
+                    .exposure_ev = oe.exposure_ev,
                     .center_view_depth = center_depth,
                     .vbo_first = @intCast(vbo_cursor),
                     .vbo_count = @intCast(clipped.count),
@@ -1879,6 +1882,7 @@ pub const Pipeline = struct {
         uv_rect: [4]f32 = stage_mod.FULL_UV_RECT,
         uv_inset: [2]f32 = .{ 0.0, 0.0 },
         opacity: f32 = 1.0,
+        exposure_ev: f32 = 0.0,
         center_view_depth: f64,
         vbo_first: gl.GLint,
         vbo_count: gl.GLsizei,
@@ -1920,6 +1924,7 @@ pub const Pipeline = struct {
             setVec4(prog, "uUvRect", obj.uv_rect);
             setVec2(prog, "uUvInset", obj.uv_inset);
             setFloat(prog, "uOpacity", obj.opacity);
+            setFloat(prog, "uObjExposureEv", obj.exposure_ev);
         }
         setFloat(prog, "uTransitionMix", obj.transition_mix);
 

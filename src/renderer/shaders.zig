@@ -130,6 +130,7 @@ const WINDOW_FRAG_BODY =
     \\uniform vec4 uUvRect;             // Source crop (u0, v0, u1, v1); (0, 0, 1, 1) = whole texture
     \\uniform vec2 uUvInset;            // Half a source texel in panel uv when cropped, else 0
     \\uniform float uOpacity;
+    \\uniform float uObjExposureEv;     // Panel exposure in stops
     \\uniform int uPass;                // 0=single-object legacy, 1=multi interior depth, 2=multi over color, 3=multi edge depth
     \\uniform int uShowShadow;
     \\uniform vec3 uPlaneNormal;        // world-space plane normal (unit vector)
@@ -373,6 +374,11 @@ const WINDOW_FRAG_BODY =
     \\    vec3 ped = clamp((peak - vec3(uSubpixelPeak)) / max(peak - rawLin, vec3(1e-4)), 0.0, 1.0);
     \\    vec3 maskedLin = rawLin * mix(unit, vec3(1.0), ped);
     \\    vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
+    \\#if WINDOW_MULTI
+    \\    // Only the panel's own light: bezel and glass reflections below keep their level. The guard
+    \\    // keeps 0 EV exact, since exp2(0.0) may be off by an ulp on some drivers.
+    \\    if (uObjExposureEv != 0.0) panelLin *= exp2(uObjExposureEv);
+    \\#endif
     \\
     \\    // Anodized glass bezel + overhead directional chamfer catchlight (strictly ascending smoothstep)
     \\    if (uBezelNorm > 0.0001) {

@@ -471,6 +471,9 @@ fn renderHits(
         sample_wav = try wav_mod.readWavStereo48k(allocator, full);
     }
 
+    // Only the sound moves earlier; `times` stays on the trigger for reports and cue checks.
+    const lead: usize = @intFromFloat(@round(@as(f64, h.sync_ms orelse 0.0) * 0.001 * wav_mod.SAMPLE_RATE_F64));
+
     const voice = stage_mod.HitVoice.fromString(h.voice) catch .click;
     const max_decay: f64 = if (voice == .chime) 1.500 else 0.500;
     const decay_sec = std.math.clamp(@as(f64, h.decay_ms) * 0.001, 0.005, max_decay);
@@ -486,7 +489,7 @@ fn renderHits(
         var rng = dsp_mod.SplitMix64.init(seed ^ 0x4849_5453_0001);
 
         for (events) |ev| {
-            const start_idx: usize = @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64));
+            const start_idx: usize = @as(usize, @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64))) -| lead;
             if (start_idx >= total_frames) continue;
 
             if (sample_wav) |sw| {
@@ -535,7 +538,7 @@ fn renderHits(
         }
     } else {
         for (events) |ev| {
-            const start_idx: usize = @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64));
+            const start_idx: usize = @as(usize, @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64))) -| lead;
             if (start_idx >= total_frames) continue;
 
             var per_hit = derivePerHitParams(seed, ev.trigger_key, h.variation);
@@ -610,11 +613,17 @@ fn renderTone(
     var phase_r: [8]f64 = @splat(0.0);
     var freq_l: [8]f64 = @splat(0.0);
     var freq_r: [8]f64 = @splat(0.0);
+    // Glide per voice as ln(end / start), so equal times cover equal musical intervals.
+    const glide = t_spec.end_notes != null;
+    var ln_ratio: [8]f64 = @splat(0.0);
 
     for (0..max_voices) |v| {
         const f0 = parseNoteHz(t_spec.notes[v]);
         freq_l[v] = f0 / detune_ratio;
         freq_r[v] = f0 * detune_ratio;
+        if (t_spec.end_notes) |ends| {
+            if (v < ends.len) ln_ratio[v] = @log(parseNoteHz(ends[v]) / f0);
+        }
         // Seeded deterministic initial phases avoid unnatural unison spike at sample 0
         phase_l[v] = (rng.nextBipolar() + 1.0) * 0.5;
         phase_r[v] = (rng.nextBipolar() + 1.0) * 0.5;
@@ -631,12 +640,15 @@ fn renderTone(
         // Smooth cosine-shaped attack/release envelope
         const env = (0.5 - 0.5 * @cos(std.math.pi * env_a)) * (0.5 - 0.5 * @cos(std.math.pi * env_r));
 
+        const glide_pos = std.math.clamp(from_start / (end_sec - start_sec), 0.0, 1.0);
+
         var acc_l: f64 = 0.0;
         var acc_r: f64 = 0.0;
 
         for (0..max_voices) |v| {
-            const dt_l = freq_l[v] / wav_mod.SAMPLE_RATE_F64;
-            const dt_r = freq_r[v] / wav_mod.SAMPLE_RATE_F64;
+            const bend: f64 = if (glide) @exp(ln_ratio[v] * glide_pos) else 1.0;
+            const dt_l = freq_l[v] * bend / wav_mod.SAMPLE_RATE_F64;
+            const dt_r = freq_r[v] * bend / wav_mod.SAMPLE_RATE_F64;
 
             const sl: f64 = if (wave_saw)
                 (2.0 * phase_l[v] - 1.0) - polyBlep(phase_l[v], dt_l)

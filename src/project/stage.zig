@@ -11,6 +11,10 @@ pub const MAX_OBJECTS: usize = 256;
 pub const MAX_STATE_RATE: f64 = 16.0;
 /// Objects at or below this opacity are not drawn at all (no color, coverage or depth).
 pub const MIN_VISIBLE_OPACITY: f32 = 0.0005;
+/// Per-object `exposure_ev` is limited to +/- this many stops.
+pub const MAX_OBJECT_EXPOSURE_EV: f32 = 8.0;
+/// Upper bound for `HitSource.sync_ms`.
+pub const MAX_HIT_SYNC_MS: f32 = 1500.0;
 /// Whole-texture `uv_rect` (`[u0, v0, u1, v1]`, `v = 0` at the top).
 pub const FULL_UV_RECT: [4]f32 = .{ 0.0, 0.0, 1.0, 1.0 };
 
@@ -480,6 +484,9 @@ pub const CameraPose = struct {
     target: [3]f32,
     roll_deg: f32 = 0.0,
     fov_deg: ?f32 = null,
+    /// v0.4: `true` orbits into this keyframe: the camera swings around the moving target by the
+    /// shortest angle instead of cutting straight across. Ignored on `hold` cuts.
+    arc: ?bool = null,
 };
 
 pub const KeyframeOverrides = struct {
@@ -546,6 +553,9 @@ pub const ObjectPose = struct {
     uv_rect: ?[4]f32 = null,
     /// v0.4: surface coverage multiplier in `[0, 1]`.
     opacity: ?f32 = null,
+    /// v0.4: brightness of the panel's own light in stops, `[-8, 8]`. Glass reflections and the
+    /// bezel keep their level. World-space objects only.
+    exposure_ev: ?f32 = null,
 };
 
 pub const ObjectKeyframe = struct {
@@ -585,6 +595,8 @@ pub const StageObject = struct {
     uv_rect: ?[4]f32 = null,
     /// v0.4: default opacity when neither a keyframe nor `pose` sets one.
     opacity: ?f32 = null,
+    /// v0.4: default panel exposure when neither a keyframe nor `pose` sets one.
+    exposure_ev: ?f32 = null,
     /// v0.4: `"world"` (default) or `"screen"`. Screen plates skip the 3D passes, DoF, bloom and
     /// grade: `pose.position` is `[cx, cy, z_order]` in viewport units (`0,0` centre, `+x` right,
     /// `+y` up, `1.0` = half the viewport), `plane_width_m` is a fraction of the viewport width
@@ -704,11 +716,18 @@ pub const HitSource = struct {
     pitch_end_hz: f32 = 180.0,
     /// Optional deterministic seeded per-hit variation; omitted when null so existing stages stay byte-identical.
     variation: ?HitVariation = null,
+    /// v0.4: starts each hit this many milliseconds early (`[0, 1500]`) so a riser or reverse swell
+    /// peaks on its trigger. A hit that would start before the film starts at sample 0 instead.
+    /// Reported hit times stay on the trigger.
+    sync_ms: ?f32 = null,
 };
 
 pub const ToneSource = struct {
     wave: []const u8 = "saw",
     notes: []const []const u8 = &.{"A1"},
+    /// v0.4: one target per entry of `notes`. Each voice glides from `notes[i]` to `end_notes[i]`
+    /// over the tone's length, evenly in pitch.
+    end_notes: ?[]const []const u8 = null,
     detune_cents: f32 = 6.0,
     start_sec: f64 = 0.0,
     end_sec: ?f64 = null,
@@ -991,6 +1010,42 @@ pub const Stage = struct {
         }
     }
 
+    fn validateObjectExposure(ev: ?f32) !void {
+        const v = ev orelse return;
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (@abs(v) > MAX_OBJECT_EXPOSURE_EV) return error.InvalidObjectExposure;
+    }
+
+    /// Strict scientific pitch notation: `A`-`G`, optional `#`/`b`, octave `-1`..`9`, MIDI 0..127.
+    /// (`audio/sources.parseNoteHz` maps anything it can't read to 55 Hz.)
+    pub fn isValidNote(note: []const u8) bool {
+        if (note.len < 2) return false;
+        const semi: i32 = switch (std.ascii.toUpper(note[0])) {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            'B' => 11,
+            else => return false,
+        };
+        const acc: i32 = switch (note[1]) {
+            '#' => 1,
+            'b' => -1,
+            else => 0,
+        };
+        const oct = note[if (acc == 0) 1 else 2..];
+        const octave: i32 = if (std.mem.eql(u8, oct, "-1"))
+            -1
+        else if (oct.len == 1 and std.ascii.isDigit(oct[0]))
+            oct[0] - '0'
+        else
+            return false;
+        const midi = (octave + 1) * 12 + semi + acc;
+        return midi >= 0 and midi <= 127;
+    }
+
     fn validateStates(states: []const UiState) !void {
         for (states, 0..) |st, i| {
             _ = try TransitionKind.fromString(st.transition.type);
@@ -1143,6 +1198,8 @@ pub const Stage = struct {
                 if (obj.space) |sp| _ = try ObjectSpace.fromString(sp);
                 try validateCropAndOpacity(obj.uv_rect, obj.opacity);
                 try validateCropAndOpacity(obj.pose.uv_rect, obj.pose.opacity);
+                try validateObjectExposure(obj.exposure_ev);
+                try validateObjectExposure(obj.pose.exposure_ev);
                 if (obj.alpha_mode) |am| _ = try AlphaMode.fromString(am);
                 if (obj.mask) |m| {
                     if (m.len == 0) return error.InvalidMaskPath;
@@ -1177,6 +1234,7 @@ pub const Stage = struct {
                         return error.NonFiniteParameter;
                     }
                     try validateCropAndOpacity(okf.pose.uv_rect, okf.pose.opacity);
+                    try validateObjectExposure(okf.pose.exposure_ev);
                     if (okf.bezier) |bz| {
                         for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
                     }
@@ -1293,6 +1351,10 @@ pub const Stage = struct {
                         {
                             return error.NonFiniteParameter;
                         }
+                        if (h.sync_ms) |ms| {
+                            if (!std.math.isFinite(ms)) return error.NonFiniteParameter;
+                            if (ms < 0.0 or ms > MAX_HIT_SYNC_MS) return error.InvalidHitSync;
+                        }
                         if (h.variation) |v| {
                             if (!std.math.isFinite(v.pitch_cents) or v.pitch_cents < 0.0 or v.pitch_cents > 300.0 or
                                 !std.math.isFinite(v.gain_db) or v.gain_db < 0.0 or v.gain_db > 6.0 or
@@ -1309,6 +1371,12 @@ pub const Stage = struct {
                             !std.math.isFinite(t.release_sec) or t.attack_sec < 0.0 or t.release_sec < 0.0)
                         {
                             return error.NonFiniteParameter;
+                        }
+                        if (t.end_notes) |ends| {
+                            if (ends.len != t.notes.len) return error.EndNotesLengthMismatch;
+                            for (t.notes, ends) |from, to| {
+                                if (!isValidNote(from) or !isValidNote(to)) return error.InvalidNote;
+                            }
                         }
                     },
                     .noise => |n| {

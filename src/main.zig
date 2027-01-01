@@ -30,7 +30,7 @@ const USAGE =
     \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
     \\                    [--codec h264|hevc10|prores4444] [--audio | --no-audio] [--log <mcp-log.jsonl>]]
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
-    \\                     [--still <sec> | --frame <N>] [--taps <1..256>]
+    \\                     [--still <sec> | --frame <N> | --frames <a..b>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
     \\                     [--cache] [--cache-dir <path>]
     \\                     [--remux <existing_video>]
@@ -38,6 +38,7 @@ const USAGE =
     \\                     [--stage-file <path>] [--progress]
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
+    \\                     [--seed <N>] [--take <id> [--activate]]
     \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
     \\  dolly mcp <dir> [--attach | --headless] [--gpu]
     \\  dolly inspect <dir>

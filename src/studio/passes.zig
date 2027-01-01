@@ -435,6 +435,7 @@ const LOUPE_FRAG_SRC =
     \\uniform vec2 uTexSize;
     \\uniform float uHasScene;
     \\uniform float uHasFinal;
+    \\uniform float uOverscanPx;
     \\
     \\out vec4 fragColor;
     \\
@@ -465,9 +466,12 @@ const LOUPE_FRAG_SRC =
     \\        vec2 deltaPx = vec2(vLocalPx.x, -vLocalPx.y) * (dpr / zoom);
     \\        vec2 uv = clamp(centerGlUv + deltaPx / texSize, vec2(0.0), vec2(1.0));
     \\        // Quantize to exact texel centers so RGB subpixels and DoF bokeh read crisply without bilinear haze.
-    \\        vec2 qUv = (floor(uv * texSize) + vec2(0.5)) / texSize;
+    \\        vec2 pxCoord = min(floor(uv * texSize), texSize - vec2(1.0));
+    \\        vec2 qUv = (pxCoord + vec2(0.5)) / texSize;
+    \\        vec2 sceneSize = texSize + vec2(2.0 * uOverscanPx);
+    \\        vec2 qSceneUv = (pxCoord + vec2(uOverscanPx + 0.5)) / sceneSize;
     \\        vec3 finalRgb = uHasFinal > 0.5 ? texture(uFinalTex, qUv).rgb : vec3(0.0);
-    \\        vec3 sceneHdr = uHasScene > 0.5 ? texture(uSceneTex, qUv).rgb : vec3(0.0);
+    \\        vec3 sceneHdr = uHasScene > 0.5 ? texture(uSceneTex, qSceneUv).rgb : vec3(0.0);
     \\        vec3 sceneMapped = linearToSrgb(sceneHdr / (vec3(1.0) + max(sceneHdr, vec3(0.0))));
     \\        lensRgb = uHasFinal > 0.5 ? finalRgb : sceneMapped;
     \\        // Subtle glass rim reflection along top edge.
@@ -544,6 +548,7 @@ pub const StudioPasses = struct {
     loupe_loc_tex_size: gl.GLint = -1,
     loupe_loc_has_scene: gl.GLint = -1,
     loupe_loc_has_final: gl.GLint = -1,
+    loupe_loc_overscan: gl.GLint = -1,
     loupe_gl_gen: u32 = 0,
     loupe_pipeline: ?*const pipe_mod.Pipeline = null,
     loupe_pipeline_ready: ?*const bool = null,
@@ -1109,6 +1114,7 @@ pub const StudioPasses = struct {
             self.loupe_loc_tex_size = gl.glGetUniformLocation(self.loupe_prog, "uTexSize");
             self.loupe_loc_has_scene = gl.glGetUniformLocation(self.loupe_prog, "uHasScene");
             self.loupe_loc_has_final = gl.glGetUniformLocation(self.loupe_prog, "uHasFinal");
+            self.loupe_loc_overscan = gl.glGetUniformLocation(self.loupe_prog, "uOverscanPx");
             gl.glGenVertexArrays(1, &self.loupe_vao);
         }
 
@@ -1117,6 +1123,7 @@ pub const StudioPasses = struct {
         var final_tex = self.loupe_final_tex;
         var tex_w = self.loupe_tex_size[0];
         var tex_h = self.loupe_tex_size[1];
+        var overscan_px: f32 = 0.0;
         if (self.loupe_pipeline) |pipe| {
             const ready = if (self.loupe_pipeline_ready) |r| r.* else true;
             if (ready) {
@@ -1126,6 +1133,7 @@ pub const StudioPasses = struct {
                     tex_w = @floatFromInt(pipe.width);
                     tex_h = @floatFromInt(pipe.height);
                 }
+                overscan_px = @floatFromInt(pipe.overscan_px);
             } else {
                 scene_tex = 0;
                 final_tex = 0;
@@ -1144,6 +1152,7 @@ pub const StudioPasses = struct {
         gl.glUniform2f(self.loupe_loc_tex_size, tex_w, tex_h);
         gl.glUniform1f(self.loupe_loc_has_scene, if (scene_tex != 0) 1.0 else 0.0);
         gl.glUniform1f(self.loupe_loc_has_final, if (final_tex != 0) 1.0 else 0.0);
+        gl.glUniform1f(self.loupe_loc_overscan, overscan_px);
 
         gl.glBindVertexArray(self.loupe_vao);
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, run.vbo);

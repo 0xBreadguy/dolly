@@ -114,6 +114,7 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "lens.aperture_fstop", .kind = "number", .min = 0.95, .max = 22.0 },
     .{ .name = "lens.focus_distance_m", .kind = "number", .min = 0.05, .max = 50.0 },
     .{ .name = "lens.max_coc_px", .kind = "number", .min = 0.0, .max = 96.0 },
+    .{ .name = "lens.overscan_px", .kind = "number|auto", .min = 0.0, .max = 96.0 },
     .{ .name = "surface.subpixel_layout", .kind = "enum(none|rgb_stripe|bgr_stripe|oled_stripe)" },
     .{ .name = "surface.subpixel_strength", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "surface.subpixel_peak", .kind = "number", .min = 1.05, .max = 6.0 },
@@ -350,6 +351,7 @@ pub fn writeTelemetryJsonFull(
             focus_distance_m: f32,
             focus_point_uv: ?[2]f32,
             max_coc_px: f32,
+            overscan_px: ?stage_mod.OverscanSpec = null,
             center_coc_px: f32,
             subpixel_layout: []const u8,
             subpixel_visibility: f32,
@@ -393,6 +395,7 @@ pub fn writeTelemetryJsonFull(
             .focus_distance_m = eval.focus_distance_m,
             .focus_point_uv = s.lens.focus_point_uv,
             .max_coc_px = s.lens.max_coc_px,
+            .overscan_px = s.lens.overscan_px,
             .center_coc_px = fr.center_coc_px,
             .subpixel_layout = s.surface.subpixel_layout,
             .subpixel_visibility = fr.subpixel_visibility,
@@ -1118,6 +1121,31 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         const bg = try stage_mod.BackgroundMode.fromString(str);
         s.stage.background_mode = bg.toString();
         return;
+    }
+    if (std.mem.eql(u8, param, "lens.overscan_px")) {
+        switch (val) {
+            .string => |str| {
+                if (!std.mem.eql(u8, str, "auto")) return error.InvalidOverscan;
+                s.lens.overscan_px = .auto;
+                return;
+            },
+            .null => {
+                s.lens.overscan_px = null;
+                return;
+            },
+            .float => |f| {
+                if (!std.math.isFinite(f)) return error.NonFiniteParameter;
+                const clamped = std.math.clamp(@as(f32, @floatCast(f)), 0.0, 96.0);
+                s.lens.overscan_px = if (clamped <= 0.0) null else .{ .px = clamped };
+                return;
+            },
+            .integer => |i| {
+                const clamped = std.math.clamp(@as(f32, @floatFromInt(i)), 0.0, 96.0);
+                s.lens.overscan_px = if (clamped <= 0.0) null else .{ .px = clamped };
+                return;
+            },
+            else => return error.InvalidOverscan,
+        }
     }
 
     const num_f64: f64 = switch (val) {

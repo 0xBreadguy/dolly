@@ -568,6 +568,7 @@ const DOF_FRAG_BODY =
     \\uniform float uMaxCocPx;
     \\uniform int uTapCount;
     \\uniform float uAxialCA;
+    \\uniform float uOverscanPx;
     \\uniform sampler2D uGatherTex;  // R11G11B10F radiance copy (fast path)
     \\uniform vec3 uInvZ;            // plane 1/depth = dot(uv, xy) + z
     \\uniform int uFastPath;
@@ -842,9 +843,11 @@ const DOF_FRAG_BODY =
     \\    int localTaps = clamp(int(ceil(float(uTapCount) * radFrac)), min(24, uTapCount), uTapCount);
     \\    float fTaps = float(localTaps);
     \\
-    \\    // Jitter BOTH angle and radial step deterministically to eliminate pixel-grid crawling
-    \\    float angleJitter = ign(gl_FragCoord.xy) * 6.2831853;
-    \\    float radJitter = ign(gl_FragCoord.xy + vec2(17.3, 9.1));
+    \\    // Jitter BOTH angle and radial step deterministically to eliminate pixel-grid crawling.
+    \\    // Subtract overscan margin so interior output pixels receive the exact same IGN sequence.
+    \\    vec2 fragBase = gl_FragCoord.xy - vec2(uOverscanPx);
+    \\    float angleJitter = ign(fragBase) * 6.2831853;
+    \\    float radJitter = ign(fragBase + vec2(17.3, 9.1));
     \\
     \\    // Fast macro lens axial CA: magenta in front of focus, subtle green behind focus.
     \\    // R and B share the same CA scale, so reach & weights are tracked as (rb, g) pairs.
@@ -1196,6 +1199,8 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\uniform uint uSeed;
     \\uniform int uTransparentBg;
     \\uniform float uAspect;
+    \\uniform vec2 uCropScale;
+    \\uniform vec2 uCropOffset;
     \\
     \\out vec4 outColor;
     \\
@@ -1237,22 +1242,23 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\}
     \\
     \\void main() {
+    \\    vec2 sceneUv = vUv * uCropScale + uCropOffset;
     \\    vec3 dof;
     \\    if (uChromaticAberration > 0.0005) {
     \\        vec2 radial = vUv - 0.5;
     \\        float r2 = dot(radial, radial);
-    \\        vec2 caShift = radial * r2 * uChromaticAberration * 0.012;
-    \\        dof.r = texture(uDofTex, clamp(vUv + caShift, vec2(0.0005), vec2(0.9995))).r;
-    \\        dof.g = texture(uDofTex, vUv).g;
-    \\        dof.b = texture(uDofTex, clamp(vUv - caShift, vec2(0.0005), vec2(0.9995))).b;
+    \\        vec2 caShift = radial * r2 * uChromaticAberration * 0.012 * uCropScale;
+    \\        dof.r = texture(uDofTex, clamp(sceneUv + caShift, vec2(0.0005), vec2(0.9995))).r;
+    \\        dof.g = texture(uDofTex, sceneUv).g;
+    \\        dof.b = texture(uDofTex, clamp(sceneUv - caShift, vec2(0.0005), vec2(0.9995))).b;
     \\    } else {
-    \\        dof = texture(uDofTex, vUv).rgb;
+    \\        dof = texture(uDofTex, sceneUv).rgb;
     \\    }
     \\
     \\    vec3 bloom = vec3(0.0);
     \\    if (uBloomIntensity > 0.0001) {
-    \\        vec3 bloomTight = texture(uBloomTightTex, vUv).rgb;
-    \\        vec3 bloomWide = texture(uBloomWideTex, vUv).rgb;
+    \\        vec3 bloomTight = texture(uBloomTightTex, sceneUv).rgb;
+    \\        vec3 bloomWide = texture(uBloomWideTex, sceneUv).rgb;
     \\        bloom = (bloomTight * 0.65 + bloomWide * 0.55) * uBloomIntensity;
     \\    }
     \\
@@ -1260,7 +1266,7 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\    vec3 hdr;
     \\    if (uTransparentBg != 0) {
     \\        // Un-premultiply before shoulder & sRGB encode -> true straight RGBA for PNG/ProRes 4444
-    \\        float cov = texture(uDofCovTex, vUv).r;
+    \\        float cov = texture(uDofCovTex, sceneUv).r;
     \\        float bloomAlpha = clamp(max(bloom.r, max(bloom.g, bloom.b)) * 0.85, 0.0, 1.0);
     \\        alpha = clamp(cov + bloomAlpha * (1.0 - cov), 0.0, 1.0);
     \\        hdr = (alpha > 1e-4) ? ((dof + bloom) / alpha) * exp2(uExposureEv) : vec3(0.0);
@@ -1299,6 +1305,8 @@ pub const PASSES_FRAG = GLSL_HEADER ++
     \\uniform sampler2D uFinalTex;
     \\uniform float uFocusDistanceM;
     \\uniform vec2 uViewportRes;
+    \\uniform vec2 uCropScale;
+    \\uniform vec2 uCropOffset;
     \\
     \\out vec4 outColor;
     \\
@@ -1336,17 +1344,18 @@ pub const PASSES_FRAG = GLSL_HEADER ++
     \\        return;
     \\    }
     \\
+    \\    vec2 sceneUv = cellUv * uCropScale + uCropOffset;
     \\    vec3 rgb = vec3(0.0);
     \\    if (cellIdx == 0) {
-    \\        rgb = tonemapQuick(textureLod(uSceneTex, cellUv, 0.0).rgb);
+    \\        rgb = tonemapQuick(textureLod(uSceneTex, sceneUv, 0.0).rgb);
     \\    } else if (cellIdx == 1) {
-    \\        float depth = textureLod(uSceneTex, cellUv, 0.0).a;
+    \\        float depth = textureLod(uSceneTex, sceneUv, 0.0).a;
     \\        float dNear = max(0.05, uFocusDistanceM * 0.72);
     \\        float dFar  = uFocusDistanceM * 1.38;
     \\        float v = 1.0 - clamp((depth - dNear) / max(0.05, dFar - dNear), 0.0, 1.0);
     \\        rgb = vec3(v * 0.92, v * 0.95, v);
     \\    } else if (cellIdx == 2) {
-    \\        float coc = textureLod(uDofTex, cellUv, 0.0).a;
+    \\        float coc = textureLod(uDofTex, sceneUv, 0.0).a;
     \\        float nearAmt = clamp(-coc, 0.0, 1.0);
     \\        float farAmt  = clamp( coc, 0.0, 1.0);
     \\        float cocDist = coc * 18.0;
@@ -1355,9 +1364,9 @@ pub const PASSES_FRAG = GLSL_HEADER ++
     \\              vec3(0.98, 0.54, 0.14) * farAmt +
     \\              vec3(0.16, 0.92, 0.56) * sharpRing * 0.55;
     \\    } else if (cellIdx == 3) {
-    \\        rgb = tonemapQuick(textureLod(uDofTex, cellUv, 0.0).rgb);
+    \\        rgb = tonemapQuick(textureLod(uDofTex, sceneUv, 0.0).rgb);
     \\    } else if (cellIdx == 4) {
-    \\        rgb = linearToSrgb(textureLod(uBloomTex, cellUv, 0.0).rgb * 2.5);
+    \\        rgb = linearToSrgb(textureLod(uBloomTex, sceneUv, 0.0).rgb * 2.5);
     \\    } else {
     \\        rgb = textureLod(uFinalTex, cellUv, 0.0).rgb;
     \\    }

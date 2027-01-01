@@ -1607,7 +1607,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v7"); // v7: multi-object stages, pose keyframes, shaped objects, look overrides & shutter blur (#33)
+    h.putStr("dolly-seg-cache-v8"); // v8: render overscan margin (#29)
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1645,6 +1645,7 @@ fn computeSegmentCacheKey(
     h.putF32(s.stage.bezel_mm);
 
     h.putF32(s.lens.max_coc_px);
+    h.putU32(pipe_mod.resolveOverscanPx(s, width, height, @intCast(@max(0, caps.max_texture_size))));
 
     h.putU32(s.surface.virtual_resolution[0]);
     h.putU32(s.surface.virtual_resolution[1]);

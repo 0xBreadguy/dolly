@@ -16,6 +16,7 @@ const tex_mod = @import("renderer/textures.zig");
 const video_source = @import("renderer/video_source.zig");
 const mcp_server = @import("mcp/server.zig");
 const agent_bridge = @import("agent/bridge.zig");
+const agent_domain = @import("agent/domain.zig");
 const capture_mod = @import("capture/capture.zig");
 const render_4k = @import("export/render_4k.zig");
 const studio_app = @import("studio/app.zig");
@@ -12116,4 +12117,390 @@ test "issue #33: segment cache v6 caches multi-object render and invalidates on 
     });
     try std.testing.expectEqual(@as(u64, 1), r3.segments_rendered);
     try std.testing.expectEqual(@as(u64, 0), r3.segments_cached);
+}
+
+test "Issue #29: lens.overscan_px schema round-trip, validation, and MCP set_param" {
+    const allocator = std.testing.allocator;
+
+    // 1. Default omitted overscan_px resolves to 0 and is omitted from serialized JSON.
+    {
+        const s = stage_mod.makePreset("overscan-default", .macro_reveal);
+        try std.testing.expect(s.lens.overscan_px == null);
+        try std.testing.expectEqual(@as(f32, 0.0), s.lens.effectiveOverscan1080p(s.film.axial_ca));
+        try std.testing.expectEqual(@as(u32, 0), pipe_mod.resolveOverscanPx(&s, 1920, 1080, 16384));
+        const bytes = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes);
+        try std.testing.expect(std.mem.find(u8, bytes, "overscan_px") == null);
+    }
+
+    // 2. Numeric (48) and "auto" round-trip cleanly and resolve height-scaled pixel margins.
+    {
+        var s = stage_mod.makePreset("overscan-rt", .macro_reveal);
+        s.lens.max_coc_px = 48.0;
+        s.film.axial_ca = 0.0;
+        s.lens.overscan_px = .{ .px = 48.0 };
+        const bytes_num = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes_num);
+        var loaded_num = try stage_mod.loadFromSlice(allocator, bytes_num);
+        defer loaded_num.deinit();
+        try std.testing.expect(loaded_num.stage().lens.overscan_px != null);
+        try std.testing.expect(stage_mod.OverscanSpec.eql(.{ .px = 48.0 }, loaded_num.stage().lens.overscan_px.?));
+        try std.testing.expectEqual(@as(u32, 48), pipe_mod.resolveOverscanPx(loaded_num.stage(), 1920, 1080, 16384));
+        try std.testing.expectEqual(@as(u32, 96), pipe_mod.resolveOverscanPx(loaded_num.stage(), 3840, 2160, 16384));
+
+        s.lens.overscan_px = .auto;
+        s.film.axial_ca = 0.06;
+        const bytes_auto = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes_auto);
+        try std.testing.expect(std.mem.find(u8, bytes_auto, "\"overscan_px\": \"auto\"") != null);
+        var loaded_auto = try stage_mod.loadFromSlice(allocator, bytes_auto);
+        defer loaded_auto.deinit();
+        try std.testing.expect(stage_mod.OverscanSpec.eql(.auto, loaded_auto.stage().lens.overscan_px.?));
+        // 48 * 1.06 = 50.88 -> ceil(50.88) = 51 at 1080p, ceil(101.76) = 102 at 4K.
+        try std.testing.expectEqual(@as(u32, 51), pipe_mod.resolveOverscanPx(loaded_auto.stage(), 1920, 1080, 16384));
+        try std.testing.expectEqual(@as(u32, 102), pipe_mod.resolveOverscanPx(loaded_auto.stage(), 3840, 2160, 16384));
+
+        // Explicit 0 parses, validates, and resolves to 0.
+        s.lens.overscan_px = .{ .px = 0.0 };
+        try s.validate();
+        try std.testing.expectEqual(@as(u32, 0), pipe_mod.resolveOverscanPx(&s, 1920, 1080, 16384));
+
+        // Negative or > 96 rejected by validate().
+        s.lens.overscan_px = .{ .px = -1.0 };
+        try std.testing.expectError(error.InvalidOverscan, s.validate());
+        s.lens.overscan_px = .{ .px = 97.0 };
+        try std.testing.expectError(error.InvalidOverscan, s.validate());
+    }
+
+    // 3. Invalid string token rejected by JSON parser.
+    {
+        var s = stage_mod.makePreset("overscan-bad-str", .macro_reveal);
+        s.lens.overscan_px = .auto;
+        const bytes = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes);
+        const bad = try std.mem.replaceOwned(u8, allocator, bytes, "\"auto\"", "\"wide\"");
+        defer allocator.free(bad);
+        try std.testing.expectError(error.InvalidEnumTag, stage_mod.loadFromSlice(allocator, bad));
+    }
+
+    // 4. MCP `set_param` supports numeric, "auto", 0 (clears to null), and rejects invalid values.
+    {
+        var s = stage_mod.makePreset("overscan-mcp", .macro_reveal);
+        try agent_domain.applyStageParam(&s, "lens.overscan_px", .{ .string = "auto" });
+        try std.testing.expect(stage_mod.OverscanSpec.eql(.auto, s.lens.overscan_px.?));
+        try agent_domain.applyStageParam(&s, "lens.overscan_px", .{ .integer = 64 });
+        try std.testing.expect(stage_mod.OverscanSpec.eql(.{ .px = 64.0 }, s.lens.overscan_px.?));
+        try agent_domain.applyStageParam(&s, "lens.overscan_px", .{ .integer = 0 });
+        try std.testing.expect(s.lens.overscan_px == null);
+        try std.testing.expectError(error.InvalidOverscan, agent_domain.applyStageParam(&s, "lens.overscan_px", .{ .string = "invalid" }));
+        try std.testing.expectError(error.InvalidOverscan, agent_domain.applyStageParam(&s, "lens.overscan_px", .{ .bool = true }));
+    }
+}
+
+test "Issue #29: render overscan preserves centered framing, keeps off-frame DoF/bloom halos on exit, and stays deterministic across odd resizes" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    const gl = gl_mod.c;
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    // Solid white UI plane texture for clean halo measurement + crisp edge checks.
+    const tex_w: u32 = 128;
+    const tex_h: u32 = 72;
+    const white = try allocator.alloc(u8, tex_w * tex_h * 4);
+    defer allocator.free(white);
+    @memset(white, 255);
+    var ui_tex = try tex_mod.UiTexture.uploadRgbaLinearMips(allocator, tex_w, tex_h, white, caps);
+    defer ui_tex.deinit();
+    const state_textures = [_]tex_mod.UiTexture{ ui_tex, ui_tex };
+
+    const states = [_]stage_mod.UiState{.{
+        .id = "white",
+        .label = "White",
+        .t_sec = 0.0,
+        .source = "frames/white.png",
+        .transition = .{ .type = "cut", .duration_sec = 0.0 },
+    }};
+    var kfs = [_]stage_mod.Keyframe{.{
+        .id = "k",
+        .t_sec = 0.0,
+        .camera = .{ .position = .{ 0.0, 0.0, 1.2 }, .target = .{ 0.0, 0.0, 0.0 } },
+    }};
+    var s = stage_mod.makePreset("overscan-29", .macro_reveal);
+    s.stage.background_mode = "void";
+    s.stage.background_color = .{ 0.0, 0.0, 0.0 };
+    s.stage.plane_width_m = 0.10;
+    s.stage.corner_radius_px = 0.0;
+    s.stage.bezel_mm = 0.0;
+    s.lens.focal_length_mm = 85.0;
+    s.lens.aperture_fstop = 1.4;
+    s.lens.focus_distance_m = 3.0;
+    s.lens.max_coc_px = 96.0;
+    s.surface.subpixel_strength = 0.0;
+    s.surface.glass_reflectivity = 0.0;
+    s.surface.light_pool_intensity = 0.0;
+    s.film.bloom_intensity = 0.0;
+    s.film.exposure_ev = 0.0;
+    s.film.vignette = 0.25;
+    s.film.grain_amount = 0.0;
+    s.film.chromatic_aberration = 0.15;
+    s.film.axial_ca = 0.06;
+    s.states = &states;
+    s.keyframes = &kfs;
+
+    // 1. Centered object with overscan_px > 0 matches overscan_px == 0 inside the output frame (zero framing shift).
+    {
+        const w: u32 = 960;
+        const h: u32 = 540;
+        var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+        defer pipeline.deinit();
+
+        const fb0 = try allocator.alloc(u8, w * h * 4);
+        defer allocator.free(fb0);
+        const fb_os = try allocator.alloc(u8, w * h * 4);
+        defer allocator.free(fb_os);
+
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+        const q = pipe_mod.RenderQuality{ .dof_taps = 64, .enable_held_skip = false };
+
+        // Hash must change when overscan changes.
+        s.lens.overscan_px = null;
+        const hash_0 = pipeline.computeFrameOpticalHashes(&s, &eval, &state_textures, .film, q, false);
+        const out0 = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(out0.fbo, fb0);
+        try std.testing.expectEqual(@as(u32, 0), pipeline.overscan_px);
+
+        s.lens.overscan_px = .{ .px = 64.0 };
+        const hash_os = pipeline.computeFrameOpticalHashes(&s, &eval, &state_textures, .film, q, false);
+        try std.testing.expect(!std.mem.eql(u8, &hash_0.pass13, &hash_os.pass13));
+        const out_os = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(out_os.fbo, fb_os);
+        try std.testing.expectEqual(@as(u32, 32), pipeline.overscan_px);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        // Compare every pixel inside the frame (the centered plane sits well away from the edges).
+        var max_diff: u8 = 0;
+        var mean_abs_sum: u64 = 0;
+        for (fb0, fb_os) |a, b| {
+            const d: u8 = if (a >= b) a - b else b - a;
+            if (d > max_diff) max_diff = d;
+            mean_abs_sum += d;
+        }
+        const mean_abs = @as(f64, @floatFromInt(mean_abs_sum)) / @as(f64, @floatFromInt(fb0.len));
+        try std.testing.expect(max_diff <= 2);
+        try std.testing.expect(mean_abs < 0.05);
+
+        // Also verify sharp centered framing (max_coc_px = 0, vignette = 0, CA = 0) has zero framing shift:
+        // sub-millipixel centroid match, near-zero mean diff, and tight linear-light max diff
+        // (Apple's Software Renderer subpixel vertex snap can shift a single black-to-white AA edge pixel
+        // by ~0.002 linear, which sRGB's 12.92x toe amplifies to ~8 LSB).
+        s.lens.max_coc_px = 0.0;
+        s.film.vignette = 0.0;
+        s.film.chromatic_aberration = 0.0;
+        const eval_sharp = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+        s.lens.overscan_px = null;
+        const sh0 = pipeline.renderFrame(&s, &eval_sharp, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(sh0.fbo, fb0);
+        s.lens.overscan_px = .{ .px = 64.0 };
+        const sh_os = pipeline.renderFrame(&s, &eval_sharp, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(sh_os.fbo, fb_os);
+
+        var sharp_abs_sum: u64 = 0;
+        var sharp_max_lin: f32 = 0.0;
+        var w0: f64 = 0.0;
+        var cx0: f64 = 0.0;
+        var cy0: f64 = 0.0;
+        var w1: f64 = 0.0;
+        var cx1: f64 = 0.0;
+        var cy1: f64 = 0.0;
+        for (0..h) |py| {
+            for (0..w) |px| {
+                const idx = (py * w + px) * 4;
+                for (0..4) |c| {
+                    const a = fb0[idx + c];
+                    const b = fb_os[idx + c];
+                    sharp_abs_sum += if (a >= b) a - b else b - a;
+                }
+                const r0 = @as(f32, @floatFromInt(fb0[idx])) / 255.0;
+                const r1 = @as(f32, @floatFromInt(fb_os[idx])) / 255.0;
+                const l0 = if (r0 <= 0.04045) r0 / 12.92 else std.math.pow(f32, (r0 + 0.055) / 1.055, 2.4);
+                const l1 = if (r1 <= 0.04045) r1 / 12.92 else std.math.pow(f32, (r1 + 0.055) / 1.055, 2.4);
+                const dl = @abs(l0 - l1);
+                if (dl > sharp_max_lin) sharp_max_lin = dl;
+                w0 += l0;
+                cx0 += l0 * @as(f64, @floatFromInt(px));
+                cy0 += l0 * @as(f64, @floatFromInt(py));
+                w1 += l1;
+                cx1 += l1 * @as(f64, @floatFromInt(px));
+                cy1 += l1 * @as(f64, @floatFromInt(py));
+            }
+        }
+        const sharp_mean_abs = @as(f64, @floatFromInt(sharp_abs_sum)) / @as(f64, @floatFromInt(fb0.len));
+        try std.testing.expect(sharp_mean_abs < 0.01);
+        try std.testing.expect(sharp_max_lin < 0.02);
+        try std.testing.expect(w0 > 1000.0 and w1 > 1000.0);
+        try std.testing.expect(@abs(cx0 / w0 - cx1 / w1) < 0.01);
+        try std.testing.expect(@abs(cy0 / w0 - cy1 / w1) < 0.01);
+    }
+
+    // 2. Repro #29: off-frame near-field plane just past the left frame edge at f/1.4 produces a
+    //    smooth falling-off bokeh halo into the frame instead of vanishing (both opaque and transparent).
+    {
+        const w: u32 = 1280;
+        const h: u32 = 720;
+        var pipeline = try pipe_mod.Pipeline.init(caps, w, h);
+        defer pipeline.deinit();
+
+        // At z = 0.25m, 85mm lens (16:9), visible half-width = 0.25 * (24/170) * (16/9) = 0.062745m.
+        // Plane right edge is +0.05m -> place camera at x = +0.1136m so the plane sits ~10px outside the left edge.
+        kfs[0].camera = .{ .position = .{ 0.1136, 0.0, 0.25 }, .target = .{ 0.1136, 0.0, 0.0 } };
+        s.lens.max_coc_px = 96.0;
+        s.lens.aperture_fstop = 1.4;
+        s.lens.focus_distance_m = 3.0;
+        s.film.vignette = 0.0;
+        s.film.chromatic_aberration = 0.0;
+        s.film.axial_ca = 0.0;
+        s.film.bloom_intensity = 0.0;
+
+        const eval = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+        const q = pipe_mod.RenderQuality{ .dof_taps = 128, .enable_held_skip = false };
+
+        const fb_no = try allocator.alloc(u8, w * h * 4);
+        defer allocator.free(fb_no);
+        const fb_os = try allocator.alloc(u8, w * h * 4);
+        defer allocator.free(fb_os);
+
+        const Helper = struct {
+            fn stripMean(buf: []const u8, width: u32, height: u32, x: u32, ch: usize) f32 {
+                const cy = height / 2;
+                var sum: f32 = 0.0;
+                var dy: i32 = -3;
+                while (dy <= 3) : (dy += 1) {
+                    const y: u32 = @intCast(@as(i32, @intCast(cy)) + dy);
+                    sum += @as(f32, @floatFromInt(buf[(y * width + x) * 4 + ch])) / 255.0;
+                }
+                return sum / 7.0;
+            }
+            fn srgbToLin(c: f32) f32 {
+                return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
+            }
+
+            fn stripLinear(buf: []const u8, width: u32, height: u32, x: u32, ch: usize) f32 {
+                const v = stripMean(buf, width, height, x, ch);
+                return if (ch == 3) v else srgbToLin(v);
+            }
+        };
+
+        for ([_]bool{ false, true }) |transparent| {
+            // Without overscan: off-frame plane is invisible and halo vanishes completely.
+            s.lens.overscan_px = null;
+            const o_no = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, transparent);
+            pipeline.readbackRgba8(o_no.fbo, fb_no);
+            const ch: usize = if (transparent) 3 else 0;
+            try std.testing.expect(Helper.stripLinear(fb_no, w, h, 2, ch) < 0.01);
+
+            // With overscan "auto": smooth falling-off near-field bokeh halo enters from the left edge.
+            s.lens.overscan_px = .auto;
+            const o_os = pipeline.renderFrame(&s, &eval, &state_textures, .film, q, transparent);
+            pipeline.readbackRgba8(o_os.fbo, fb_os);
+            try std.testing.expectEqual(@as(u32, 64), pipeline.overscan_px);
+            try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+            const edge_val = Helper.stripLinear(fb_os, w, h, 2, ch);
+            const mid_val = Helper.stripLinear(fb_os, w, h, 24, ch);
+            const far_val = Helper.stripLinear(fb_os, w, h, 96, ch);
+            try std.testing.expect(edge_val > 0.25);
+            try std.testing.expect(mid_val > 0.05 and mid_val < edge_val);
+            try std.testing.expect(far_val < 0.01);
+
+            // Verify smooth monotonic linear falloff across x = 2..80 (no cliffs or pops).
+            var prev = edge_val;
+            var x: u32 = 4;
+            while (x <= 80) : (x += 2) {
+                const v = Helper.stripLinear(fb_os, w, h, x, ch);
+                try std.testing.expect(v <= prev + 0.015);
+                try std.testing.expect(@abs(v - prev) < 0.04);
+                prev = v;
+            }
+        }
+
+        // Also verify off-frame bloom halation spills across the edge when DoF is disabled (max_coc_px = 0).
+        s.lens.max_coc_px = 0.0;
+        s.film.bloom_intensity = 0.8;
+        s.film.bloom_threshold = 0.2;
+        s.film.bloom_radius = 1.5;
+        const eval_bloom = timeline_mod.evaluate(&s, 0.0, 0, 16.0 / 9.0);
+
+        s.lens.overscan_px = null;
+        const b_no = pipeline.renderFrame(&s, &eval_bloom, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(b_no.fbo, fb_no);
+        try std.testing.expect(Helper.stripMean(fb_no, w, h, 2, 0) < 0.01);
+
+        s.lens.overscan_px = .{ .px = 64.0 };
+        const b_os = pipeline.renderFrame(&s, &eval_bloom, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(b_os.fbo, fb_os);
+        try std.testing.expect(Helper.stripMean(fb_os, w, h, 2, 0) > 0.04);
+        try std.testing.expect(Helper.stripMean(fb_os, w, h, 2, 0) > Helper.stripMean(fb_os, w, h, 32, 0));
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
+
+    // 3. Determinism + odd-size resize + passes & stage modes + GL_NO_ERROR.
+    {
+        var pipeline = try pipe_mod.Pipeline.init(caps, 333, 191);
+        defer pipeline.deinit();
+
+        var s_odd = stage_mod.makePreset("overscan-odd", .focus_rack);
+        s_odd.lens.max_coc_px = 48.0;
+        s_odd.lens.overscan_px = .auto;
+        s_odd.film.axial_ca = 0.08;
+        const eval1 = timeline_mod.evaluate(&s_odd, 0.5, 12, 333.0 / 191.0);
+        const q = pipe_mod.RenderQuality{ .dof_taps = 64, .enable_held_skip = false };
+
+        const a = try allocator.alloc(u8, 333 * 191 * 4);
+        defer allocator.free(a);
+        const b = try allocator.alloc(u8, 333 * 191 * 4);
+        defer allocator.free(b);
+
+        const o1 = pipeline.renderFrame(&s_odd, &eval1, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(o1.fbo, a);
+        const o2 = pipeline.renderFrame(&s_odd, &eval1, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(o2.fbo, b);
+        try std.testing.expectEqualSlices(u8, a, b);
+        try std.testing.expect(pipeline.overscan_px > 0);
+
+        _ = pipeline.renderFrame(&s_odd, &eval1, &state_textures, .passes, q, false);
+        _ = pipeline.renderFrame(&s_odd, &eval1, &state_textures, .stage, q, false);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        // Resize to another odd size and toggle overscan off/on.
+        try pipeline.resize(517, 293);
+        const eval2 = timeline_mod.evaluate(&s_odd, 0.5, 12, 517.0 / 293.0);
+        const c = try allocator.alloc(u8, 517 * 293 * 4);
+        defer allocator.free(c);
+        const d = try allocator.alloc(u8, 517 * 293 * 4);
+        defer allocator.free(d);
+
+        const o3 = pipeline.renderFrame(&s_odd, &eval2, &state_textures, .film, q, true);
+        pipeline.readbackRgba8(o3.fbo, c);
+        const o4 = pipeline.renderFrame(&s_odd, &eval2, &state_textures, .film, q, true);
+        pipeline.readbackRgba8(o4.fbo, d);
+        try std.testing.expectEqualSlices(u8, c, d);
+
+        // Overscan + shutter motion blur accumulation must stay deterministic with GL_NO_ERROR.
+        s_odd.film.shutter_angle_deg = 180.0;
+        s_odd.film.shutter_samples = 4;
+        const s1 = pipeline.renderFrame(&s_odd, &eval2, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(s1.fbo, c);
+        const s2 = pipeline.renderFrame(&s_odd, &eval2, &state_textures, .film, q, false);
+        pipeline.readbackRgba8(s2.fbo, d);
+        try std.testing.expectEqualSlices(u8, c, d);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        s_odd.lens.overscan_px = null;
+        _ = pipeline.renderFrame(&s_odd, &eval2, &state_textures, .film, q, false);
+        try std.testing.expectEqual(@as(u32, 0), pipeline.overscan_px);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
 }

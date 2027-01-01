@@ -23,7 +23,9 @@ const USAGE =
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
     \\                   [--duration <sec, 2..600; scored 2..300>] [--fps 24|30|60]
     \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
-    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]
+    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json]
+    \\                    [--clip <id>] [--fps 24|30|60] [--cursor] [--foley]
+    \\                    [--clock virtual|realtime] [--clip-codec png|libx264rgb] [--wait-ms N] [--gpu]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
     \\                    [--codec h264|hevc10|prores4444] [--audio | --no-audio] [--log <mcp-log.jsonl>]]
@@ -148,7 +150,7 @@ fn cmdMcp(allocator: std.mem.Allocator, args: []const []const u8, stderr: *std.I
 
 fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--wait-ms N] [--gpu]\n", .{});
+        failExit(stderr, "Usage: dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--clip <id>] [--fps 24|30|60] [--cursor] [--foley] [--clock virtual|realtime] [--clip-codec png|libx264rgb] [--wait-ms N] [--gpu]\n", .{});
     }
     var opts = capture_mod.parseCliArgs(args) catch |err| {
         if (err == error.MissingFlagValue) {
@@ -158,6 +160,10 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
             error.InvalidScale => failExit(stderr, "Invalid --scale: expected a whole number (3 or 4 recommended).\n", .{}),
             error.InvalidWaitMs => failExit(stderr, "Invalid --wait-ms: expected a whole number of milliseconds (digits only).\n", .{}),
             error.InvalidSize => failExit(stderr, "Invalid --size: expected WxH with non-zero whole numbers (e.g. 1280x720).\n", .{}),
+            error.InvalidFps => failExit(stderr, "Invalid --fps: expected 24, 30, or 60.\n", .{}),
+            error.InvalidClock => failExit(stderr, "Invalid --clock: expected 'virtual' or 'realtime'.\n", .{}),
+            error.InvalidClipCodec => failExit(stderr, "Invalid --clip-codec: expected 'png' or 'libx264rgb'.\n", .{}),
+            error.InvalidClipId => failExit(stderr, "Invalid --clip: expected a non-empty state ID.\n", .{}),
             else => {},
         }
         failExit(stderr, "Invalid `dolly capture` arguments: {s}\n", .{@errorName(err)});

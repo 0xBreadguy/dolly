@@ -2,6 +2,7 @@ const std = @import("std");
 const stage_mod = @import("stage.zig");
 const safe_fs = @import("safe_fs.zig");
 const cam_mod = @import("../renderer/camera.zig");
+const video_source = @import("../renderer/video_source.zig");
 
 pub const EvaluatedFrame = struct {
     frame_index: u64,
@@ -37,15 +38,91 @@ pub const Telemetry = struct {
     transition_mix: f32,
 };
 
+/// Continuous camera-shot interval `[start_sec, end_sec)` bounded by hard camera cuts
+/// (`easing == "hold"` keyframes or duplicate-timestamp keyframe pairs).
+pub const ShotBounds = struct {
+    start_sec: f64,
+    end_sec: f64,
+    has_cuts: bool,
+};
+
+fn isHardCutKeyframe(kfs: []const stage_mod.Keyframe, idx: usize) bool {
+    if (idx == 0 or idx >= kfs.len) return false;
+    const kind = stage_mod.EasingKind.fromString(kfs[idx].easing) catch .ease_in_out;
+    if (kind == .hold) return true;
+    return @abs(kfs[idx].t_sec - kfs[idx - 1].t_sec) <= 1e-9;
+}
+
+/// Returns true if any hard camera cut lies strictly in `(t0, t1]`.
+pub fn hasCameraCutIn(s: *const stage_mod.Stage, t0: f64, t1: f64) bool {
+    if (t1 <= t0) return false;
+    for (1..s.keyframes.len) |i| {
+        if (!isHardCutKeyframe(s.keyframes, i)) continue;
+        const ct = s.keyframes[i].t_sec;
+        if (ct > t0 and ct <= t1) return true;
+    }
+    return false;
+}
+
+/// Returns the continuous shot interval `[start_sec, end_sec)` containing `time_sec`.
+/// Right-continuous at exact cut timestamps: at `t == t_cut`, returns the incoming shot.
+pub fn shotBoundsAt(s: *const stage_mod.Stage, time_sec: f64) ShotBounds {
+    var start_sec: f64 = 0.0;
+    var end_sec: f64 = s.meta.duration_sec;
+    var has_cuts = false;
+    const t = std.math.clamp(time_sec, 0.0, s.meta.duration_sec);
+
+    for (1..s.keyframes.len) |i| {
+        if (!isHardCutKeyframe(s.keyframes, i)) continue;
+        has_cuts = true;
+        const ct = s.keyframes[i].t_sec;
+        if (ct <= t) {
+            if (ct > start_sec) start_sec = ct;
+        } else {
+            if (ct < end_sec) end_sec = ct;
+            break;
+        }
+    }
+    return .{
+        .start_sec = start_sec,
+        .end_sec = @max(start_sec, end_sec),
+        .has_cuts = has_cuts,
+    };
+}
+
 /// Evaluates continuous camera & lens telemetry at `time_sec` independent of `meta.fps`.
-/// Camera velocity uses a fixed-step `dt = 1/240 s` central difference (one-sided at boundaries).
+/// Camera velocity uses a fixed-step `dt = 1/240 s` central difference (one-sided at boundaries),
+/// never reading across a hard camera cut (`easing == "hold"` or same-time keyframe pair).
 pub fn telemetry(s: *const stage_mod.Stage, time_sec: f64, plane_aspect: f32) Telemetry {
     const dt: f64 = 1.0 / 240.0;
     const t = std.math.clamp(time_sec, 0.0, s.meta.duration_sec);
     const eval = evaluate(s, t, 0, plane_aspect);
+    const bounds = shotBoundsAt(s, t);
 
-    const t_lo = @max(0.0, t - dt * 0.5);
-    const t_hi = @min(s.meta.duration_sec, t + dt * 0.5);
+    var t_lo: f64 = undefined;
+    var t_hi: f64 = undefined;
+    if (!bounds.has_cuts) {
+        // Cut-free stages stay bit-identical to v0.4.0 telemetry.
+        t_lo = @max(0.0, t - dt * 0.5);
+        t_hi = @min(s.meta.duration_sec, t + dt * 0.5);
+    } else {
+        // Stay strictly inside [bounds.start_sec, bounds.end_sec) so finite differences
+        // never mix camera positions from two different shots.
+        const shot_hi = if (bounds.end_sec < s.meta.duration_sec)
+            @max(bounds.start_sec, std.math.nextAfter(f64, bounds.end_sec, -std.math.inf(f64)))
+        else
+            bounds.end_sec;
+        t_lo = @max(bounds.start_sec, t - dt * 0.5);
+        t_hi = @min(shot_hi, t + dt * 0.5);
+        // Preserve full dt span near shot boundaries when the shot is long enough.
+        if (t_hi - t_lo < dt * 0.999) {
+            if (t_lo <= bounds.start_sec + 1e-12) {
+                t_hi = @min(shot_hi, bounds.start_sec + dt);
+            } else if (t_hi >= shot_hi - 1e-12) {
+                t_lo = @max(bounds.start_sec, shot_hi - dt);
+            }
+        }
+    }
     const span = t_hi - t_lo;
     const speed: f32 = if (span > 1e-7) blk: {
         const e_lo = evaluate(s, t_lo, 0, plane_aspect);
@@ -91,8 +168,12 @@ pub fn readPngAspect(path: []const u8) ?f32 {
 
 pub fn resolveProjectPlaneAspect(allocator: std.mem.Allocator, project_dir: []const u8, s: *const stage_mod.Stage) f32 {
     if (s.states.len == 0) return 16.0 / 9.0;
-    const full = std.Io.Dir.path.join(allocator, &.{ project_dir, s.states[0].source }) catch return 16.0 / 9.0;
+    const src = s.states[0].source;
+    const full = std.Io.Dir.path.join(allocator, &.{ project_dir, src }) catch return 16.0 / 9.0;
     defer allocator.free(full);
+    if (video_source.isVideoPath(src)) {
+        return video_source.probeVideoAspect(allocator, full) orelse 16.0 / 9.0;
+    }
     return readPngAspect(full) orelse 16.0 / 9.0;
 }
 
@@ -118,8 +199,33 @@ pub fn shutterSubframeTime(
     return std.math.clamp(base_time_sec + (u - 0.5) * shutter_dt, 0.0, @max(0.0, duration_sec));
 }
 
+/// Like `shutterSubframeTime`, clamped strictly inside the continuous camera shot containing
+/// `base_time_sec` so shutter motion blur never smears two hard-cut (`hold`) shots together.
+/// Cut-free stages return the exact same value as `shutterSubframeTime`.
+pub fn shutterSubframeTimeInShot(
+    s: *const stage_mod.Stage,
+    base_time_sec: f64,
+    fps: u32,
+    shutter_angle_deg: f32,
+    sample_idx: u32,
+    sample_count: u32,
+) f64 {
+    const raw = shutterSubframeTime(base_time_sec, fps, s.meta.duration_sec, shutter_angle_deg, sample_idx, sample_count);
+    const bounds = shotBoundsAt(s, base_time_sec);
+    if (!bounds.has_cuts) return raw;
+    const shot_hi = if (bounds.end_sec < s.meta.duration_sec)
+        @max(bounds.start_sec, std.math.nextAfter(f64, bounds.end_sec, -std.math.inf(f64)))
+    else
+        bounds.end_sec;
+    return std.math.clamp(raw, bounds.start_sec, shot_hi);
+}
+
 pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
     const u = std.math.clamp(raw_u, 0.0, 1.0);
+    // `.hold` always steps instantaneously at u == 1.0 regardless of any bezier field.
+    if (kind == .hold) {
+        return if (u >= 1.0) 1.0 else 0.0;
+    }
     if (bezier) |b| {
         return evalCubicBezier(b[0], b[1], b[2], b[3], u);
     }
@@ -134,6 +240,7 @@ pub fn evalEasing(kind: stage_mod.EasingKind, bezier: ?[4]f32, raw_u: f64) f64 {
             const decay = @exp(-7.5 * u);
             break :blk 1.0 - decay * (@cos(9.0 * u) + 0.35 * @sin(9.0 * u));
         },
+        .hold => unreachable,
     };
 }
 
@@ -226,20 +333,43 @@ pub fn evaluate(
 
     // 1. Keyframe camera & overrides interpolation
     const kfs = s.keyframes;
+    var has_any_cut = false;
+    for (1..kfs.len) |i| {
+        if (isHardCutKeyframe(kfs, i)) {
+            has_any_cut = true;
+            break;
+        }
+    }
+
     var k0_idx: usize = 0;
     var k1_idx: usize = 0;
-    if (kfs.len == 1 or time_sec <= kfs[0].t_sec) {
+    if (kfs.len == 1 or time_sec < kfs[0].t_sec) {
         k0_idx = 0;
         k1_idx = 0;
     } else if (time_sec >= kfs[kfs.len - 1].t_sec) {
         k0_idx = kfs.len - 1;
         k1_idx = kfs.len - 1;
+    } else if (has_any_cut) {
+        // Right-continuous interval lookup: at exact t == kf.t_sec (including same-time pairs),
+        // the last keyframe at t_sec owns the boundary so hard cuts land on the exact frame.
+        var last_le: usize = 0;
+        for (kfs, 0..) |kf, i| {
+            if (kf.t_sec <= time_sec) last_le = i else break;
+        }
+        k0_idx = last_le;
+        k1_idx = if (last_le + 1 < kfs.len) last_le + 1 else last_le;
     } else {
-        for (0..kfs.len - 1) |i| {
-            if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
-                k0_idx = i;
-                k1_idx = i + 1;
-                break;
+        // Cut-free stages retain exact historical inclusive lookup for bit-identical evaluation.
+        if (time_sec <= kfs[0].t_sec) {
+            k0_idx = 0;
+            k1_idx = 0;
+        } else {
+            for (0..kfs.len - 1) |i| {
+                if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
+                    k0_idx = i;
+                    k1_idx = i + 1;
+                    break;
+                }
             }
         }
     }
@@ -249,7 +379,10 @@ pub fn evaluate(
     const span = kf1.t_sec - kf0.t_sec;
     const raw_u: f64 = if (span > 1e-9) (time_sec - kf0.t_sec) / span else 0.0;
     const ease_kind = stage_mod.EasingKind.fromString(kf1.easing) catch .ease_in_out;
-    const w: f32 = @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
+    const w: f32 = if (ease_kind == .hold)
+        (if (time_sec >= kf1.t_sec and k1_idx != k0_idx) @as(f32, 1.0) else @as(f32, 0.0))
+    else
+        @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
 
     const pos = lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);

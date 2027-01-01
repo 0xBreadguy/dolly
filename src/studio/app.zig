@@ -184,10 +184,11 @@ pub fn easingName(kind: stage_mod.EasingKind) []const u8 {
         .cubic_out => "Slow to a stop",
         .expo_out => "Fast, then settle",
         .spring => "Spring",
+        .hold => "Hold (cut)",
     };
 }
 
-pub const EASINGS = [_]stage_mod.EasingKind{ .linear, .ease_in_out, .cubic_out, .expo_out, .spring };
+pub const EASINGS = [_]stage_mod.EasingKind{ .linear, .ease_in_out, .cubic_out, .expo_out, .spring, .hold };
 
 pub const StudioApp = struct {
     allocator: std.mem.Allocator,

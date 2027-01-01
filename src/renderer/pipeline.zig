@@ -865,10 +865,10 @@ pub const Pipeline = struct {
             var sub_evals: [stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES]timeline_mod.EvaluatedFrame = undefined;
             var all_equal = true;
             for (0..shutter_samples) |k| {
-                const tk = timeline_mod.shutterSubframeTime(
+                const tk = timeline_mod.shutterSubframeTimeInShot(
+                    s,
                     eval.time_sec,
                     s.meta.fps,
-                    s.meta.duration_sec,
                     shutter_angle,
                     @intCast(k),
                     shutter_samples,
@@ -1486,10 +1486,10 @@ pub const Pipeline = struct {
                 var sub_evals: [stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES]timeline_mod.EvaluatedFrame = undefined;
                 var all_equal = true;
                 for (0..shutter_samples) |k| {
-                    const tk = timeline_mod.shutterSubframeTime(
+                    const tk = timeline_mod.shutterSubframeTimeInShot(
+                        s,
                         eval.time_sec,
                         s.meta.fps,
-                        s.meta.duration_sec,
                         shutter_angle,
                         @intCast(k),
                         shutter_samples,

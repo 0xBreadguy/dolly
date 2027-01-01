@@ -5,15 +5,32 @@ const dsp_mod = @import("dsp.zig");
 
 const TWO_PI: f64 = 2.0 * std.math.pi;
 
-/// Stable FNV-1a 64-bit hash so stem PRNG seeds depend on `meta.seed ^ hash(stem.id)`,
-/// never on the stem's array index.
-pub fn stemSeed(meta_seed: u32, stem_id: []const u8) u64 {
+fn fnv1a64(bytes: []const u8) u64 {
     var h: u64 = 0xcbf29ce484222325;
-    for (stem_id) |b| {
+    for (bytes) |b| {
         h ^= b;
         h *%= 0x100000001b3;
     }
-    return @as(u64, meta_seed) ^ h;
+    return h;
+}
+
+/// Stable FNV-1a 64-bit hash so stem PRNG seeds depend on `meta.seed ^ hash(stem.id)`,
+/// never on the stem's array index.
+pub fn stemSeed(meta_seed: u32, stem_id: []const u8) u64 {
+    return @as(u64, meta_seed) ^ fnv1a64(stem_id);
+}
+
+fn mix64(x_in: u64) u64 {
+    var z = x_in +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/// Maps a mixed 64-bit hash to a deterministic uniform value in `[-1.0, 1.0]`.
+fn unitBipolar(h: u64) f64 {
+    const mant = @as(f64, @floatFromInt(h >> 11)) * (1.0 / 9007199254740992.0); // [0, 1)
+    return mant * 2.0 - 1.0;
 }
 
 /// Parses scientific pitch notation (`"A0"`, `"A1"`, `"E2"`, `"C#3"`, `"Bb2"`, `"C4"`) into Hz.
@@ -128,40 +145,56 @@ fn renderWav(
     return out;
 }
 
-/// Resolves trigger specs (`cue:<id>`, `state:<id>`, `state:*`, `t:<sec>`, `every:<sec>`)
-/// into sorted, deduplicated timestamps within `[0, duration_sec)`.
-fn resolveHitTimes(
+const HitEvent = struct {
+    t_sec: f64,
+    trigger_key: u64,
+};
+
+fn cueMatchesPattern(cue_id: []const u8, pattern: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*")) return true;
+    if (pattern.len > 0 and pattern[pattern.len - 1] == '*') {
+        return std.mem.startsWith(u8, cue_id, pattern[0 .. pattern.len - 1]);
+    }
+    return std.mem.eql(u8, cue_id, pattern);
+}
+
+/// Resolves trigger specs (`cue:<id>`, `cue:<prefix>*`, `cue:*`, `state:<id>`, `state:*`,
+/// `t:<sec>`, `every:<sec>`) into sorted, deduplicated events within `[0, duration_sec)`.
+fn resolveHitEvents(
     allocator: std.mem.Allocator,
     s: *const stage_mod.Stage,
     at: []const []const u8,
-) ![]f64 {
-    var list: std.ArrayList(f64) = .empty;
+) ![]HitEvent {
+    var list: std.ArrayList(HitEvent) = .empty;
     defer list.deinit(allocator);
 
     const dur = s.meta.duration_sec;
     for (at) |spec| {
         if (std.mem.eql(u8, spec, "state:*") or std.mem.eql(u8, spec, "states")) {
             for (s.states) |st| {
-                if (st.t_sec >= 0.0 and st.t_sec < dur) try list.append(allocator, st.t_sec);
+                if (st.t_sec >= 0.0 and st.t_sec < dur) {
+                    try list.append(allocator, .{ .t_sec = st.t_sec, .trigger_key = fnv1a64(st.id) ^ 0x5354_4154_0001 });
+                }
             }
         } else if (std.mem.startsWith(u8, spec, "state:")) {
             const target = spec["state:".len..];
             for (s.states) |st| {
                 if (std.mem.eql(u8, st.id, target) and st.t_sec >= 0.0 and st.t_sec < dur) {
-                    try list.append(allocator, st.t_sec);
+                    try list.append(allocator, .{ .t_sec = st.t_sec, .trigger_key = fnv1a64(st.id) ^ 0x5354_4154_0001 });
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "cue:")) {
-            const target = spec["cue:".len..];
+            const pattern = spec["cue:".len..];
             for (s.cues) |c| {
-                if (std.mem.eql(u8, c.id, target) and c.t_sec >= 0.0 and c.t_sec < dur) {
-                    try list.append(allocator, c.t_sec);
+                if (cueMatchesPattern(c.id, pattern) and c.t_sec >= 0.0 and c.t_sec < dur) {
+                    try list.append(allocator, .{ .t_sec = c.t_sec, .trigger_key = fnv1a64(c.id) ^ 0x4355_455F_0002 });
                 }
             }
         } else if (std.mem.startsWith(u8, spec, "t:")) {
-            const t_val = std.fmt.parseFloat(f64, spec["t:".len..]) catch continue;
+            const raw = spec["t:".len..];
+            const t_val = std.fmt.parseFloat(f64, raw) catch continue;
             if (std.math.isFinite(t_val) and t_val >= 0.0 and t_val < dur) {
-                try list.append(allocator, t_val);
+                try list.append(allocator, .{ .t_sec = t_val, .trigger_key = fnv1a64(raw) ^ 0x5449_4D45_0003 });
             }
         } else if (std.mem.startsWith(u8, spec, "every:")) {
             const step = std.fmt.parseFloat(f64, spec["every:".len..]) catch continue;
@@ -170,22 +203,237 @@ fn resolveHitTimes(
                 while (true) : (k += 1) {
                     const t_val = @as(f64, @floatFromInt(k)) * step;
                     if (t_val >= dur - 1e-6) break;
-                    try list.append(allocator, t_val);
+                    try list.append(allocator, .{
+                        .t_sec = t_val,
+                        .trigger_key = mix64(@as(u64, k) ^ 0x4556_4552_5904),
+                    });
                 }
             }
         }
     }
 
-    std.mem.sort(f64, list.items, {}, std.sort.asc(f64));
+    std.mem.sort(HitEvent, list.items, {}, struct {
+        fn lessThan(_: void, a: HitEvent, b: HitEvent) bool {
+            if (a.t_sec != b.t_sec) return a.t_sec < b.t_sec;
+            return a.trigger_key < b.trigger_key;
+        }
+    }.lessThan);
     // Deduplicate timestamps within 1 ms so overlapping triggers (e.g. every:0.5 + cue:2.0) don't double-fire
-    var dedup: std.ArrayList(f64) = .empty;
+    var dedup: std.ArrayList(HitEvent) = .empty;
     defer dedup.deinit(allocator);
-    for (list.items) |t| {
-        if (dedup.items.len == 0 or (t - dedup.items[dedup.items.len - 1]) > 0.001) {
-            try dedup.append(allocator, t);
+    for (list.items) |ev| {
+        if (dedup.items.len == 0 or (ev.t_sec - dedup.items[dedup.items.len - 1].t_sec) > 0.001) {
+            try dedup.append(allocator, ev);
         }
     }
     return try dedup.toOwnedSlice(allocator);
+}
+
+const PerHitParams = struct {
+    pitch_ratio: f64 = 1.0,
+    gain_scale: f64 = 1.0,
+    pan_l: f64 = 1.0,
+    pan_r: f64 = 1.0,
+    decay_scale: f64 = 1.0,
+    noise_rng: dsp_mod.SplitMix64,
+};
+
+fn derivePerHitParams(stem_seed: u64, trigger_key: u64, variation: ?stage_mod.HitVariation) PerHitParams {
+    const hit_seed = mix64(stem_seed ^ 0x5549_4849_5453_0001 ^ trigger_key);
+    var p = PerHitParams{
+        .noise_rng = dsp_mod.SplitMix64.init(mix64(hit_seed ^ 0x4E4F_4953_4505)),
+    };
+    if (variation) |v| {
+        const pitch_u = unitBipolar(mix64(hit_seed ^ 0x5049_5443_4801));
+        const gain_u = unitBipolar(mix64(hit_seed ^ 0x4741_494E_0002));
+        const pan_u = unitBipolar(mix64(hit_seed ^ 0x5041_4E5F_0003));
+        const decay_u = unitBipolar(mix64(hit_seed ^ 0x4445_4341_5904));
+
+        if (v.pitch_cents > 0.0) {
+            const cents = std.math.clamp(@as(f64, v.pitch_cents), 0.0, 300.0) * pitch_u;
+            p.pitch_ratio = std.math.pow(f64, 2.0, cents / 1200.0);
+        }
+        if (v.gain_db > 0.0) {
+            const db = std.math.clamp(@as(f64, v.gain_db), 0.0, 6.0) * gain_u;
+            p.gain_scale = std.math.pow(f64, 10.0, db / 20.0);
+        }
+        if (v.pan > 0.0) {
+            const pan = std.math.clamp(@as(f64, v.pan), 0.0, 0.5) * pan_u;
+            const theta = (pan + 1.0) * (std.math.pi * 0.25);
+            const root2 = @sqrt(@as(f64, 2.0));
+            p.pan_l = @cos(theta) * root2;
+            p.pan_r = @sin(theta) * root2;
+        }
+        if (v.decay_pct > 0.0) {
+            const pct = std.math.clamp(@as(f64, v.decay_pct), 0.0, 50.0) * 0.01;
+            p.decay_scale = std.math.clamp(1.0 + pct * decay_u, 0.5, 1.5);
+        }
+    }
+    return p;
+}
+
+/// Renders one tactile procedural UI transient hit (`tap`, `key`, `chime`) or a varied legacy hit
+/// with independent per-hit RNG substreams so adding/moving hits never alters neighboring hits.
+fn renderSingleVariedOrUiHit(
+    out: *wav_mod.StereoBuffer,
+    start_idx: usize,
+    total_frames: usize,
+    voice: stage_mod.HitVoice,
+    base_decay_sec: f64,
+    base_f_start: f64,
+    base_f_end: f64,
+    per_hit: *PerHitParams,
+) void {
+    const max_decay_sec: f64 = if (voice == .chime) 1.5 else 0.5;
+    const decay_sec = std.math.clamp(base_decay_sec * per_hit.decay_scale, 0.004, max_decay_sec);
+    const max_len_sec: f64 = if (voice == .chime) 2.0 else 0.6;
+    const hit_len: usize = @intFromFloat(@round(@min(max_len_sec, decay_sec * 5.0) * wav_mod.SAMPLE_RATE_F64));
+    const n = @min(hit_len, total_frames - start_idx);
+    if (n == 0) return;
+
+    const f_start = std.math.clamp(base_f_start * per_hit.pitch_ratio, 60.0, 12000.0);
+    const f_end = std.math.clamp(base_f_end * per_hit.pitch_ratio, 40.0, 9000.0);
+    const gain_l = per_hit.gain_scale * per_hit.pan_l;
+    const gain_r = per_hit.gain_scale * per_hit.pan_r;
+
+    const taper_len: usize = @min(n, 64);
+    var bp_l = dsp_mod.TptSvf{};
+    var bp_r = dsp_mod.TptSvf{};
+    var bp2_l = dsp_mod.TptSvf{};
+    var bp2_r = dsp_mod.TptSvf{};
+    var phase: f64 = 0.0;
+    var phase2: f64 = 0.0;
+    var phase3: f64 = 0.0;
+    var phase_l: f64 = 0.0;
+    var phase_r: f64 = 0.0;
+
+    switch (voice) {
+        .tap => {
+            // Crisp trackpad/glass UI press: 0.3 ms attack, 2.5 ms contact burst, damped resonant pop + warm thump.
+            const bp_fc = std.math.clamp(3100.0 * per_hit.pitch_ratio, 900.0, 9500.0);
+            const thump_fc = std.math.clamp(150.0 * per_hit.pitch_ratio, 70.0, 320.0);
+            const body_tau = @max(0.005, decay_sec * 0.55);
+            for (0..n) |k| {
+                const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
+                const atk = @min(1.0, t / 0.0003);
+                const end_taper = if (k + taper_len >= n) @as(f64, @floatFromInt(n - 1 - k)) / @as(f64, @floatFromInt(@max(@as(usize, 1), taper_len))) else 1.0;
+
+                const env_click = @exp(-t / 0.0014);
+                const env_body = @exp(-t / body_tau);
+                const env_thump = @exp(-t / 0.010);
+
+                const n_l = bp_l.process(per_hit.noise_rng.nextBipolar(), bp_fc, 2.8, .bandpass) * env_click;
+                const n_r = bp_r.process(per_hit.noise_rng.nextBipolar(), bp_fc * 1.04, 2.8, .bandpass) * env_click;
+
+                const pitch_t = @exp(-t / @max(0.004, body_tau * 0.65));
+                const freq = f_end + (f_start - f_end) * pitch_t;
+                phase += TWO_PI * freq / wav_mod.SAMPLE_RATE_F64;
+                phase2 += TWO_PI * thump_fc / wav_mod.SAMPLE_RATE_F64;
+
+                const body = @sin(phase) * env_body * 0.52 + @sin(phase2) * env_thump * 0.16;
+                const sig_l = (body + n_l * 0.42) * atk * end_taper * gain_l;
+                const sig_r = (body + n_r * 0.42) * atk * end_taper * gain_r;
+                out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            }
+        },
+        .key => {
+            // Tactile mechanical/laptop keystroke: crisp keycap transient + damped plate body + 7.5 ms bottom-out click.
+            const top_fc = std.math.clamp(3800.0 * per_hit.pitch_ratio, 1200.0, 10500.0);
+            const bot_fc = std.math.clamp(1850.0 * per_hit.pitch_ratio, 600.0, 6500.0);
+            const body_tau = @max(0.006, decay_sec * 0.65);
+            const rebound_t: f64 = 0.0075;
+            for (0..n) |k| {
+                const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
+                const atk = @min(1.0, t / 0.0002);
+                const end_taper = if (k + taper_len >= n) @as(f64, @floatFromInt(n - 1 - k)) / @as(f64, @floatFromInt(@max(@as(usize, 1), taper_len))) else 1.0;
+
+                const env_top = @exp(-t / 0.0011);
+                const env_body = @exp(-t / body_tau);
+                const n_top_l = bp_l.process(per_hit.noise_rng.nextBipolar(), top_fc, 2.6, .bandpass) * env_top;
+                const n_top_r = bp_r.process(per_hit.noise_rng.nextBipolar(), top_fc * 1.03, 2.6, .bandpass) * env_top;
+
+                var n_bot_l: f64 = 0.0;
+                var n_bot_r: f64 = 0.0;
+                if (t >= rebound_t) {
+                    const tr = t - rebound_t;
+                    const env_bot = @exp(-tr / 0.0018);
+                    n_bot_l = bp2_l.process(per_hit.noise_rng.nextBipolar(), bot_fc, 2.4, .bandpass) * env_bot;
+                    n_bot_r = bp2_r.process(per_hit.noise_rng.nextBipolar(), bot_fc * 1.03, 2.4, .bandpass) * env_bot;
+                }
+
+                const freq = f_start * (0.86 + 0.14 * @exp(-t / 0.006));
+                phase += TWO_PI * freq / wav_mod.SAMPLE_RATE_F64;
+                const body = @sin(phase) * env_body * 0.44;
+
+                const sig_l = (n_top_l * 0.62 + body + n_bot_l * 0.36) * atk * end_taper * gain_l;
+                const sig_r = (n_top_r * 0.62 + body + n_bot_r * 0.36) * atk * end_taper * gain_r;
+                out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            }
+        },
+        .chime => {
+            // Clean harmonic UI confirmation chime: 2.5 ms raised-cosine attack, 3 partials with subtle +/-3 cent stereo shimmer.
+            const detune = std.math.pow(f64, 2.0, 3.0 / 1200.0);
+            const f1_l = f_start / detune;
+            const f1_r = f_start * detune;
+            const f2 = std.math.clamp(f_start * 2.0, 120.0, 16000.0);
+            const f3 = std.math.clamp(f_start * 2.76, 160.0, 18000.0);
+            const atk_sec: f64 = 0.0025;
+            for (0..n) |k| {
+                const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
+                const atk = if (t < atk_sec) 0.5 - 0.5 * @cos(std.math.pi * (t / atk_sec)) else 1.0;
+                const end_taper = if (k + taper_len >= n) @as(f64, @floatFromInt(n - 1 - k)) / @as(f64, @floatFromInt(@max(@as(usize, 1), taper_len))) else 1.0;
+
+                const env1 = @exp(-t / decay_sec);
+                const env2 = @exp(-t / (decay_sec * 0.55));
+                const env3 = @exp(-t / (decay_sec * 0.30));
+
+                phase_l += TWO_PI * f1_l / wav_mod.SAMPLE_RATE_F64;
+                phase_r += TWO_PI * f1_r / wav_mod.SAMPLE_RATE_F64;
+                phase2 += TWO_PI * f2 / wav_mod.SAMPLE_RATE_F64;
+                phase3 += TWO_PI * f3 / wav_mod.SAMPLE_RATE_F64;
+
+                const upper = @sin(phase2) * env2 * 0.28 + @sin(phase3) * env3 * 0.09;
+                const sig_l = (@sin(phase_l) * env1 * 0.62 + upper) * atk * end_taper * gain_l;
+                const sig_r = (@sin(phase_r) * env1 * 0.62 + upper) * atk * end_taper * gain_r;
+                out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            }
+        },
+        .click, .knock, .tick => {
+            const is_knock = voice == .knock;
+            const is_tick = voice == .tick;
+            const bp_fc_l = std.math.clamp(2600.0 * per_hit.pitch_ratio, 400.0, 11000.0);
+            const bp_fc_r = std.math.clamp(2800.0 * per_hit.pitch_ratio, 400.0, 11000.0);
+            for (0..n) |k| {
+                const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
+                const env_noise = @exp(-t / (decay_sec * 0.38));
+                const env_body = @exp(-t / decay_sec);
+
+                const n_l = bp_l.process(per_hit.noise_rng.nextBipolar(), bp_fc_l, 3.2, .bandpass) * env_noise;
+                const n_r = bp_r.process(per_hit.noise_rng.nextBipolar(), bp_fc_r, 3.2, .bandpass) * env_noise;
+
+                const pitch_t = @exp(-t / @max(0.008, decay_sec * 0.55));
+                const freq = f_end + (f_start - f_end) * pitch_t;
+                phase += TWO_PI * freq / wav_mod.SAMPLE_RATE_F64;
+                const body = @sin(phase) * env_body;
+
+                const sig_l: f64 = (if (is_knock)
+                    body * 0.72 + n_l * 0.25
+                else if (is_tick)
+                    n_l * 0.58 + body * 0.48
+                else
+                    n_l * 0.85 + body * 0.15) * gain_l;
+
+                const sig_r: f64 = (if (is_knock)
+                    body * 0.72 + n_r * 0.25
+                else if (is_tick)
+                    n_r * 0.58 + body * 0.48
+                else
+                    n_r * 0.85 + body * 0.15) * gain_r;
+
+                out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            }
+        },
+    }
 }
 
 fn renderHits(
@@ -199,8 +447,12 @@ fn renderHits(
     var out = try wav_mod.StereoBuffer.initZero(allocator, total_frames);
     errdefer out.deinit(allocator);
 
-    const times = try resolveHitTimes(allocator, s, h.at);
+    const events = try resolveHitEvents(allocator, s, h.at);
+    defer allocator.free(events);
+
+    const times = try allocator.alloc(f64, events.len);
     errdefer allocator.free(times);
+    for (events, 0..) |ev, i| times[i] = ev.t_sec;
 
     var sample_wav: ?wav_mod.StereoBuffer = null;
     defer if (sample_wav) |*sw| sw.deinit(allocator);
@@ -210,62 +462,93 @@ fn renderHits(
         sample_wav = try wav_mod.readWavStereo48k(allocator, full);
     }
 
-    const decay_sec = std.math.clamp(@as(f64, h.decay_ms) * 0.001, 0.005, 0.500);
-    const hit_len: usize = @intFromFloat(@round(@min(0.6, decay_sec * 4.5) * wav_mod.SAMPLE_RATE_F64));
+    const voice = stage_mod.HitVoice.fromString(h.voice) catch .click;
+    const max_decay: f64 = if (voice == .chime) 1.500 else 0.500;
+    const decay_sec = std.math.clamp(@as(f64, h.decay_ms) * 0.001, 0.005, max_decay);
     const f_start = std.math.clamp(@as(f64, h.pitch_hz), 60.0, 8000.0);
     const f_end = std.math.clamp(@as(f64, h.pitch_end_hz), 40.0, 6000.0);
 
-    const is_knock = std.mem.eql(u8, h.voice, "knock");
-    const is_tick = std.mem.eql(u8, h.voice, "tick");
+    // Preserve bit-exact legacy RNG/DSP loop for click/knock/tick and unvaried WAV hits.
+    const use_legacy_loop = h.variation == null and (sample_wav != null or voice.isLegacy());
+    if (use_legacy_loop) {
+        const hit_len: usize = @intFromFloat(@round(@min(0.6, decay_sec * 4.5) * wav_mod.SAMPLE_RATE_F64));
+        const is_knock = voice == .knock;
+        const is_tick = voice == .tick;
+        var rng = dsp_mod.SplitMix64.init(seed ^ 0x4849_5453_0001);
 
-    var rng = dsp_mod.SplitMix64.init(seed ^ 0x4849_5453_0001);
+        for (events) |ev| {
+            const start_idx: usize = @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64));
+            if (start_idx >= total_frames) continue;
 
-    for (times) |t_sec| {
-        const start_idx: usize = @intFromFloat(@round(t_sec * wav_mod.SAMPLE_RATE_F64));
-        if (start_idx >= total_frames) continue;
-
-        if (sample_wav) |sw| {
-            const n = @min(sw.frames, total_frames - start_idx);
-            for (0..n) |k| {
-                out.add(start_idx + k, sw.getL(k), sw.getR(k));
+            if (sample_wav) |sw| {
+                const n = @min(sw.frames, total_frames - start_idx);
+                for (0..n) |k| {
+                    out.add(start_idx + k, sw.getL(k), sw.getR(k));
+                }
+                continue;
             }
-            continue;
+
+            // Built-in deterministic transient voice (`click`, `knock`, or `tick` = burst + knock)
+            var bp_l = dsp_mod.TptSvf{};
+            var bp_r = dsp_mod.TptSvf{};
+            var phase: f64 = 0.0;
+            const n = @min(hit_len, total_frames - start_idx);
+
+            for (0..n) |k| {
+                const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
+                const env_noise = @exp(-t / (decay_sec * 0.38));
+                const env_body = @exp(-t / decay_sec);
+
+                const n_l = bp_l.process(rng.nextBipolar(), 2600.0, 3.2, .bandpass) * env_noise;
+                const n_r = bp_r.process(rng.nextBipolar(), 2800.0, 3.2, .bandpass) * env_noise;
+
+                const pitch_t = @exp(-t / @max(0.008, decay_sec * 0.55));
+                const freq = f_end + (f_start - f_end) * pitch_t;
+                phase += TWO_PI * freq / wav_mod.SAMPLE_RATE_F64;
+                const body = @sin(phase) * env_body;
+
+                const sig_l: f64 = if (is_knock)
+                    body * 0.72 + n_l * 0.25
+                else if (is_tick)
+                    n_l * 0.58 + body * 0.48
+                else
+                    n_l * 0.85 + body * 0.15;
+
+                const sig_r: f64 = if (is_knock)
+                    body * 0.72 + n_r * 0.25
+                else if (is_tick)
+                    n_r * 0.58 + body * 0.48
+                else
+                    n_r * 0.85 + body * 0.15;
+
+                out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            }
         }
+    } else {
+        for (events) |ev| {
+            const start_idx: usize = @intFromFloat(@round(ev.t_sec * wav_mod.SAMPLE_RATE_F64));
+            if (start_idx >= total_frames) continue;
 
-        // Built-in deterministic transient voice (`click`, `knock`, or `tick` = burst + knock)
-        var bp_l = dsp_mod.TptSvf{};
-        var bp_r = dsp_mod.TptSvf{};
-        var phase: f64 = 0.0;
-        const n = @min(hit_len, total_frames - start_idx);
+            var per_hit = derivePerHitParams(seed, ev.trigger_key, h.variation);
+            if (sample_wav) |sw| {
+                const gain_l = per_hit.gain_scale * per_hit.pan_l;
+                const gain_r = per_hit.gain_scale * per_hit.pan_r;
+                if (sw.frames == 0) continue;
+                var k: usize = 0;
+                while (start_idx + k < total_frames) : (k += 1) {
+                    const src_pos = @as(f64, @floatFromInt(k)) * per_hit.pitch_ratio;
+                    const idx0: usize = @intFromFloat(@floor(src_pos));
+                    if (idx0 >= sw.frames) break;
+                    const frac = src_pos - @as(f64, @floatFromInt(idx0));
+                    const idx1 = @min(idx0 + 1, sw.frames - 1);
+                    const l = (@as(f64, sw.getL(idx0)) * (1.0 - frac) + @as(f64, sw.getL(idx1)) * frac) * gain_l;
+                    const r = (@as(f64, sw.getR(idx0)) * (1.0 - frac) + @as(f64, sw.getR(idx1)) * frac) * gain_r;
+                    out.add(start_idx + k, @floatCast(l), @floatCast(r));
+                }
+                continue;
+            }
 
-        for (0..n) |k| {
-            const t = @as(f64, @floatFromInt(k)) / wav_mod.SAMPLE_RATE_F64;
-            const env_noise = @exp(-t / (decay_sec * 0.38));
-            const env_body = @exp(-t / decay_sec);
-
-            const n_l = bp_l.process(rng.nextBipolar(), 2600.0, 3.2, .bandpass) * env_noise;
-            const n_r = bp_r.process(rng.nextBipolar(), 2800.0, 3.2, .bandpass) * env_noise;
-
-            const pitch_t = @exp(-t / @max(0.008, decay_sec * 0.55));
-            const freq = f_end + (f_start - f_end) * pitch_t;
-            phase += TWO_PI * freq / wav_mod.SAMPLE_RATE_F64;
-            const body = @sin(phase) * env_body;
-
-            const sig_l: f64 = if (is_knock)
-                body * 0.72 + n_l * 0.25
-            else if (is_tick)
-                n_l * 0.58 + body * 0.48
-            else
-                n_l * 0.85 + body * 0.15;
-
-            const sig_r: f64 = if (is_knock)
-                body * 0.72 + n_r * 0.25
-            else if (is_tick)
-                n_r * 0.58 + body * 0.48
-            else
-                n_r * 0.85 + body * 0.15;
-
-            out.add(start_idx + k, @floatCast(sig_l), @floatCast(sig_r));
+            renderSingleVariedOrUiHit(&out, start_idx, total_frames, voice, decay_sec, f_start, f_end, &per_hit);
         }
     }
 

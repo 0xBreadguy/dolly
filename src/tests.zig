@@ -10844,3 +10844,526 @@ test "Issue #33: deterministic shutter motion blur (opaque, transparent alpha, s
         try std.testing.expectEqualSlices(u8, ref_buf, opt_buf);
     }
 }
+
+test "Interactive Showcase Pillar 2: hold easing boundary, same-time cuts, BezierOnHold, spike-free telemetry, and MCP upsert_keyframe patch" {
+    const allocator = std.testing.allocator;
+
+    // 1. evalEasing(.hold, ...) ignores bezier and returns 0 before 1, 1 at/after 1.
+    try std.testing.expectEqual(@as(f64, 0.0), timeline_mod.evalEasing(.hold, .{ 0.2, 0.8, 0.2, 1.0 }, 0.0));
+    try std.testing.expectEqual(@as(f64, 0.0), timeline_mod.evalEasing(.hold, .{ 0.2, 0.8, 0.2, 1.0 }, 0.5));
+    try std.testing.expectEqual(@as(f64, 0.0), timeline_mod.evalEasing(.hold, .{ 0.2, 0.8, 0.2, 1.0 }, 0.999999));
+    try std.testing.expectEqual(@as(f64, 1.0), timeline_mod.evalEasing(.hold, .{ 0.2, 0.8, 0.2, 1.0 }, 1.0));
+
+    // 2. Stage.validate() rejects `bezier` on a `hold` keyframe.
+    {
+        var s = stage_mod.makePreset("hold-bezier", .macro_reveal);
+        const bad_kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .easing = "linear", .camera = .{ .position = .{ 0, 0, 1.0 }, .target = .{ 0, 0, 0 } } },
+            .{ .id = "b", .t_sec = 2.0, .easing = "hold", .bezier = .{ 0.4, 0.0, 0.2, 1.0 }, .camera = .{ .position = .{ 0.5, 0, 0.5 }, .target = .{ 0, 0, 0 } } },
+        };
+        s.keyframes = &bad_kfs;
+        try std.testing.expectError(error.BezierOnHold, s.validate());
+    }
+
+    // 3. Static-to-static multi-shot `hold` cuts: exact pose before and at cut, zero camera_speed across entire 750 Hz track.
+    {
+        var s = stage_mod.makeScoredPreset("hold-static-cuts", .macro_reveal);
+        s.meta.duration_sec = 3.0;
+        const kfs = [_]stage_mod.Keyframe{
+            .{
+                .id = "shot_a",
+                .t_sec = 0.0,
+                .easing = "linear",
+                .camera = .{ .position = .{ -0.35, 0.10, 0.45 }, .target = .{ -0.15, 0.05, 0.0 } },
+                .overrides = .{ .focus_point_uv = .{ 0.30, 0.35 }, .aperture_fstop = 1.6 },
+            },
+            .{
+                .id = "shot_b",
+                .t_sec = 1.0,
+                .easing = "hold",
+                .camera = .{ .position = .{ 0.40, -0.12, 0.52 }, .target = .{ 0.18, -0.04, 0.0 } },
+                .overrides = .{ .focus_point_uv = .{ 0.72, 0.62 }, .aperture_fstop = 2.0 },
+            },
+            .{
+                .id = "shot_c",
+                .t_sec = 2.0,
+                .easing = "hold",
+                .camera = .{ .position = .{ 0.0, 0.0, 1.85 }, .target = .{ 0.0, 0.0, 0.0 } },
+                .overrides = .{ .focus_point_uv = .{ 0.50, 0.50 }, .aperture_fstop = 4.0 },
+            },
+        };
+        s.keyframes = &kfs;
+        try s.validate();
+
+        // Exact pose checks right before and right at both interior cuts.
+        const before_b = timeline_mod.evaluate(&s, 0.99999, 59, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.35), before_b.camera_pos[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.6), before_b.aperture_fstop, 1e-6);
+
+        const at_b = timeline_mod.evaluate(&s, 1.0, 60, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.40), at_b.camera_pos[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), at_b.aperture_fstop, 1e-6);
+
+        const before_c = timeline_mod.evaluate(&s, 1.99999, 119, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.40), before_c.camera_pos[0], 1e-6);
+
+        const at_c = timeline_mod.evaluate(&s, 2.0, 120, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), at_c.camera_pos[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.85), at_c.camera_pos[2], 1e-6);
+
+        try std.testing.expect(timeline_mod.hasCameraCutIn(&s, 0.9, 1.0));
+        try std.testing.expect(!timeline_mod.hasCameraCutIn(&s, 1.0, 1.5));
+        try std.testing.expect(timeline_mod.hasCameraCutIn(&s, 1.5, 2.1));
+
+        // 750 Hz telemetry track must report 0.0 m/s everywhere (no 200+ m/s Dirac spike at cuts!).
+        var track = try audio_mod.TelemetryTrack.bake(allocator, &s, audio_wav.samplesForStage(&s), 16.0 / 9.0);
+        defer track.deinit(allocator);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), track.percentiles.camera_speed.max, 1e-5);
+
+        // Shutter subframe sampling at a hard cut must stay strictly inside the active shot (zero double-exposure smear).
+        for (0..8) |k| {
+            const tk_at_b = timeline_mod.shutterSubframeTimeInShot(&s, 1.0, 60, 180.0, @intCast(k), 8);
+            try std.testing.expect(tk_at_b >= 1.0 and tk_at_b < 2.0);
+            const ev_sub = timeline_mod.evaluate(&s, tk_at_b, 60, 16.0 / 9.0);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.40), ev_sub.camera_pos[0], 1e-6);
+        }
+    }
+
+    // 4. Moving-to-moving same-time pair cut (`A@0 -> B_end@1.5` then `C_start@1.5(hold) -> D@3.0`):
+    //    right-continuous pose at T=1.5 is C_start, and camera_speed stays smooth (~1.0 m/s, zero spike!).
+    {
+        var s = stage_mod.makePreset("hold-moving-cut", .macro_reveal);
+        s.meta.duration_sec = 3.0;
+        const kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .easing = "linear", .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0, 0, 0 } } },
+            .{ .id = "b_end", .t_sec = 1.5, .easing = "linear", .camera = .{ .position = .{ 1.5, 0.0, 1.0 }, .target = .{ 0, 0, 0 } } },
+            .{ .id = "c_start", .t_sec = 1.5, .easing = "hold", .camera = .{ .position = .{ -1.0, 0.0, 0.5 }, .target = .{ 0, 0, 0 } } },
+            .{ .id = "d", .t_sec = 3.0, .easing = "linear", .camera = .{ .position = .{ -1.0, 0.75, 0.5 }, .target = .{ 0, 0, 0 } } },
+        };
+        s.keyframes = &kfs;
+        try s.validate();
+
+        const before_cut = timeline_mod.evaluate(&s, 1.499, 0, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.499), before_cut.camera_pos[0], 1e-3);
+        const at_cut = timeline_mod.evaluate(&s, 1.5, 0, 16.0 / 9.0);
+        try std.testing.expectApproxEqAbs(@as(f32, -1.0), at_cut.camera_pos[0], 1e-6);
+
+        var track = try audio_mod.TelemetryTrack.bake(allocator, &s, audio_wav.samplesForStage(&s), 16.0 / 9.0);
+        defer track.deinit(allocator);
+        // Shot 1 speed is 1.0 m/s, shot 2 speed is 0.5 m/s -> max must never spike above ~1.05 m/s!
+        try std.testing.expect(track.percentiles.camera_speed.max <= 1.05);
+        try std.testing.expect(track.percentiles.camera_speed.max >= 0.95);
+    }
+
+    // 5. MCP `upsert_keyframe` supports `easing: "hold"`, `focus_point_uv`, and patches existing IDs without clobbering omitted fields.
+    {
+        const preset = stage_mod.makePreset("mcp-hold-patch", .macro_reveal);
+        var proj = try TestProject.init(&preset);
+        defer proj.deinit();
+        var srv = try mcp_server.McpServer.init(allocator, proj.dir_path);
+        defer srv.deinit();
+
+        {
+            var r = try wsmCallTool(&srv, "act", "{\"action\":\"upsert_keyframe\",\"id\":\"shot_cut\",\"t_sec\":1.5,\"easing\":\"hold\",\"position\":[0.2,0.1,0.6],\"target\":[0.1,0.0,0.0],\"focus_point_uv\":[0.65,0.40],\"aperture_fstop\":1.6}");
+            defer r.deinit();
+            try std.testing.expect(!r.is_error);
+        }
+        // Patch ONLY aperture_fstop on `shot_cut`: easing="hold", position, and focus_point_uv must survive!
+        {
+            var r = try wsmCallTool(&srv, "act", "{\"action\":\"upsert_keyframe\",\"id\":\"shot_cut\",\"aperture_fstop\":2.4}");
+            defer r.deinit();
+            try std.testing.expect(!r.is_error);
+        }
+        var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer loaded.deinit();
+        var found: ?stage_mod.Keyframe = null;
+        for (loaded.stage().keyframes) |kf| {
+            if (std.mem.eql(u8, kf.id, "shot_cut")) found = kf;
+        }
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings("hold", found.?.easing);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), found.?.camera.position[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.4), found.?.overrides.?.aperture_fstop.?, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.65), found.?.overrides.?.focus_point_uv.?[0], 1e-5);
+    }
+}
+
+test "Interactive Showcase Pillar 3: tap/key/chime voices, cue globbing, cue-ID-seeded per-hit variation, and validation" {
+    const allocator = std.testing.allocator;
+
+    // 1. Stage.validate() rejects unknown hit voices and out-of-range variation.
+    {
+        var s = stage_mod.makeScoredPreset("foley-validate", .macro_reveal);
+        const bad_voice_stems = [_]stage_mod.AudioStem{.{
+            .id = "bad",
+            .source = .{ .hit = .{ .at = &.{"t:0.5"}, .voice = "laser_beam" } },
+        }};
+        s.audio.?.stems = &bad_voice_stems;
+        try std.testing.expectError(error.InvalidHitVoice, s.validate());
+
+        const bad_var_stems = [_]stage_mod.AudioStem{.{
+            .id = "badv",
+            .source = .{ .hit = .{
+                .at = &.{"t:0.5"},
+                .voice = "key",
+                .variation = .{ .pitch_cents = 500.0 },
+            } },
+        }};
+        s.audio.?.stems = &bad_var_stems;
+        try std.testing.expectError(error.InvalidHitVariation, s.validate());
+    }
+
+    // 2. All three new voices (`tap`, `key`, `chime`) synthesize non-silent, finite, deterministic stereo audio
+    //    and honor `cue:<prefix>*` wildcard triggers cleanly.
+    var s = stage_mod.makeScoredPreset("foley-voices", .macro_reveal);
+    s.meta.duration_sec = 1.5;
+    s.meta.fps = 60;
+    s.audio.?.master.?.normalize = false;
+    const cues = [_]stage_mod.Cue{
+        .{ .id = "ix.demo.key.001", .t_sec = 0.20, .kind = "marker" },
+        .{ .id = "ix.demo.key.002", .t_sec = 0.45, .kind = "marker" },
+        .{ .id = "ix.demo.click.001", .t_sec = 0.80, .kind = "marker" },
+        .{ .id = "ix.demo.press.001", .t_sec = 1.10, .kind = "marker" },
+    };
+    s.cues = &cues;
+    const stems = [_]stage_mod.AudioStem{
+        .{
+            .id = "keys",
+            .source = .{ .hit = .{
+                .at = &.{"cue:ix.demo.key.*"},
+                .voice = "key",
+                .decay_ms = 22.0,
+                .pitch_hz = 460.0,
+                .variation = .{ .pitch_cents = 60.0, .gain_db = 2.0, .pan = 0.30, .decay_pct = 15.0 },
+            } },
+            .gain_db = -3.0,
+        },
+        .{
+            .id = "taps",
+            .source = .{ .hit = .{
+                .at = &.{"cue:ix.demo.click.*"},
+                .voice = "tap",
+                .decay_ms = 24.0,
+                .pitch_hz = 920.0,
+                .pitch_end_hz = 280.0,
+            } },
+            .gain_db = -3.0,
+        },
+        .{
+            .id = "confirm",
+            .source = .{ .hit = .{
+                .at = &.{"cue:ix.demo.press.*"},
+                .voice = "chime",
+                .decay_ms = 140.0,
+                .pitch_hz = 880.0,
+            } },
+            .gain_db = -4.0,
+        },
+    };
+    s.audio.?.stems = &stems;
+    try s.validate();
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+
+    // Schema round-trip preserves `variation` cleanly.
+    {
+        const bytes = try stage_mod.serializeAlloc(allocator, &s);
+        defer allocator.free(bytes);
+        var loaded = try stage_mod.loadFromSlice(allocator, bytes);
+        defer loaded.deinit();
+        const v = loaded.stage().audio.?.stems.?[0].source.hit.variation.?;
+        try std.testing.expectApproxEqAbs(@as(f32, 60.0), v.pitch_cents, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.30), v.pan, 1e-4);
+    }
+
+    var b1 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+    defer b1.deinit(allocator);
+    var b2 = try audio_mixer.bounce(allocator, &s, proj.dir_path, null, null);
+    defer b2.deinit(allocator);
+    try std.testing.expectEqualStrings(&b1.report.master_sha256, &b2.report.master_sha256);
+
+    // Every stem matched the exact expected cue count and has audible energy.
+    try std.testing.expectEqual(@as(usize, 2), b1.report.stems[0].hit_salience.len);
+    try std.testing.expectEqual(@as(usize, 1), b1.report.stems[1].hit_salience.len);
+    try std.testing.expectEqual(@as(usize, 1), b1.report.stems[2].hit_salience.len);
+    for (b1.stems) |st| {
+        var peak: f32 = 0.0;
+        for (st.dry.samples) |v| {
+            try std.testing.expect(std.math.isFinite(v));
+            peak = @max(peak, @abs(v));
+        }
+        try std.testing.expect(peak > 0.02);
+    }
+
+    // 3. Cue-ID-seeded per-hit variation isolation:
+    //    (a) key.001 and key.002 have genuinely distinct waveforms (organic non-robotic variation).
+    //    (b) Inserting a NEW cue `ix.demo.key.000` at t=0.05s BEFORE `ix.demo.key.001` leaves
+    //        `ix.demo.key.002`'s rendered stereo PCM slice bit-for-bit identical!
+    const k1_start: usize = @intFromFloat(@round(0.20 * audio_wav.SAMPLE_RATE_F64));
+    const k2_start: usize = @intFromFloat(@round(0.45 * audio_wav.SAMPLE_RATE_F64));
+    const win_len: usize = 2400; // 50 ms
+    var diff_k1_k2: f32 = 0.0;
+    for (0..win_len) |i| {
+        diff_k1_k2 = @max(diff_k1_k2, @abs(b1.stems[0].dry.getL(k1_start + i) - b1.stems[0].dry.getL(k2_start + i)));
+    }
+    try std.testing.expect(diff_k1_k2 > 0.01);
+
+    const cues_plus = [_]stage_mod.Cue{
+        .{ .id = "ix.demo.key.000", .t_sec = 0.05, .kind = "marker" },
+        cues[0],
+        cues[1],
+        cues[2],
+        cues[3],
+    };
+    var s_plus = s;
+    s_plus.cues = &cues_plus;
+    var b_plus = try audio_mixer.bounce(allocator, &s_plus, proj.dir_path, null, null);
+    defer b_plus.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), b_plus.report.stems[0].hit_salience.len);
+
+    // Slice for `ix.demo.key.002` (t=0.45s, well after the new 0.05s hit) must match bit-for-bit!
+    try std.testing.expectEqualSlices(
+        f32,
+        b1.stems[0].dry.samples[k2_start * 2 .. (k2_start + win_len) * 2],
+        b_plus.stems[0].dry.samples[k2_start * 2 .. (k2_start + win_len) * 2],
+    );
+}
+
+test "Interactive Showcase Pillar 1b: PNG-in-MOV indexed libpng decoding, packet deduplication, LRU cache, and video plane aspect" {
+    const allocator = std.testing.allocator;
+    const io = safe_fs.defaultIo();
+
+    var s = stage_mod.makePreset("png-mov-1b", .macro_reveal);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+
+    // Build a 3-frame lossless all-intra PNG-in-MOV clip at non-16:9 (160x100, 1.6 aspect) @ 30fps:
+    // frames 0 & 1 are identical crisp red, frame 2 is crisp blue.
+    const w: u32 = 160;
+    const h: u32 = 100;
+    const red = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(red);
+    const blue = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(blue);
+    for (0..w * h) |i| {
+        red[i * 4 + 0] = 220;
+        red[i * 4 + 1] = 40;
+        red[i * 4 + 2] = 30;
+        red[i * 4 + 3] = 255;
+        blue[i * 4 + 0] = 25;
+        blue[i * 4 + 1] = 90;
+        blue[i * 4 + 2] = 235;
+        blue[i * 4 + 3] = 255;
+    }
+    const red_png = try kiln.headless.png.encodePng(allocator, w, h, red);
+    defer allocator.free(red_png);
+    const blue_png = try kiln.headless.png.encodePng(allocator, w, h, blue);
+    defer allocator.free(blue_png);
+
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const mov_path = try proj.path(&.{ "frames", "clip.mov" });
+    defer allocator.free(mov_path);
+    {
+        var child = std.process.spawn(io, .{
+            .argv = &.{
+                "ffmpeg",     "-y",
+                "-v",         "error",
+                "-f",         "image2pipe",
+                "-framerate", "30",
+                "-c:v",       "png",
+                "-i",         "pipe:0",
+                "-map",       "0:v:0",
+                "-an",        "-c:v",
+                "copy",       "-video_track_timescale",
+                "60000",      "-f",
+                "mov",        mov_path,
+            },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |err| return skipIfToolMissing(err);
+        var reaped = false;
+        errdefer if (!reaped) {
+            if (child.stdin) |in| {
+                in.close(io);
+                child.stdin = null;
+            }
+            child.kill(io);
+        };
+        try child.stdin.?.writeStreamingAll(io, red_png);
+        try child.stdin.?.writeStreamingAll(io, red_png);
+        try child.stdin.?.writeStreamingAll(io, blue_png);
+        child.stdin.?.close(io);
+        child.stdin = null;
+        const term = try child.wait(io);
+        reaped = true;
+        try std.testing.expect(term == .exited and term.exited == 0);
+    }
+
+    // 1. probeVideo detects PNG codec & non-16:9 aspect; timeline.resolveProjectPlaneAspect uses it too!
+    const info = try video_source.probeVideo(allocator, mov_path);
+    try std.testing.expectEqual(w, info.width);
+    try std.testing.expectEqual(h, info.height);
+    try std.testing.expect(info.is_png_codec);
+    const states = [_]stage_mod.UiState{.{
+        .id = "clip",
+        .t_sec = 0.0,
+        .source = "frames/clip.mov",
+        .transition = .{ .type = "cut", .duration_sec = 0.0 },
+    }};
+    s.states = &states;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.6), timeline_mod.resolveProjectPlaneAspect(allocator, proj.dir_path, &s), 1e-4);
+
+    // 2. PngMovIndex decodes bit-exact RGBA via in-memory libpng and deduplicates identical consecutive frames.
+    var idx = try video_source.PngMovIndex.init(allocator, mov_path, info);
+    defer idx.deinit();
+    try std.testing.expectEqual(@as(usize, 3), idx.packets.len);
+    const dst = try allocator.alloc(u8, info.frameBytes());
+    defer allocator.free(dst);
+
+    const d0 = try idx.decodePacketInto(0, dst, true);
+    try std.testing.expect(!d0.reused_previous);
+    try std.testing.expectEqualSlices(u8, red, dst);
+
+    const d1 = try idx.decodePacketInto(1, dst, true);
+    try std.testing.expect(d1.reused_previous);
+    try std.testing.expectEqual(d0.content_key, d1.content_key);
+
+    const d2 = try idx.decodePacketInto(2, dst, true);
+    try std.testing.expect(!d2.reused_previous);
+    try std.testing.expect(d2.content_key != d0.content_key);
+    try std.testing.expectEqualSlices(u8, blue, dst);
+
+    // Clamping past EOF always holds the last frame (never falls back to frame 0).
+    try std.testing.expectEqual(@as(usize, 2), idx.packetIndexForLocalTime(99.0));
+
+    // 3. FrameLruCache stores, hits, and evicts cleanly.
+    var lru = video_source.FrameLruCache.init(allocator, info.frameBytes());
+    defer lru.deinit();
+    try lru.put(0, d0.content_key, red);
+    try lru.put(2, d2.content_key, blue);
+    try std.testing.expect(lru.get(0) != null);
+    try std.testing.expectEqual(d2.content_key, lru.get(2).?.content_key);
+
+    // 4. StateMediaSet with PNG-in-MOV works in both interactive (LRU) and export (streaming) modes
+    //    and reports identical content_key on frames 0 and 1 for Held-Time 4K.
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    for ([_]bool{ false, true }) |streaming| {
+        var media = try video_source.StateMediaSet.init(allocator, proj.dir_path, s.states, caps, 30, streaming);
+        defer media.deinit(true);
+        const e0 = timeline_mod.evaluate(&s, 0.0, 0, info.aspect());
+        try media.updateForEval(s.states, &e0);
+        const k0 = media.uploadedContentKey(0).?;
+
+        const e1 = timeline_mod.evaluate(&s, 1.0 / 30.0, 1, info.aspect());
+        try media.updateForEval(s.states, &e1);
+        const k1 = media.uploadedContentKey(0).?;
+        try std.testing.expectEqual(k0, k1);
+
+        const e2 = timeline_mod.evaluate(&s, 2.0 / 30.0, 2, info.aspect());
+        try media.updateForEval(s.states, &e2);
+        const k2 = media.uploadedContentKey(0).?;
+        try std.testing.expect(k2 != k0);
+    }
+}
+
+test "Interactive Showcase Pillar 1a: capture clip CLI flags, clip sync duration/foley/ix-cue lifecycle, and E2E multi-shot render" {
+    const allocator = std.testing.allocator;
+
+    // 1. New CLI flags parse strictly and reject invalid values.
+    {
+        const ok_args = [_][]const u8{
+            "http://127.0.0.1:4173",
+            "--dir",
+            "/tmp/show",
+            "--clip",
+            "search",
+            "--fps",
+            "60",
+            "--cursor",
+            "--foley",
+            "--clock",
+            "virtual",
+            "--clip-codec",
+            "png",
+        };
+        const opts = try capture_mod.parseCliArgs(&ok_args);
+        try std.testing.expectEqualStrings("search", opts.clip_id.?);
+        try std.testing.expectEqual(@as(?u32, 60), opts.fps);
+        try std.testing.expect(opts.cursor);
+        try std.testing.expect(opts.foley);
+        try std.testing.expectEqual(capture_mod.CaptureClock.virtual, opts.clock);
+        try std.testing.expectEqual(capture_mod.CaptureClipCodec.png, opts.clip_codec);
+
+        const bad_fps = [_][]const u8{ "http://127.0.0.1", "--fps", "45" };
+        try std.testing.expectError(error.InvalidFps, capture_mod.parseCliArgs(&bad_fps));
+        const bad_clock = [_][]const u8{ "http://127.0.0.1", "--clock", "wall" };
+        try std.testing.expectError(error.InvalidClock, capture_mod.parseCliArgs(&bad_clock));
+        const bad_codec = [_][]const u8{ "http://127.0.0.1", "--clip-codec", "vp9" };
+        try std.testing.expectError(error.InvalidClipCodec, capture_mod.parseCliArgs(&bad_codec));
+    }
+
+    // 2. syncCapturedStatesAndCuesIntoStageGuarded extends duration to clip length, preserves user cues,
+    //    strips stale `ix.*` cues on recapture, and scaffolds tactile `--foley` stems + isolated `audio_beat`s.
+    var preset = stage_mod.makePreset("capture-clip-sync", .macro_reveal);
+    const user_cues = [_]stage_mod.Cue{
+        .{ .id = "user_note", .label = "Director Note", .t_sec = 0.25, .kind = "marker" },
+        .{ .id = "ix.old.key.001", .label = "Stale Key", .t_sec = 0.50, .kind = "marker" },
+    };
+    preset.cues = &user_cues;
+    var proj = try TestProject.init(&preset);
+    defer proj.deinit();
+
+    const cap_states = [_]capture_mod.CapturedState{.{
+        .id = "search",
+        .label = "Search Clip",
+        .rel_path = "frames/01-search.mov",
+        .t_sec = 0.0,
+        .duration_sec = 5.5,
+        .is_clip = true,
+    }};
+    const cap_cues = [_]capture_mod.CapturedCue{
+        .{ .id = "ix.search.click.001", .label = "Click #search", .t_sec = 0.50, .action_kind = "click", .clip_id = "search" },
+        .{ .id = "ix.search.key.001", .label = "Key 1", .t_sec = 1.00, .action_kind = "key", .clip_id = "search" },
+        .{ .id = "ix.search.key.002", .label = "Key 2", .t_sec = 1.08, .action_kind = "key", .clip_id = "search" },
+        .{ .id = "ix.search.press.001", .label = "Press Enter", .t_sec = 2.00, .action_kind = "press", .clip_id = "search" },
+    };
+    try capture_mod.syncCapturedStatesAndCuesIntoStageGuarded(
+        allocator,
+        proj.dir_path,
+        1280,
+        720,
+        &cap_states,
+        &cap_cues,
+        60,
+        true,
+        .{ .keep = true },
+    );
+
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    defer loaded.deinit();
+    const st = loaded.stage();
+    try std.testing.expectEqualStrings("0.2", st.schema_version);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.5), st.meta.duration_sec, 1e-6);
+    try std.testing.expectEqual(@as(usize, 3), st.audio.?.stems.?.len);
+
+    var saw_user = false;
+    var saw_stale = false;
+    var saw_new_key = false;
+    var beat_count: usize = 0;
+    for (st.cues) |c| {
+        if (std.mem.eql(u8, c.id, "user_note")) saw_user = true;
+        if (std.mem.eql(u8, c.id, "ix.old.key.001")) saw_stale = true;
+        if (std.mem.eql(u8, c.id, "ix.search.key.001")) saw_new_key = true;
+        if (std.mem.eql(u8, c.kind, "audio_beat")) beat_count += 1;
+    }
+    try std.testing.expect(saw_user);
+    try std.testing.expect(!saw_stale);
+    try std.testing.expect(saw_new_key);
+    try std.testing.expectEqual(@as(usize, 2), beat_count); // click @ 0.5s and press @ 2.0s are isolated >= 200ms!
+}

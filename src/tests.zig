@@ -14256,3 +14256,224 @@ test "Wave 2B: Studio preview and audio rides use export's focus on mixed-aspect
     defer bounced.deinit(allocator);
     for (bounced.telemetry.focus_distance_m) |d| try std.testing.expectEqual(exported, d);
 }
+
+// === Wave 2A: Capture, Live Layers & Retake tests ===
+
+test "Wave 2A: capture environment and repeatable layers retain CSS selectors" {
+    const o = try capture_mod.parseCliArgs(&.{
+        "local file.html",      "--storage-state", "auth.json",       "--color-scheme",          "dark",
+        "--locale",             "fr-FR",           "--timezone",      "Europe/Paris",            "--transparent",
+        "--object",             "main",            "--layer",         "nav:nav > a:first-child", "--layer",
+        "item:#btn:0.125:rgba", "--layer",         "tip:.tip:0:crop",
+    });
+    try std.testing.expectEqualStrings("auth.json", o.storage_state.?);
+    try std.testing.expectEqualStrings("dark", o.color_scheme.?);
+    try std.testing.expectEqualStrings("fr-FR", o.locale.?);
+    try std.testing.expectEqualStrings("Europe/Paris", o.timezone.?);
+    try std.testing.expectEqualStrings("main", o.object_id.?);
+    try std.testing.expect(o.transparent);
+    try std.testing.expectEqual(3, o.layer_count);
+    try std.testing.expectEqualStrings("nav > a:first-child", o.layers[0].selector);
+    try std.testing.expectEqualStrings("crop", o.layers[0].mode.?);
+    try std.testing.expectEqual(@as(f32, 0.06), o.layers[0].z_lift_m);
+    try std.testing.expectEqualStrings("rgba", o.layers[1].mode.?);
+    try std.testing.expectEqual(@as(f32, 0.125), o.layers[1].z_lift_m);
+    try std.testing.expectEqual(@as(f32, 0), o.layers[2].z_lift_m);
+    const json = try capture_mod.serializeConfigJson(std.testing.allocator, o, "frames");
+    defer std.testing.allocator.free(json);
+    for ([_][]const u8{ "auth.json", "Europe/Paris", "#btn", "fr-FR", "dark" }) |word| try std.testing.expect(std.mem.find(u8, json, word) != null);
+    try std.testing.expectError(error.InvalidColorScheme, capture_mod.parseCliArgs(&.{ "x", "--color-scheme", "auto" }));
+    try std.testing.expectError(error.InvalidCaptureLayerMode, capture_mod.parseCliArgs(&.{ "x", "--layer", "a:#el:0.1:bad" }));
+    try std.testing.expectError(error.DuplicateCaptureLayerId, capture_mod.parseCliArgs(&.{ "x", "--layer", "a:#el", "--layer", "a:.other" }));
+    try std.testing.expectError(error.EmptyCaptureLayerSelector, capture_mod.parseCliArgs(&.{ "x", "--layer", "a:" }));
+    for ([_][]const u8{ "--storage-state", "--color-scheme", "--locale", "--timezone", "--object", "--layer" }) |flag| {
+        try std.testing.expectError(error.MissingFlagValue, capture_mod.parseCliArgs(&.{ "x", flag }));
+    }
+}
+
+test "Wave 2A: card arguments and screen fade preserve the original world plane" {
+    const defaults = try capture_mod.parseCardArgs(&.{ "--text", "It's time.", "--out", "title.png" });
+    try std.testing.expectEqual(4, defaults.scale);
+    try std.testing.expectEqualStrings("#FFFFFF", defaults.color);
+    try std.testing.expectEqualStrings("transparent", defaults.bg);
+    const o = try capture_mod.parseCardArgs(&.{
+        "--text",  "Title", "--subtitle", "Subtitle", "--font",      "Georgia, serif", "--size", "640x360",  "--scale", "3",
+        "--color", "#abc",  "--bg",       "#000",     "--font-size", "72.5",           "--out",  "card.png", "--into",  "demo",
+        "--id",    "title", "--at",       "3",        "--duration",  "2",
+    });
+    try std.testing.expectEqualStrings("Georgia, serif", o.font);
+    try std.testing.expectEqualStrings("Subtitle", o.subtitle.?);
+    try std.testing.expectEqualStrings("demo", o.into.?);
+    try std.testing.expectEqual(@as(f64, 72.5), o.font_size);
+    try std.testing.expectError(error.InvalidScale, capture_mod.parseCardArgs(&.{ "--text", "t", "--out", "t.png", "--scale", "2" }));
+    try std.testing.expectError(error.InvalidDuration, capture_mod.parseCardArgs(&.{ "--text", "t", "--out", "t.png", "--duration", "0" }));
+    try std.testing.expectError(error.MissingCardText, capture_mod.parseCardArgs(&.{ "--out", "t.png" }));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var s = stage_mod.makePreset("card", .macro_reveal);
+    for (0..2) |_| try capture_mod.mergeCard(arena.allocator(), &s, o, "frames/card-title.png");
+    try std.testing.expectEqualStrings("0.4", s.schema_version);
+    try std.testing.expectEqual(2, s.objects.?.len);
+    try std.testing.expectEqual(2, s.objects.?[0].states.len);
+    const card = &s.objects.?[1];
+    try std.testing.expectEqual(stage_mod.ObjectSpace.screen, card.effectiveSpace());
+    try std.testing.expectEqual([2]u32{ 640, 360 }, card.surface.?.virtual_resolution.?);
+    try std.testing.expectEqual(@as(f64, 5), s.meta.duration_sec);
+    try std.testing.expect(!timeline_mod.evaluateObject(card, 2.99).isVisible());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), timeline_mod.evaluateObject(card, 3.125).opacity, 1e-5);
+    try std.testing.expectEqual(@as(f32, 1), timeline_mod.evaluateObject(card, 4).opacity);
+    try std.testing.expect(!timeline_mod.evaluateObject(card, 5).isVisible());
+}
+
+test "Wave 2A: merge replaces the exact clip and keeps unrelated root states, cue prefixes, looks and score" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makeScoredPreset("clips", .hero_tilt);
+    s.schema_version = "0.4";
+    s.states = &.{
+        .{ .id = "intro", .t_sec = 0, .source = "frames/intro.png" },
+        .{ .id = "go", .t_sec = 1, .source = "frames/old.mov" },
+        .{ .id = "gone", .t_sec = 3, .source = "frames/other.mov", .in_sec = 1.5, .rate = 2 },
+    };
+    s.cues = &.{
+        .{ .id = "ix.go.click.001", .t_sec = 1, .kind = "marker" },
+        .{ .id = "ix_beat.go.1", .t_sec = 1, .kind = "audio_beat" },
+        .{ .id = "ix.gone.click.001", .t_sec = 3, .kind = "marker" },
+        .{ .id = "ix_beat.gone.1", .t_sec = 3, .kind = "audio_beat" },
+        .{ .id = "director", .t_sec = 3, .kind = "state_cut", .expect = .{ .state_id = "gone" } },
+    };
+    s.looks = &.{.{ .id = "evening", .exposure_ev = 0.5 }};
+    s.surface.light_pool_intensity = 0.77;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const opts = capture_mod.CaptureOptions{ .url = "https://example.invalid", .project_dir = proj.dir_path, .foley = true };
+    const caps = [_]capture_mod.CapturedState{.{ .id = "go", .label = "Go", .rel_path = "frames/go.mov", .t_sec = 2, .is_clip = true, .duration_sec = 0.6 }};
+    const cues = [_]capture_mod.CapturedCue{.{ .id = "ix.go.click.002", .label = "Go", .action_kind = "click", .clip_id = "go", .t_sec = 2.25 }};
+    for (0..2) |_| try capture_mod.syncCapture(a, opts, &caps, &cues, null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const result = loaded.stage();
+    try std.testing.expectEqual(3, result.states.len);
+    try std.testing.expectEqualStrings("intro", result.states[0].id);
+    try std.testing.expectEqualStrings("frames/go.mov", result.states[1].source);
+    try std.testing.expectEqual(@as(f64, 1.5), result.states[2].in_sec.?);
+    try std.testing.expectEqual(5, result.cues.len);
+    for ([_][]const u8{ "ix.gone.click.001", "ix_beat.gone.1", "director", "ix.go.click.002", "ix_beat.go.1" }) |id| {
+        for (result.cues) |cue| {
+            if (std.mem.eql(u8, id, cue.id)) break;
+        } else return error.MissingCue;
+    }
+    try std.testing.expectEqualDeep(s.keyframes, result.keyframes);
+    try std.testing.expectEqualDeep(s.looks, result.looks);
+    try std.testing.expectEqual(s.surface.light_pool_intensity, result.surface.light_pool_intensity);
+    const stems = s.audio.?.stems.?;
+    try std.testing.expectEqualDeep(stems, result.audio.?.stems.?[0..stems.len]);
+    try std.testing.expectEqual(stems.len + 1, result.audio.?.stems.?.len);
+    try std.testing.expectEqual(1, result.audio.?.stems.?[stems.len].source.hit.at.len);
+}
+
+test "Wave 2A: v0.3 objects capture defaults to primary and honors explicit target without writing root states" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makePreset("objects", .hero_tilt);
+    s.schema_version = "0.3";
+    s.states = &.{};
+    s.objects = &.{
+        .{ .id = "main", .states = &.{.{ .id = "hero", .t_sec = 0, .source = "frames/hero.png" }} },
+        .{ .id = "side", .states = &.{.{ .id = "side", .t_sec = 1, .source = "frames/side.png" }}, .keyframes = &.{.{ .id = "move", .t_sec = 1, .pose = .{ .position = .{ 1, 2, 3 } } }} },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var o = capture_mod.CaptureOptions{ .url = "fixture.html", .project_dir = proj.dir_path, .width = 400, .height = 240, .object_id = "side" };
+    const fresh = [_]capture_mod.CapturedState{.{ .id = "new", .label = "New", .t_sec = 0, .rel_path = "frames/new.png" }};
+    try capture_mod.syncCapture(a, o, &fresh, &.{}, null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const result = loaded.stage();
+    try std.testing.expectEqual(0, result.states.len);
+    try std.testing.expectEqualDeep(s.objects.?[0], result.objects.?[0]);
+    try std.testing.expectEqualDeep(s.objects.?[1].keyframes, result.objects.?[1].keyframes);
+    try std.testing.expectEqualStrings("new", result.objects.?[1].states[0].id);
+    try std.testing.expectEqualStrings("side", result.objects.?[1].states[1].id);
+    try std.testing.expectEqual([2]u32{ 400, 240 }, result.objects.?[1].surface.?.virtual_resolution.?);
+    o.object_id = "unknown";
+    try std.testing.expectError(error.UnknownCaptureObject, capture_mod.syncCapture(a, o, &fresh, &.{}, null));
+    o.object_id = null;
+    try capture_mod.syncCapture(a, o, &fresh, &.{}, null);
+    var again = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer again.deinit();
+    try std.testing.expectEqual(2, again.stage().objects.?[0].states.len);
+    try std.testing.expectEqualDeep(result.objects.?[1], again.stage().objects.?[1]);
+}
+
+test "Wave 2A: Live Layers use shared crop media, exact geometry, visibility and credential-free recipes" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const r = [4]f32{ 0.125, 0.25, 0.375, 0.5 };
+    const frames = [_]capture_mod.SubjectFrame{
+        .{ .frame = 0, .t_sec = 0, .visible = false },
+        .{ .frame = 1, .t_sec = 0.5, .visible = true, .bounds = r, .corner_radius_px = 8 },
+        .{ .frame = 2, .t_sec = 1, .visible = true, .bounds = .{ 0.25, 0.25, 0.5, 0.5 } },
+    };
+    const subjects = [_]capture_mod.Subject{
+        .{ .id = "a", .selector = "#a", .mode = "crop", .z_lift_m = 0, .frames = &frames, .rel_path = "frames/full.mov" },
+        .{ .id = "b", .selector = "#b", .mode = "crop", .frames = &frames, .rel_path = "frames/full.mov" },
+        .{ .id = "c", .selector = "#c", .mode = "rgba", .frames = &frames, .rel_path = "frames/c.mov" },
+        .{ .id = "title", .selector = "h1", .frames = &frames },
+    };
+    var caps = [_]capture_mod.CapturedState{.{ .id = "reveal", .label = "Title", .rel_path = "frames/plate.mov", .t_sec = 0, .duration_sec = 2, .is_clip = true, .subjects = &subjects }};
+    const o = capture_mod.CaptureOptions{ .url = "file:///fixture.html", .storage_state = "private-auth.json", .project_dir = proj.dir_path, .script_path = "steps.json", .color_scheme = "light", .locale = "en-US", .timezone = "UTC" };
+    try capture_mod.syncCapture(a, o, &caps, &.{}, null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const s = loaded.stage();
+    try std.testing.expectEqualStrings("0.4", s.schema_version);
+    try std.testing.expectEqual(3, s.capture.?.layers.?.len);
+    try std.testing.expectEqualStrings("steps.json", s.capture.?.script.?);
+    const raw = try stage_mod.serializeAlloc(a, s);
+    defer a.free(raw);
+    for ([_][]const u8{ "private-auth", "storageState", "storage_state", "cookies" }) |word| try std.testing.expect(std.mem.find(u8, raw, word) == null);
+    const objs = s.objects.?;
+    try std.testing.expectEqual(4, objs.len);
+    try std.testing.expect(objs[0].pose.position[2] < objs[1].pose.position[2]);
+    try std.testing.expectEqualStrings("frames/plate.mov", objs[0].states[0].source);
+    try std.testing.expectEqualStrings("frames/full.mov", objs[1].states[0].source);
+    try std.testing.expectEqualStrings(objs[1].states[0].source, objs[2].states[0].source);
+    try std.testing.expectEqualStrings("texture_alpha", objs[3].alpha_mode.?);
+    try std.testing.expectEqual([2]u32{ 320, 180 }, objs[1].surface.?.virtual_resolution.?);
+    try std.testing.expectEqual(r, objs[1].uv_rect.?);
+    try std.testing.expectEqual(@as(f32, 8), objs[1].corner_radius_px.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), objs[1].plane_width_m.?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.4), objs[1].pose.position[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1125), objs[1].pose.position[1], 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), objs[1].pose.position[2]);
+    try std.testing.expectEqual(@as(f32, 0), timeline_mod.evaluateObject(&objs[1], 0.49).opacity);
+    try std.testing.expectEqual(@as(f32, 1), timeline_mod.evaluateObject(&objs[1], 0.5).opacity);
+    try std.testing.expectEqual(frames[2].bounds.?, timeline_mod.evaluateObject(&objs[1], 1).uv_rect);
+    try std.testing.expectEqual(@as(f32, 0), timeline_mod.evaluateObject(&objs[2], 0.5).pose.position[2]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.06), timeline_mod.evaluateObject(&objs[2], 0.75).pose.position[2], 1e-6);
+    try std.testing.expect(timeline_mod.evaluateObject(&objs[1], 2.1).isVisible());
+    try std.testing.expectEqual(4, s.anchors.?.len);
+    try std.testing.expectEqualStrings("page", s.anchors.?[3].object_id.?);
+    try std.testing.expectEqual(r, s.anchors.?[0].uv_bounds);
+    var summary = capture_mod.RetakeSummary{};
+    defer summary.deinit(a);
+    caps[0].subjects = subjects[0..3];
+    try capture_mod.syncCapture(a, o, &caps, &.{}, &summary);
+    try std.testing.expectEqual(1, summary.missing_selectors.len);
+    try std.testing.expectEqualStrings("h1", summary.missing_selectors[0]);
+}
+
+test "Wave 2A: retake parses overrides and refuses a stage without a recipe before launching Chrome" {
+    const o = try capture_mod.parseRetakeArgs(&.{ "demo", "--url", "next.html", "--clip", "next", "--storage-state", "state.json", "--gpu" });
+    try std.testing.expectEqualStrings("demo", o.project_dir);
+    try std.testing.expectEqualStrings("next.html", o.url.?);
+    try std.testing.expectEqualStrings("next", o.clip_id.?);
+    try std.testing.expectEqualStrings("state.json", o.storage_state.?);
+    try std.testing.expect(o.use_gpu.?);
+    try std.testing.expectError(error.MissingFlagValue, capture_mod.parseRetakeArgs(&.{ "demo", "--clip" }));
+    try std.testing.expectError(error.UnknownFlag, capture_mod.parseRetakeArgs(&.{ "demo", "--color" }));
+    const stage = stage_mod.makePreset("no capture", .focus_rack);
+    var proj = try TestProject.init(&stage);
+    defer proj.deinit();
+    try std.testing.expectError(error.NoCaptureMetadata, capture_mod.runRetake(std.testing.allocator, .{ .project_dir = proj.dir_path }));
+}

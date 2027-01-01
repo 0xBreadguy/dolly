@@ -1607,7 +1607,7 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v9"); // v9: schema v0.4 (clip in/rate, crops, opacity, screen plates, looks)
+    h.putStr("dolly-seg-cache-v10"); // v10: per-object exposure, arc camera moves
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1848,6 +1848,7 @@ fn computeSegmentCacheKey(
             h.putVec3(kf.camera.position);
             h.putVec3(kf.camera.target);
             h.putF32(kf.camera.roll_deg);
+            h.putBool(kf.camera.arc orelse false);
             if (kf.camera.fov_deg) |fov| {
                 h.putBool(true);
                 h.putF32(fov);
@@ -1925,6 +1926,7 @@ fn hashEvaluatedObjects(h: *CacheHasher, objs: []const stage_mod.StageObject, t:
         h.putVec3(oe.pose.rotation_deg);
         for (oe.uv_rect) |v| h.putF32(v);
         h.putF32(oe.opacity);
+        h.putF32(oe.exposure_ev);
         h.putU64(oe.curr_state_idx);
         h.putU64(oe.next_state_idx);
         h.putF32(oe.transition_mix);

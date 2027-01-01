@@ -150,6 +150,7 @@
           },
           "uv_rect": { "$ref": "#/$defs/uv_rect" },
           "opacity": { "$ref": "#/$defs/opacity" },
+          "exposure_ev": { "$ref": "#/$defs/object_exposure_ev" },
           "space": {
             "type": "string",
             "enum": ["world", "screen"],
@@ -223,7 +224,12 @@
               "position": { "$ref": "#/$defs/vec3" },
               "target": { "$ref": "#/$defs/vec3" },
               "roll_deg": { "type": "number", "minimum": -180, "maximum": 180 },
-              "fov_deg": { "type": "number", "minimum": 8, "maximum": 110 }
+              "fov_deg": { "type": "number", "minimum": 8, "maximum": 110 },
+              "arc": {
+                "type": "boolean",
+                "default": false,
+                "description": "Orbit into this keyframe: the camera swings around the interpolated target by the shortest angle, blending distance, azimuth and elevation, instead of moving in a straight line. Ignored with \"hold\" easing."
+              }
             }
           },
           "overrides": {
@@ -400,7 +406,33 @@
               "id": { "type": "string", "minLength": 1 },
               "label": { "type": "string" },
               "color": { "type": "string" },
-              "source": { "type": "object" },
+              "source": {
+                "type": "object",
+                "properties": {
+                  "hit": {
+                    "type": "object",
+                    "properties": {
+                      "sync_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1500,
+                        "default": 0,
+                        "description": "Starts each hit this much before its trigger so risers and reverse swells peak on it. A hit never starts before the film does. Reported hit times stay on the trigger."
+                      }
+                    }
+                  },
+                  "tone": {
+                    "type": "object",
+                    "properties": {
+                      "end_notes": {
+                        "type": "array",
+                        "items": { "type": "string", "pattern": "^[A-Ga-g][#b]?(-1|[0-9])$" },
+                        "description": "One target per entry of notes. Each voice glides to it from start_sec to end_sec, evenly in pitch."
+                      }
+                    }
+                  }
+                }
+              },
               "highpass_hz": { "type": "number", "minimum": 15, "maximum": 12000 },
               "lowpass_hz": { "type": "number", "minimum": 20, "maximum": 20000 },
               "lowpass_q": { "type": "number", "minimum": 0.25, "maximum": 18 },
@@ -478,7 +510,8 @@
           "description": "Right-handed Euler angles [rx, ry, rz] in degrees (pitch X, yaw Y, roll Z), applied as M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)."
         },
         "uv_rect": { "$ref": "#/$defs/uv_rect" },
-        "opacity": { "$ref": "#/$defs/opacity" }
+        "opacity": { "$ref": "#/$defs/opacity" },
+        "exposure_ev": { "$ref": "#/$defs/object_exposure_ev" }
       }
     },
     "uv_rect": {
@@ -498,6 +531,12 @@
       "minimum": 0,
       "maximum": 1,
       "description": "Coverage multiplier. Objects at 0 are not drawn and write no depth. Keyframes fall back to pose, then to the object, then to 1."
+    },
+    "object_exposure_ev": {
+      "type": "number",
+      "minimum": -8,
+      "maximum": 8,
+      "description": "Brightness of this panel's own light in stops, applied before bloom. Glass reflections and the bezel keep their level. Keyframes fall back to pose, then to the object, then to 0. World-space objects only."
     },
     "ui_state": {
       "type": "object",

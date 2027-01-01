@@ -40,6 +40,8 @@ pub const EvaluatedObject = struct {
     uv_rect: [4]f32 = stage_mod.FULL_UV_RECT,
     /// Resolved surface opacity (`1.0` when unset).
     opacity: f32 = 1.0,
+    /// Resolved panel exposure in stops (`0.0` when unset).
+    exposure_ev: f32 = 0.0,
 
     pub fn isVisible(self: *const EvaluatedObject) bool {
         return self.opacity > stage_mod.MIN_VISIBLE_OPACITY;
@@ -106,14 +108,16 @@ fn lerpUvRect(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
     return out;
 }
 
-/// Evaluates an object's pose keyframes (`position`, `rotation_deg`, `uv_rect` & `opacity` with the
-/// same deterministic easing curves as camera keyframes) and its active UI state at `time_sec`.
-/// `uv_rect` and `opacity` fall back from the keyframe to `pose`, then to the object itself.
+/// Evaluates an object's pose keyframes (`position`, `rotation_deg`, `uv_rect`, `opacity` and
+/// `exposure_ev` with the same deterministic easing curves as camera keyframes) and its active UI
+/// state at `time_sec`. The last three fall back from the keyframe to `pose`, then to the object.
 pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) EvaluatedObject {
     const base_uv = obj.pose.uv_rect orelse obj.uv_rect orelse stage_mod.FULL_UV_RECT;
     const base_opacity = obj.pose.opacity orelse obj.opacity orelse 1.0;
+    const base_ev = obj.pose.exposure_ev orelse obj.exposure_ev orelse 0.0;
     var uv_rect = base_uv;
     var opacity = base_opacity;
+    var exposure_ev = base_ev;
     const pose: stage_mod.ObjectPose = blk: {
         const kfs = obj.keyframes;
         if (kfs.len == 0) break :blk obj.pose;
@@ -167,6 +171,8 @@ pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) Evaluate
             @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
         uv_rect = lerpUvRect(kf0.pose.uv_rect orelse base_uv, kf1.pose.uv_rect orelse base_uv, w);
         opacity = std.math.clamp(lerpF32(kf0.pose.opacity orelse base_opacity, kf1.pose.opacity orelse base_opacity, w), 0.0, 1.0);
+        const max_ev = stage_mod.MAX_OBJECT_EXPOSURE_EV;
+        exposure_ev = std.math.clamp(lerpF32(kf0.pose.exposure_ev orelse base_ev, kf1.pose.exposure_ev orelse base_ev, w), -max_ev, max_ev);
         break :blk .{
             .position = lerpVec3(kf0.pose.position, kf1.pose.position, w),
             .rotation_deg = lerpVec3(kf0.pose.rotation_deg, kf1.pose.rotation_deg, w),
@@ -185,6 +191,7 @@ pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) Evaluate
         .transition_mix = st.transition_mix,
         .uv_rect = uv_rect,
         .opacity = opacity,
+        .exposure_ev = exposure_ev,
     };
 }
 
@@ -464,6 +471,56 @@ fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
     };
 }
 
+/// Camera position for an `arc` move at weight `w`: orbits the interpolated `target`, blending
+/// distance, azimuth (shortest way round) and elevation. Endpoints are returned bit-exactly.
+/// A half-turn is ambiguous, so it always goes towards increasing azimuth (from `+Z` to `+X`).
+fn arcPosition(a: *const stage_mod.CameraPose, b: *const stage_mod.CameraPose, target: [3]f32, w: f32) [3]f32 {
+    if (w == 0.0) return a.position;
+    if (w == 1.0) return b.position;
+    const Polar = struct {
+        r: f64,
+        az: f64,
+        el: f64,
+        /// Straight above or below the target, where azimuth means nothing.
+        pole: bool,
+
+        fn of(cam: *const stage_mod.CameraPose) @This() {
+            const dx = @as(f64, cam.position[0]) - cam.target[0];
+            const dy = @as(f64, cam.position[1]) - cam.target[1];
+            const dz = @as(f64, cam.position[2]) - cam.target[2];
+            const flat = @sqrt(dx * dx + dz * dz);
+            const r = @sqrt(flat * flat + dy * dy);
+            return .{
+                .r = r,
+                .az = std.math.atan2(dx, dz),
+                .el = if (r > 0.0) std.math.asin(std.math.clamp(dy / r, -1.0, 1.0)) else 0.0,
+                .pole = flat <= 1e-6 * r,
+            };
+        }
+    };
+    var p0 = Polar.of(a);
+    var p1 = Polar.of(b);
+    // A camera sitting on its target has no direction to orbit from.
+    if (p0.r < 1e-6 or p1.r < 1e-6) return lerpVec3(a.position, b.position, w);
+    if (p0.pole) p0.az = p1.az;
+    if (p1.pole) p1.az = p0.az;
+
+    var d_az = p1.az - p0.az;
+    if (d_az > std.math.pi + 1e-6) d_az -= 2.0 * std.math.pi;
+    if (d_az < -std.math.pi + 1e-6) d_az += 2.0 * std.math.pi;
+
+    const u: f64 = w;
+    // Overshooting curves must not push the camera through its target.
+    const r = @max(1e-3 * @min(p0.r, p1.r), p0.r + (p1.r - p0.r) * u);
+    const az = p0.az + d_az * u;
+    const el = p0.el + (p1.el - p0.el) * u;
+    return .{
+        @floatCast(@as(f64, target[0]) + r * @cos(el) * @sin(az)),
+        @floatCast(@as(f64, target[1]) + r * @sin(el)),
+        @floatCast(@as(f64, target[2]) + r * @cos(el) * @cos(az)),
+    };
+}
+
 fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, plane_h: f32, model_opt: ?cam_mod.Mat4) f32 {
     const local_pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
     const pt = if (model_opt) |m| cam_mod.transformPoint(m, local_pt) else local_pt;
@@ -659,8 +716,11 @@ pub fn evaluateWithAspects(
     else
         @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
 
-    const pos = lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);
+    const pos = if ((kf1.camera.arc orelse false) and ease_kind != .hold)
+        arcPosition(&kf0.camera, &kf1.camera, target, w)
+    else
+        lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
     const focal_mm = lerpF32(focalLengthForKeyframe(s, kf0), focalLengthForKeyframe(s, kf1), w);
 

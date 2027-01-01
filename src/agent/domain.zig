@@ -8,7 +8,8 @@ const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
 const watcher_mod = @import("../project/watcher.zig");
-const cam_mod = @import("../renderer/camera.zig");
+const edit_mod = @import("../project/edit.zig");
+const audio_mod = @import("../audio/modulation.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
 const gizmos_mod = @import("../renderer/gizmos.zig");
 const video_source = @import("../renderer/video_source.zig");
@@ -70,10 +71,11 @@ pub const SCHEMA_ACT =
     "\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"roll_deg\":{\"type\":\"number\"}," ++
     "\"fov_deg\":{\"type\":\"number\"}," ++
+    "\"arc\":{\"type\":[\"boolean\",\"null\"],\"description\":\"upsert_keyframe: orbit around the target into this keyframe instead of moving in a straight line.\"}," ++
     "\"aperture_fstop\":{\"type\":\"number\"}," ++
     "\"focus_distance_m\":{\"type\":\"number\"}," ++
     "\"focus_point_uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Optional UI-plane focus UV [u, v] in [0..1] for upsert_keyframe.\"}," ++
-    "\"exposure_ev\":{\"type\":\"number\"}," ++
+    "\"exposure_ev\":{\"type\":[\"number\",\"null\"],\"description\":\"Film exposure for keyframes and looks (-4..4). On upsert_object and upsert_object_keyframe, the panel's own brightness in stops (-8..8); null clears it.\"}," ++
     "\"light_pool_intensity\":{\"type\":\"number\"}," ++
     "\"light_pool_pos\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"background_color\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
@@ -639,12 +641,9 @@ pub fn executeAct(
         if (has_uv and has_vpx) return error.AmbiguousFocusTarget;
 
         const eval = evalAt(session, playhead_sec);
-        const aspect = @as(f32, @floatFromInt(s.meta.resolution[0])) / @max(1.0, @as(f32, @floatFromInt(s.meta.resolution[1])));
-        const plane_w = s.stage.plane_width_m;
-        const plane_h = plane_w / @max(0.1, session.plane_aspect);
-
         var focus_dist: f32 = 0.0;
         var focus_plane_uv: ?[2]f32 = null;
+        var focus_object: ?[]const u8 = null;
         var reticle_uv: ?[2]f32 = null;
 
         if (has_vpx) {
@@ -657,54 +656,45 @@ pub fn executeAct(
             if (proj.in_viewport) reticle_uv = proj.viewport_uv;
         } else {
             const uv = getVec2(args, "uv") orelse return error.MissingUv;
-            const hit = cam_mod.raycastUiPlane(
-                eval.camera_pos,
-                eval.camera_target,
-                eval.roll_deg,
-                eval.focal_length_mm,
-                aspect,
-                uv,
-                plane_w,
-                plane_h,
-            ) orelse return error.RaycastMissedPlane;
-            focus_dist = hit.distance_m;
-            focus_plane_uv = if (hit.inside_plane) hit.plane_uv else null;
-            reticle_uv = uv;
-            // `uv` is in the film frame. Live, the reticle and loupe live in Studio's picture
-            // (`view_aspect`), so re-project the focused plane point there; otherwise a
-            // non-16:9 film would aim the loupe at a different point from the one focused.
-            if (loupe.view_aspect) |va| {
-                if (hit.inside_plane) {
-                    if (cam_mod.projectPlaneUvToViewport(
-                        eval.camera_pos,
-                        eval.camera_target,
-                        eval.roll_deg,
-                        eval.focal_length_mm,
-                        va,
-                        hit.plane_uv,
-                        plane_w,
-                        plane_h,
-                    )) |proj| {
-                        reticle_uv = if (proj.in_viewport) proj.viewport_uv else null;
-                    }
-                }
+            const film_aspect = vp_bridge.filmAspect(s);
+            const object_aspects = try audio_mod.resolveObjectAspects(allocator, session.project_dir, s, session.plane_aspect);
+            defer allocator.free(object_aspects);
+            const pick = vp_bridge.pickFocus(s, &eval, session.plane_aspect, object_aspects, film_aspect, uv) orelse return error.RaycastMissedPlane;
+            focus_dist = pick.distance_m;
+            focus_plane_uv = pick.uv;
+            // Like a Studio click, the primary object is the default target and stays un-named.
+            if (pick.object) |oi| {
+                if (edit_mod.primaryFocusObject(s) != oi) focus_object = s.objects.?[oi].id;
             }
+            // `uv` is in the film frame. Live, the reticle and loupe live in Studio's picture
+            // (`view_aspect`), which shares the film's vertical field of view, so only the
+            // horizontal position changes.
+            const view_u = 0.5 + (uv[0] - 0.5) * film_aspect / @max(0.1, loupe.viewAspect(s));
+            reticle_uv = if (pick.uv == null)
+                uv
+            else if (view_u >= 0.0 and view_u <= 1.0)
+                .{ view_u, uv[1] }
+            else
+                null;
         }
 
         if (record_checkpoint) session.checkpointWithSource("click to focus", .agent);
         const prev_lens = s.lens;
+        const prev_schema = s.schema_version;
         const prev_dirty = session.dirty;
         const prev_status = session.status_label;
         const prev_revision = session.revision;
         errdefer {
             s.lens = prev_lens;
+            s.schema_version = prev_schema;
             session.dirty = prev_dirty;
             session.status_label = prev_status;
             session.revision = prev_revision;
         }
         s.lens.focus_distance_m = focus_dist;
         s.lens.focus_point_uv = focus_plane_uv;
-        s.lens.focus_object = null;
+        s.lens.focus_object = focus_object;
+        if (focus_object != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
         if (getBool(args, "apply_to_keyframes") orelse true) {
             try clearConflictingKeyframeOverrides(allocator, session, "lens.focus_distance_m");
         } else {
@@ -1009,6 +999,7 @@ fn actUpsertKeyframe(
             .target = getVec3(args, "target") orelse base_cam.target,
             .roll_deg = if (getFloat(args, "roll_deg")) |r| @floatCast(r) else base_cam.roll_deg,
             .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else base_cam.fov_deg,
+            .arc = if (args.?.get("arc")) |v| try readArc(v) else base_cam.arc,
         },
         .overrides = if (has_ov) ov else null,
         .look = look,
@@ -1017,7 +1008,7 @@ fn actUpsertKeyframe(
     var next = s.*;
     next.keyframes = try upsert(stage_mod.Keyframe, allocator, s.keyframes, new_kf);
     defer allocator.free(next.keyframes);
-    if (look != null or ov.focus_object != null) next.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+    if (look != null or ov.focus_object != null or new_kf.camera.arc != null) next.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     try saveEdit(session, next, record_checkpoint, "edit keyframe");
 }
 
@@ -1431,6 +1422,15 @@ fn focusObjectId(s: *const stage_mod.Stage, val: std.json.Value) !?[]const u8 {
     return obj.id;
 }
 
+/// `false` and null both clear the field, so straight moves stay absent from `stage.json`.
+fn readArc(val: std.json.Value) !?bool {
+    return switch (val) {
+        .null => null,
+        .bool => |b| if (b) true else null,
+        else => error.InvalidArgument,
+    };
+}
+
 fn optionalId(val: std.json.Value) !?[]const u8 {
     return switch (val) {
         .null => null,
@@ -1508,7 +1508,7 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
     switch (action) {
         .upsert_object => {
             var obj = if (s.findObjectIndex(id)) |i| s.objects.?[i] else stage_mod.StageObject{ .id = id };
-            try patchFields(&obj, args, .{ "label", "plane_width_m", "corner_radius_px", "bezel_mm", "alpha_mode", "mask", "uv_rect", "opacity", "space" });
+            try patchFields(&obj, args, .{ "label", "plane_width_m", "corner_radius_px", "bezel_mm", "alpha_mode", "mask", "uv_rect", "opacity", "exposure_ev", "space" });
             try patchFields(&obj.pose, args, .{ "position", "rotation_deg" });
             if (args.get("state_source")) |v| {
                 const src = try readField([]const u8, v);
@@ -1520,7 +1520,7 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
             }
             if (obj.states.len == 0) return error.MissingSource;
             s.objects = try upsert(stage_mod.StageObject, arena, s.objects orelse &.{}, obj);
-            s.promoteSchemaVersion(if (obj.uv_rect != null or obj.opacity != null or obj.space != null) stage_mod.SCHEMA_VERSION_V4 else stage_mod.SCHEMA_VERSION_V3);
+            s.promoteSchemaVersion(if (obj.uv_rect != null or obj.opacity != null or obj.exposure_ev != null or obj.space != null) stage_mod.SCHEMA_VERSION_V4 else stage_mod.SCHEMA_VERSION_V3);
         },
         .delete_object => {
             const rest = try removeById(stage_mod.StageObject, arena, s.objects orelse &.{}, id);
@@ -1540,10 +1540,10 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
             }
             var key = if (indexById(obj.keyframes, id)) |i| obj.keyframes[i] else stage_mod.ObjectKeyframe{ .id = id, .t_sec = playhead, .pose = obj.pose };
             try patchFields(&key, args, .{ "t_sec", "easing" });
-            try patchFields(&key.pose, args, .{ "position", "rotation_deg", "uv_rect", "opacity" });
+            try patchFields(&key.pose, args, .{ "position", "rotation_deg", "uv_rect", "opacity", "exposure_ev" });
             if (std.mem.eql(u8, key.easing, "hold")) key.bezier = null;
             obj.keyframes = try upsert(stage_mod.ObjectKeyframe, arena, obj.keyframes, key);
-            if (key.pose.uv_rect != null or key.pose.opacity != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+            if (key.pose.uv_rect != null or key.pose.opacity != null or key.pose.exposure_ev != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
         },
         .upsert_state, .delete_state => {
             const states = if (args.contains("object_id")) &(try editObject(arena, s, args)).states else &s.states;

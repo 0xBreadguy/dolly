@@ -14256,3 +14256,642 @@ test "Wave 2B: Studio preview and audio rides use export's focus on mixed-aspect
     defer bounced.deinit(allocator);
     for (bounced.telemetry.focus_distance_m) |d| try std.testing.expectEqual(exported, d);
 }
+
+// === Wave 2D: Cinematography wins, doctor/validate & domain focus parity tests ===
+
+const diagnostics = @import("project/diagnostics.zig");
+const audio_sources = @import("audio/sources.zig");
+
+/// Average of one 8-bit channel over a `2r`-wide square in a 320 px wide RGBA frame.
+fn w2dMean(px: []const u8, cx: usize, cy: usize, r: usize, channel: usize) f64 {
+    var sum: f64 = 0.0;
+    for (cy - r..cy + r) |y| {
+        for (cx - r..cx + r) |x| sum += @floatFromInt(px[(y * 320 + x) * 4 + channel]);
+    }
+    return sum / @as(f64, @floatFromInt(4 * r * r));
+}
+
+test "Wave 2D: object exposure dims or blooms one panel and leaves its glass and neighbours alone" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.queryLive();
+    var pipeline = try pipe_mod.Pipeline.init(caps, 320, 180);
+    defer pipeline.deinit();
+
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const page_path = try proj.path(&.{ "frames", "page.png" });
+    defer allocator.free(page_path);
+    try writeSolidTestPng(allocator, page_path, 64, 36, .{ 90, 90, 90, 255 });
+    const card_path = try proj.path(&.{ "frames", "card.png" });
+    defer allocator.free(card_path);
+    try writeSolidTestPng(allocator, card_path, 64, 64, .{ 170, 170, 170, 255 });
+
+    const st_page = [_]stage_mod.UiState{.{ .id = "p", .t_sec = 0.0, .source = "frames/page.png" }};
+    const st_card = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = "frames/card.png" }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "page", .plane_width_m = 3.0, .states = &st_page },
+        .{ .id = "card", .plane_width_m = 0.3, .pose = .{ .position = .{ 0.0, 0.0, 0.05 } }, .bezel_mm = 0.0, .states = &st_card },
+    };
+    var s = flatTestStage("object-ev", &FLAT_TEST_CAMERA);
+    s.film.bloom_intensity = 0.8;
+    s.lens.max_coc_px = 0.0;
+    s.objects = &objs;
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(allocator, proj.dir_path, &s, caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+
+    const Shot = struct {
+        fn take(p: *pipe_mod.Pipeline, st: *const stage_mod.Stage, ev: *const timeline_mod.EvaluatedFrame, m: *const video_source.SceneMediaSet, out: []u8) [32]u8 {
+            p.readbackRgba8(p.renderScene(st, ev, m, .film, .{ .dof_taps = 16 }, false).fbo, out);
+            return p.computeSceneOpticalHashes(st, ev, m, .film, .{ .dof_taps = 16 }, false).pass13;
+        }
+    };
+    const plain = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(plain);
+    const shot = try allocator.alloc(u8, 320 * 180 * 4);
+    defer allocator.free(shot);
+    const h_plain = Shot.take(&pipeline, &s, &eval, &media, plain);
+
+    // 0 EV is the same frame as no value at all.
+    objs[1].exposure_ev = 0.0;
+    pipeline.invalidateHeldCache();
+    try std.testing.expectEqualSlices(u8, &h_plain, &Shot.take(&pipeline, &s, &eval, &media, shot));
+    try std.testing.expectEqualSlices(u8, plain, shot);
+
+    // The card covers about +/-28 px around the centre, so 42 px out is page lit only by bloom.
+    const cx = 160;
+    const cy = 90;
+    const beside = cx + 42;
+    objs[1].exposure_ev = 4.0;
+    const h_hot = Shot.take(&pipeline, &s, &eval, &media, shot);
+    try std.testing.expect(!std.mem.eql(u8, &h_plain, &h_hot));
+    try std.testing.expect(w2dMean(shot, cx, cy, 6, 1) > w2dMean(plain, cx, cy, 6, 1) + 40.0);
+    try std.testing.expect(w2dMean(shot, beside, cy, 3, 1) > w2dMean(plain, beside, cy, 3, 1) + 4.0);
+
+    // Dimming the page darkens only the page: the card's own light doesn't change.
+    objs[1].exposure_ev = null;
+    objs[0].exposure_ev = -3.0;
+    _ = Shot.take(&pipeline, &s, &eval, &media, shot);
+    try std.testing.expect(w2dMean(shot, 40, cy, 6, 1) < 0.6 * w2dMean(plain, 40, cy, 6, 1));
+    try std.testing.expectApproxEqAbs(w2dMean(plain, cx, cy, 6, 1), w2dMean(shot, cx, cy, 6, 1), 3.0);
+
+    // A blacked-out panel still shows the light pool on its glass.
+    objs[0].exposure_ev = -8.0;
+    s.surface.light_pool_pos = .{ 0.0, 0.0, 1.0 };
+    s.surface.light_pool_intensity = 4.0;
+    const lit_eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+    _ = Shot.take(&pipeline, &s, &lit_eval, &media, shot);
+    const sheen = w2dMean(shot, 100, cy, 6, 1);
+    s.surface.light_pool_intensity = 0.0;
+    const unlit_eval = timeline_mod.evaluate(&s, 0.0, 0, media.planeAspect());
+    _ = Shot.take(&pipeline, &s, &unlit_eval, &media, shot);
+    try std.testing.expect(sheen > w2dMean(shot, 100, cy, 6, 1) + 5.0);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "Wave 2D: object exposure animates with fallbacks, round-trips, and misses the segment cache" {
+    const allocator = std.testing.allocator;
+    const kfs = [_]stage_mod.ObjectKeyframe{
+        .{ .id = "a", .t_sec = 0.0, .pose = .{} },
+        .{ .id = "b", .t_sec = 1.0, .easing = "linear", .pose = .{ .exposure_ev = 3.0 } },
+    };
+    var obj = stage_mod.StageObject{ .id = "o", .exposure_ev = -2.0, .keyframes = &kfs, .states = &.{.{ .id = "s", .t_sec = 0.0, .source = "frames/a.png" }} };
+    try std.testing.expectEqual(@as(f32, -2.0), timeline_mod.evaluateObject(&obj, 0.0).exposure_ev);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), timeline_mod.evaluateObject(&obj, 0.5).exposure_ev, 1e-6);
+    obj.pose.exposure_ev = 1.0;
+    try std.testing.expectEqual(@as(f32, 1.0), timeline_mod.evaluateObject(&obj, 0.0).exposure_ev);
+
+    var objs = [_]stage_mod.StageObject{obj};
+    var s = flatTestStage("ev", &FLAT_TEST_CAMERA);
+    s.schema_version = "0.4";
+    s.meta.duration_sec = 0.2;
+    s.objects = &objs;
+    for ([_]f32{ 8.1, -8.1 }) |bad| {
+        objs[0].exposure_ev = bad;
+        try std.testing.expectError(error.InvalidObjectExposure, s.validate());
+    }
+    objs[0].exposure_ev = std.math.nan(f32);
+    try std.testing.expectError(error.NonFiniteParameter, s.validate());
+    objs[0].exposure_ev = null;
+    objs[0].pose.exposure_ev = -8.0;
+    const bytes = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(bytes);
+    var loaded = try stage_mod.loadFromSlice(allocator, bytes);
+    defer loaded.deinit();
+    const back = &loaded.stage().objects.?[0];
+    try std.testing.expect(back.exposure_ev == null and back.pose.exposure_ev.? == -8.0);
+    try std.testing.expectEqual(@as(f32, 3.0), back.keyframes[1].pose.exposure_ev.?);
+
+    {
+        var probe = try initEglOrSkip();
+        probe.deinit();
+    }
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames_dir = try proj.path(&.{"frames"});
+    defer allocator.free(frames_dir);
+    try safe_fs.ensureDirPath(frames_dir);
+    const png = try proj.path(&.{ "frames", "a.png" });
+    defer allocator.free(png);
+    try writeSolidTestPng(allocator, png, 64, 36, .{ 128, 128, 128, 255 });
+    const out_mp4 = try proj.path(&.{ "out", "film.mp4" });
+    defer allocator.free(out_mp4);
+    objs[0].keyframes = &.{};
+    const expected = [_]struct { ev: f32, cached: u64 }{ .{ .ev = 0.0, .cached = 0 }, .{ .ev = 0.0, .cached = 1 }, .{ .ev = -2.0, .cached = 0 } };
+    for (expected) |e| {
+        objs[0].pose.exposure_ev = e.ev;
+        try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+        const r = render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = out_mp4, .width = 320, .height = 180, .dof_taps = 16, .codec = .h264, .use_cache = true }) catch |err| return skipIfToolMissing(err);
+        try std.testing.expectEqual(e.cached, r.segments_cached);
+    }
+}
+
+test "Wave 2D: arc keyframes orbit at constant radius where a straight move dips inward" {
+    const H = struct {
+        fn radius(ev: timeline_mod.EvaluatedFrame) f32 {
+            const d = cam_mod.sub(ev.camera_pos, ev.camera_target);
+            return @sqrt(cam_mod.dot(d, d));
+        }
+    };
+    // A quarter turn at 0.5 m above a target that itself drifts sideways.
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.5, 2.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "b", .t_sec = 2.0, .easing = "linear", .camera = .{ .position = .{ 3.0, 0.5, 0.0 }, .target = .{ 1.0, 0.0, 0.0 } } },
+    };
+    var s = flatTestStage("arc", &kfs);
+    s.meta.duration_sec = 2.0;
+    const r: f32 = @sqrt(4.25);
+    const chord = timeline_mod.evaluate(&s, 1.0, 0, 1.6);
+    try std.testing.expect(H.radius(chord) < 0.75 * r);
+    // `false` is the same straight move, bit for bit.
+    kfs[1].camera.arc = false;
+    try std.testing.expectEqual(chord, timeline_mod.evaluate(&s, 1.0, 0, 1.6));
+
+    kfs[1].camera.arc = true;
+    for (0..41) |i| {
+        const ev = timeline_mod.evaluate(&s, @as(f64, @floatFromInt(i)) * 0.05, 0, 1.6);
+        try std.testing.expectApproxEqAbs(r, H.radius(ev), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), ev.camera_pos[1], 1e-5);
+    }
+    const mid = timeline_mod.evaluate(&s, 1.0, 0, 1.6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5) + @sqrt(2.0), mid.camera_pos[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(2.0)), mid.camera_pos[2], 1e-5);
+    try std.testing.expectEqual(kfs[0].camera.position, timeline_mod.evaluate(&s, 0.0, 0, 1.6).camera_pos);
+    try std.testing.expectEqual(kfs[1].camera.position, timeline_mod.evaluate(&s, 2.0, 0, 1.6).camera_pos);
+
+    // Across the back (170 to -170 degrees) it takes the short way, staying behind the target.
+    const a = 170.0 * std.math.pi / 180.0;
+    kfs[0].camera = .{ .position = .{ @sin(a), 0.0, @cos(a) }, .target = .{ 0.0, 0.0, 0.0 } };
+    kfs[1].camera = .{ .position = .{ -@sin(a), 0.0, @cos(a) }, .target = .{ 0.0, 0.0, 0.0 }, .arc = true };
+    const back = timeline_mod.evaluate(&s, 1.0, 0, 1.6).camera_pos;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), back[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), back[2], 1e-5);
+
+    // A half-turn always passes the same side, even when -0.0 flips the sign of the angle.
+    for ([_]f32{ 0.0, -0.0 }) |x| {
+        kfs[0].camera.position = .{ 0.0, 0.0, 2.0 };
+        kfs[1].camera.position = .{ x, 0.0, -2.0 };
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), timeline_mod.evaluate(&s, 1.0, 0, 1.6).camera_pos[0], 1e-5);
+    }
+
+    // Straight overhead has no azimuth, and a hold is still a cut.
+    kfs[0].camera.position = .{ 0.0, 2.0, 0.0 };
+    kfs[1].camera.position = .{ 2.0, 0.0, 0.0 };
+    const down = timeline_mod.evaluate(&s, 1.0, 0, 1.6).camera_pos;
+    try std.testing.expectApproxEqAbs(@as(f32, @sqrt(2.0)), down[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), down[2], 1e-5);
+    kfs[1].easing = "hold";
+    try std.testing.expectEqual(kfs[0].camera.position, timeline_mod.evaluate(&s, 1.0, 0, 1.6).camera_pos);
+}
+
+test "Wave 2D: sync_ms puts a riser's peak on its cue and keeps reported hit times there" {
+    const allocator = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const wav_path = try proj.path(&.{"riser.wav"});
+    defer allocator.free(wav_path);
+    const riser_len = 14400; // 300 ms, loudest on its last sample
+    {
+        var riser = try audio_wav.StereoBuffer.initZero(allocator, riser_len);
+        defer riser.deinit(allocator);
+        for (0..riser_len) |i| {
+            const v = @as(f32, @floatFromInt(i + 1)) / riser_len;
+            riser.set(i, v, v);
+        }
+        try audio_wav.writeWavF32(allocator, wav_path, &riser);
+    }
+    var s = stage_mod.makePreset("sync", .macro_reveal);
+    s.meta.duration_sec = 2.0;
+    s.cues = &.{.{ .id = "drop", .t_sec = 1.0, .kind = "audio_beat" }};
+    const H = struct {
+        fn render(st: *const stage_mod.Stage, dir: []const u8, hit: stage_mod.HitSource) !audio_sources.RenderedSource {
+            const stem = stage_mod.AudioStem{ .id = "riser", .source = .{ .hit = hit } };
+            return audio_sources.renderSource(std.testing.allocator, st, dir, &stem, 96_000, false);
+        }
+        fn peak(buf: *const audio_wav.StereoBuffer) usize {
+            var best: usize = 0;
+            for (0..buf.frames) |i| {
+                if (@abs(buf.getL(i)) > @abs(buf.getL(best))) best = i;
+            }
+            return best;
+        }
+    };
+    const riser = stage_mod.HitSource{ .at = &.{"cue:drop"}, .wav_path = "riser.wav" };
+    for ([_]?stage_mod.HitVariation{ null, .{ .gain_db = 1.0 } }) |variation| {
+        var hit = riser;
+        hit.variation = variation;
+        var late = try H.render(&s, proj.dir_path, hit);
+        defer late.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 48_000 + riser_len - 1), H.peak(&late.buf));
+        hit.sync_ms = 300.0;
+        var synced = try H.render(&s, proj.dir_path, hit);
+        defer synced.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 48_000 - 1), H.peak(&synced.buf));
+        try std.testing.expectEqualSlices(f64, &.{1.0}, synced.hit_times_sec);
+    }
+
+    // Built-in voices: 0 ms changes nothing, and a shift moves the same samples.
+    const tick = stage_mod.HitSource{ .at = &.{"cue:drop"}, .voice = "tick" };
+    var base = try H.render(&s, ".", tick);
+    defer base.deinit(allocator);
+    var tick0 = tick;
+    tick0.sync_ms = 0.0;
+    var zero = try H.render(&s, ".", tick0);
+    defer zero.deinit(allocator);
+    try std.testing.expectEqualSlices(f32, base.buf.samples, zero.buf.samples);
+    tick0.sync_ms = 100.0;
+    var early = try H.render(&s, ".", tick0);
+    defer early.deinit(allocator);
+    try std.testing.expectEqualSlices(f32, base.buf.samples[48_000 * 2 ..][0..4096], early.buf.samples[43_200 * 2 ..][0..4096]);
+
+    // A cue sooner than the lead starts the sound with the film.
+    s.cues = &.{.{ .id = "drop", .t_sec = 0.05, .kind = "audio_beat" }};
+    var clamped = try H.render(&s, ".", tick0);
+    defer clamped.deinit(allocator);
+    try std.testing.expectEqualSlices(f32, base.buf.samples[48_000 * 2 ..][0..4096], clamped.buf.samples[0..4096]);
+    try std.testing.expectEqualSlices(f64, &.{0.05}, clamped.hit_times_sec);
+}
+
+test "Wave 2D: end_notes glide evenly in pitch, deterministically, and reject bad targets" {
+    const allocator = std.testing.allocator;
+    var s = stage_mod.makePreset("glide", .macro_reveal);
+    s.meta.duration_sec = 2.0;
+    s.cues = &.{};
+    const H = struct {
+        fn render(st: *const stage_mod.Stage, tone: stage_mod.ToneSource) !audio_sources.RenderedSource {
+            const stem = stage_mod.AudioStem{ .id = "riser", .source = .{ .tone = tone } };
+            return audio_sources.renderSource(std.testing.allocator, st, ".", &stem, 96_000, false);
+        }
+        /// Frequency over 100 ms around `t`, from upward zero crossings.
+        fn hz(buf: *const audio_wav.StereoBuffer, t: f64) f64 {
+            const mid: usize = @intFromFloat(t * 48_000.0);
+            var first: ?usize = null;
+            var last: usize = 0;
+            var n: usize = 0;
+            for (mid - 2400..mid + 2400) |i| {
+                if (buf.getL(i) < 0.0 and buf.getL(i + 1) >= 0.0) {
+                    if (first == null) first = i else n += 1;
+                    last = i;
+                }
+            }
+            return @as(f64, @floatFromInt(n)) * 48_000.0 / @as(f64, @floatFromInt(last - first.?));
+        }
+    };
+    const flat = stage_mod.ToneSource{ .wave = "sine", .notes = &.{"C3"}, .detune_cents = 0.0, .attack_sec = 0.01, .release_sec = 0.01 };
+    var rise = flat;
+    rise.end_notes = &.{"C5"};
+    var up = try H.render(&s, rise);
+    defer up.deinit(allocator);
+    // Two octaves in two seconds: one octave up at the middle (a linear sweep would be at 327 Hz).
+    try std.testing.expectApproxEqRel(@as(f64, 130.81), H.hz(&up.buf, 0.06), 0.08);
+    try std.testing.expectApproxEqRel(@as(f64, 261.63), H.hz(&up.buf, 1.0), 0.02);
+    try std.testing.expectApproxEqRel(@as(f64, 523.25), H.hz(&up.buf, 1.94), 0.08);
+
+    var again = try H.render(&s, rise);
+    defer again.deinit(allocator);
+    try std.testing.expectEqualSlices(f32, up.buf.samples, again.buf.samples);
+
+    // Gliding to the same note is the plain tone.
+    var still = flat;
+    still.end_notes = still.notes;
+    var a = try H.render(&s, flat);
+    defer a.deinit(allocator);
+    var b = try H.render(&s, still);
+    defer b.deinit(allocator);
+    try std.testing.expectEqualSlices(f32, a.buf.samples, b.buf.samples);
+
+    const Case = struct { ends: []const []const u8, err: ?anyerror };
+    for ([_]Case{
+        .{ .ends = &.{"Bb-1"}, .err = null },
+        .{ .ends = &.{"g9"}, .err = null },
+        .{ .ends = &.{}, .err = error.EndNotesLengthMismatch },
+        .{ .ends = &.{ "C4", "E4" }, .err = error.EndNotesLengthMismatch },
+        .{ .ends = &.{"H2"}, .err = error.InvalidNote },
+        .{ .ends = &.{"C"}, .err = error.InvalidNote },
+        .{ .ends = &.{"Cb-1"}, .err = error.InvalidNote },
+        .{ .ends = &.{"A9"}, .err = error.InvalidNote },
+    }) |c| {
+        var tone = flat;
+        tone.end_notes = c.ends;
+        s.audio = .{ .stems = &.{.{ .id = "t", .source = .{ .tone = tone } }} };
+        if (c.err) |e| try std.testing.expectError(e, s.validate()) else try s.validate();
+    }
+    for ([_]f32{ -1.0, 1501.0 }) |ms| {
+        s.audio = .{ .stems = &.{.{ .id = "h", .source = .{ .hit = .{ .sync_ms = ms } } }} };
+        try std.testing.expectError(error.InvalidHitSync, s.validate());
+    }
+}
+
+test "Wave 2D: MCP click_to_focus names a lifted object and an explicit distance releases it" {
+    const allocator = std.testing.allocator;
+    const objs = [_]stage_mod.StageObject{
+        .{ .id = "overlay", .space = "screen", .states = &W2B_CARD_STATES },
+        .{ .id = "page", .states = &W2B_PAGE_STATES },
+        .{ .id = "card", .plane_width_m = 0.4, .pose = .{ .position = .{ 0.0, 0.0, 0.5 } }, .states = &W2B_CARD_STATES },
+        .{ .id = "ghost", .plane_width_m = 0.4, .pose = .{ .position = .{ 0.0, 0.0, 0.9 } }, .opacity = 0.0, .states = &W2B_CARD_STATES },
+    };
+    const cam = stage_mod.CameraPose{ .position = .{ 0.0, 0.0, 2.5 }, .target = .{ 0.0, 0.0, 0.0 } };
+    const kfs = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = cam, .overrides = .{ .focus_distance_m = 9.0 } }};
+    var s = w2bStage(&objs);
+    s.keyframes = &kfs;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const frames = try proj.path(&.{"frames"});
+    defer allocator.free(frames);
+    try safe_fs.ensureDirPath(frames);
+    // A 1:2 portrait card is 0.8 m tall. Measured with the page's aspect it would be 0.225 m.
+    const card_png = try proj.path(&.{ "frames", "card.png" });
+    defer allocator.free(card_png);
+    try writeSolidTestPng(allocator, card_png, 50, 100, .{ 255, 255, 255, 255 });
+
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+
+    // 0.2 m above centre at the card's depth, which is only on the card because it is portrait.
+    const v = 0.5 - 0.5 * 0.2 / (2.0 * 12.0 / 85.0);
+    const click = try std.fmt.allocPrint(allocator, "{{\"action\":\"click_to_focus\",\"uv\":[0.5,{d}]}}", .{v});
+    defer allocator.free(click);
+    try wave2Act(&srv, click, null);
+    try std.testing.expectEqualStrings("card", cur.lens.focus_object.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), cur.lens.focus_point_uv.?[1], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), cur.lens.focus_distance_m, 1e-4);
+    try std.testing.expect(cur.keyframes[0].overrides.?.focus_distance_m == null);
+    try std.testing.expectEqualStrings("0.4", cur.schema_version);
+    {
+        var snap = try wsmCallTool(&srv, "snapshot", "{}");
+        defer snap.deinit();
+        var p = try wsmParse(snap.text);
+        defer p.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), try jsonFloat(p.value.object.get("telemetry").?.object.get("focus_distance_m").?), 1e-4);
+    }
+
+    // An explicit distance wins outright, including over a keyframe that racks to the card.
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","focus_object":"card"}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.focus_distance_m","value":1.25,"apply_to_keyframes":true}
+    , null);
+    try std.testing.expect(cur.lens.focus_object == null and cur.lens.focus_point_uv == null);
+    try std.testing.expect(cur.keyframes[0].overrides.?.focus_object == null);
+    try std.testing.expectEqual(@as(f32, 1.25), agent_domain.evalAt(&srv.session, 0.0).focus_distance_m);
+
+    // The page is the default target, so clicking it clears the name like Studio does.
+    try wave2Act(&srv, click, null);
+    try std.testing.expect(cur.lens.focus_object != null);
+    try wave2Act(&srv,
+        \\{"action":"click_to_focus","uv":[0.75,0.5]}
+    , null);
+    try std.testing.expect(cur.lens.focus_object == null and cur.lens.focus_point_uv != null);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), agent_domain.evalAt(&srv.session, 0.0).focus_distance_m, 1e-4);
+
+    // The new fields are editable, and a later patch of something else keeps them.
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"card","exposure_ev":1.5}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object_keyframe","object_id":"card","id":"dim","t_sec":1,"exposure_ev":-4}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"card","exposure_ev":9}
+    , "InvalidObjectExposure");
+    try std.testing.expectEqual(@as(f32, 1.5), cur.objects.?[2].exposure_ev.?);
+    try std.testing.expectEqual(@as(f32, -4.0), cur.objects.?[2].keyframes[0].pose.exposure_ev.?);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"card","exposure_ev":null}
+    , null);
+    try std.testing.expect(cur.objects.?[2].exposure_ev == null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","arc":true}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","roll_deg":2}
+    , null);
+    try std.testing.expectEqual(@as(?bool, true), cur.keyframes[0].camera.arc);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","arc":false}
+    , null);
+    try std.testing.expect(cur.keyframes[0].camera.arc == null);
+}
+
+const W2dReport = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    ok: bool,
+
+    fn run(dir: []const u8, strict: bool) !W2dReport {
+        const allocator = std.testing.allocator;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const ok = try diagnostics.runValidate(allocator, dir, .{ .strict = strict, .json = true }, &out.writer);
+        var parsed = try wsmParse(out.written());
+        errdefer parsed.deinit();
+        try std.testing.expectEqual(ok, parsed.value.object.get("ok").?.bool);
+        return .{ .parsed = parsed, .ok = ok };
+    }
+
+    /// Asserts exactly these findings, in order, as `severity code path`.
+    fn expect(self: *const W2dReport, want: []const []const u8) !void {
+        const items = self.parsed.value.object.get("diagnostics").?.array.items;
+        var buf: [256]u8 = undefined;
+        for (want, 0..) |w, i| {
+            if (i >= items.len) return error.MissingDiagnostic;
+            const d = items[i].object;
+            try std.testing.expect(d.get("message").?.string.len > 0);
+            try std.testing.expectEqualStrings(w, try std.fmt.bufPrint(&buf, "{s} {s} {s}", .{ d.get("severity").?.string, d.get("code").?.string, d.get("path").?.string }));
+        }
+        try std.testing.expectEqual(want.len, items.len);
+    }
+};
+
+test "Wave 2D: validate finds missing media, dangling cues and unplayable items without a GPU" {
+    const allocator = std.testing.allocator;
+    const states = [_]stage_mod.UiState{
+        .{ .id = "one", .t_sec = 0.0, .source = "a.png" },
+        .{ .id = "two", .t_sec = 0.5, .source = "b.png" },
+    };
+    var s = flatTestStage("validate", &FLAT_TEST_CAMERA);
+    s.meta.duration_sec = 1.0;
+    s.states = &states;
+    s.cues = &.{.{ .id = "c", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "two" } }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const a_png = try proj.path(&.{"a.png"});
+    defer allocator.free(a_png);
+    const b_png = try proj.path(&.{"b.png"});
+    defer allocator.free(b_png);
+    try writeSolidTestPng(allocator, a_png, 32, 18, .{ 1, 2, 3, 255 });
+    try writeSolidTestPng(allocator, b_png, 32, 18, .{ 1, 2, 3, 255 });
+    const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1 << 20));
+    defer allocator.free(before);
+    {
+        var r = try W2dReport.run(proj.dir_path, true);
+        defer r.parsed.deinit();
+        try std.testing.expect(r.ok);
+        try r.expect(&.{});
+    }
+
+    // A cue past the end is only a warning: it fails just with --strict.
+    s.cues = &.{.{ .id = "late", .t_sec = 5.0, .kind = "marker" }};
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    for ([_]bool{ false, true }) |strict| {
+        var r = try W2dReport.run(proj.dir_path, strict);
+        defer r.parsed.deinit();
+        try std.testing.expectEqual(!strict, r.ok);
+        try r.expect(&.{"warning cues_past_end cues"});
+    }
+
+    // Broken media and references fail either way, each at its own place in stage.json.
+    try stage_mod.writeBytesAtomic(b_png, "not a png");
+    const wav_path = try proj.path(&.{"slow.wav"});
+    defer allocator.free(wav_path);
+    {
+        var buf = try audio_wav.StereoBuffer.initZero(allocator, 64);
+        defer buf.deinit(allocator);
+        try audio_wav.writeWavF32(allocator, wav_path, &buf);
+        const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, wav_path, allocator, .limited(1 << 20));
+        defer allocator.free(raw);
+        std.mem.writeInt(u32, raw[24..28], 44_100, .little);
+        try stage_mod.writeBytesAtomic(wav_path, raw);
+    }
+    s.cues = &.{.{ .id = "c", .t_sec = 0.5, .kind = "audio_beat", .expect = .{ .state_id = "gone", .stem_id = "nope" } }};
+    s.surface.mask = "mask.png";
+    s.audio = .{
+        .stems = &.{
+            .{ .id = "bed", .source = .{ .wav = .{ .path = "old.wav", .takes = &.{ .{ .id = "t1", .path = "slow.wav" }, .{ .id = "t2", .path = "t2.wav" } }, .active_take = "t1" } } },
+            .{ .id = "hit", .source = .{ .hit = .{ .wav_path = "hit.wav" } } },
+        },
+        .reverb = .{ .ir = .{ .wav = "room.wav" } },
+    };
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    {
+        var r = try W2dReport.run(proj.dir_path, false);
+        defer r.parsed.deinit();
+        try std.testing.expect(!r.ok);
+        try r.expect(&.{
+            "error invalid_png states[1].source",
+            "error missing_asset surface.mask",
+            "warning missing_asset audio.stems[0].source.wav.path",
+            "error wav_sample_rate audio.stems[0].source.wav.takes[0].path",
+            "warning missing_asset audio.stems[0].source.wav.takes[1].path",
+            "error missing_asset audio.stems[1].source.hit.wav_path",
+            "error missing_asset audio.reverb.ir.wav",
+            "error unresolved_state_id cues[0].expect.state_id",
+            "error unresolved_stem_id cues[0].expect.stem_id",
+        });
+    }
+
+    // Object media, including a clip ffprobe can't read and a state of the wrong shape.
+    const clip = try proj.path(&.{"clip.mov"});
+    defer allocator.free(clip);
+    try stage_mod.writeBytesAtomic(clip, "not a clip");
+    try writeSolidTestPng(allocator, b_png, 18, 32, .{ 1, 2, 3, 255 });
+    s.surface.mask = null;
+    s.audio = null;
+    s.cues = &.{};
+    s.states = &.{};
+    s.objects = &.{
+        .{ .id = "page", .states = &states },
+        .{ .id = "clip", .mask = "cut.png", .states = &.{.{ .id = "v", .t_sec = 0.0, .source = "clip.mov" }} },
+    };
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    {
+        var r = try W2dReport.run(proj.dir_path, false);
+        defer r.parsed.deinit();
+        try r.expect(&.{
+            "error mismatched_state_aspect objects[0].states[1].source",
+            if (r.parsed.value.object.get("errors").?.integer == 3) "error invalid_video objects[1].states[0].source" else "warning ffprobe_missing objects[1].states[0].source",
+            "error missing_asset objects[1].mask",
+        });
+    }
+
+    // Unusable stage files are findings, not crashes, and bad JSON says where.
+    try stage_mod.writeBytesAtomic(proj.stage_path, "{\n  \"meta\": nope\n}");
+    var human: std.Io.Writer.Allocating = .init(allocator);
+    defer human.deinit();
+    try std.testing.expect(!try diagnostics.runValidate(allocator, proj.dir_path, .{}, &human.writer));
+    try std.testing.expect(std.mem.find(u8, human.written(), "error[stage_parse_error] stage.json: SyntaxError at line 2") != null);
+    try std.testing.expect(std.mem.find(u8, human.written(), "FAILED: ") != null);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, proj.stage_path);
+    {
+        var r = try W2dReport.run(proj.dir_path, false);
+        defer r.parsed.deinit();
+        try r.expect(&.{"error stage_not_found stage.json"});
+    }
+}
+
+test "Wave 2D: doctor, inspect and meta JSON are well-formed" {
+    const allocator = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    for ([_]bool{ false, true }) |capture| {
+        out.clearRetainingCapacity();
+        const ok = try diagnostics.runDoctor(allocator, .{ .json = true, .check_capture = capture }, &out.writer);
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        const root = p.value.object;
+        try std.testing.expectEqual(ok, root.get("ok").?.bool);
+        var failed: usize = 0;
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(allocator);
+        for (root.get("checks").?.array.items) |c| {
+            const status = c.object.get("status").?.string;
+            if (std.mem.eql(u8, status, "fail")) failed += 1;
+            // Every problem comes with something to do about it.
+            try std.testing.expectEqual(!std.mem.eql(u8, status, "ok"), c.object.get("fix") != null);
+            try seen.print(allocator, "{s} ", .{c.object.get("name").?.string});
+        }
+        try std.testing.expectEqual(failed == 0, ok);
+        if (!capture and strictIntegration()) {
+            try std.testing.expect(ok);
+            try std.testing.expectEqualStrings("gl_context color_buffer_float max_texture_size ffmpeg ffprobe encoder_libx264 encoder_libx265 encoder_prores_ks filter_ebur128 ", seen.items);
+            try std.testing.expect(root.get("gpu").?.object.get("max_texture_size").?.integer >= 4096);
+        }
+        try std.testing.expectEqual(capture, std.mem.endsWith(u8, seen.items, "node browser "));
+    }
+
+    var s = stage_mod.makeScoredPreset("json \"quoted\"", .macro_reveal);
+    for ([_]?gl_mod.GlCaps{ null, .{ .renderer = "Test GPU" } }) |caps| {
+        out.clearRetainingCapacity();
+        try diagnostics.writeInspectJson(&s, caps, &out.writer);
+        var p = try wsmParse(out.written());
+        defer p.deinit();
+        try std.testing.expectEqualStrings("json \"quoted\"", p.value.object.get("name").?.string);
+        try std.testing.expectEqual(@as(i64, 240), p.value.object.get("frames").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), p.value.object.get("counts").?.object.get("stems").?.integer);
+        try std.testing.expectEqual(caps != null, p.value.object.get("gpu") != null);
+    }
+    s.meta.duration_sec = 1.0;
+    out.clearRetainingCapacity();
+    try diagnostics.writeMetaJson(&s, true, &out.writer);
+    var p = try wsmParse(out.written());
+    defer p.deinit();
+    try std.testing.expect(p.value.object.get("changed").?.bool);
+    try std.testing.expectEqualStrings("keyframes_past_end", p.value.object.get("warnings").?.array.items[0].string);
+}

@@ -919,6 +919,22 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
                 report.max_abs_delta_ms,
                 report_path,
             });
+            if (!report.ok) {
+                if (report.loudness) |lr| {
+                    if (lr.gated and !lr.passed) {
+                        try stdout.print("  audio: FAIL ({s}: {d:.2} LUFS, TP {d:.2} dBTP)\n", .{
+                            lr.reason,
+                            lr.integrated_lufs,
+                            lr.true_peak_dbtp,
+                        });
+                    }
+                }
+                if (report.stream.fps_mismatch) {
+                    try stdout.print("  frame: FAIL (fps_mismatch: stream={d:.2} fps)\n", .{report.stream.fps});
+                } else if (report.stream.nonuniform_timing) {
+                    try stdout.print("  frame: FAIL (nonuniform_timing: variable frame timestamps)\n", .{});
+                }
+            }
             if (report_progress) printExportProgress(null, .done, 0, 0);
             try stdout.flush();
             if (!report.ok) std.process.exit(1);

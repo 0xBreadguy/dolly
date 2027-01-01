@@ -77,26 +77,55 @@ pub fn evaluateStates(states: []const stage_mod.UiState, time_sec: f64) Evaluate
     };
 }
 
+fn isHardCutObjectKeyframe(kfs: []const stage_mod.ObjectKeyframe, idx: usize) bool {
+    if (idx == 0 or idx >= kfs.len) return false;
+    const kind = stage_mod.EasingKind.fromString(kfs[idx].easing) catch .ease_in_out;
+    if (kind == .hold) return true;
+    return @abs(kfs[idx].t_sec - kfs[idx - 1].t_sec) <= 1e-9;
+}
+
 /// Evaluates an object's pose keyframes (`position` & `rotation_deg` with the same deterministic
 /// easing curves as camera keyframes) and its active UI state at continuous `time_sec`.
 pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) EvaluatedObject {
     const pose: stage_mod.ObjectPose = blk: {
         const kfs = obj.keyframes;
         if (kfs.len == 0) break :blk obj.pose;
+        var has_any_cut = false;
+        for (1..kfs.len) |i| {
+            if (isHardCutObjectKeyframe(kfs, i)) {
+                has_any_cut = true;
+                break;
+            }
+        }
         var k0_idx: usize = 0;
         var k1_idx: usize = 0;
-        if (kfs.len == 1 or time_sec <= kfs[0].t_sec) {
+        if (kfs.len == 1 or time_sec < kfs[0].t_sec) {
             k0_idx = 0;
             k1_idx = 0;
         } else if (time_sec >= kfs[kfs.len - 1].t_sec) {
             k0_idx = kfs.len - 1;
             k1_idx = kfs.len - 1;
+        } else if (has_any_cut) {
+            // Right-continuous interval lookup matching camera keyframes: at exact t == kf.t_sec
+            // (including same-time pairs), the last keyframe at t_sec owns the boundary so object
+            // cuts land on the exact same frame as camera cuts.
+            var last_le: usize = 0;
+            for (kfs, 0..) |kf, i| {
+                if (kf.t_sec <= time_sec) last_le = i else break;
+            }
+            k0_idx = last_le;
+            k1_idx = if (last_le + 1 < kfs.len) last_le + 1 else last_le;
         } else {
-            for (0..kfs.len - 1) |i| {
-                if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
-                    k0_idx = i;
-                    k1_idx = i + 1;
-                    break;
+            if (time_sec <= kfs[0].t_sec) {
+                k0_idx = 0;
+                k1_idx = 0;
+            } else {
+                for (0..kfs.len - 1) |i| {
+                    if (time_sec >= kfs[i].t_sec and time_sec <= kfs[i + 1].t_sec) {
+                        k0_idx = i;
+                        k1_idx = i + 1;
+                        break;
+                    }
                 }
             }
         }
@@ -299,8 +328,9 @@ pub fn shutterSubframeTime(
     return std.math.clamp(base_time_sec + (u - 0.5) * shutter_dt, 0.0, @max(0.0, duration_sec));
 }
 
-/// Like `shutterSubframeTime`, clamped strictly inside the continuous camera shot containing
-/// `base_time_sec` so shutter motion blur never smears two hard-cut (`hold`) shots together.
+/// Like `shutterSubframeTime`, clamped strictly inside the continuous shot containing
+/// `base_time_sec` (respecting both camera and v0.3 object hard cuts) so shutter motion blur
+/// never smears two hard-cut (`hold` or same-time) shots together.
 /// Cut-free stages return the exact same value as `shutterSubframeTime`.
 pub fn shutterSubframeTimeInShot(
     s: *const stage_mod.Stage,
@@ -311,7 +341,24 @@ pub fn shutterSubframeTimeInShot(
     sample_count: u32,
 ) f64 {
     const raw = shutterSubframeTime(base_time_sec, fps, s.meta.duration_sec, shutter_angle_deg, sample_idx, sample_count);
-    const bounds = shotBoundsAt(s, base_time_sec);
+    var bounds = shotBoundsAt(s, base_time_sec);
+    if (s.objects) |objs| {
+        const t = std.math.clamp(base_time_sec, 0.0, s.meta.duration_sec);
+        for (objs) |obj| {
+            for (1..obj.keyframes.len) |i| {
+                if (!isHardCutObjectKeyframe(obj.keyframes, i)) continue;
+                bounds.has_cuts = true;
+                const ct = obj.keyframes[i].t_sec;
+                if (ct <= t) {
+                    if (ct > bounds.start_sec) bounds.start_sec = ct;
+                } else {
+                    if (ct < bounds.end_sec) bounds.end_sec = ct;
+                    break;
+                }
+            }
+        }
+        bounds.end_sec = @max(bounds.start_sec, bounds.end_sec);
+    }
     if (!bounds.has_cuts) return raw;
     const shot_hi = if (bounds.end_sec < s.meta.duration_sec)
         @max(bounds.start_sec, std.math.nextAfter(f64, bounds.end_sec, -std.math.inf(f64)))

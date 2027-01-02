@@ -17200,3 +17200,222 @@ test "Review R1: validate reports later problems after a bad LUT" {
         "warning cues_past_end cues",
     });
 }
+
+// === Review R1 Fix Batch 2 tests ===
+
+test "Review R1 Batch 2: capture recipes keep typed paths and waits without persisting URL secrets" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const cap = [_]capture_mod.CapturedState{.{ .id = "page", .label = "Page", .rel_path = "frames/page.png", .t_sec = 0 }};
+    const Case = struct { input: []const u8, stored: ?[]const u8 };
+    for ([_]Case{
+        .{ .input = "./demo/index.html", .stored = "./demo/index.html" },
+        .{ .input = "https://example.test/@me?token=secret#extra", .stored = "https://example.test/@me" },
+        .{ .input = "file:///demo.html#access_token=secret", .stored = "file:///demo.html" },
+        .{ .input = "about:blank#access_token=secret", .stored = "about:blank" },
+        .{ .input = "https://user:secret@example.test/app", .stored = null },
+    }) |case| {
+        try capture_mod.syncCapture(a, .{ .project_dir = proj.dir_path, .url = case.input, .wait_ms = 37 }, &cap, &.{}, null);
+        var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+        defer loaded.deinit();
+        const s = loaded.stage();
+        const bytes = try stage_mod.serializeAlloc(a, s);
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.find(u8, bytes, "secret") == null);
+        try std.testing.expectEqualStrings("frames/page.png", s.states[0].source);
+        if (case.stored) |url| {
+            try std.testing.expectEqualStrings(url, s.capture.?.url);
+            try std.testing.expectEqual(37, (try capture_mod.retakeOptions(s, .{})).wait_ms);
+            var legacy = s.*;
+            legacy.capture.?.wait_ms = null;
+            try std.testing.expectEqual(800, (try capture_mod.retakeOptions(&legacy, .{})).wait_ms);
+        } else try std.testing.expect(s.capture == null);
+    }
+}
+
+test "Review R1 Batch 2: selecting the second clip keeps its owner, file, cut and stage time" {
+    const a = std.testing.allocator;
+    const objects = [_]stage_mod.StageObject{
+        .{ .id = "page", .states = &W2B_PAGE_STATES },
+        .{ .id = "panel", .states = &.{
+            .{ .id = "intro", .t_sec = 0, .source = "frames/01-intro.mov" },
+            .{ .id = "detail", .t_sec = 2.5, .source = "frames/02-detail.mov" },
+        } },
+    };
+    var s = w2bStage(&objects);
+    s.schema_version = "0.4";
+    s.capture = .{ .url = "demo.html", .wait_ms = 0 };
+    s.cues = &.{.{ .id = "detail", .t_sec = 2.5, .kind = "state_cut", .expect = .{ .state_id = "detail" } }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const opts = try capture_mod.retakeOptions(&s, .{ .project_dir = proj.dir_path, .clip_id = "detail" });
+    try std.testing.expectEqualStrings("panel", opts.object_id.?);
+    const cfg = try capture_mod.serializeConfigJson(a, opts, "frames");
+    defer a.free(cfg);
+    const json = try std.json.parseFromSlice(std.json.Value, a, cfg, .{});
+    defer json.deinit();
+    const clip = json.value.object.get("retakeClip").?.object;
+    try std.testing.expectEqual(0, json.value.object.get("waitMs").?.integer);
+    try std.testing.expectEqualStrings("02-detail.mov", clip.get("file").?.string);
+    try std.testing.expectEqual(2.5, clip.get("t_sec").?.float);
+    var summary = capture_mod.RetakeSummary{};
+    defer summary.deinit(a);
+    try capture_mod.syncCapture(a, opts, &.{.{ .id = "detail", .label = "New", .rel_path = "frames/02-detail.mov", .t_sec = 2.5, .is_clip = true }}, &.{}, &summary);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const after = loaded.stage();
+    try std.testing.expectEqual(1, after.objects.?[0].states.len);
+    try std.testing.expectEqualStrings("New", after.objects.?[1].states[1].label.?);
+    try std.testing.expectEqualStrings("detail", after.cues[0].id);
+    try std.testing.expect(after.capture.?.clip_id == null);
+    var single = s;
+    single.objects = null;
+    single.states = objects[1].states;
+    try std.testing.expectError(error.UnknownCaptureObject, capture_mod.retakeOptions(&single, .{ .clip_id = "detail", .object_id = "missing" }));
+    const root = try capture_mod.retakeOptions(&single, .{ .clip_id = "detail" });
+    try std.testing.expect(root.object_id == null);
+    try std.testing.expectEqual(2.5, root.retake_clip.?.t_sec);
+}
+
+test "Review R1 Batch 2: resizing crops preserve pixel scale and page alignment at both edges" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const frames = [_]capture_mod.SubjectFrame{
+        .{ .frame = 0, .t_sec = 0, .visible = true, .bounds = .{ 0, 0, 0.125, 0.125 } },
+        .{ .frame = 1, .t_sec = 1, .visible = true, .bounds = .{ 0.25, 0.25, 0.75, 0.5 } },
+        .{ .frame = 2, .t_sec = 2, .visible = true, .bounds = .{ 0.75, 0.875, 1, 1 } },
+    };
+    const layer = capture_mod.Subject{ .id = "item", .selector = "#item", .mode = "crop", .frames = frames[0..2], .rel_path = "frames/full.mov", .z_lift_m = 0 };
+    var second = layer;
+    second.frames = frames[2..];
+    second.rel_path = "frames/next.mov";
+    const clips = [_]capture_mod.CapturedState{
+        .{ .id = "demo", .label = "Demo", .rel_path = "frames/full.plate.mov", .t_sec = 0, .is_clip = true, .subjects = &.{layer} },
+        .{ .id = "next", .label = "Next", .rel_path = "frames/next.plate.mov", .t_sec = 2, .is_clip = true, .subjects = &.{second} },
+    };
+    try capture_mod.syncCapture(a, .{ .project_dir = proj.dir_path, .url = "demo.html" }, &clips, &.{}, null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const opts = try capture_mod.retakeOptions(loaded.stage(), .{ .project_dir = proj.dir_path, .clip_id = "next" });
+    try std.testing.expectEqualStrings("page", opts.object_id.?);
+    var summary = capture_mod.RetakeSummary{};
+    defer summary.deinit(a);
+    try capture_mod.syncCapture(a, opts, clips[1..], &.{}, &summary);
+    var retaken = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer retaken.deinit();
+    try std.testing.expectEqual(@as(f64, 0), retaken.stage().anchors.?[0].t_sec.?);
+    const obj = retaken.stage().objects.?[1];
+    try std.testing.expectEqual(@as(f32, 1), obj.opacity.?);
+    try std.testing.expectEqual(loaded.stage().objects.?[1].uv_rect, obj.uv_rect);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), obj.plane_width_m.?, 1e-6);
+    for (frames) |frame| {
+        const ev = timeline_mod.evaluateObject(&obj, frame.t_sec);
+        const uv = ev.uv_rect;
+        const b = frame.bounds.?;
+        try std.testing.expect(uv[0] <= b[0] and uv[1] <= b[1] and uv[2] >= b[2] and uv[3] >= b[3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), uv[2] - uv[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), uv[3] - uv[1], 1e-6);
+        try std.testing.expectApproxEqAbs((uv[0] - 0.5) * 1.6, ev.pose.position[0] - 0.4, 1e-6);
+        try std.testing.expectApproxEqAbs((0.5 - uv[1]) * 0.9, ev.pose.position[1] + 0.1125, 1e-6);
+    }
+}
+
+test "Review R1 Batch 2: bundle collisions precede writes and zero-lift layers show only between cuts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const objects = [_]stage_mod.StageObject{
+        .{ .id = "page", .states = &.{
+            .{ .id = "intro", .t_sec = 0, .source = "frames/intro.png" },
+            .{ .id = "outro", .t_sec = 4, .source = "frames/outro.png" },
+        } },
+        .{ .id = "card", .states = &W2B_CARD_STATES },
+    };
+    var s = w2bStage(&objects);
+    s.schema_version = "0.4";
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const bundle = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "bundle" });
+    try safe_fs.ensureDirPath(bundle);
+    const px: [16 * 8 * 4]u8 = @splat(200);
+    try kiln.headless.png.writePng(a, try std.Io.Dir.path.join(a, &.{ bundle, "page.png" }), 16, 8, &px);
+    try safe_fs.writeFileAtomicNoSymlink(try std.Io.Dir.path.join(a, &.{ bundle, "demo.events.json" }),
+        \\{"version":2,"clip_id":"demo","file":"page.png","fps":30,"frames":30,
+        \\ "layers":[{"id":"card","file":"page.png","bounds":[0.5,0.25,0.75,0.5]}]}
+    );
+    const opts = direct_mod.ImportOptions{ .project_dir = proj.dir_path, .bundle_dir = bundle, .at_sec = 2 };
+    var diag = direct_mod.Diagnostics{};
+    try std.testing.expectError(error.ObjectIdCollision, direct_mod.importBundle(a, opts, &diag));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "frames", .{}));
+    try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &s), try proj.tmp.dir.readFileAlloc(std.testing.io, "stage.json", a, .unlimited));
+
+    s.objects = objects[0..1];
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    try proj.tmp.dir.createDir(std.testing.io, "frames", .default_dir);
+    const dst = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "frames", "demo-card.png" });
+    try safe_fs.writeFileAtomicNoSymlink(dst, "authored");
+    try std.testing.expectError(error.InvalidBundle, direct_mod.importBundle(a, opts, &diag));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "frames/demo.png", .{}));
+    try std.testing.expectEqualStrings("authored", try proj.tmp.dir.readFileAlloc(std.testing.io, "frames/demo-card.png", a, .unlimited));
+    try proj.tmp.dir.deleteFile(std.testing.io, "frames/demo-card.png");
+    for (0..2) |_| {
+        _ = try direct_mod.importBundle(a, opts, &diag);
+        var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+        const objs = loaded.stage().objects.?;
+        try std.testing.expectEqual(@as(f32, -0.0002), objs[0].pose.position[2]);
+        for ([_]f64{ 0, 1.99, 2, 3.99, 4 }, [_]f32{ 0, 0, 1, 1, 0 }) |t, opacity| {
+            const ev = timeline_mod.evaluateObject(&objs[1], t);
+            try std.testing.expectEqual(opacity, ev.opacity);
+            try std.testing.expectEqual(@as(f32, 0), ev.pose.position[2]);
+            try std.testing.expectEqual(objs[1].pose.position, ev.pose.position);
+        }
+    }
+}
+
+test "Review R1 Batch 2: orbit starts at the retimed capture event and arcs only into its destination" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    var s = w2bStage(null);
+    s.states = &.{.{ .id = "ui", .t_sec = 2, .source = "frames/ui.mov", .in_sec = 0.5, .rate = 2 }};
+    const m = try direct_mod.parseEventsManifest(a, W2B_EVENTS, "ui.events.json", &diag);
+    const script = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"turn","at":"ix.ui.click.run","subject":"@frame","move":"orbit","duration_sec":1},
+        \\          {"id":"rest","at":4,"subject":"@frame"}]}
+    , &diag);
+    const out = (try direct_mod.compileShots(a, .{ .stage = &s, .manifests = &.{m} }, &script, &diag)).stage;
+    try std.testing.expectEqualStrings("0.4", out.schema_version);
+    try std.testing.expectEqual(1.5, s.cues[0].t_sec);
+    try std.testing.expectEqual(2.5, out.keyframes[0].t_sec);
+    try std.testing.expectEqual(3.5, out.keyframes[1].t_sec);
+    for (out.keyframes, 0..) |key, i| try std.testing.expectEqual(i == 1, key.camera.arc orelse false);
+}
+
+test "Review R1 Batch 2: a baked lift preserves the object's exposure curve on every frame" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    const objects = [_]stage_mod.StageObject{.{
+        .id = "page",
+        .states = &W2B_PAGE_STATES,
+        .keyframes = &.{
+            .{ .id = "dark", .t_sec = 0, .pose = .{ .exposure_ev = -1 } },
+            .{ .id = "light", .t_sec = 2, .easing = "ease_in_out", .pose = .{ .exposure_ev = 3 } },
+        },
+    }};
+    const s = w2bStage(&objects);
+    const script = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"up","at":0.5,"subject":"page","objects":[{"id":"page","z_m":0.2,"duration_frames":30}]}]}
+    , &diag);
+    const out = (try direct_mod.compileShots(a, .{ .stage = &s }, &script, &diag)).stage;
+    for (0..121) |f| {
+        const t = timeline_mod.timeSecForFrame(f, 60);
+        const actual = timeline_mod.evaluateObject(&out.objects.?[0], t);
+        try std.testing.expectApproxEqAbs(timeline_mod.evaluateObject(&objects[0], t).exposure_ev, actual.exposure_ev, 1e-5);
+        if (f == 60) try std.testing.expectApproxEqAbs(@as(f32, 0.2), actual.pose.position[2], 1e-6);
+    }
+}

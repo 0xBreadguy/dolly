@@ -8,24 +8,60 @@
 [![Kiln v1.2.0](https://img.shields.io/badge/kiln-v1.2.0-8a5cf6?style=flat-square)](https://github.com/0xBreadguy/kiln/releases/tag/v1.2.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**Turn flat screenshots of your app into close-up 3D product films.**
+**Turn your app into a close-up 3D product film.**
 
-Drop in crisp `@2x`/`@4x` frames of your interface (or short screen recordings), and Dolly mounts them on a virtual display and shoots them up close with a real camera lens. You get shallow depth of field, visible RGB LCD or OLED subpixels, subtle glass sheen, bloom, and a synced soundtrack that moves with the camera — rendered deterministically at 4K 60fps.
+Point Dolly at a live page or drop in crisp `@3x`/`@4x` screenshots. It puts your UI on a virtual display and films it up close with a real camera lens and a synced soundtrack.
+Direct it by hand in the native studio or hand it to an AI agent. It all runs on your own GPU and exports deterministic 4K 60fps video.
 
-Direct shots in the native desktop studio or let an AI agent frame, render, and verify them over MCP. Everything runs locally on your own GPU, lives in a plain folder you can commit to Git (`stage.json` plus your frames), and exports through your own `ffmpeg`.
+[How it works](#how-it-works) · [Inside the studio](#inside-the-studio) · [Install](#install) · [Commands](#commands) · [MCP](#mcp)
 
 <p align="center">
   <img src="docs/images/dolly-preview.webp" alt="Dolly 3D macro reveal render preview" width="840" />
   <br />
-  <sub>Rendered directly by <code>dolly render</code> from the built-in <code>macro_reveal</code> preset: RGB subpixel close-up pulling back into a shallow-DoF focus rack.</sub>
+  <sub>Rendered directly by <code>dolly render</code> from the built-in <code>macro_reveal</code> preset: RGB subpixel close-up pulling back into a shallow-focus rack.</sub>
 </p>
+
+## How it works
+
+A Dolly film starts with your real product. Capture a page, and Dolly can lift its panels off the glass as separate 3D objects, aim the camera at named buttons and dialogs, and cut on the clicks that happened.
+
+```bash
+# Record the page, and lift its dialog out as a real 3D layer
+dolly capture https://your.app --dir film --clip ui --script clip.json --cursor --foley --layer 'dialog:#dialog:0.1'
+
+# Plan the camera around the clicks and keystrokes
+dolly direct film --auto
+
+# Check the whole edit in one image, then render it
+dolly render film --cut-sheet film/out/cut-sheet.png
+dolly render film --4k --out film/out/film.mp4
+```
+
+When the app's layout changes next month, `dolly retake film` records it again with the same settings. Run `dolly direct` again and the camera finds the same elements in their new places, as long as your selectors still match.
+
+The project is a plain folder you can commit to Git: `stage.json`, your frames, and your audio. Recorded clips are lossless and large, so you'll probably want those in `.gitignore`.
 
 ## Why Dolly?
 
-- **Real macro optics, not CSS card tilts.** A 5-pass `RGBA16F` HDR shader pipeline renders real lens blur, anti-shimmer RGB LCD or OLED subpixels, multi-object 3D stages with pose keyframes and alpha/mask-shaped cutouts, glass sheen, bloom, and filmic grading with zero block compression on UI text.
-- **One-window 60fps studio.** Frame your shot live, click anywhere to pull focus, inspect subpixels through the 6× Glass Witness loupe, edit keyframes and sound on one timeline, undo anything, and export 4K video in the background while you keep working.
-- **Sound built into the project.** Stems, hits, and camera-driven filter rides live alongside your keyframes, bounced by a deterministic 48 kHz Zig audio engine with EBU R128 loudness leveling and cue-sync verification.
-- **Scriptable, headless, and agent-ready.** Capture `@4x` frames straight from a live URL (`dolly capture`), film scripted Studio walkthroughs offscreen (`--record`), render headlessly over SSH or CI, verify every cut and audio onset with FFmpeg, or co-direct live from Claude Code or Codex over `dolly mcp`.
+### Real panels, lifted off a live app
+
+- **Live 3D layers.** `--layer` records a dialog or sidebar as its own 3D object. For each frame, Dolly briefly hides the element through the browser's Web Animations API and photographs the clean page behind it, so a lifted panel doesn't leave a copy of itself behind.
+- **Direction that follows your UI.** Shots in `dolly direct` name elements and moments ("frame the dialog 0.1 s after the Run click") instead of coordinates. `dolly retake` refreshes the footage and its timing, and the same shot list still applies.
+- **Full 3D scenes.** A stage holds up to 256 planes (`objects[]`), each with its own position, rotation, and keyframes. Use `alpha_mode` or a `mask` image for logos and other shaped cutouts.
+- **Any recorder can join in.** Terminal, simulator, and native recordings import as a [Capture Bundle](docs/capture-bundle.md): one clip and one JSON file that says what happened and where.
+
+### Optics and light that hold up at macro distance
+
+- **A physical lens.** Shallow depth of field, visible RGB LCD or OLED subpixels, glass sheen, and shutter blur. Turn on physical bloom and the glow matches at 1080p and 4K. UI textures are never block-compressed, so small text stays clean.
+- **A small photo studio.** Light the set with up to four softboxes, then add contact shadows and screen glow on the backdrop. Panels can have real edge thickness and a layer of cover glass. Finish with a `.cube` film LUT (a color grade file from tools like Resolve).
+- **Sharp titles.** `dolly card` makes title cards that sit flat on top of the finished picture. Lens blur, bloom, and grading never touch the type.
+
+### Sound, checks, and delivery
+
+- **Sound that moves with the picture.** Filters and panning can follow the camera, or a single object as it crosses the frame. The 48 kHz mix is deterministic and leveled to EBU R128, the broadcast loudness standard.
+- **The whole edit at a glance.** `--cut-sheet` renders both sides of each cut and the key interactions into one contact sheet, up to 16 frames.
+- **Exports you can trust.** When a project has cues or sound, a new video replaces the old file only after its timing and loudness checks pass. `--manifest` records hashes of the stage, every source file, and the output.
+- **Every size from one project.** `dolly deliver` renders widescreen, vertical, and square versions, with posters, from one spec. `dolly validate` catches broken projects before you render, and `dolly doctor` checks the machine.
 
 ## Inside the studio
 
@@ -39,46 +75,60 @@ Direct shots in the native desktop studio or let an AI agent frame, render, and 
 
 | | |
 | :---: | :---: |
-| ![Dolly Studio Film view with macro lens controls and Glass Witness loupe](docs/images/studio-film.webp)<br />**Film view & Glass Witness** — Live 60fps preview with click-to-focus, 6× optical subpixel loupe (`L`), Live Co-Director Policy Pill, and lens/surface controls. | ![Dolly Studio 3D Stage view with camera frustum and path](docs/images/studio-stage.webp)<br />**3D Stage view** — Orbit the virtual display to inspect the camera frustum, focus plane, and amber keyframe path. |
-| ![Dolly Studio keyframe editor and camera curves](docs/images/studio-key.webp)<br />**Keyframe & curve editing** — Edit keyframe timing, easing, exact coordinates, and animated camera curves. | ![Dolly Studio 6-up shader pass breakdown](docs/images/studio-passes.webp)<br />**6-up Passes view** — Inspect every step of the render pipeline live: Scene, Depth, Blur amount, Lens blur, Glow, and Final. |
+| ![Dolly Studio Film view with macro lens controls and Glass Witness loupe](docs/images/studio-film.webp)<br />**Film view and Glass Witness:** live 60fps preview with click-to-focus, 6× optical subpixel loupe (`L`), Live Co-Director Policy Pill, and lens/surface controls. | ![Dolly Studio 3D Stage view with camera frustum and path](docs/images/studio-stage.webp)<br />**3D Stage view:** orbit the virtual display to inspect the camera frustum, focus plane, and amber keyframe path. |
+| ![Dolly Studio keyframe editor and camera curves](docs/images/studio-key.webp)<br />**Keyframe and curve editing:** edit keyframe timing, easing, exact coordinates, and animated camera curves. | ![Dolly Studio 6-up shader pass breakdown](docs/images/studio-passes.webp)<br />**6-up Passes view:** inspect every step of the render pipeline live: Scene, Depth, Blur amount, Lens blur, Glow, and Final. |
 
 ## What comes out
 
 | | |
 | :---: | :---: |
-| ![Macro 3D render still showing RGB LCD subpixels and shallow depth of field](docs/images/render-macro.webp)<br />**4K macro stills & 60fps films** — Lossless UI planes, physical RGB subpixel stripes, and smooth optical bokeh. | ![Deterministic Dolly Sound Sheet showing waveforms, cues, camera ride and loudness](docs/images/sound-sheet.png)<br />**Inspectable Sound Sheet** — `dolly bounce --sound-sheet` draws every stem waveform, sync cue, camera-ride curve, and loudness trace so you (or an agent) can review the mix without listening. |
+| ![Macro 3D render still showing RGB LCD subpixels and shallow depth of field](docs/images/render-macro.webp)<br />**4K macro stills and 60fps films:** lossless UI planes, physical RGB subpixel stripes, and smooth optical bokeh. | ![Deterministic Dolly Sound Sheet showing waveforms, cues, camera ride and loudness](docs/images/sound-sheet.png)<br />**Inspectable Sound Sheet:** `dolly bounce --sound-sheet` draws every stem waveform, sync cue, camera-ride curve, and loudness trace so you (or an agent) can review the mix without listening. |
 
-## Quickstart
+## Install
 
 Dolly runs natively on **macOS** (OpenGL 4.1 Core + CGL) and **Linux** (EGL + GLES 3.x). Prebuilt binaries and Homebrew cover **Apple Silicon macOS** and **Linux (`x86_64` / `aarch64`)**; Intel Macs build from source.
 
-### Option 1: Install with Homebrew or a prebuilt archive (no Zig required)
-
-On **macOS (Apple Silicon)** or **Linux** with Homebrew:
-
 ```bash
 brew install 0xBreadguy/tap/dolly
+dolly doctor --capture
 ```
 
-That installs `dolly` (with bundled `SDL3`, `libpng` on macOS, and the agent skill) alongside `ffmpeg`.
+Homebrew installs `dolly` (with bundled `SDL3`, `libpng` on macOS, and the agent skill) alongside `ffmpeg`. `dolly doctor` checks the GPU and `ffmpeg`, and `--capture` also checks for the Node 26 and Chromium or Chrome that `dolly capture`, `retake`, and `card` need. Set `DOLLY_BROWSER` if your browser isn't on `PATH` or in a standard location.
 
-Or download a standalone tarball (`macos-arm64`, `linux-x86_64`, or `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases) — you only need `ffmpeg` on `PATH` (plus standard Mesa EGL/GLES3 and `libpng16` on Linux):
+### Let your agent set it up
+
+Paste this into Claude Code, Codex, or Cursor:
+
+```text
+Install Dolly (https://github.com/0xBreadguy/dolly) with `brew install 0xBreadguy/tap/dolly`
+and its skill with `npx skills add 0xBreadguy/dolly`. Run `dolly doctor --capture` and fix
+anything it reports. Then read the Dolly skill, ask me which page of my app to film, and make
+a 10-second film of it. Show me the cut sheet before you render the final video.
+```
+
+<details>
+<summary><strong>Prebuilt archives (no Homebrew)</strong></summary>
+
+Download a standalone tarball (`macos-arm64`, `linux-x86_64`, or `linux-aarch64`) from [GitHub Releases](https://github.com/0xBreadguy/dolly/releases), and swap `vX.Y.Z` for the version you downloaded. You only need `ffmpeg` on `PATH` (plus standard Mesa EGL/GLES3 and `libpng16` on Linux):
 
 ```bash
-tar -xzf dolly-v0.5.1-macos-arm64.tar.gz
-./dolly-v0.5.1-macos-arm64/bin/dolly --version
+tar -xzf dolly-vX.Y.Z-macos-arm64.tar.gz
+./dolly-vX.Y.Z-macos-arm64/bin/dolly --version
 ```
 
 Each release also generates a Homebrew formula (`dolly.rb`) and Arch AUR `dolly-bin` `PKGBUILD`/`SRCINFO`; see [`packaging/README.md`](packaging/README.md).
 
-### Option 2: Build from source (Intel Macs or hacking on Dolly)
+</details>
+
+<details>
+<summary><strong>Build from source (Intel Macs or hacking on Dolly)</strong></summary>
 
 You'll need:
 
 - Zig `0.17.1` from [ziglang.org/download](https://ziglang.org/download/), or `mise install` (pinned in [`mise.toml`](mise.toml))
 - **macOS:** Xcode Command Line Tools (`OpenGL.framework` is built in) plus `brew install libpng sdl3 ffmpeg` (both `/opt/homebrew` and Intel `/usr/local` paths are wired in `build.zig`)
 - **Linux:** Mesa EGL + GLES3 (`libEGL`, `libGLESv2`), `libpng16`, `zlib`, `SDL3`, and `ffmpeg`
-- **Optional (`dolly capture` only):** Node 26 + Chromium or Chrome (set `DOLLY_BROWSER` if it isn't on `PATH` or in standard system paths)
+- **Optional (browser capture and cards):** Node 26 + Chromium or Chrome
 
 [Kiln](https://github.com/0xBreadguy/kiln) (the UI and GPU host) is pinned in `build.zig.zon`, so Zig fetches it automatically on the first build:
 
@@ -86,11 +136,15 @@ You'll need:
 zig build -Doptimize=ReleaseFast
 ```
 
+The binary lands at `./zig-out/bin/dolly`.
+
+</details>
+
 ### Make your first film
 
-```bash
-# If you built from source instead of Homebrew, swap `dolly` for `./zig-out/bin/dolly`
+You don't need an app to try it. The starter project comes with sample frames and a score:
 
+```bash
 # Scaffold a project with built-in @4x sample frames and a starter score
 dolly init demo --scored
 
@@ -105,26 +159,63 @@ dolly render demo --4k --mode passes --still 0.0 --out demo/out/passes-4k.png
 dolly render demo --4k --out demo/out/film-4k.mp4
 ```
 
-Rendering doesn't need a display. `dolly render`, `bounce`, and `mcp` all run headless via CGL on macOS or EGL on Linux (including over SSH on Linux or in CI on Mesa's software renderer with `LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
+Rendering doesn't need a display. `dolly render`, `deliver`, `bounce`, and `mcp` all run headless via CGL on macOS or EGL on Linux (including over SSH on Linux or in CI on Mesa's software renderer with `LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless`).
 
 ## Commands
+
+**Get footage in**
 
 | Command | What it does |
 | :--- | :--- |
 | `dolly init <dir>` | Scaffolds `stage.json` and sample `@4x` frames. Supports `--preset` (`macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt`), `--scored`, `--duration <sec>` (`2–600`, or `2–300` with `--scored`), and `--fps 24\|30\|60`, scaling keyframes, cues, and starter stems onto the frame grid. |
-| `dolly meta <dir>` | Reads or atomically updates `stage.json` metadata (`--duration`, `--fps 24\|30\|60`, `--seed`, `--name`) without touching keyframes or styles, warning on stderr if timeline items fall past the new end. |
-| `dolly capture <url> --dir <dir>` | Captures a live URL at `@3x`/`@4x` (`--scale`, `--size`, `--wait-ms`, `--gpu`) through headless Chromium—either still states or deterministic virtual-clock interactive UI clips (`--clip <id>`, `--fps 24\|30\|60`, `--cursor`, `--foley`, `--clock virtual\|realtime`, `--clip-codec png\|libx264rgb`, `--script`) with auto-emitted frame-grid interaction cues (`ix.*`) and sibling `.events.json` UV manifests. Unmodified starter sample frames are cleaned up automatically; user-edited frames are never touched. |
-| `dolly open <dir>` | Opens the 60fps native Studio with two-way `stage.json` sync and an occlusion-safe live MCP socket (plus an App Nap opt-out on macOS). Also supports `--verify-studio <out>` for headless Studio screenshots and `--record <script.json> --out <film.mp4>` for scripted offscreen recordings. |
-| `dolly render <dir>` | Deterministic virtual-clock render for stills (`--still`, `--frame`), frame ranges (`--frames a..b` or `a..=b`), or full video at `--4k`/`--1080p`/`--size`, `--taps <1..256>`, `--mode film\|stage\|passes\|sound`, `--codec h264\|hevc10\|prores4444\|png-seq` (`--transparent` on `prores4444`/`png-seq`), `--cache`/`--cache-dir`, `--stems`, `--remux`, `--stage-file`, and `--progress`. Runs cue verification automatically when cues exist (`--verify-cues`/`--no-verify-cues`). |
-| `dolly bounce <dir>` | Bounces the soundtrack to a deterministic 48 kHz `master.wav` (`--out`) with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet <png>` for a visual waveform and camera-ride sheet. |
+| `dolly capture <url\|file.html> --dir <dir>` | Captures a page through headless Chromium (`--scale 3\|4`, `--size WxH`, `--wait-ms`, `--gpu`) as stills or a deterministic virtual-clock clip (`--script`, `--clip <id>`, `--fps 24\|30\|60`, `--cursor`, `--foley`, `--clock virtual\|realtime`, `--clip-codec png\|libx264rgb`). Clips come with frame-exact interaction cues (`ix.*`) and an `.events.json` file of element positions. It merges into an existing project, or into one object with `--object <id>`, and never touches frames you edited. |
+| ↳ layers and privacy | `--layer <id:selector[:lift_m[:crop\|rgba]]>` records an element as its own 3D object. `--mask <selector[=#hex]>` covers private UI before each picture is taken. `--transparent` keeps the page background clear. |
+| ↳ page setup | `--storage-state <json>` loads a saved login, and `--color-scheme light\|dark`, `--locale <tag>`, and `--timezone <tz>` set what the page sees. Logins are never written to the project. |
+| `dolly retake <dir>` | Repeats the saved capture after the app changes and keeps your camera, sound, and looks. Options: `--url`, `--storage-state`, `--clip <id>`, `--object <id>`, `--gpu`. Put masks in the capture script if you plan to retake, because a capture that used `--mask` doesn't save its recipe. |
+| `dolly card --text <str> --out <png>` | Renders a title card (`--subtitle`, `--font sans\|mono\|serif\|<css>`, `--color`, `--bg transparent\|<#hex>`, `--font-size`, `--size`, `--scale 3\|4`). Add `--into <dir>` with `--id`, `--at <sec>`, and `--duration <sec>` to place it in a film with fades. |
 | `dolly audio import <file> --into <dir>` | Converts any audio file to a 48 kHz stem under `audio/stems/` (`--stem`, `--prompt`, `--tool`, `--seed`) or appends a take to an existing stem (`--take <id> [--activate]`, up to 8 takes). |
-| `dolly verify-cues <dir> <media>` | Independently checks a delivered constant-frame-rate MP4/MOV with FFmpeg against the stage's visual cuts/fades, audio onsets, and loudness targets. Writes `verify-cues.json` (`--out`) and exits non-zero on a miss. |
+
+**Direct**
+
+| Command | What it does |
+| :--- | :--- |
+| `dolly open <dir>` | Opens the 60fps native Studio with two-way `stage.json` sync and an occlusion-safe live MCP socket (plus an App Nap opt-out on macOS). Also supports `--verify-studio <out>` for headless Studio screenshots and `--record <script.json> --out <film.mp4>` for scripted offscreen recordings. |
+| `dolly direct <dir>` | Writes camera keyframes from a shot list (`--script shots.json`) or plans them from the recorded interactions (`--auto`). `--bundle <dir> [--at <sec>]` imports a [Capture Bundle](docs/capture-bundle.md) first, and `--events <events.json>` picks a specific events file. It replaces existing camera keyframes, so preview with `--dry-run` or write elsewhere with `--out-stage <path>`. |
+| `dolly meta <dir>` | Reads or atomically updates `stage.json` metadata (`--duration`, `--fps 24\|30\|60`, `--seed`, `--name`, `--json`) without touching keyframes or styles, warning on stderr if timeline items fall past the new end. |
 | `dolly mcp <dir> [--attach \| --headless] [--gpu]` | Stdio MCP server (6 Dolly domain tools + 5 Kiln `kiln_*` UI tools). Auto-attaches live to an open `dolly open <dir>` window or falls back cleanly to headless mode (`--gpu` enables offscreen EGL/CGL Studio PNG captures). |
-| `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. |
+
+**Render and deliver**
+
+| Command | What it does |
+| :--- | :--- |
+| `dolly render <dir>` | Renders stills (`--still`, `--frame`), frame ranges (`--frames a..b` or `a..=b`), or full video at `--4k`/`--1080p`/`--size`, with `--taps <1..256>`, `--mode film\|stage\|passes\|sound\|cut_sheet`, `--codec h264\|hevc10\|prores4444\|png-seq` (`--transparent` on `prores4444`/`png-seq`), `--cache`/`--cache-dir`, `--stems`, `--remux`, `--stage-file`, and `--progress`. |
+| ↳ review and proof | `--cut-sheet <png>` draws the contact sheet, and `--cut-sheet-report <json>` adds focus, speed, and timing for each tile. `--manifest <path>` records hashes, settings, and check results for a still or video. |
+| ↳ safe publishing | Cue and loudness checks run automatically when the stage has cues or audio (`--verify-cues`/`--no-verify-cues`). A failed check leaves the previous file alone unless you pass `--publish-on-verify-fail`, and still exits non-zero. |
+| `dolly deliver <dir> --spec <deliverables.json>` | Renders every target in a spec: size, codec, frame range, poster, and manifest. Output paths are checked for collisions before anything renders. Options: `--only <id1,id2>`, `--dry-run`, `--json`. |
+| `dolly bounce <dir>` | Bounces the soundtrack to a deterministic 48 kHz `master.wav` (`--out`) with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet <png>` for a visual waveform and camera-ride sheet. |
+
+**Check**
+
+| Command | What it does |
+| :--- | :--- |
+| `dolly validate <dir>` | Checks `stage.json` and every file it uses, without a GPU: missing media, mismatched shapes, bad LUTs or WAVs, broken references, and items past the end. `--strict` fails on warnings too, and `--json` is for scripts. |
+| `dolly verify-cues <dir> <media>` | Independently checks a delivered constant-frame-rate MP4/MOV with FFmpeg against the stage's visual cuts/fades, audio onsets, and loudness targets. Use `--frames <a..b>` for a partial render. Writes `verify-cues.json` (`--out`) and exits non-zero on a miss. |
+| `dolly doctor` | Checks that this machine can render and encode, with a fix for each failure. Add `--capture` for the browser tools and `--json` for scripts. |
+| `dolly inspect <dir>` | Prints the stage summary and the GPU capabilities Dolly sees. `--json` prints the stage summary as JSON (add `--gpu` to include GPU details). |
+
+A deliverables spec is short. Every target renders again from the stage instead of being cropped from another export. A vertical frame sees less of the sides, so check a still at that size first:
+
+```json
+{ "targets": [
+  { "id": "wide", "out": "out/film.mp4", "size": "3840x2160", "manifest": "out/film.manifest.json",
+    "poster_frame": 120, "poster_out": "out/poster.png" },
+  { "id": "vertical", "out": "out/film-vertical.mp4", "size": "1080x1920" }
+] }
+```
 
 Run `dolly` with no arguments for the full flag list.
 
-## The studio
+## Studio controls
 
 `dolly open <dir>` is one window: the picture, a settings panel on the right, and a timeline along the bottom.
 
@@ -172,9 +263,15 @@ dolly open my-project --record demo.json --out renders/demo.mp4 --log renders/de
 
 Recordings run on an isolated private copy so your `stage.json` is never touched, publish `--log` and `--out` atomically, and fail cleanly on unexpected MCP errors (unless an event sets `"expect_error": true`). See [docs/recording.md](docs/recording.md) for the script format and guardrails.
 
-## Using Dolly from an agent
+## MCP
 
-`dolly mcp <dir> [--attach | --headless] [--gpu]` gives an agent the full directing loop: inspect the shot, edit live inside an open Studio window (or headlessly — add `--gpu` for offscreen GPU Studio PNG captures), render, and verify the delivered file. [docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex, and Cursor, the full tool reference, and common agent pitfalls.
+`dolly mcp <dir> [--attach | --headless] [--gpu]` gives an agent the full directing loop. It can look at the shot, edit it live in your open Studio window or headlessly, render a cut sheet or a film, and check the delivered file. Agents can add, change, and delete objects, clips, keyframes, looks, and cues. Live edits are undoable. Headless, add `--gpu` for offscreen Studio PNG captures.
+
+```bash
+claude mcp add dolly -- dolly mcp /path/to/my-stage
+```
+
+[docs/mcp.md](docs/mcp.md) has setup for Claude Code, Codex, and Cursor, the tool reference, and common agent pitfalls.
 
 For Claude Code, Codex, Cursor, or any Agent Skills client, install the bundled skill from [`skills/dolly/SKILL.md`](skills/dolly/SKILL.md) (also bundled in Homebrew installs under `$(brew --prefix dolly)/share/dolly/skills/dolly/SKILL.md`):
 
@@ -200,7 +297,8 @@ GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `
 - [`docs/mcp.md`](docs/mcp.md) covers MCP client configuration, live Co-Director controls, and tool schemas.
 - [`docs/recording.md`](docs/recording.md) covers scripted offscreen Studio recording (`--record`).
 - [`packaging/README.md`](packaging/README.md) covers release tarballs, Homebrew, and Arch AUR packaging.
-- [`schemas/stage.v0.3.schema.json`](schemas/stage.v0.3.schema.json) is the current `stage.json` format (adds multi-object `objects[]`, per-object pose keyframes, and shaped objects via `alpha_mode` / `mask`; projects written as [v0.1](schemas/stage.v0.schema.json) and [v0.2](schemas/stage.v0.2.schema.json) still load and stay untouched).
+- [`docs/capture-bundle.md`](docs/capture-bundle.md) covers importing recordings from other tools, and the `shots.json` format for `dolly direct`.
+- [`schemas/stage.v0.4.schema.json`](schemas/stage.v0.4.schema.json) is the current `stage.json` format. Projects written as [v0.1](schemas/stage.v0.schema.json), [v0.2](schemas/stage.v0.2.schema.json), and [v0.3](schemas/stage.v0.3.schema.json) still load, and Dolly leaves their version alone until you use a newer feature.
 
 ## License
 

@@ -17419,3 +17419,91 @@ test "Review R1 Batch 2: a baked lift preserves the object's exposure curve on e
         if (f == 60) try std.testing.expectApproxEqAbs(@as(f32, 0.2), actual.pose.position[2], 1e-6);
     }
 }
+
+// === Review R2 regression tests ===
+
+test "Review R2: retake --clip rejects non-video screenshot state" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makePreset("retake-png", .focus_rack);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.capture = .{ .url = "https://example.org", .clip_id = "studio" };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    try std.testing.expectError(error.RetakeClipNotVideo, capture_mod.runRetake(a, .{
+        .project_dir = proj.dir_path,
+        .clip_id = "studio",
+    }));
+}
+
+test "Review R2: cut sheet refuses overwriting custom --stage-file" {
+    const a = std.testing.allocator;
+    const s = stage_mod.makePreset("cs-stage", .focus_rack);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const custom_stage = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "alt.json" });
+    defer a.free(custom_stage);
+    try stage_mod.saveAtomic(a, custom_stage, &s);
+    const out_png = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "out", "cs.png" });
+    defer a.free(out_png);
+    try std.testing.expectError(error.OutputPathCollision, cut_sheet_mod.renderCutSheet(a, proj.dir_path, &s, .{
+        .out_path = out_png,
+        .report_path = custom_stage,
+        .stage_path = custom_stage,
+    }));
+}
+
+test "Review R2: direct bundle allows idempotent retry and hides earlier layers on append" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const bun_a = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "_bun_a" });
+    defer a.free(bun_a);
+    const bun_b = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "_bun_b" });
+    defer a.free(bun_b);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, bun_a);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, bun_b);
+
+    const png_a = try std.Io.Dir.path.join(a, &.{ bun_a, "page.png" });
+    defer a.free(png_a);
+    const lay_a = try std.Io.Dir.path.join(a, &.{ bun_a, "panel.png" });
+    defer a.free(lay_a);
+    const png_b = try std.Io.Dir.path.join(a, &.{ bun_b, "page.png" });
+    defer a.free(png_b);
+    try writeSolidTestPng(a, png_a, 32, 18, .{ 40, 80, 140, 255 });
+    try writeSolidTestPng(a, lay_a, 16, 9, .{ 220, 60, 40, 255 });
+    try writeSolidTestPng(a, png_b, 32, 18, .{ 40, 160, 80, 255 });
+
+    const man_a = try std.Io.Dir.path.join(a, &.{ bun_a, "aaa.events.json" });
+    defer a.free(man_a);
+    try stage_mod.writeBytesAtomic(man_a,
+        \\{"version":2,"clip_id":"aaa","file":"page.png","fps":60,"frames":60,"events":[],"layers":[{"id":"panel","file":"panel.png","bounds":[0.25,0.25,0.75,0.75]}],"subjects":[]}
+    );
+    const man_b = try std.Io.Dir.path.join(a, &.{ bun_b, "bbb.events.json" });
+    defer a.free(man_b);
+    try stage_mod.writeBytesAtomic(man_b,
+        \\{"version":2,"clip_id":"bbb","file":"page.png","fps":60,"frames":60,"events":[],"layers":[],"subjects":[]}
+    );
+
+    const alt_stage = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "alt.json" });
+    defer a.free(alt_stage);
+    // Repeated `--out-stage` (stage.json doesn't claim frames/aaa.png) succeeds on byte-identical retry.
+    var r1 = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_a, .out_stage_path = alt_stage });
+    defer r1.deinit();
+    var r2 = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_a, .out_stage_path = alt_stage });
+    defer r2.deinit();
+
+    // Importing A then appending B into stage.json hides A's layer once B begins.
+    var ra = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_a, .bundle_at_sec = 0.0 });
+    defer ra.deinit();
+    var rb = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_b, .bundle_at_sec = 1.0 });
+    defer rb.deinit();
+
+    const sp = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "stage.json" });
+    defer a.free(sp);
+    var loaded = try stage_mod.loadFromFile(a, sp);
+    defer loaded.deinit();
+    const panel_idx = loaded.stage().findObjectIndex("panel").?;
+    const panel = &loaded.stage().objects.?[panel_idx];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), timeline_mod.evaluateObject(panel, 0.5).opacity, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), timeline_mod.evaluateObject(panel, 1.0).opacity, 1e-5);
+}

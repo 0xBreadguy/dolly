@@ -997,6 +997,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         try cut_sheet_mod.renderCutSheet(allocator, dir, loaded.stage(), .{
             .out_path = cs_path,
             .report_path = cut_sheet_report,
+            .stage_path = stage_file,
             .tile_width = width orelse 480,
             .tile_height = height orelse 270,
             .dof_taps = @min(dof_taps, 64),

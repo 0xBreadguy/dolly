@@ -2,6 +2,7 @@ const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
 const sample_assets = @import("../project/sample_assets.zig");
+const video_source = @import("../renderer/video_source.zig");
 
 pub const CaptureClock = enum {
     virtual,
@@ -583,6 +584,8 @@ const CDP_CAPTURE_MJS =
     \\  let active = false;
     \\  let nowMs = 0;
     \\  let basePerf, baseDate;
+    \\  let perfOffset = 0;
+    \\  let dateOffset = 0;
     \\  let nextId = 1;
     \\  const timers = new Map();
     \\  const rafs = new Map();
@@ -591,17 +594,17 @@ const CDP_CAPTURE_MJS =
     \\  const OrigDate = native.Date;
     \\  class VirtualDate extends OrigDate {
     \\    constructor(...args) {
-    \\      if (args.length === 0 && active) super(baseDate + nowMs);
+    \\      if (args.length === 0) super(active ? (baseDate + nowMs) : (OrigDate.now() + dateOffset));
     \\      else super(...args);
     \\    }
-    \\    static now() { return active ? Math.floor(baseDate + nowMs) : OrigDate.now(); }
+    \\    static now() { return active ? Math.floor(baseDate + nowMs) : Math.floor(OrigDate.now() + dateOffset); }
     \\  }
     \\  Object.defineProperty(VirtualDate, 'parse', { value: OrigDate.parse });
     \\  Object.defineProperty(VirtualDate, 'UTC', { value: OrigDate.UTC });
     \\  window.Date = VirtualDate;
     \\
     \\  const origPerfNow = native.perfNow;
-    \\  performance.now = () => active ? (basePerf + nowMs) : origPerfNow();
+    \\  performance.now = () => active ? (basePerf + nowMs) : (origPerfNow() + perfOffset);
     \\
     \\  window.setTimeout = (fn, delay = 0, ...args) => {
     \\    if (!active) return native.setTimeout(fn, delay, ...args);
@@ -653,8 +656,8 @@ const CDP_CAPTURE_MJS =
     \\
     \\  window.__dollyClock = {
     \\    activate() {
-    \\      basePerf = origPerfNow();
-    \\      baseDate = OrigDate.now();
+    \\      basePerf = origPerfNow() + perfOffset;
+    \\      baseDate = OrigDate.now() + dateOffset;
     \\      Math.random = (${mulberry32.toString()})(${cfg.seed});
     \\      nowMs = 0;
     \\      timers.clear();
@@ -696,6 +699,10 @@ const CDP_CAPTURE_MJS =
     \\    },
     \\    syncAnimations,
     \\    deactivate() {
+    \\      if (active) {
+    \\        perfOffset = Math.max(perfOffset, (basePerf + nowMs) - origPerfNow());
+    \\        dateOffset = Math.max(dateOffset, (baseDate + nowMs) - OrigDate.now());
+    \\      }
     \\      active = false;
     \\      Math.random = native.random;
     \\      timers.clear();
@@ -2165,6 +2172,7 @@ pub fn retakeOptions(s: *const stage_mod.Stage, opts: RetakeOptions) !CaptureOpt
             }
             for (if (owner == null) s.states else objects[i].states) |st| {
                 if (!eq(st.id, id)) continue;
+                if (!video_source.isVideoPath(st.source)) return error.RetakeClipNotVideo;
                 if (o.retake_clip != null) return error.AmbiguousRetakeTarget;
                 o.object_id = owner;
                 o.retake_clip = .{ .file = std.Io.Dir.path.basename(st.source), .t_sec = st.t_sec };
@@ -2506,13 +2514,7 @@ pub fn syncCapture(allocator: std.mem.Allocator, opts: CaptureOptions, captured:
         result.missing_selectors = try missingSelectors(allocator, previous, captured);
         result.captured = captured.len;
     }
-    // The stage reader has an 8 MiB limit. A long, moving capture must not
-    // commit a timeline that the next open cannot read.
-    try s.validate();
-    const bytes = try stage_mod.serializeAlloc(allocator, &s);
-    defer allocator.free(bytes);
-    if (bytes.len > 8 * 1024 * 1024) return error.CaptureStageTooLarge;
-    try stage_mod.writeBytesAtomic(stage_path, bytes);
+    try stage_mod.saveAtomic(allocator, stage_path, &s);
 
     // Clean out unused starter sample frames ONLY when replacing starter sample states, ONLY when
     // the PNG pixels on disk are bit-for-bit identical to Dolly's generated sample frames, and

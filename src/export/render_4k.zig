@@ -2243,7 +2243,11 @@ fn rejectInputCollisions(
         }
     }
     if (remux_source) |p| try appendInput(a, io, &inputs, p);
-    for ([_]?[]const u8{ opts.manifest_path, report_path }) |item| {
+    const has_audio_bounce = s.audio != null and (remux_source != null or (opts.still_sec == null and opts.still_frame == null and opts.codec != .png_seq));
+    const audio_dir = if (has_audio_bounce) (opts.audio_out_dir orelse try paths.join(a, &.{ opts.project_dir, "out", "audio" })) else null;
+    const audio_master = if (audio_dir) |ad| try paths.join(a, &.{ ad, "master.wav" }) else null;
+    const audio_report = if (audio_dir) |ad| try paths.join(a, &.{ ad, "report.json" }) else null;
+    for ([_]?[]const u8{ opts.manifest_path, report_path, audio_master, audio_report }) |item| {
         const dest = try entryPath(a, io, item orelse continue);
         for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
     }

@@ -1825,9 +1825,49 @@ fn mediaAspect(arena: Allocator, path: []const u8) ?f32 {
     return if (video_source.isVideoPath(path)) video_source.probeVideoAspect(arena, path) else timeline_mod.readPngAspect(path);
 }
 
+fn filesByteEqual(path_a: []const u8, path_b: []const u8) !bool {
+    const io = safe_fs.defaultIo();
+    const cwd = std.Io.Dir.cwd();
+    const sa = cwd.statFile(io, path_a, .{ .follow_symlinks = false }) catch return false;
+    const sb = cwd.statFile(io, path_b, .{ .follow_symlinks = false }) catch return false;
+    if (sa.kind != .file or sb.kind != .file or sa.size != sb.size) return false;
+    var fa = cwd.openFile(io, path_a, .{}) catch return false;
+    defer fa.close(io);
+    var fb = cwd.openFile(io, path_b, .{}) catch return false;
+    defer fb.close(io);
+    var ba: [64 * 1024]u8 = undefined;
+    var bb: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < sa.size) {
+        const want: usize = @intCast(@min(@as(u64, ba.len), sa.size - offset));
+        const na = fa.readPositionalAll(io, ba[0..want], offset) catch return false;
+        const nb = fb.readPositionalAll(io, bb[0..want], offset) catch return false;
+        if (na != want or nb != want or !std.mem.eql(u8, ba[0..na], bb[0..nb])) return false;
+        offset += want;
+    }
+    return true;
+}
+
+fn fileBytesEqual(arena: Allocator, path: []const u8, expected: []const u8) bool {
+    const io = safe_fs.defaultIo();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file or st.size != expected.len) return false;
+    const got = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(MAX_JSON_BYTES)) catch return false;
+    return std.mem.eql(u8, got, expected);
+}
+
 // Preflight every destination against the original stage, including shared
 // references and files on disk that no state claims.
-fn checkDestination(arena: Allocator, dir: []const u8, existing: ?*const Stage, file: []const u8, owner: ?*const stage_mod.UiState, diag: *Diagnostics) !void {
+fn checkDestination(
+    arena: Allocator,
+    dir: []const u8,
+    existing: ?*const Stage,
+    file: []const u8,
+    owner: ?*const stage_mod.UiState,
+    expected_src_path: ?[]const u8,
+    expected_bytes: ?[]const u8,
+    diag: *Diagnostics,
+) !void {
     const rel = try std.mem.concat(arena, u8, &.{ "frames/", file });
     if (existing) |s| {
         const objects = s.objects orelse &.{};
@@ -1850,6 +1890,14 @@ fn checkDestination(arena: Allocator, dir: []const u8, existing: ?*const Stage, 
                 const previous = try readManifest(arena, path, diag);
                 if (std.mem.eql(u8, previous.clip_id, st.id) and std.mem.eql(u8, previous.file, std.Io.Dir.path.basename(st.source))) return;
             }
+        }
+        // Allow idempotent retries (e.g. after a failed script or repeated `--out-stage`) when the
+        // unclaimed file on disk is already byte-identical to what this import would write.
+        if (expected_src_path) |src_p| {
+            if (try filesByteEqual(path, src_p)) return;
+        }
+        if (expected_bytes) |exp| {
+            if (fileBytesEqual(arena, path, exp)) return;
         }
     }
     return bundleFail(diag, "refusing to overwrite unrelated file {s}", .{rel});
@@ -1900,8 +1948,14 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
         if (std.mem.eql(u8, st.id, m.clip_id)) break st;
     } else null;
     const manifest_name = try std.fmt.allocPrint(arena, "{s}.events.json", .{m.clip_id});
-    try checkDestination(arena, opts.project_dir, existing, clip_file, old_clip, diag);
-    try checkDestination(arena, opts.project_dir, existing, manifest_name, old_clip, diag);
+    try checkDestination(arena, opts.project_dir, existing, clip_file, old_clip, media, null, diag);
+    const prev_manifest: ?EventsManifest = if (old_clip) |oc| blk_pm: {
+        const ext = std.Io.Dir.path.extension(oc.source);
+        const rel = try std.fmt.allocPrint(arena, "{s}.events.json", .{oc.source[0 .. oc.source.len - ext.len]});
+        const full = try std.Io.Dir.path.join(arena, &.{ opts.project_dir, rel });
+        var tmp_diag = Diagnostics{};
+        break :blk_pm readManifest(arena, full, &tmp_diag) catch null;
+    } else null;
 
     var only_starters = old_states.len > 0;
     for (old_states) |st| {
@@ -1998,15 +2052,26 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
             const file = try std.fmt.allocPrint(arena, "{s}-{s}{s}", .{ m.clip_id, ly.id, std.Io.Dir.path.extension(ly.file) });
             const prior = s.findObjectIndex(ly.id);
             if (prior) |oi| {
-                const old = s.objects.?[oi].states;
-                if (old.len != 1 or !std.mem.eql(u8, std.Io.Dir.path.dirname(old[0].source) orelse "", "frames") or
+                const old_obj = s.objects.?[oi];
+                const old = old_obj.states;
+                const manifest_owns = if (prev_manifest) |pm| blk_mo: {
+                    for (pm.layers) |ply| {
+                        if (std.mem.eql(u8, ply.id, ly.id)) break :blk_mo true;
+                    }
+                    break :blk_mo false;
+                } else false;
+                const has_bundle_start = for (old_obj.keyframes) |okf| {
+                    if (std.mem.eql(u8, okf.id, "bundle.start")) break true;
+                } else false;
+                if (old_clip == null or (!manifest_owns and !has_bundle_start) or
+                    old.len != 1 or !std.mem.eql(u8, std.Io.Dir.path.dirname(old[0].source) orelse "", "frames") or
                     !std.mem.eql(u8, std.Io.Dir.path.stem(old[0].source), std.Io.Dir.path.stem(file)))
                 {
                     diag.set("capture bundle: layer \"{s}\" belongs to another object", .{ly.id});
                     return error.ObjectIdCollision;
                 }
             }
-            try checkDestination(arena, opts.project_dir, existing, file, if (prior) |oi| &s.objects.?[oi].states[0] else null, diag);
+            try checkDestination(arena, opts.project_dir, existing, file, if (prior) |oi| &s.objects.?[oi].states[0] else null, layer_media, null, diag);
             try copies.append(arena, .{ .from = layer_media, .to = file });
             ly.file = file;
 
@@ -2035,6 +2100,34 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
             if (next_cut) |t| try keys.append(arena, .{ .id = "bundle.end", .t_sec = t, .easing = "hold", .pose = pose });
             obj.keyframes = keys.items;
             if (prior) |oi| objects.items[oi] = obj else try objects.append(arena, obj);
+        }
+        // Recompute `bundle.end` for every existing bundle-owned layer so appending a later clip
+        // hides earlier clips' layers when the page switches past them.
+        const page_slot = page_idx orelse 0;
+        for (objects.items, 0..) |*obj, oi| {
+            if (oi == page_slot) continue;
+            const start_kf = for (obj.keyframes) |okf| {
+                if (std.mem.eql(u8, okf.id, "bundle.start")) break okf;
+            } else continue;
+            const obj_next_cut = for (states.items) |st| {
+                if (st.t_sec > start_kf.t_sec) break st.t_sec;
+            } else null;
+            var rebuilt: std.ArrayList(stage_mod.ObjectKeyframe) = .empty;
+            for (obj.keyframes) |okf| {
+                if (std.mem.eql(u8, okf.id, "bundle.end")) continue;
+                try rebuilt.append(arena, okf);
+            }
+            if (obj_next_cut) |cut_t| {
+                var end_pose = start_kf.pose;
+                end_pose.opacity = 0;
+                try rebuilt.append(arena, .{ .id = "bundle.end", .t_sec = cut_t, .easing = "hold", .pose = end_pose });
+                std.mem.sort(stage_mod.ObjectKeyframe, rebuilt.items, {}, struct {
+                    fn lessThan(_: void, a: stage_mod.ObjectKeyframe, b: stage_mod.ObjectKeyframe) bool {
+                        return a.t_sec < b.t_sec;
+                    }
+                }.lessThan);
+            }
+            obj.keyframes = rebuilt.items;
         }
         s.objects = objects.items;
         s.states = &.{};
@@ -2089,6 +2182,7 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
     var out: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(m, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &out.writer);
     try out.writer.writeByte('\n');
+    try checkDestination(arena, opts.project_dir, existing, manifest_name, old_clip, null, out.written(), diag);
     return .{
         .stage = s,
         .summary = .{ .clip_id = m.clip_id, .at_sec = at_sec, .cues = events.len, .anchors = anchor_count, .layers = layers.len },

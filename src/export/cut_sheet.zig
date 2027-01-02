@@ -14,6 +14,7 @@ const viewport = @import("../studio/viewport_bridge.zig");
 pub const CutSheetOptions = struct {
     out_path: []const u8,
     report_path: ?[]const u8 = null,
+    stage_path: ?[]const u8 = null,
     tile_width: u32 = 480,
     tile_height: u32 = 270,
     max_tiles: u32 = 16,
@@ -212,7 +213,7 @@ pub fn renderCutSheet(allocator: std.mem.Allocator, project_dir: []const u8, s: 
         try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, rp);
     }
     const protected_outs: []const []const u8 = if (report) |rp| &.{ path, rp } else &.{path};
-    try render_4k.checkProtectedOutputs(allocator, project_dir, s, null, protected_outs);
+    try render_4k.checkProtectedOutputs(allocator, project_dir, s, opts.stage_path, protected_outs);
 
     gl.preferSyncSoftwareJit();
     var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });

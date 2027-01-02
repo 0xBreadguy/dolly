@@ -19245,3 +19245,211 @@ test "v0.7: optics and HDR settings key the digests, and older stages never link
     lit.keyframes = &red;
     try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&lit)));
 }
+
+test "v0.7 Wave 2C: incompatible HDR and OTIO options fail before creating output directories" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makePreset("HDR", .macro_reveal);
+    s.film.hdr_transfer = "pq";
+    s.ensureV5();
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const film = try proj.path(&.{ "out", "film.mp4" });
+    defer a.free(film);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film };
+    try std.testing.expectError(error.HdrRequires10BitCodec, render_4k.run(a, opts));
+    opts.codec = .png_seq;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.run(a, opts));
+    opts.codec = .prores4444;
+    opts.transparent = true;
+    try std.testing.expectError(error.HdrTransparentUnsupported, render_4k.run(a, opts));
+    opts.transparent = false;
+    opts.still_frame = 0;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.run(a, opts));
+    opts.hdr_transfer_override = .sdr;
+    opts.otio_path = film;
+    try std.testing.expectError(error.OtioRequiresVideo, render_4k.run(a, opts));
+    opts.still_frame = null;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    opts.otio_path = proj.stage_path;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    const sidecar = try proj.path(&.{ "out", "film.otio" });
+    defer a.free(sidecar);
+    opts.otio_path = sidecar;
+    opts.manifest_path = sidecar;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+}
+
+fn wave2cProbe(path: []const u8, trc: []const u8, prores: bool) !void {
+    const a = std.testing.allocator;
+    const result = try std.process.run(a, std.testing.io, .{ .argv = &.{
+        "ffprobe",                                                                                    "-v",  "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,pix_fmt,color_space,color_primaries,color_transfer,color_range,nb_frames", "-of", "json",  path,
+    } });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    var json = try wsmParse(result.stdout);
+    defer json.deinit();
+    const stream = json.value.object.get("streams").?.array.items[0];
+    try otioExpectString(stream, "codec_name", if (prores) "prores" else "hevc");
+    try otioExpectString(stream, "color_space", "bt2020nc");
+    try otioExpectString(stream, "color_primaries", "bt2020");
+    try otioExpectString(stream, "color_transfer", trc);
+    try otioExpectString(stream, "color_range", "tv");
+    try otioExpectString(stream, "nb_frames", "6");
+    if (prores) {
+        const fmt = stream.object.get("pix_fmt").?.string;
+        try std.testing.expect(std.mem.eql(u8, fmt, "yuv444p10le") or std.mem.eql(u8, fmt, "yuv444p12le"));
+    } else try otioExpectString(stream, "pix_fmt", "yuv420p10le");
+}
+
+test "v0.7 Wave 2C: PQ and HLG exports preserve BT.2020 tags across v13 cache hits and optics edits" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    if (!try hasFfmpegEncoder(a, "libx265")) {
+        if (strictIntegration()) return error.MissingLibx265Encoder;
+        return error.SkipZigTest;
+    }
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 240;
+    s.ensureV5();
+    const film = try proj.path(&.{"film.mp4"});
+    defer a.free(film);
+    const manifest = try proj.path(&.{"film.json"});
+    defer a.free(manifest);
+    var opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = film,
+        .manifest_path = manifest,
+        .codec = .hevc10,
+        .width = 160,
+        .height = 90,
+        .dof_taps = 4,
+        .verify_cues = false,
+    };
+    for ([_]stage_mod.HdrTransfer{ .pq, .hlg }, [_][]const u8{ "smpte2084", "arib-std-b67" }) |transfer, trc| {
+        opts.hdr_transfer_override = if (transfer == .pq) null else transfer;
+        opts.use_cache = false;
+        _ = try render_4k.renderVideo(a, &s, opts);
+        try wave2cProbe(film, trc, false);
+        const bytes = try wave3cRead(a, manifest);
+        defer a.free(bytes);
+        var doc = try wsmParse(bytes);
+        defer doc.deinit();
+        const settings = doc.value.object.get("settings").?;
+        try otioExpectString(settings, "hdr_transfer", @tagName(transfer));
+        try std.testing.expectEqual(240, settings.object.get("hdr_paper_white_nits").?.integer);
+        opts.use_cache = true;
+        const first = try render_4k.renderVideo(a, &s, opts);
+        try std.testing.expectEqual(1, first.segments_rendered);
+        const hit = try render_4k.renderVideo(a, &s, opts);
+        try std.testing.expectEqual(1, hit.segments_cached);
+        try wave2cProbe(film, trc, false);
+    }
+    s.lens.tilt_deg = .{ 0, 5 };
+    const tilted = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, tilted.segments_rendered);
+    var keyframes = FLAT_TEST_CAMERA;
+    keyframes[0].overrides = .{ .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 0.4, 0.5 } };
+    s.keyframes = &keyframes;
+    const lit = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, lit.segments_rendered);
+    opts.codec = .prores4444;
+    opts.out_path = try proj.path(&.{"film.mov"});
+    defer a.free(opts.out_path);
+    _ = try render_4k.renderVideo(a, &s, opts);
+    try wave2cProbe(opts.out_path, "arib-std-b67", true);
+}
+
+test "v0.7 Wave 2C: OTIO follows published subrange and full stems, standalone CLI can relink a trimmed master" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.audio = .{ .path = "bed.wav" };
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const join = std.Io.Dir.path.join;
+    const film = try join(scratch, &.{ proj.dir_path, "out", "film.mp4" });
+    const sidecar = try join(scratch, &.{ proj.dir_path, "out", "film.otio" });
+    const manifest = try join(scratch, &.{ proj.dir_path, "out", "film.json" });
+    var opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = film,
+        .otio_path = sidecar,
+        .manifest_path = manifest,
+        .frame_range = try render_4k.parseFrameRange("1..5"),
+        .width = 160,
+        .height = 90,
+        .write_stems = true,
+        .verify_cues = false,
+        .dof_taps = 4,
+    };
+    opts.otio_path = try join(scratch, &.{ proj.dir_path, "out", "audio", "stems", "bed.wav" });
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    opts.otio_path = sidecar;
+    _ = try render_4k.run(a, opts);
+    const bytes = try wave3cRead(scratch, sidecar);
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    try otioExpectString(doc, "OTIO_SCHEMA", "Timeline.1");
+    const tracks = doc.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(2, tracks.len);
+    const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+    try otioExpectRange(video.object.get("source_range").?, 0, 4, 30);
+    const audio = try otioClip(tracks[1], "Audio", "A1 — bed", "audio/stems/bed.wav");
+    try otioExpectRange(audio.object.get("source_range").?, 1, 4, 30);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, manifest), .{});
+    try otioExpectString(report.object.get("output").?, "otio_path", "film.otio");
+    try otioExpectString(report.object.get("settings").?, "hdr_transfer", "sdr");
+
+    const cli = @import("main.zig");
+    const regenerated = try cli.runOtioCli(a, &.{ proj.dir_path, film, "--stems", "--frames", "1..5", "--audio-range", "full" });
+    defer regenerated.deinit(a);
+    try std.testing.expectEqualStrings(bytes, try wave3cRead(scratch, sidecar));
+    const other = try join(scratch, &.{ proj.dir_path, "out", "other.otio" });
+    const master = try cli.runOtioCli(a, &.{ proj.dir_path, film, "--out", other, "--stage-file", proj.stage_path, "--frames", "1..5", "--audio-range", "trimmed", "--master-audio", wav, "--file-urls" });
+    defer master.deinit(a);
+    try std.testing.expectEqual(otio.AudioMode.master, master.audio_mode);
+    try std.testing.expect(std.mem.startsWith(u8, master.video_url, "file:///"));
+    const relinked = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, other), .{});
+    const clip = relinked.object.get("tracks").?.object.get("children").?.array.items[1].object.get("children").?.array.items[0];
+    try otioExpectRange(clip.object.get("source_range").?, 0, 4, 30);
+}
+
+test "v0.7 Wave 2C: OTIO publication follows the cue verification decision" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    const film = try proj.path(&.{"film.mp4"});
+    defer a.free(film);
+    const sidecar = try proj.path(&.{"film.otio"});
+    defer a.free(sidecar);
+    try stage_mod.writeBytesAtomic(sidecar, "previous timeline");
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film, .otio_path = sidecar, .dof_taps = 4 };
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
+    try wave3cCheckFailure(&proj);
+    const previous = try wave3cRead(a, sidecar);
+    defer a.free(previous);
+    try std.testing.expectEqualStrings("previous timeline", previous);
+    opts.publish_on_verify_fail = true;
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
+    const published = try wave3cRead(a, sidecar);
+    defer a.free(published);
+    var parsed = try wsmParse(published);
+    defer parsed.deinit();
+    try otioExpectString(parsed.value, "OTIO_SCHEMA", "Timeline.1");
+}

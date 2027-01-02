@@ -2,7 +2,6 @@
 //! the same planning and collision checks without creating directories or a GPU.
 const std = @import("std");
 const render = @import("render_4k.zig");
-const otio = @import("otio.zig");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
 const paths = std.Io.Dir.path;
@@ -27,6 +26,7 @@ pub const DeliverTarget = struct {
     width: ?u32 = null,
     height: ?u32 = null,
     codec: []const u8 = "h264",
+    hdr_transfer: ?[]const u8 = null,
     dof_taps: u32 = 256,
     transparent: bool = false,
     frames: ?[]const u8 = null,
@@ -168,6 +168,8 @@ const Plan = struct {
         } else if (target.width == null and target.height == null) s.meta.resolution else [2]u32{ target.width orelse return error.MissingWidth, target.height orelse return error.MissingHeight };
         if (size[0] < 64 or size[1] < 64 or size[0] > 7680 or size[1] > 4320) return error.InvalidOutputResolution;
         const codec = std.meta.stringToEnum(render.VideoCodec, target.codec) orelse return error.InvalidCodec;
+        const transfer = if (target.hdr_transfer) |name| try stage_mod.HdrTransfer.fromString(name) else null;
+        try render.validateHdr(s, transfer orelse s.film.effectiveHdrTransfer(), codec, target.transparent);
         if (codec == .png_seq) return error.InvalidCodec;
         if (codec == .h264 and (size[0] % 2 != 0 or size[1] % 2 != 0)) return error.OddVideoDimensions;
         if (target.transparent and codec != .prores4444) return error.InvalidTransparency;
@@ -202,6 +204,8 @@ const Plan = struct {
                 .width = size[0],
                 .height = size[1],
                 .codec = codec,
+                .hdr_transfer_override = transfer,
+                .otio_path = sidecar,
                 .dof_taps = target.dof_taps,
                 .transparent = target.transparent,
                 .frame_range = frames,
@@ -229,22 +233,12 @@ const Plan = struct {
         const film = try render.renderVideo(allocator, s, self.opts);
         if (film.verified) result.verification_passed = true;
         result.sha256 = try a.dupe(u8, &film.output_sha256.?);
-        if (result.otio_path) |path| {
-            // Each target has its own full-length bounce, even for a trimmed movie.
-            const timeline = try otio.exportOtio(allocator, self.opts.project_dir, s, .{
-                .out_path = path,
-                .video_path = result.out_path,
-                .frame_range = self.opts.frame_range,
-                .master_audio_path = if (self.opts.audio_out_dir) |dir| try paths.join(a, &.{ dir, "master.wav" }) else null,
-                .audio_range_mode = .full_timeline,
-            });
-            timeline.deinit(allocator);
-        }
         if (result.poster_out) |poster| {
             _ = try render.renderStill(allocator, s, .{
                 .project_dir = self.opts.project_dir,
                 .out_path = poster,
                 .still_frame = self.poster_frame,
+                .hdr_transfer_override = .sdr, // Posters are always SDR PNGs.
                 .width = self.opts.width,
                 .height = self.opts.height,
                 .dof_taps = self.opts.dof_taps,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const otio = @import("otio.zig");
 const verify = @import("verify_cues.zig");
 const build_options = @import("build_options");
 const paths = std.Io.Dir.path;
@@ -34,6 +35,31 @@ pub const ReadbackPath = enum {
 pub const DEFAULT_X265_PARAMS: []const u8 =
     "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited";
 
+fn transferTag(transfer: stage_mod.HdrTransfer) []const u8 {
+    return switch (transfer) {
+        .sdr => "bt709",
+        .pq => "smpte2084",
+        .hlg => "arib-std-b67",
+    };
+}
+
+// The shader already encoded BT.2020 RGB. Convert only the matrix and range.
+// ProRes reads frame properties, so set them as well as the muxer tags.
+fn hdrFilter(comptime transfer: stage_mod.HdrTransfer, pad: bool) []const u8 {
+    const filter = comptime "scale=out_color_matrix=bt2020:out_range=tv,setparams=color_primaries=bt2020:color_trc=" ++
+        transferTag(transfer) ++ ":colorspace=bt2020nc:range=tv";
+    return if (pad) "pad=ceil(iw/2)*2:ceil(ih/2)*2," ++ filter else filter;
+}
+
+fn x265Params(transfer: stage_mod.HdrTransfer) []const u8 {
+    return switch (transfer) {
+        .sdr => DEFAULT_X265_PARAMS,
+        .pq => "log-level=error:hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:" ++
+            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,203",
+        .hlg => "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:repeat-headers=1",
+    };
+}
+
 pub fn desiredReadbackFormat(codec: VideoCodec, width: u32, height: u32) kiln.headless.readback.PixelFormat {
     return switch (codec) {
         .h264 => if ((width & 3) == 0 and (height & 1) == 0) .nv12 else .rgba8,
@@ -44,6 +70,7 @@ pub fn desiredReadbackFormat(codec: VideoCodec, width: u32, height: u32) kiln.he
 }
 
 pub const FfmpegArgsConfig = struct {
+    hdr_transfer: stage_mod.HdrTransfer = .sdr,
     readback_path: ReadbackPath,
     codec: VideoCodec,
     transparent: bool,
@@ -55,7 +82,7 @@ pub const FfmpegArgsConfig = struct {
     pad_even: bool = false,
     /// Optional closed-GOP keyframe interval string (e.g. `"60"` for 1s segments at 60fps).
     closed_gop_str: ?[]const u8 = null,
-    /// Optional `-x265-params` string for `hevc10` (defaults to `DEFAULT_X265_PARAMS`).
+    /// Optional `-x265-params` string for `hevc10` (defaults depend on the transfer).
     x265_params_str: ?[]const u8 = null,
     /// Optional `-video_track_timescale` string (e.g. `"60000"`) for exact concat timing.
     track_timescale_str: ?[]const u8 = null,
@@ -73,7 +100,10 @@ pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]con
         "rawvideo",
     });
 
-    switch (cfg.readback_path) {
+    const hdr = cfg.hdr_transfer != .sdr;
+    if (hdr) {
+        try argv.appendSlice(allocator, &.{ "-pix_fmt", "rgb48le" });
+    } else switch (cfg.readback_path) {
         .nv12_gpu => {
             try argv.appendSlice(allocator, &.{
                 "-pix_fmt",         "nv12",
@@ -110,27 +140,31 @@ pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]con
         try argv.appendSlice(allocator, &.{ "-i", aud_p });
     }
 
-    // Explicit BT.709 color/VUI tags so UI brand colors never shift.
+    // SDR uses explicit BT.709 color/VUI tags so UI brand colors never shift.
     // - nv12_gpu / p010_gpu: already top-down BT.709 studio-range from GPU shader -> zero vflip, zero swscale RGB->YUV!
     // - rgba16_gpu / rgba16_cpu: already top-down rgba64le from Kiln ReadbackRing -> zero vflip!
     // - rgba8_cpu fallback: bottom-up OpenGL RGBA8 -> vflip + BT.709 RGB->YUV.
-    const vf_str: []const u8 = switch (cfg.readback_path) {
-        .nv12_gpu, .p010_gpu => "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        .rgba16_gpu, .rgba16_cpu => if (cfg.pad_even)
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
-        else
-            "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        .rgba8_cpu, .still_png, .png_seq => if (cfg.pad_even)
-            "vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
-        else
-            "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+    const vf_str: []const u8 = switch (cfg.hdr_transfer) {
+        .pq => hdrFilter(.pq, cfg.pad_even),
+        .hlg => hdrFilter(.hlg, cfg.pad_even),
+        .sdr => switch (cfg.readback_path) {
+            .nv12_gpu, .p010_gpu => "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            .rgba16_gpu, .rgba16_cpu => if (cfg.pad_even)
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+            else
+                "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            .rgba8_cpu, .still_png, .png_seq => if (cfg.pad_even)
+                "vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+            else
+                "vflip,scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        },
     };
 
     try argv.appendSlice(allocator, &.{
         "-vf",              vf_str,
-        "-colorspace",      "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc",       "bt709",
+        "-colorspace",      if (hdr) "bt2020nc" else "bt709",
+        "-color_primaries", if (hdr) "bt2020" else "bt709",
+        "-color_trc",       transferTag(cfg.hdr_transfer),
         "-color_range",     "tv",
     });
 
@@ -174,7 +208,7 @@ pub fn appendFfmpegArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]con
             }
             try argv.appendSlice(allocator, &.{
                 "-x265-params",
-                cfg.x265_params_str orelse DEFAULT_X265_PARAMS,
+                cfg.x265_params_str orelse x265Params(cfg.hdr_transfer),
             });
             if (cfg.track_timescale_str) |ts| {
                 try argv.appendSlice(allocator, &.{ "-video_track_timescale", ts });
@@ -274,6 +308,9 @@ pub const RenderOptions = struct {
     /// Optional sub-range of timeline frames to render (`frame_range.start` becomes output frame 0).
     frame_range: ?FrameRange = null,
     codec: VideoCodec = .h264,
+    hdr_transfer_override: ?stage_mod.HdrTransfer = null,
+    otio_path: ?[]const u8 = null,
+    otio_use_file_urls: bool = false,
     transparent: bool = false,
     write_stems: bool = false,
     /// Enable Held-Time 4K optimization (skip Passes 1–3 when optical inputs are identical,
@@ -299,7 +336,21 @@ pub const RenderOptions = struct {
     hash_output: bool = false,
     /// Optional progress callback, called from the render loop.
     progress: ?ProgressSink = null,
+
+    fn transfer(self: RenderOptions, s: *const stage_mod.Stage) stage_mod.HdrTransfer {
+        return self.hdr_transfer_override orelse s.film.effectiveHdrTransfer();
+    }
 };
+
+pub fn validateHdr(s: *const stage_mod.Stage, transfer: stage_mod.HdrTransfer, codec: VideoCodec, transparent: bool) !void {
+    if (transfer == .sdr) return;
+    if (transparent or std.mem.eql(u8, s.stage.background_mode, "transparent")) return error.HdrTransparentUnsupported;
+    switch (codec) {
+        .png_seq => return error.HdrRequiresVideoCodec,
+        .h264 => return error.HdrRequires10BitCodec,
+        .hevc10, .prores4444 => {},
+    }
+}
 
 pub const ProgressStage = enum {
     /// Bouncing the soundtrack before the first frame.
@@ -328,6 +379,7 @@ pub const RenderSummary = struct {
     frames_rendered: u64,
     elapsed_ms: f64,
     readback_path: ReadbackPath = .still_png,
+    hdr_transfer: stage_mod.HdrTransfer = .sdr,
     held_passes_skipped: u64 = 0,
     held_full_reused: u64 = 0,
     segments_rendered: u64 = 0,
@@ -367,6 +419,27 @@ pub const RenderSummary = struct {
 const RingSetup = struct {
     ring: kiln.headless.readback.ReadbackRing,
     readback_path: ReadbackPath,
+};
+
+// HDR reads the RGBA16F target on the CPU and packs RGB48 directly,
+// bypassing every BT.709 conversion and staging buffer.
+const VideoReadback = union(enum) {
+    sdr: RingSetup,
+    hdr: []u16,
+
+    fn path(self: *const VideoReadback) ReadbackPath {
+        return switch (self.*) {
+            .sdr => |*setup| setup.readback_path,
+            .hdr => .rgba16_cpu,
+        };
+    }
+
+    fn deinit(self: *VideoReadback, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .sdr => |*setup| setup.ring.deinit(),
+            .hdr => |rgb| allocator.free(rgb),
+        }
+    }
 };
 
 fn initVideoReadbackRing(
@@ -760,13 +833,16 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
         return summary;
     }
 
-    // Full deterministic video export via Kiln async double-PBO ReadbackRing -> native ffmpeg.
+    // SDR video export via Kiln async double-PBO ReadbackRing -> native ffmpeg.
     // - H.264:      GPU-native BT.709 NV12 (1.5 B/px, -81% BW) with RGBA8 fallback.
     // - HEVC10:     GPU-native BT.709 P010 (3 B/px, -62.5% BW) with RGBA16 (`rgba64le`) fallback.
     // - ProRes4444: GPU 16-bit RGBA16 quant pack from RGBA16F (`rgba64le`) with CPU half-float fallback.
-    var ring_setup = try initVideoReadbackRing(allocator, opts.codec, width, height);
-    defer ring_setup.ring.deinit();
-    const readback_path = ring_setup.readback_path;
+    const transfer = opts.transfer(s);
+    var readback: VideoReadback = if (transfer == .sdr)
+        .{ .sdr = try initVideoReadbackRing(allocator, opts.codec, width, height) }
+    else
+        .{ .hdr = try allocator.alloc(u16, @as(usize, width) * height * 3) };
+    defer readback.deinit(allocator);
 
     const size_str = try std.fmt.allocPrint(allocator, "{d}x{d}", .{ width, height });
     defer allocator.free(size_str);
@@ -787,8 +863,7 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
             &pipeline,
             &media,
             &scene_file_hashes.?,
-            &ring_setup.ring,
-            readback_path,
+            &readback,
             opts,
             width,
             height,
@@ -811,8 +886,7 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
             s,
             &pipeline,
             &media,
-            &ring_setup.ring,
-            readback_path,
+            &readback,
             opts,
             pad_even,
             start_frame,
@@ -837,9 +911,10 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
         height,
         frame_count,
         timer.readMs(),
-        readback_path,
+        readback.path(),
         caps.renderer,
     );
+    summary.hdr_transfer = transfer;
     summary.held_passes_skipped = held_passes_skipped;
     summary.held_full_reused = held_full_reused;
     summary.audio_master_sha256 = master_hash;
@@ -854,8 +929,7 @@ fn renderSingleVideoStream(
     s: *const stage_mod.Stage,
     pipeline: *pipe_mod.Pipeline,
     media: *video_source.SceneMediaSet,
-    ring: *kiln.headless.readback.ReadbackRing,
-    readback_path: ReadbackPath,
+    readback: *VideoReadback,
     opts: RenderOptions,
     pad_even: bool,
     start_frame: u64,
@@ -876,7 +950,8 @@ fn renderSingleVideoStream(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try appendFfmpegArgs(allocator, &argv, .{
-        .readback_path = readback_path,
+        .readback_path = readback.path(),
+        .hdr_transfer = opts.transfer(s),
         .codec = opts.codec,
         .transparent = opts.transparent,
         .size_str = size_str,
@@ -910,8 +985,8 @@ fn renderSingleVideoStream(
         s,
         pipeline,
         media,
-        ring,
-        readback_path,
+        readback,
+        opts.transfer(s),
         opts.mode,
         opts.dof_taps,
         opts.transparent,
@@ -947,8 +1022,8 @@ fn renderFrameRangeToPipe(
     s: *const stage_mod.Stage,
     pipeline: *pipe_mod.Pipeline,
     media: *video_source.SceneMediaSet,
-    ring: *kiln.headless.readback.ReadbackRing,
-    readback_path: ReadbackPath,
+    readback: *VideoReadback,
+    transfer: stage_mod.HdrTransfer,
     mode: pipe_mod.RenderMode,
     dof_taps: u32,
     transparent: bool,
@@ -979,6 +1054,15 @@ fn renderFrameRangeToPipe(
             .video_keys = vkeys,
         };
 
+        if (readback.* == .hdr) {
+            const out = pipeline.renderSceneHdr(s, &eval, media, quality, false, transfer);
+            if (out.fbo == 0) return error.HdrRenderFailed;
+            if (out.passes13_skipped) held_passes_skipped.* += 1;
+            pipeline.readbackRgb16(out.fbo, readback.hdr);
+            try stdin_file.writeStreamingAll(io, std.mem.sliceAsBytes(readback.hdr));
+            continue;
+        }
+        const ring = &readback.sdr.ring;
         if (held_time_opt and mode == .film) {
             const hashes = pipeline.computeSceneOpticalHashes(s, &eval, media, mode, quality, transparent);
             if (!hashes.has_grain and last_pass4_hash != null and std.mem.eql(u8, &last_pass4_hash.?, &hashes.pass4)) {
@@ -1006,7 +1090,7 @@ fn renderFrameRangeToPipe(
         if (out.passes13_skipped) {
             held_passes_skipped.* += 1;
         }
-        switch (readback_path) {
+        switch (readback.sdr.readback_path) {
             .nv12_gpu, .p010_gpu, .rgba16_gpu => {
                 if (try ring.pushTextureAndMap(out.tex)) |mapped| {
                     defer mapped.release();
@@ -1021,7 +1105,8 @@ fn renderFrameRangeToPipe(
         }
     }
 
-    if (try ring.flushLast()) |last_bytes| {
+    if (readback.* == .hdr) return;
+    if (try readback.sdr.ring.flushLast()) |last_bytes| {
         try stdin_file.writeStreamingAll(io, last_bytes);
     }
 }
@@ -1255,8 +1340,7 @@ fn runCachedSegments(
     pipeline: *pipe_mod.Pipeline,
     media: *video_source.SceneMediaSet,
     scene_file_hashes: *const SceneFileHashes,
-    ring: *kiln.headless.readback.ReadbackRing,
-    readback_path: ReadbackPath,
+    readback: *VideoReadback,
     opts: RenderOptions,
     width: u32,
     height: u32,
@@ -1317,7 +1401,8 @@ fn runCachedSegments(
             opts.codec,
             opts.transparent,
             opts.mode,
-            readback_path,
+            readback.path(),
+            opts.transfer(s),
             seg_start,
             seg_end,
         );
@@ -1327,7 +1412,7 @@ fn runCachedSegments(
         const seg_path = try std.Io.Dir.path.join(allocator, &.{ cache_dir_real, seg_fname });
         defer allocator.free(seg_path);
 
-        if (probeSegmentValid(allocator, io, seg_path, opts.codec, expected_w, expected_h, seg_count)) {
+        if (probeSegmentValid(allocator, io, seg_path, opts.codec, opts.transfer(s), expected_w, expected_h, seg_count)) {
             segments_cached.* += 1;
             if (opts.progress) |p| p.emit(.frames, seg_end, total_frames);
             try seg_fnames.append(allocator, seg_fname);
@@ -1356,12 +1441,12 @@ fn runCachedSegments(
         var gop_buf: [24]u8 = undefined;
         const gop_str = try std.fmt.bufPrint(&gop_buf, "{d}", .{seg_count});
 
-        var x265_buf: [256]u8 = undefined;
+        var x265_buf: [512]u8 = undefined;
         const x265_str: ?[]const u8 = if (opts.codec == .hevc10)
             try std.fmt.bufPrint(
                 &x265_buf,
                 "{s}:open-gop=0:bframes=0:keyint={d}:min-keyint={d}:scenecut=0",
-                .{ DEFAULT_X265_PARAMS, seg_count, seg_count },
+                .{ x265Params(opts.transfer(s)), seg_count, seg_count },
             )
         else
             null;
@@ -1372,8 +1457,7 @@ fn runCachedSegments(
             s,
             pipeline,
             media,
-            ring,
-            readback_path,
+            readback,
             opts,
             pad_even,
             seg_start,
@@ -1464,7 +1548,7 @@ fn runCachedSegments(
         return error.FfmpegConcatFailed;
     }
 
-    if (!probeSegmentValid(allocator, io, tmp_out_path, opts.codec, expected_w, expected_h, total_frames)) {
+    if (!probeSegmentValid(allocator, io, tmp_out_path, opts.codec, opts.transfer(s), expected_w, expected_h, total_frames)) {
         std.log.err("Stitched output failed integrity probe (expected {d} frames @ {d}x{d}).", .{
             total_frames,
             expected_w,
@@ -1475,6 +1559,11 @@ fn runCachedSegments(
 }
 
 const ProbeStreamJson = struct {
+    color_transfer: ?[]const u8 = null,
+    color_range: ?[]const u8 = null,
+    color_space: ?[]const u8 = null,
+    color_primaries: ?[]const u8 = null,
+    pix_fmt: ?[]const u8 = null,
     codec_name: ?[]const u8 = null,
     width: ?u32 = null,
     height: ?u32 = null,
@@ -1490,6 +1579,7 @@ const ProbeOutputJson = struct {
 /// The video stream a remux delivered. It was copied from someone else's file, so neither the stage
 /// nor the render flags describe it.
 const DeliveredVideo = struct {
+    transfer: stage_mod.HdrTransfer,
     codec_name: []const u8,
     width: u32,
     height: u32,
@@ -1506,7 +1596,7 @@ fn probeDeliveredVideo(a: std.mem.Allocator, path: []const u8) !DeliveredVideo {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate",
+            "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate,color_transfer",
             "-of",
             "json",
             path,
@@ -1522,6 +1612,7 @@ fn probeDeliveredVideo(a: std.mem.Allocator, path: []const u8) !DeliveredVideo {
     if (fps <= 0) fps = video_source.parseFraction(v.r_frame_rate orelse "0");
     if (!std.math.isFinite(fps) or fps <= 0) return error.VideoProbeFailed;
     return .{
+        .transfer = if (std.mem.eql(u8, v.color_transfer orelse "", transferTag(.pq))) .pq else if (std.mem.eql(u8, v.color_transfer orelse "", transferTag(.hlg))) .hlg else .sdr,
         .codec_name = v.codec_name orelse return error.VideoProbeFailed,
         .width = v.width orelse return error.VideoProbeFailed,
         .height = v.height orelse return error.VideoProbeFailed,
@@ -1545,6 +1636,7 @@ fn probeSegmentValid(
     io: std.Io,
     path: []const u8,
     codec: VideoCodec,
+    transfer: stage_mod.HdrTransfer,
     expected_w: u32,
     expected_h: u32,
     expected_frames: u64,
@@ -1560,7 +1652,7 @@ fn probeSegmentValid(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,nb_frames",
+            "stream=codec_name,width,height,nb_frames,color_transfer,color_space,color_primaries,color_range,pix_fmt",
             "-of",
             "json",
             path,
@@ -1581,6 +1673,16 @@ fn probeSegmentValid(
     const vs = parsed.value.streams[0];
     const cname = vs.codec_name orelse return false;
     if (!std.mem.eql(u8, cname, expectedCodecName(codec))) return false;
+    if (transfer != .sdr) {
+        if (!std.mem.eql(u8, vs.color_transfer orelse "", transferTag(transfer)) or
+            !std.mem.eql(u8, vs.color_range orelse "", "tv") or
+            !std.mem.eql(u8, vs.color_space orelse "", "bt2020nc") or
+            !std.mem.eql(u8, vs.color_primaries orelse "", "bt2020")) return false;
+        const fmt = vs.pix_fmt orelse return false;
+        if (codec == .hevc10 and !std.mem.eql(u8, fmt, "yuv420p10le")) return false;
+        // FFmpeg decodes ProRes profile 4 to 12 bits even with 10-bit encoder input.
+        if (codec == .prores4444 and !std.mem.eql(u8, fmt, "yuv444p10le") and !std.mem.eql(u8, fmt, "yuv444p12le")) return false;
+    }
     if ((vs.width orelse 0) != expected_w or (vs.height orelse 0) != expected_h) return false;
     const nf_str = vs.nb_frames orelse return false;
     const nf = std.fmt.parseInt(u64, nf_str, 10) catch return false;
@@ -1680,11 +1782,25 @@ fn computeSegmentCacheKey(
     transparent: bool,
     mode: pipe_mod.RenderMode,
     readback_path: ReadbackPath,
+    transfer: stage_mod.HdrTransfer,
     seg_start: u64,
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v12"); // v12: physical bloom, slab edges, cover glass, film LUT
+    h.putStr("dolly-seg-cache-v13");
+    h.putBytes(&pipe_mod.stageV5OpticsDigest(s));
+    // Camera through-points and per-key focus windows otherwise only appear
+    // indirectly in the evaluated camera samples for this segment.
+    for (s.keyframes, 0..) |*kf, i| {
+        const window = s.effectiveOverrides(kf).focus_window;
+        const through = kf.camera.through orelse false;
+        if (!through and window == null) continue;
+        h.putU64(i);
+        h.putBool(through);
+        h.putBool(window != null);
+        if (window) |w| h.putVec2(w);
+    }
+    h.putStr(@tagName(transfer));
     h.putBytes(&pipe_mod.stageLightingDigest(s));
     h.putBytes(&pipe_mod.stageOpticsDigest(s));
     h.putF32(s.film.effectiveLutStrength());
@@ -1991,6 +2107,8 @@ fn hashEvaluatedFrameBase(h: *CacheHasher, eval: *const timeline_mod.EvaluatedFr
     h.putF32(eval.exposure_ev);
     h.putF32(eval.light_pool_intensity);
     h.putVec3(eval.light_pool_pos);
+    h.putVec3(eval.light_pool_color);
+    h.putVec2(eval.light_pool_spread);
     h.putVec3(eval.background_color);
     h.putVec3(eval.cyclorama_inner);
     h.putVec3(eval.cyclorama_outer);
@@ -2116,6 +2234,14 @@ fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOp
 fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, remux_source: ?[]const u8) !RenderSummary {
     const still = opts.still_frame != null or opts.still_sec != null;
     const sequence = !still and opts.codec == .png_seq;
+    if (opts.otio_path != null and (still or sequence)) return error.OtioRequiresVideo;
+    if (remux_source != null) {
+        if (opts.hdr_transfer_override != null) return error.RemuxCannotChangeTransfer;
+    } else if (opts.transfer(s) != .sdr) {
+        if (still) return error.HdrRequiresVideoCodec;
+        if (opts.mode != .film) return error.HdrRequiresFilmMode;
+        try validateHdr(s, opts.transfer(s), opts.codec, opts.transparent);
+    }
     if (sequence) {
         if (opts.manifest_path != null) return error.ManifestRequiresSingleFile;
         if (opts.verify_cues == true) return error.ExpectedVideo;
@@ -2142,7 +2268,7 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     } else try resolveFrameRange(opts.frame_range, s.totalFrames());
 
     // A report must never be able to overwrite the previous film, even through a path alias.
-    const destinations = [_]?[]const u8{ opts.out_path, report_path, opts.manifest_path };
+    const destinations = [_]?[]const u8{ opts.out_path, report_path, opts.manifest_path, opts.otio_path };
     var resolved: [destinations.len]?[]const u8 = @splat(null);
     for (destinations, 0..) |item, i| {
         const dest = item orelse continue;
@@ -2188,6 +2314,20 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
         }
     }
     try cwd.rename(tmp, cwd, opts.out_path, io);
+    if (opts.otio_path) |path| {
+        const audio_dir = opts.audio_out_dir orelse try paths.join(a, &.{ dir, "audio" });
+        const timeline = try otio.exportOtio(allocator, opts.project_dir, s, .{
+            .out_path = path,
+            .video_path = opts.out_path,
+            .stage_path = opts.stage_path,
+            .frame_range = opts.frame_range,
+            .master_audio_path = if (summary.audio_master_sha256 != null) try paths.join(a, &.{ audio_dir, "master.wav" }) else null,
+            .include_stems = summary.audio_master_sha256 != null and opts.write_stems,
+            .audio_range_mode = .full_timeline,
+            .use_file_urls = opts.otio_use_file_urls,
+        });
+        defer timeline.deinit(allocator);
+    }
     if (report_path != null and !summary.verified) return error.CueVerificationFailed;
     summary.elapsed_ms = timer.readMs();
     return summary;
@@ -2249,6 +2389,13 @@ fn rejectInputCollisions(
     const audio_master = if (audio_dir) |ad| try paths.join(a, &.{ ad, "master.wav" }) else null;
     const audio_report = if (audio_dir) |ad| try paths.join(a, &.{ ad, "report.json" }) else null;
     const audio_stems = if (audio_dir != null and opts.write_stems) try paths.join(a, &.{ audio_dir.?, "stems" }) else null;
+    if (opts.otio_path) |path| {
+        const sidecar = try entryPath(a, io, path);
+        for (inputs.items) |input| if (pathsOverlap(sidecar, input)) return error.OutputPathCollision;
+        if (pathsOverlap(sidecar, film)) return error.OutputPathCollision;
+        // Neither the bounce nor a report may replace the sidecar.
+        try inputs.append(a, sidecar);
+    }
     for ([_]?[]const u8{ opts.manifest_path, report_path, audio_master, audio_report, audio_stems }) |item| {
         const dest = try entryPath(a, io, item orelse continue);
         for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
@@ -2386,6 +2533,8 @@ fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod
             // Whole rates stay JSON integers; a remuxed clip can be 29.97.
             .fps = if (@trunc(fps) == fps) std.json.Value{ .integer = @intFromFloat(fps) } else std.json.Value{ .float = fps },
             .codec = if (delivered) |d| d.codec_name else if (still) "png" else @tagName(opts.codec),
+            .hdr_transfer = @tagName(if (delivered) |d| d.transfer else summary.hdr_transfer),
+            .hdr_paper_white_nits = if (delivered == null and summary.hdr_transfer != .sdr) s.film.effectiveHdrPaperWhiteNits() else null,
             // A remux copies frames rendered earlier, so these are unknown.
             .transparent = if (delivered == null) opts.transparent else null,
             .dof_taps = if (delivered == null) opts.dof_taps else null,
@@ -2393,7 +2542,12 @@ fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod
             .frame_end = if (delivered) |d| d.frames else range.end,
             .seed = s.meta.seed,
         },
-        .output = .{ .path_basename = paths.basename(opts.out_path), .sha256 = summary.output_sha256.?[0..], .bytes = bytes },
+        .output = .{
+            .path_basename = paths.basename(opts.out_path),
+            .sha256 = summary.output_sha256.?[0..],
+            .bytes = bytes,
+            .otio_path = if (opts.otio_path) |p| paths.basename(p) else null,
+        },
         .audio_master_sha256 = if (summary.audio_master_sha256) |*hash| hash[0..] else null,
         .verification = .{ .ran = report_path != null, .passed = summary.verified, .report_basename = if (report_path) |rp| paths.basename(rp) else null },
     }, .{ .whitespace = .indent_2 }, &json.writer);

@@ -7,6 +7,7 @@ const sample_assets = @import("project/sample_assets.zig");
 const render_4k = @import("export/render_4k.zig");
 const verify_cues = @import("export/verify_cues.zig");
 const cut_sheet_mod = @import("export/cut_sheet.zig");
+const otio = @import("export/otio.zig");
 const deliver_mod = @import("export/deliver.zig");
 const direct_mod = @import("project/direct.zig");
 const diagnostics_mod = @import("project/diagnostics.zig");
@@ -44,10 +45,13 @@ const USAGE =
     \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound|cut_sheet]
     \\                     [--still <sec> | --frame <N> | --frames <a..b>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
+    \\                     [--hdr sdr|pq|hlg] [--otio <path>] [--otio-file-urls]
     \\                     [--cache] [--cache-dir <path>] [--remux <existing_video>]
     \\                     [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>]
     \\                     [--verify-cues | --no-verify-cues] [--publish-on-verify-fail] [--out <path>]
     \\                     [--stage-file <path>] [--progress]
+    \\  dolly otio <dir> <video_path> [--out <path>] [--stems] [--master-audio <wav>]
+    \\                     [--frames <a..b>] [--audio-range full|trimmed] [--file-urls] [--stage-file <path>]
     \\  dolly deliver <dir> --spec <deliverables.json> [--only <id1,id2>] [--json] [--dry-run]
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
@@ -110,6 +114,13 @@ pub fn main(init: std.process.Init) !void {
         try cmdOpen(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "otio")) {
+        const summary = runOtioCli(allocator, args[2..]) catch |err| switch (err) {
+            error.MissingAudioRangeMode => failExit(stderr, "For a subrange with audio, specify --audio-range full or trimmed.\n", .{}),
+            else => failExit(stderr, "OTIO export failed ({s}). Usage: dolly otio <dir> <video_path> [--out <path>] [--stems] [--master-audio <wav>] [--frames <a..b>] [--audio-range full|trimmed] [--file-urls] [--stage-file <path>]\n", .{@errorName(err)}),
+        };
+        defer summary.deinit(allocator);
+        try stdout.print("Exported {d} frames, {d} audio tracks and {d} markers -> {s}\n", .{ summary.frame_count, summary.audio_tracks, summary.marker_count, summary.out_path });
     } else if (std.mem.eql(u8, cmd, "deliver")) {
         try cmdDeliver(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "bounce")) {
@@ -844,9 +855,49 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
     }
 }
 
+pub fn runOtioCli(allocator: std.mem.Allocator, args: []const []const u8) !otio.OtioSummary {
+    if (args.len < 2 or std.mem.startsWith(u8, args[0], "--") or std.mem.startsWith(u8, args[1], "--")) return error.MissingArgument;
+    const dir = args[0];
+    const video = args[1];
+    var opts = otio.OtioOptions{ .video_path = video, .out_path = "" };
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--stems")) {
+            opts.include_stems = true;
+        } else if (std.mem.eql(u8, arg, "--file-urls")) {
+            opts.use_file_urls = true;
+        } else {
+            i += 1;
+            if (i == args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingFlagValue;
+            const value = args[i];
+            if (std.mem.eql(u8, arg, "--out")) {
+                opts.out_path = value;
+            } else if (std.mem.eql(u8, arg, "--stage-file")) {
+                opts.stage_path = value;
+            } else if (std.mem.eql(u8, arg, "--master-audio")) {
+                opts.master_audio_path = value;
+            } else if (std.mem.eql(u8, arg, "--frames")) {
+                opts.frame_range = try render_4k.parseFrameRange(value);
+            } else if (std.mem.eql(u8, arg, "--audio-range")) {
+                opts.audio_range_mode = if (std.mem.eql(u8, value, "full")) .full_timeline else if (std.mem.eql(u8, value, "trimmed")) .trimmed_to_range else return error.InvalidAudioRange;
+            } else return error.UnknownFlag;
+        }
+    }
+    const paths = std.Io.Dir.path;
+    const default_stage = try paths.join(allocator, &.{ dir, "stage.json" });
+    defer allocator.free(default_stage);
+    var loaded = try stage_mod.loadFromFile(allocator, opts.stage_path orelse default_stage);
+    defer loaded.deinit();
+    const default_out = try std.fmt.allocPrint(allocator, "{s}.otio", .{video[0 .. video.len - paths.extension(video).len]});
+    defer allocator.free(default_out);
+    if (opts.out_path.len == 0) opts.out_path = default_out;
+    return otio.exportOtio(allocator, dir, loaded.stage(), opts);
+}
+
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound|cut_sheet] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>] [--verify-cues|--no-verify-cues] [--publish-on-verify-fail] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound|cut_sheet] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--hdr sdr|pq|hlg] [--otio <path>] [--otio-file-urls] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>] [--verify-cues|--no-verify-cues] [--publish-on-verify-fail] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
@@ -857,6 +908,9 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var cut_sheet_out: ?[]const u8 = null;
     var cut_sheet_report: ?[]const u8 = null;
     var manifest_path: ?[]const u8 = null;
+    var hdr_transfer: ?stage_mod.HdrTransfer = null;
+    var otio_path: ?[]const u8 = null;
+    var otio_file_urls = false;
     var dof_taps: u32 = 256;
     var still_sec: ?f64 = null;
     var still_frame: ?u64 = null;
@@ -911,6 +965,14 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             cut_sheet_report = flagValue(args, &i, "render", stderr);
         } else if (std.mem.eql(u8, arg, "--manifest")) {
             manifest_path = flagValue(args, &i, "render", stderr);
+        } else if (std.mem.eql(u8, arg, "--hdr")) {
+            hdr_transfer = stage_mod.HdrTransfer.fromString(flagValue(args, &i, "render", stderr)) catch
+                failExit(stderr, "Invalid --hdr transfer. Use sdr, pq or hlg.\n", .{});
+        } else if (std.mem.eql(u8, arg, "--otio")) {
+            otio_path = flagValue(args, &i, "render", stderr);
+            if (otio_path.?.len == 0 or std.mem.startsWith(u8, otio_path.?, "--")) failExit(stderr, "Missing --otio path.\n", .{});
+        } else if (std.mem.eql(u8, arg, "--otio-file-urls")) {
+            otio_file_urls = true;
         } else if (std.mem.eql(u8, arg, "--still") and i + 1 < args.len) {
             i += 1;
             still_sec = try std.fmt.parseFloat(f64, args[i]);
@@ -972,6 +1034,11 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         }
     }
 
+    if (otio_file_urls and otio_path == null) failExit(stderr, "--otio-file-urls requires --otio <path>.\n", .{});
+    if (otio_path != null and (still_sec != null or still_frame != null or sound_sheet_mode or cut_sheet_mode or codec == .png_seq))
+        failExit(stderr, "--otio requires a video export.\n", .{});
+    if (hdr_transfer != null and (sound_sheet_mode or cut_sheet_mode or remux_src != null))
+        failExit(stderr, "--hdr cannot change a sheet or a stream-copy remux.\n", .{});
     if (cut_sheet_report != null and !cut_sheet_mode) {
         failExit(stderr, "--cut-sheet-report requires --cut-sheet <png> or --mode cut_sheet.\n", .{});
     }
@@ -1049,6 +1116,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             .verify_cues = verify_override,
             .publish_on_verify_fail = publish_on_verify_fail,
             .manifest_path = manifest_path,
+            .otio_path = otio_path,
+            .otio_use_file_urls = otio_file_urls,
         }) catch |err| switch (err) {
             error.CueVerificationFailed => if (publish_on_verify_fail)
                 failExit(stderr, "Remux failed cue/loudness verification (written to '{s}' anyway).\n", .{out_remux})
@@ -1102,8 +1171,14 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .verify_cues = verify_override,
         .publish_on_verify_fail = publish_on_verify_fail,
         .manifest_path = manifest_path,
+        .hdr_transfer_override = hdr_transfer,
+        .otio_path = otio_path,
+        .otio_use_file_urls = otio_file_urls,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
     }) catch |err| switch (err) {
+        error.HdrRequires10BitCodec, error.HdrRequiresVideoCodec => failExit(stderr, "HDR requires video with --codec hevc10 or --codec prores4444. Use --hdr sdr for stills or H.264.\n", .{}),
+        error.HdrTransparentUnsupported => failExit(stderr, "HDR requires an opaque background. Remove --transparent or use --hdr sdr.\n", .{}),
+        error.HdrRequiresFilmMode => failExit(stderr, "HDR requires --mode film.\n", .{}),
         error.InvalidFrameRange => failExit(stderr, "Invalid --frames range for this stage's total frame count.\n", .{}),
         error.CueVerificationFailed => {
             if (report_progress) printExportProgress(null, .done, 0, 0);
@@ -1126,7 +1201,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         dof_taps,
         out_path,
     });
-    try stdout.print("  gpu:   {s} (readback={s})\n", .{ summary.gpuRenderer(), @tagName(summary.readback_path) });
+    try stdout.print("  gpu:   {s} (readback={s})\n", .{ summary.gpuRenderer(), if (summary.hdr_transfer != .sdr) "rgb48le" else @tagName(summary.readback_path) });
     if (summary.held_passes_skipped > 0 or summary.held_full_reused > 0) {
         try stdout.print("  held:  {d} pass1-3 skipped, {d} full-frame reused\n", .{
             summary.held_passes_skipped,
@@ -1144,6 +1219,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
         try stdout.print("  cues:  PASS -> {s}/verify-cues.json\n", .{out_dir});
     }
+    if (otio_path) |path| try stdout.print("  OTIO:  {s}\n", .{path});
     if (manifest_path) |mp| {
         try stdout.print("  manifest: {s}\n", .{mp});
     }

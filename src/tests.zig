@@ -17525,3 +17525,269 @@ test "Review R2: direct bundle allows idempotent retry and hides earlier layers 
     const panel2 = &loaded2.stage().objects.?[loaded2.stage().findObjectIndex("panel").?];
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), timeline_mod.evaluateObject(panel2, 1.5).opacity, 1e-5);
 }
+
+const otio = @import("export/otio.zig");
+
+fn otioExpectString(v: std.json.Value, key: []const u8, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, (v.object.get(key) orelse return error.MissingField).string);
+}
+
+fn otioExpectTime(v: std.json.Value, frame: i64, fps: u32) !void {
+    try otioExpectString(v, "OTIO_SCHEMA", "RationalTime.1");
+    try std.testing.expectEqual(frame, v.object.get("value").?.integer);
+    try std.testing.expectEqual(@as(i64, fps), v.object.get("rate").?.integer);
+}
+
+fn otioExpectRange(v: std.json.Value, start: i64, count: i64, fps: u32) !void {
+    try otioExpectString(v, "OTIO_SCHEMA", "TimeRange.1");
+    try otioExpectTime(v.object.get("start_time").?, start, fps);
+    try otioExpectTime(v.object.get("duration").?, count, fps);
+}
+
+fn otioClip(track: std.json.Value, kind: []const u8, name: []const u8, url: []const u8) !std.json.Value {
+    try otioExpectString(track, "OTIO_SCHEMA", "Track.1");
+    try otioExpectString(track, "kind", kind);
+    try otioExpectString(track, "name", name);
+    const children = track.object.get("children").?.array.items;
+    try std.testing.expectEqual(1, children.len);
+    const clip = children[0];
+    try otioExpectString(clip, "OTIO_SCHEMA", "Clip.1");
+    const ref = clip.object.get("media_reference").?;
+    try otioExpectString(ref, "OTIO_SCHEMA", "ExternalReference.1");
+    try otioExpectString(ref, "target_url", url);
+    return clip;
+}
+
+test "OTIO: full timeline schemas, marker colors and frame numbers are deterministic at every stage rate" {
+    const a = std.testing.allocator;
+    var s = stage_mod.Stage{
+        .meta = .{ .name = "Film \"A\"", .seed = 99 },
+        .cues = &.{
+            .{ .id = "cut", .kind = "state_cut", .t_sec = 0, .label = "First frame" },
+            .{ .id = "kick", .kind = "audio_hit", .t_sec = 0.25 },
+            .{ .id = "move", .kind = "camera_hit", .t_sec = 0.5 },
+            .{ .id = "focus", .kind = "focus_lock", .t_sec = 1 },
+            .{ .id = "note", .kind = "marker", .t_sec = 2 },
+            .{ .id = "other", .kind = "custom", .t_sec = 3.999 },
+        },
+    };
+    const opts = otio.OtioOptions{ .out_path = "film.otio", .video_path = "film.mp4" };
+    for ([_]u32{ 24, 30, 60 }) |fps| {
+        s.meta.fps = fps;
+        const bytes = try otio.renderOtioJson(a, &s, .{ .video_url = "film.mp4" }, opts);
+        defer a.free(bytes);
+        const again = try otio.renderOtioJson(a, &s, .{ .video_url = "film.mp4" }, opts);
+        defer a.free(again);
+        try std.testing.expectEqualStrings(bytes, again);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        const root = parsed.value;
+        try otioExpectString(root, "OTIO_SCHEMA", "Timeline.1");
+        try otioExpectString(root, "name", s.meta.name);
+        try otioExpectTime(root.object.get("global_start_time").?, 0, fps);
+        const meta = root.object.get("metadata").?.object.get("dolly").?;
+        try otioExpectString(meta, "schema_version", s.schema_version);
+        try otioExpectString(meta, "stage_name", s.meta.name);
+        try otioExpectString(meta, "audio_mode", "video_only");
+        try std.testing.expect(!meta.object.get("has_embedded_audio_note").?.bool);
+        try std.testing.expectEqual(99, meta.object.get("seed").?.integer);
+        try std.testing.expectEqual(@as(i64, fps), meta.object.get("fps").?.integer);
+        const stack = root.object.get("tracks").?;
+        try otioExpectString(stack, "OTIO_SCHEMA", "Stack.1");
+        const tracks = stack.object.get("children").?.array.items;
+        try std.testing.expectEqual(1, tracks.len);
+        const clip = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+        try otioExpectRange(clip.object.get("source_range").?, 0, fps * 4, fps);
+        try otioExpectRange(clip.object.get("media_reference").?.object.get("available_range").?, 0, fps * 4, fps);
+        const markers = clip.object.get("markers").?.array.items;
+        try std.testing.expectEqual(s.cues.len, markers.len);
+        const colors = [_][]const u8{ "CYAN", "RED", "GREEN", "BLUE", "YELLOW", "WHITE" };
+        const frames = [_]i64{ 0, (fps + 2) / 4, fps / 2, fps, fps * 2, fps * 4 - 1 };
+        for (markers, s.cues, colors, frames) |marker, cue, color, frame| {
+            try otioExpectString(marker, "OTIO_SCHEMA", "Marker.1");
+            try otioExpectString(marker, "name", cue.label orelse cue.id);
+            try otioExpectString(marker, "color", color);
+            try otioExpectRange(marker.object.get("marked_range").?, frame, 0, fps);
+            try otioExpectRange(marker.object.get("range").?, frame, 0, fps);
+            const data = marker.object.get("metadata").?.object.get("dolly").?;
+            try otioExpectString(data, "cue_id", cue.id);
+            try otioExpectString(data, "kind", cue.kind);
+            try std.testing.expectEqual(cue.t_sec, try jsonFloat(data.object.get("t_sec").?));
+        }
+        try otioExpectString(markers[1], "comment", "id=kick kind=audio_hit");
+    }
+}
+
+test "OTIO: subrange offsets full-length audio only and clips cue times before rounding" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .cues = &.{
+        .{ .id = "before", .kind = "marker", .t_sec = 0.999 },
+        .{ .id = "first", .kind = "marker", .t_sec = 1 },
+        .{ .id = "pulse", .kind = "audio_hit", .t_sec = 1.51 },
+        .{ .id = "last", .kind = "camera_hit", .t_sec = 2.999 },
+        .{ .id = "end", .kind = "marker", .t_sec = 3 },
+    } };
+    var opts = otio.OtioOptions{
+        .out_path = "film.otio",
+        .video_path = "film.mp4",
+        .frame_range = try render_4k.parseFrameRange("60..180"),
+        .has_embedded_audio = true,
+    };
+    var resolved = otio.ResolvedPaths{ .video_url = "film.mp4", .master_audio_url = "master.wav" };
+    try std.testing.expectError(error.MissingAudioRangeMode, otio.renderOtioJson(a, &s, resolved, opts));
+    for ([_]bool{ false, true }) |with_stem| {
+        if (with_stem) resolved.stem_urls = &.{.{ .id = "bed", .url = "bed.wav" }};
+        for ([_]otio.AudioRangeMode{ .full_timeline, .trimmed_to_range }) |mode| {
+            opts.audio_range_mode = mode;
+            const bytes = try otio.renderOtioJson(a, &s, resolved, opts);
+            defer a.free(bytes);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+            defer parsed.deinit();
+            const root = parsed.value;
+            try otioExpectTime(root.object.get("global_start_time").?, 60, 60);
+            const meta = root.object.get("metadata").?.object.get("dolly").?;
+            try otioExpectString(meta, "audio_mode", if (with_stem) "stems" else "master");
+            try std.testing.expect(meta.object.get("has_embedded_audio_note").?.bool);
+            const range = meta.object.get("frame_range").?;
+            try std.testing.expectEqual(60, range.object.get("start").?.integer);
+            try std.testing.expectEqual(180, range.object.get("end").?.integer);
+            const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+            try std.testing.expectEqual(2, tracks.len);
+            const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+            try otioExpectRange(video.object.get("source_range").?, 0, 120, 60);
+            try otioExpectRange(video.object.get("media_reference").?.object.get("available_range").?, 0, 120, 60);
+            const markers = video.object.get("markers").?.array.items;
+            try std.testing.expectEqual(3, markers.len);
+            for (markers, [_][]const u8{ "first", "pulse", "last" }, [_]i64{ 0, 31, 119 }) |marker, id, frame| {
+                try otioExpectString(marker, "name", id);
+                try otioExpectRange(marker.object.get("marked_range").?, frame, 0, 60);
+            }
+            const audio = try otioClip(tracks[1], "Audio", if (with_stem) "A1 — bed" else "A1 — Master Mix", if (with_stem) "bed.wav" else "master.wav");
+            try otioExpectRange(audio.object.get("source_range").?, if (mode == .full_timeline) 60 else 0, 120, 60);
+            try otioExpectRange(audio.object.get("media_reference").?.object.get("available_range").?, 0, if (mode == .full_timeline) 240 else 120, 60);
+            try std.testing.expectEqual(0, audio.object.get("markers").?.array.items.len);
+        }
+    }
+    opts.frame_range = .{ .start = 60, .end = 241 };
+    try std.testing.expectError(error.InvalidFrameRange, otio.renderOtioJson(a, &s, resolved, opts));
+}
+
+test "OTIO: discovery chooses complete active stems or master, never both, and repeat writes are identical" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const s = stage_mod.Stage{
+        .audio = .{ .stems = &.{
+            .{ .id = "bed", .source = .{ .wav = .{ .path = "bed-src.wav" } } },
+            .{ .id = "muted", .mute = true, .source = .{ .wav = .{ .path = "muted-src.wav" } } },
+            .{ .id = "hit", .source = .{ .wav = .{ .path = "hit-src.wav" } } },
+        } },
+        .cues = &.{.{ .id = "cue", .kind = "marker", .t_sec = 1 }},
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const out = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "out" });
+    const sidecar = try std.Io.Dir.path.join(scratch, &.{ out, "film.otio" });
+    const stems = try std.Io.Dir.path.join(scratch, &.{ out, "audio", "stems" });
+    var opts = otio.OtioOptions{
+        .out_path = sidecar,
+        .video_path = try std.Io.Dir.path.join(scratch, &.{ out, "film.mp4" }),
+        .master_audio_path = try std.Io.Dir.path.join(scratch, &.{ out, "audio", "master.wav" }),
+        .include_stems = true,
+    };
+    const master = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer master.deinit(a);
+    try std.testing.expectEqual(.master, master.audio_mode);
+    try std.testing.expectEqual(1, master.audio_tracks);
+    const cwd = std.Io.Dir.cwd();
+    const io = std.testing.io;
+    const first = try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536));
+    const m = try std.json.parseFromSliceLeaky(std.json.Value, scratch, first, .{});
+    const master_tracks = m.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(2, master_tracks.len);
+    _ = try otioClip(master_tracks[1], "Audio", "A1 — Master Mix", "audio/master.wav");
+
+    try safe_fs.ensureDirPath(stems);
+    try stage_mod.writeBytesAtomic(try std.Io.Dir.path.join(scratch, &.{ stems, "bed.wav" }), "bed");
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &s, opts));
+    try std.testing.expectEqualStrings(first, try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536)));
+    for ([_][]const u8{ "hit.wav", "muted.wav", "_reverb.wav" }) |name| {
+        try stage_mod.writeBytesAtomic(try std.Io.Dir.path.join(scratch, &.{ stems, name }), name);
+    }
+    const summary = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer summary.deinit(a);
+    try std.testing.expectEqualStrings(sidecar, summary.out_path);
+    try std.testing.expectEqualStrings("film.mp4", summary.video_url);
+    try std.testing.expectEqual(.stems, summary.audio_mode);
+    try std.testing.expectEqual(2, summary.audio_tracks);
+    try std.testing.expectEqual(1, summary.marker_count);
+    try std.testing.expectEqual(240, summary.frame_count);
+    try std.testing.expectEqual(60, summary.fps);
+    const bytes = try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(3, tracks.len);
+    _ = try otioClip(tracks[1], "Audio", "A1 — bed", "audio/stems/bed.wav");
+    _ = try otioClip(tracks[2], "Audio", "A2 — hit", "audio/stems/hit.wav");
+    try std.testing.expect(std.mem.find(u8, bytes, "master.wav") == null);
+    opts.include_stems = false;
+    opts.stems_dir = stems;
+    const repeat = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer repeat.deinit(a);
+    try std.testing.expectEqualStrings(bytes, try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536)));
+}
+
+test "OTIO: escaped relative and file URLs, explicit legacy bed, and protected output paths" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const s = stage_mod.Stage{
+        .states = &.{.{ .id = "one", .source = "source.png", .t_sec = 0 }},
+        .audio = .{ .path = "source.wav" },
+    };
+    const paths = std.Io.Dir.path;
+    const sidecar = try paths.join(scratch, &.{ proj.dir_path, "out", "film.otio" });
+    const video = try paths.join(scratch, &.{ proj.dir_path, "out", "Film #1? 50%+é.mov" });
+    const bed = try paths.join(scratch, &.{ proj.dir_path, "Audio Files", "Bed.wav" });
+    const custom = try paths.join(scratch, &.{ proj.dir_path, "alt.json" });
+    var opts = otio.OtioOptions{
+        .out_path = sidecar,
+        .stage_path = custom,
+        .video_path = video,
+        .stem_paths = &.{.{ .id = "bed", .path = bed }},
+    };
+    const relative = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer relative.deinit(a);
+    const encoded = "Film%20%231%3F%2050%25%2B%C3%A9.mov";
+    try std.testing.expectEqualStrings(encoded, relative.video_url);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, sidecar, scratch, .limited(65536));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+    _ = try otioClip(tracks[0], "Video", "V1 — Dolly Video", encoded);
+    _ = try otioClip(tracks[1], "Audio", "A1 — bed", "../Audio%20Files/Bed.wav");
+    opts.use_file_urls = true;
+    const absolute = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer absolute.deinit(a);
+    try std.testing.expect(std.mem.startsWith(u8, absolute.video_url, "file:///"));
+    try std.testing.expect(std.mem.endsWith(u8, absolute.video_url, "/out/" ++ encoded));
+
+    const png = try paths.join(scratch, &.{ proj.dir_path, "source.png" });
+    const wav = try paths.join(scratch, &.{ proj.dir_path, "source.wav" });
+    try safe_fs.ensureDirPath(paths.dirname(bed).?);
+    for ([_][]const u8{ proj.stage_path, custom, png, wav, video, bed }) |protected| {
+        try stage_mod.writeBytesAtomic(protected, "original");
+        opts.out_path = protected;
+        try std.testing.expectError(error.OutputPathCollision, otio.exportOtio(a, proj.dir_path, &s, opts));
+        try std.testing.expectEqualStrings("original", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, protected, scratch, .limited(65536)));
+    }
+    const alias = try paths.join(scratch, &.{ proj.dir_path, "alias.mov" });
+    try std.Io.Dir.cwd().symLink(std.testing.io, video, alias, .{});
+    opts.video_path = alias;
+    opts.out_path = video;
+    try std.testing.expectError(error.OutputPathCollision, otio.exportOtio(a, proj.dir_path, &s, opts));
+    try std.testing.expectEqualStrings("original", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, video, scratch, .limited(65536)));
+}

@@ -245,12 +245,22 @@ pub fn isolatedAudioDir(a: Allocator, sidecar: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}.audio", .{sidecar[0 .. sidecar.len - paths.extension(sidecar).len]});
 }
 
+fn normalizeStemIdKey(a: Allocator, id: []const u8) ![]const u8 {
+    if (comptime @import("builtin").os.tag != .macos) return id;
+    const lowered = try a.alloc(u8, id.len);
+    for (id, 0..) |c, i| lowered[i] = std.ascii.toLower(c);
+    return lowered;
+}
+
 fn validateIds(a: Allocator, stems: anytype) !void {
-    var seen = std.StringHashMap(void).init(a);
-    defer seen.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var seen = std.StringHashMap(void).init(scratch);
     for (stems) |stem| {
-        if (std.mem.eql(u8, stem.id, "_reverb")) return error.ReservedStemId;
-        if ((try seen.getOrPut(stem.id)).found_existing) return error.DuplicateStemId;
+        const key = try normalizeStemIdKey(scratch, stem.id);
+        if (std.mem.eql(u8, key, "_reverb")) return error.ReservedStemId;
+        if ((try seen.getOrPut(key)).found_existing) return error.DuplicateStemId;
     }
 }
 
@@ -321,7 +331,11 @@ const Resolver = struct {
             paths.dirname(wav) orelse "."
         else blk: {
             const isolated = try isolatedAudioDir(self.a, opts.out_path);
-            if (try existingPath(self.a, isolated) != null) break :blk isolated;
+            const isolated_probe = if (opts.include_stems)
+                try paths.join(self.a, &.{ isolated, "stems" })
+            else
+                isolated;
+            if (try existingPath(self.a, isolated_probe) != null) break :blk isolated;
             break :blk try paths.join(self.a, &.{ paths.dirname(opts.video_path) orelse ".", "audio" });
         };
         const dir = opts.stems_dir orelse try paths.join(self.a, &.{ audio_dir, "stems" });
@@ -343,15 +357,14 @@ const Resolver = struct {
             try urls.append(self.a, .{ .id = id, .url = try self.mediaUrl(path) });
         }
         // A partial discovery would silently drop part of the score.
-        if (urls.items.len == 0 and opts.master_audio_path != null) return &.{};
-        if (urls.items.len != ids.items.len) return error.IncompleteStemSet;
-        if (opts.include_stems and try stemExists(try paths.join(self.a, &.{ scan_dir, "_reverb.wav" }))) {
+        if (urls.items.len == 0 and !explicit and opts.master_audio_path != null) return &.{};
+        if (urls.items.len != ids.items.len or urls.items.len == 0) return error.IncompleteStemSet;
+        if ((opts.include_stems or opts.stems_dir != null) and try stemExists(try paths.join(self.a, &.{ scan_dir, "_reverb.wav" }))) {
             try urls.append(self.a, .{
                 .id = "_reverb",
                 .url = try self.mediaUrl(try paths.join(self.a, &.{ dir, "_reverb.wav" })),
             });
         }
-        if (urls.items.len == 0) return error.IncompleteStemSet;
         return urls.items;
     }
 };

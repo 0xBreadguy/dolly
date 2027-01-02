@@ -2343,7 +2343,7 @@ pub const Pipeline = struct {
     /// - A film LUT grades colors up to SDR white exactly as in SDR. Brighter ones are graded at the
     ///   brightest SDR version of their hue, then get their intensity back.
     ///
-    /// The frame is always opaque; `transparent_override` is ignored.
+    /// The frame is always opaque.
     ///
     /// `hdr_transfer` comes from the caller, so a delivery can override the stage. `.sdr` is the same
     /// as `renderScene` in film mode. When the GPU can't make the HDR target or program, the error is

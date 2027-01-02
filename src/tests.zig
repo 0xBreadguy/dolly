@@ -19876,3 +19876,107 @@ test "v0.7 Wave 2C: OTIO remux requires both the stage rate and frame count befo
         try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "film.otio", .{}));
     }
 }
+
+test "v0.7 R2: bounce directory protects unrecorded WAVs, OTIO rejects reverb-only and case collisions, Stage cache tracks through" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const io = std.testing.io;
+    const join = std.Io.Dir.path.join;
+
+    var base_s = stage_mod.makePreset("r2-checks", .macro_reveal);
+    var proj = try TestProject.init(&base_s);
+    defer proj.deinit();
+    const bounce_dir = try join(scratch, &.{ proj.dir_path, "film.audio" });
+    const stems_dir = try join(scratch, &.{ bounce_dir, "stems" });
+    try std.Io.Dir.cwd().createDirPath(io, stems_dir);
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, "master.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, "report.json" }), "{\"stems\":[{\"id\":\"bed\"}]}");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, ".DS_Store" }), "ds");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, "bed.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, "_reverb.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, ".DS_Store" }), "ds");
+    try render_4k.checkBounceDirectory(a, io, bounce_dir);
+
+    // An unrelated WAV inside stems/ must be rejected instead of recursively deleted.
+    const stray = try join(scratch, &.{ stems_dir, "voice-take.wav" });
+    try stage_mod.writeBytesAtomic(stray, "keep-me");
+    try std.testing.expectError(error.OutputPathCollision, render_4k.checkBounceDirectory(a, io, bounce_dir));
+    try std.Io.Dir.cwd().deleteFile(io, stray);
+    try render_4k.checkBounceDirectory(a, io, bounce_dir);
+
+    // OTIO: leftover _reverb.wav with zero active stems must fail rather than emit a reverb-only timeline.
+    const rev_only = try join(scratch, &.{ proj.dir_path, "reverb-only" });
+    try std.Io.Dir.cwd().createDirPath(io, rev_only);
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ rev_only, "_reverb.wav" }), "wav");
+    var empty_stage = stage_mod.makePreset("rev-only", .macro_reveal);
+    empty_stage.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    empty_stage.audio = .{ .stems = &.{} };
+    const vid = try join(scratch, &.{ proj.dir_path, "video.mp4" });
+    try stage_mod.writeBytesAtomic(vid, "mp4");
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &empty_stage, .{
+        .out_path = try join(scratch, &.{ proj.dir_path, "rev.otio" }),
+        .video_path = vid,
+        .stems_dir = rev_only,
+        .include_stems = true,
+    }));
+
+    // macOS case-insensitive stem ID collisions & _REVERB reservation.
+    if (comptime @import("builtin").os.tag == .macos) {
+        var dup = empty_stage;
+        const case_stems = [_]stage_mod.AudioStem{
+            .{ .id = "Bed", .source = .{ .wav = .{ .path = "a.wav" } } },
+            .{ .id = "bed", .source = .{ .wav = .{ .path = "b.wav" } } },
+        };
+        dup.audio = .{ .stems = &case_stems };
+        try std.testing.expectError(error.DuplicateStemId, otio.validateStemIds(a, &dup));
+        const res_stems = [_]stage_mod.AudioStem{
+            .{ .id = "_REVERB", .source = .{ .wav = .{ .path = "a.wav" } } },
+        };
+        dup.audio = .{ .stems = &res_stems };
+        try std.testing.expectError(error.ReservedStemId, otio.validateStemIds(a, &dup));
+    }
+
+    // Stage-mode segment cache key must invalidate earlier segments when a later keyframe's `through` toggles.
+    {
+        var kfs = [_]stage_mod.Keyframe{
+            .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+            .{ .id = "k1", .t_sec = 1.0, .camera = .{ .position = .{ 0.5, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+            .{ .id = "k2", .t_sec = 2.0, .camera = .{ .position = .{ 1.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        };
+        var st = stage_mod.makePreset("stage-through-cache", .macro_reveal);
+        st.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        st.meta.fps = 24;
+        st.meta.duration_sec = 2.0;
+        st.keyframes = &kfs;
+        st.audio = null;
+        st.cues = &.{};
+        const states_one = [_]stage_mod.UiState{.{ .id = "s0", .t_sec = 0.0, .source = "frames/01.png" }};
+        st.states = &states_one;
+        var st_proj = try TestProject.init(&st);
+        defer st_proj.deinit();
+        try std.Io.Dir.cwd().createDirPath(io, try join(scratch, &.{ st_proj.dir_path, "frames" }));
+        try writeSolidTestPng(a, try join(scratch, &.{ st_proj.dir_path, "frames/01.png" }), 64, 36, .{ 80, 120, 200, 255 });
+        try stage_mod.saveAtomic(a, st_proj.stage_path, &st);
+        const cache_dir = try join(scratch, &.{ st_proj.dir_path, "cache" });
+        const opts_stage = render_4k.RenderOptions{
+            .project_dir = st_proj.dir_path,
+            .out_path = try join(scratch, &.{ st_proj.dir_path, "stage.mp4" }),
+            .mode = .stage,
+            .width = 160,
+            .height = 90,
+            .dof_taps = 4,
+            .use_cache = true,
+            .cache_dir = cache_dir,
+            .verify_cues = false,
+        };
+        const sum1 = try render_4k.run(a, opts_stage);
+        try std.testing.expectEqual(@as(u64, 2), sum1.segments_rendered);
+        kfs[1].camera.through = true;
+        try stage_mod.saveAtomic(a, st_proj.stage_path, &st);
+        const sum2 = try render_4k.run(a, opts_stage);
+        try std.testing.expectEqual(@as(u64, 0), sum2.segments_cached);
+        try std.testing.expectEqual(@as(u64, 2), sum2.segments_rendered);
+    }
+}

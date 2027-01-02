@@ -141,6 +141,18 @@ const LumaFrames = struct {
     lut: *const [256]f64,
 };
 
+/// Returns true when the video stream in `media_path` has at least one frame and every
+/// presentation timestamp lands on the uniform `1 / expected_fps` grid from the file start.
+pub fn videoOnFrameGrid(allocator: std.mem.Allocator, media_path: []const u8, expected_fps: f64) !bool {
+    var stream = try probeStream(allocator, media_path);
+    defer stream.deinit(allocator);
+    if (stream.width == 0) return false;
+    const pts = try probeVideoPts(allocator, media_path);
+    defer allocator.free(pts);
+    for (pts) |*t| t.* -= stream.file_start_sec;
+    return pts.len > 0 and ptsOnFrameGrid(pts, expected_fps);
+}
+
 /// Independently probes a delivered media file (MP4/MOV) via `ffprobe` and `ffmpeg`
 /// against the cues defined in `stage.json` (catching off-by-one state cuts, dropped
 /// frames, silent transitions, fps mismatches, and AAC priming/padding audio drift).

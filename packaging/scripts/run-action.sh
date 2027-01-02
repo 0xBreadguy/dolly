@@ -310,7 +310,7 @@ emit_outputs() {
 
   local artifact_list=""
   local p
-  for p in "${ARTIFACT_PATHS[@]}"; do
+  for p in ${ARTIFACT_PATHS[@]+"${ARTIFACT_PATHS[@]}"}; do
     if [[ -n "$p" && -f "$p" && -s "$p" ]]; then
       if [[ -z "$artifact_list" ]]; then
         artifact_list="$p"
@@ -341,6 +341,63 @@ publish_diagnostic() {
   fi
   check_diagnostic_path "$dest"
   mv -f -- "$staged" "$dest"
+}
+
+check_deliver_diagnostic_collisions() {
+  local project="$1"
+  local spec="$2"
+  shift 2
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to validate deliver spec destinations."
+  python3 - "$project" "$spec" "$@" <<'PY'
+import json, os, sys
+
+project_root = os.path.realpath(sys.argv[1])
+spec_path = sys.argv[2]
+diag_paths = [os.path.realpath(os.path.abspath(p)) for p in sys.argv[3:]]
+if sys.platform == "darwin":
+    diag_norm = [p.lower() for p in diag_paths]
+else:
+    diag_norm = list(diag_paths)
+
+try:
+    with open(spec_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    # Let `dolly deliver` report malformed JSON cleanly.
+    sys.exit(0)
+
+targets = data.get("targets") if isinstance(data, dict) else None
+if not isinstance(targets, list):
+    sys.exit(0)
+
+def resolve_dest(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    full = raw if os.path.isabs(raw) else os.path.join(project_root, raw)
+    return os.path.realpath(os.path.abspath(full))
+
+for t in targets:
+    if not isinstance(t, dict):
+        continue
+    candidates = []
+    out_p = resolve_dest(t.get("out"))
+    if out_p:
+        candidates.append(out_p)
+        stem, _ = os.path.splitext(out_p)
+        candidates.append(stem + ".verify-cues.json")
+        candidates.append(stem + ".audio")
+        if t.get("otio"):
+            candidates.append(stem + ".otio")
+    for key in ("manifest", "poster_out"):
+        p = resolve_dest(t.get(key))
+        if p:
+            candidates.append(p)
+    for cand in candidates:
+        cn = cand.lower() if sys.platform == "darwin" else cand
+        for orig, dn in zip(diag_paths, diag_norm):
+            if cn == dn:
+                sys.exit(f"deliver target output collides with action diagnostic file: {orig!r}")
+PY
 }
 
 collect_deliver_outputs() {
@@ -535,6 +592,10 @@ main() {
   # 3. Render or Deliver
   if [[ -n "$INPUT_DELIVER_SPEC" ]]; then
     local deliver_json="${out_dir}/deliver.json"
+    check_deliver_diagnostic_collisions "$INPUT_PROJECT" "$INPUT_DELIVER_SPEC" "$doctor_json" "$validate_json" "$deliver_json" || {
+      emit_outputs
+      die "deliver spec output collides with an Action diagnostic JSON path."
+    }
     log "Running dolly deliver (spec=${INPUT_DELIVER_SPEC}) -> ${deliver_json}"
     local deliver_rc=0
     "$dolly_bin" deliver "$INPUT_PROJECT" --spec "$INPUT_DELIVER_SPEC" --json > "$WORK_DIR/deliver.json" || deliver_rc=$?

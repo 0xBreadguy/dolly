@@ -1001,6 +1001,7 @@ pub const McpServer = struct {
                         false,
                         self.stage_cam,
                     );
+                    if (out.fbo == 0) return error.RenderShaderFailed;
                     try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
                 } else {
                     try self.ensureGpu(w, h);
@@ -1018,6 +1019,7 @@ pub const McpServer = struct {
                         false,
                         self.stage_cam,
                     );
+                    if (out.fbo == 0) return error.RenderShaderFailed;
                     try kiln.headless.png.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
                 }
             }

@@ -2039,6 +2039,7 @@ fn computeSegmentCacheKey(
             h.putVec3(kf.camera.target);
             h.putF32(kf.camera.roll_deg);
             h.putBool(kf.camera.arc orelse false);
+            h.putBool(kf.camera.through orelse false);
             if (kf.camera.fov_deg) |fov| {
                 h.putBool(true);
                 h.putF32(fov);
@@ -2239,23 +2240,65 @@ const StagedOutput = struct {
     }
 };
 
-/// A directory swap owns the whole previous bounce. Refuse to discard unrelated files.
-pub fn checkBounceDirectory(io: std.Io, path: []const u8) !void {
+fn stemNamesMatch(a: []const u8, b: []const u8) bool {
+    return if (comptime @import("builtin").os.tag == .macos)
+        std.ascii.eqlIgnoreCase(a, b)
+    else
+        std.mem.eql(u8, a, b);
+}
+
+/// A directory swap owns the whole previous bounce. Refuse to discard unrelated files, including
+/// any `stems/*.wav` not recorded in the previous bounce's `report.json` (plus `_reverb.wav`).
+pub fn checkBounceDirectory(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         error.NotDir => return error.InvalidOutputPath,
         else => return err,
     };
     defer dir.close(io);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var recorded_stems: std.ArrayList([]const u8) = .empty;
+    var has_valid_report = false;
+    if (dir.readFileAlloc(io, "report.json", a, .limited(4 * 1024 * 1024))) |raw| {
+        const StemEntry = struct { id: []const u8 };
+        const ReportHeader = struct { stems: []const StemEntry = &.{} };
+        if (std.json.parseFromSliceLeaky(ReportHeader, a, raw, .{ .ignore_unknown_fields = true })) |rep| {
+            has_valid_report = true;
+            for (rep.stems) |st| try recorded_stems.append(a, st.id);
+        } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
     var entries = dir.iterate();
     while (try entries.next(io)) |item| {
-        if (item.kind == .file and (std.mem.eql(u8, item.name, "master.wav") or std.mem.eql(u8, item.name, "report.json"))) continue;
+        if (item.kind == .file and (std.mem.eql(u8, item.name, "master.wav") or
+            std.mem.eql(u8, item.name, "report.json") or
+            std.mem.eql(u8, item.name, ".DS_Store"))) continue;
         if (item.kind != .directory or !std.mem.eql(u8, item.name, "stems")) return error.OutputPathCollision;
         var stems = try dir.openDir(io, "stems", .{ .iterate = true, .follow_symlinks = false });
         defer stems.close(io);
         var files = stems.iterate();
         while (try files.next(io)) |file| {
+            if (file.kind == .file and std.mem.eql(u8, file.name, ".DS_Store")) continue;
             if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".wav")) return error.OutputPathCollision;
+            if (!has_valid_report) return error.OutputPathCollision;
+            const stem_id = file.name[0 .. file.name.len - 4];
+            var known = stemNamesMatch(stem_id, "_reverb");
+            if (!known) {
+                for (recorded_stems.items) |rec_id| {
+                    if (stemNamesMatch(stem_id, rec_id)) {
+                        known = true;
+                        break;
+                    }
+                }
+            }
+            if (!known) return error.OutputPathCollision;
         }
     }
 }
@@ -2359,7 +2402,7 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     defer for (extras.items) |item| cwd.deleteTree(io, item.tmp) catch {};
     if (audio_dir) |ad| {
         try ensureSafeProjectOutputPath(a, io, opts.project_dir, ad);
-        try checkBounceDirectory(io, ad);
+        try checkBounceDirectory(a, io, ad);
         const bounce = try StagedOutput.init(a, ad);
         try extras.ensureUnusedCapacity(a, 1);
         try cwd.createDir(io, bounce.tmp, .default_dir);
@@ -2375,8 +2418,12 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     else
         null;
     if (delivered) |video| {
-        if (opts.otio_path != null and (video.frames != range.count() or @abs(video.fps - @as(f64, @floatFromInt(s.meta.fps))) > 1e-6))
-            return error.OtioRemuxTimingMismatch;
+        if (opts.otio_path != null) {
+            const expected_fps = @as(f64, @floatFromInt(s.meta.fps));
+            if (video.frames != range.count() or @abs(video.fps - expected_fps) > 1e-6 or
+                !(try verify.videoOnFrameGrid(a, tmp, expected_fps)))
+                return error.OtioRemuxTimingMismatch;
+        }
     }
 
     if (report_path) |rp| {
@@ -2413,6 +2460,7 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
         });
         defer timeline.deinit(allocator);
     }
+    if (audio_dir) |ad| try checkBounceDirectory(a, io, ad);
     try publishOutputs(io, extras.items, tmp, opts.out_path);
     if (report_path != null and !summary.verified) return error.CueVerificationFailed;
     summary.elapsed_ms = timer.readMs();

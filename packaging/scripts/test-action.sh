@@ -494,4 +494,34 @@ assert wav in artifact_lines and os.path.getsize(wav) > 0, wav
 PY
 pass "end-to-end deliver-spec mode"
 
+# Regression: deliver target manifest colliding with out/deliver.json must fail before running deliver.
+COLLIDE_SPEC="$WORK_DIR/deliver-collide.json"
+cat > "$COLLIDE_SPEC" <<'JSON'
+{
+  "targets": [
+    {
+      "id": "bad",
+      "out": "out/bad.mp4",
+      "manifest": "out/deliver.json",
+      "size": "640x360",
+      "dof_taps": 8,
+      "frames": "0..12",
+      "verify_cues": false
+    }
+  ]
+}
+JSON
+if env \
+  INPUT_PROJECT="$DELIVER_STAGE" \
+  INPUT_DOLLY_BIN="$DOLLY_BIN" \
+  INPUT_DELIVER_SPEC="$COLLIDE_SPEC" \
+  INPUT_CUT_SHEET="false" \
+  INPUT_STRICT_VALIDATE="true" \
+  GITHUB_OUTPUT="$WORK_DIR/gh-out-collide.txt" \
+  "$RUN_ACTION" >/dev/null 2>"$WORK_DIR/collide.log"; then
+  fail "deliver target manifest colliding with out/deliver.json should have been rejected"
+fi
+grep -q "collides" "$WORK_DIR/collide.log" || fail "deliver manifest collision guard did not run"
+pass "deliver target manifest vs deliver.json collision rejected"
+
 echo "==> All Dolly GitHub Action tests passed."

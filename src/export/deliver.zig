@@ -295,7 +295,7 @@ pub fn runDeliver(allocator: Allocator, opts: DeliverOptions) !DeliverSummary {
 
     for (plans.items) |plan| {
         if (plan.opts.otio_path != null) {
-            if (plan.opts.audio_out_dir) |ad| try render.checkBounceDirectory(io, ad);
+            if (plan.opts.audio_out_dir) |ad| try render.checkBounceDirectory(a, io, ad);
         }
     }
 

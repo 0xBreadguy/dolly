@@ -2240,15 +2240,9 @@ const StagedOutput = struct {
     }
 };
 
-fn stemNamesMatch(a: []const u8, b: []const u8) bool {
-    return if (comptime @import("builtin").os.tag == .macos)
-        std.ascii.eqlIgnoreCase(a, b)
-    else
-        std.mem.eql(u8, a, b);
-}
-
 /// A directory swap owns the whole previous bounce. Refuse to discard unrelated files, including
 /// any `stems/*.wav` not recorded in the previous bounce's `report.json` (plus `_reverb.wav`).
+/// Match exact spelling even on macOS so case-sensitive volumes never delete an unrelated file.
 pub fn checkBounceDirectory(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -2289,10 +2283,10 @@ pub fn checkBounceDirectory(allocator: std.mem.Allocator, io: std.Io, path: []co
             if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".wav")) return error.OutputPathCollision;
             if (!has_valid_report) return error.OutputPathCollision;
             const stem_id = file.name[0 .. file.name.len - 4];
-            var known = stemNamesMatch(stem_id, "_reverb");
+            var known = std.mem.eql(u8, stem_id, "_reverb");
             if (!known) {
                 for (recorded_stems.items) |rec_id| {
-                    if (stemNamesMatch(stem_id, rec_id)) {
+                    if (std.mem.eql(u8, stem_id, rec_id)) {
                         known = true;
                         break;
                     }

@@ -494,15 +494,16 @@ assert wav in artifact_lines and os.path.getsize(wav) > 0, wav
 PY
 pass "end-to-end deliver-spec mode"
 
-# Regression: deliver target manifest colliding with out/deliver.json must fail before running deliver.
+# Regression: deliver target manifest colliding with out/doctor.json must fail before writing doctor.json.
 COLLIDE_SPEC="$WORK_DIR/deliver-collide.json"
+printf '{"sentinel":true}\n' > "$DELIVER_STAGE/out/doctor.json"
 cat > "$COLLIDE_SPEC" <<'JSON'
 {
   "targets": [
     {
       "id": "bad",
       "out": "out/bad.mp4",
-      "manifest": "out/deliver.json",
+      "manifest": "out/doctor.json",
       "size": "640x360",
       "dof_taps": 8,
       "frames": "0..12",
@@ -519,9 +520,10 @@ if env \
   INPUT_STRICT_VALIDATE="true" \
   GITHUB_OUTPUT="$WORK_DIR/gh-out-collide.txt" \
   "$RUN_ACTION" >/dev/null 2>"$WORK_DIR/collide.log"; then
-  fail "deliver target manifest colliding with out/deliver.json should have been rejected"
+  fail "deliver target manifest colliding with out/doctor.json should have been rejected"
 fi
 grep -q "collides" "$WORK_DIR/collide.log" || fail "deliver manifest collision guard did not run"
-pass "deliver target manifest vs deliver.json collision rejected"
+grep -q '"sentinel":true' "$DELIVER_STAGE/out/doctor.json" || fail "existing out/doctor.json was overwritten before collision guard ran"
+pass "deliver target manifest vs doctor.json collision rejected before publishing diagnostics"
 
 echo "==> All Dolly GitHub Action tests passed."

@@ -551,6 +551,10 @@ main() {
   check_diagnostic_path "$out_dir/validate.json"
   if [[ -n "$INPUT_DELIVER_SPEC" ]]; then
     check_diagnostic_path "$out_dir/deliver.json"
+    check_deliver_diagnostic_collisions "$INPUT_PROJECT" "$INPUT_DELIVER_SPEC" "$out_dir/doctor.json" "$out_dir/validate.json" "$out_dir/deliver.json" || {
+      emit_outputs
+      die "deliver spec output collides with an Action diagnostic JSON path."
+    }
   fi
 
   # Keep staged JSON on the destination filesystem for atomic rename.
@@ -592,10 +596,6 @@ main() {
   # 3. Render or Deliver
   if [[ -n "$INPUT_DELIVER_SPEC" ]]; then
     local deliver_json="${out_dir}/deliver.json"
-    check_deliver_diagnostic_collisions "$INPUT_PROJECT" "$INPUT_DELIVER_SPEC" "$doctor_json" "$validate_json" "$deliver_json" || {
-      emit_outputs
-      die "deliver spec output collides with an Action diagnostic JSON path."
-    }
     log "Running dolly deliver (spec=${INPUT_DELIVER_SPEC}) -> ${deliver_json}"
     local deliver_rc=0
     "$dolly_bin" deliver "$INPUT_PROJECT" --spec "$INPUT_DELIVER_SPEC" --json > "$WORK_DIR/deliver.json" || deliver_rc=$?

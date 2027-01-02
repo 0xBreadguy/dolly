@@ -546,8 +546,8 @@ const ResolvedFocus = struct {
     }
 };
 
-/// Object that un-named focus points refer to: the first one in the 3D scene.
-fn primaryFocusObject(s: *const stage_mod.Stage) ?usize {
+/// Object that un-named focus points and the screen bounce refer to: the first one in the 3D scene.
+pub fn primaryFocusObject(s: *const stage_mod.Stage) ?usize {
     const objs = s.objects orelse return null;
     for (objs, 0..) |*obj, i| {
         if (obj.effectiveSpace() == .world) return i;

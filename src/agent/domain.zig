@@ -33,8 +33,8 @@ pub const SCHEMA_ACT =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
     "\"action\":{\"type\":\"string\",\"enum\":[\"set_param\",\"click_to_focus\",\"set_loupe\",\"apply_preset\",\"set_mode\",\"orbit_stage\",\"upsert_keyframe\",\"upsert_cue\",\"upsert_object\",\"delete_object\",\"upsert_object_keyframe\",\"delete_object_keyframe\",\"upsert_state\",\"delete_state\",\"delete_keyframe\",\"delete_cue\",\"upsert_look\",\"delete_look\",\"set_meta\",\"set_stem_param\",\"set_audio_master\"]}," ++
     "\"param\":{\"type\":\"string\",\"description\":\"Dotted parameter name (see get_stage).\"}," ++
-    "\"value\":{\"description\":\"Numeric, boolean, or string value for set_param / set_stem_param.\"}," ++
-    "\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides so the change takes immediate effect.\"}," ++
+    "\"value\":{\"description\":\"Numeric, boolean, string, or null value for set_param / set_stem_param.\"}," ++
+    "\"apply_to_keyframes\":{\"type\":\"boolean\",\"description\":\"When true (default for click_to_focus), clears conflicting keyframe overrides (and overrides the value on keyframes whose look sets it) so the change takes immediate effect.\"}," ++
     "\"enabled\":{\"type\":\"boolean\",\"description\":\"Enable or disable the 6x Glass Witness optical subpixel loupe for set_loupe.\"}," ++
     "\"uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Viewport-normalized [u, v] in [0..1] for click_to_focus or set_loupe.\"}," ++
     "\"virtual_px\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"UI-plane pixel coordinates [x, y] in surface.virtual_resolution space for click_to_focus or set_loupe (camera-framing independent).\"}," ++
@@ -52,6 +52,8 @@ pub const SCHEMA_ACT =
     "\"plane_width_m\":{\"type\":\"number\"}," ++
     "\"corner_radius_px\":{\"type\":\"number\"}," ++
     "\"bezel_mm\":{\"type\":\"number\"}," ++
+    "\"thickness_mm\":{\"type\":[\"number\",\"null\"],\"minimum\":0,\"maximum\":50,\"description\":\"upsert_object: slab thickness. Pass null to use stage.thickness_mm.\"}," ++
+    "\"glass_depth_mm\":{\"type\":[\"number\",\"null\"],\"minimum\":0,\"maximum\":15,\"description\":\"upsert_object: cover-glass depth. Pass null to use stage.glass_depth_mm.\"}," ++
     "\"alpha_mode\":{\"enum\":[\"opaque\",\"texture_alpha\",null]}," ++
     "\"mask\":{\"type\":[\"string\",\"null\"]}," ++
     "\"uv_rect\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4}," ++
@@ -159,6 +161,7 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "film.axial_ca", .kind = "number", .min = 0.0, .max = 0.3 },
     .{ .name = "film.shutter_angle_deg", .kind = "number", .min = 0.0, .max = 360.0 },
     .{ .name = "film.shutter_samples", .kind = "number", .min = 1.0, .max = 16.0 },
+    .{ .name = "film.lut_path", .kind = "string|null" },
     .{ .name = "film.lut_strength", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "stage.background_mode", .kind = "enum(void|cyclorama|transparent)" },
     .{ .name = "stage.bezel_mm", .kind = "number", .min = 0.0, .max = 50.0 },
@@ -258,81 +261,47 @@ pub fn evalWithMedia(session: *const watcher_mod.StageSession, playhead_sec: f64
     return timeline_mod.evaluateWithAspects(s, playhead_sec, fidx, session.plane_aspect, aspects[0..objs.len]);
 }
 
+/// `set_param` names that a keyframe's `overrides` or its named look can also set, as
+/// `{ stage section, field }`. The field has the same name in both places.
+const LOOK_PARAMS = .{
+    .{ "lens", "aperture_fstop" },
+    .{ "film", "exposure_ev" },
+    .{ "surface", "light_pool_intensity" },
+    .{ "film", "bloom_intensity" },
+    .{ "surface", "subpixel_strength" },
+    .{ "surface", "glass_reflectivity" },
+    .{ "film", "chromatic_aberration" },
+    .{ "film", "axial_ca" },
+};
+
+/// An override equal to the base value hides nothing.
+fn differs(override: ?f32, base: f32) bool {
+    return if (override) |v| v != base else false;
+}
+
 pub fn findShadowingKeyframe(s: *const stage_mod.Stage) ?[]const u8 {
-    for (s.keyframes) |kf| {
-        if (kf.overrides) |ov| {
-            if (ov.aperture_fstop != null or ov.focus_distance_m != null or ov.focus_object != null or ov.focus_point_uv != null) {
-                return kf.id;
-            }
+    for (s.keyframes) |*kf| {
+        const ov = s.effectiveOverrides(kf);
+        if (differs(ov.aperture_fstop, s.lens.aperture_fstop) or ov.focus_distance_m != null or ov.focus_object != null or ov.focus_point_uv != null) {
+            return kf.id;
         }
     }
     return null;
 }
 
+/// First keyframe that hides the base value of `param`, through its own overrides or its named look.
 pub fn findOverridingKeyframeForParam(s: *const stage_mod.Stage, param: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, param, "lens.aperture_fstop")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.aperture_fstop != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "lens.focus_object")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.focus_object != null or ov.focus_distance_m != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "lens.focus_distance_m")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.focus_distance_m != null or ov.focus_object != null or ov.focus_point_uv != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "lens.focal_length_mm")) {
-        for (s.keyframes) |kf| {
-            if (kf.camera.fov_deg != null) return kf.id;
-        }
-    } else if (std.mem.eql(u8, param, "film.exposure_ev")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.exposure_ev != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "surface.light_pool_intensity")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.light_pool_intensity != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "film.bloom_intensity")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.bloom_intensity != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "surface.subpixel_strength")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.subpixel_strength != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "surface.glass_reflectivity")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.glass_reflectivity != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "film.chromatic_aberration")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.chromatic_aberration != null) return kf.id;
-            }
-        }
-    } else if (std.mem.eql(u8, param, "film.axial_ca")) {
-        for (s.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.axial_ca != null) return kf.id;
-            }
+    const is_target = std.mem.eql(u8, param, "lens.focus_object");
+    const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
+    const is_fl = std.mem.eql(u8, param, "lens.focal_length_mm");
+    for (s.keyframes) |*kf| {
+        const ov = s.effectiveOverrides(kf);
+        if (is_fl and kf.camera.fov_deg != null) return kf.id;
+        if ((is_foc or is_target) and (ov.focus_distance_m != null or ov.focus_object != null)) return kf.id;
+        if (is_foc and ov.focus_point_uv != null) return kf.id;
+        inline for (LOOK_PARAMS) |p| {
+            if (std.mem.eql(u8, param, p[0] ++ "." ++ p[1]) and
+                differs(@field(ov, p[1]), @field(@field(s, p[0]), p[1]))) return kf.id;
         }
     }
     return null;
@@ -598,6 +567,14 @@ pub fn executeAct(
     if (std.mem.eql(u8, action, "set_param")) {
         const param = getStr(args, "param") orelse return error.MissingParam;
         const val = if (args) |a| (a.get("value") orelse return error.MissingValue) else return error.MissingValue;
+        if (std.mem.eql(u8, param, "film.lut_path")) {
+            // The path borrows the JSON argument, which is freed after the RPC; saveEdit copies it.
+            var next = s.*;
+            try applyStageParam(&next, param, val);
+            var lut_lbl: [64]u8 = undefined;
+            try saveEdit(session, next, record_checkpoint, formatActUndoLabel(&lut_lbl, args));
+            return .{ .mutated_stage = true };
+        }
         // Validate before taking a checkpoint so invalid inputs never pollute undo history.
         var probe_stage = s.*;
         try applyStageParam(&probe_stage, param, val);
@@ -846,42 +823,39 @@ pub fn executeAct(
     return error.UnknownAction;
 }
 
+/// Makes the base value of `param` show on every keyframe: drops direct overrides, and where a
+/// keyframe's named look sets the same field, overrides just that field with the base value.
 fn clearConflictingKeyframeOverrides(allocator: std.mem.Allocator, session: *watcher_mod.StageSession, param: []const u8) !void {
-    const is_ap = std.mem.eql(u8, param, "lens.aperture_fstop");
+    const s = &session.current;
     const is_target = std.mem.eql(u8, param, "lens.focus_object");
     const is_foc = std.mem.eql(u8, param, "lens.focus_distance_m");
     const is_fl = std.mem.eql(u8, param, "lens.focal_length_mm");
-    const is_ev = std.mem.eql(u8, param, "film.exposure_ev");
-    const is_lp = std.mem.eql(u8, param, "surface.light_pool_intensity");
-    const is_bloom = std.mem.eql(u8, param, "film.bloom_intensity");
-    const is_subpx = std.mem.eql(u8, param, "surface.subpixel_strength");
-    const is_glass = std.mem.eql(u8, param, "surface.glass_reflectivity");
-    const is_ca = std.mem.eql(u8, param, "film.chromatic_aberration");
-    const is_axial = std.mem.eql(u8, param, "film.axial_ca");
-    if (!is_ap and !is_target and !is_foc and !is_fl and !is_ev and !is_lp and !is_bloom and !is_subpx and !is_glass and !is_ca and !is_axial) {
+    var is_look = false;
+    inline for (LOOK_PARAMS) |p| is_look = is_look or std.mem.eql(u8, param, p[0] ++ "." ++ p[1]);
+    if (!is_target and !is_foc and !is_fl and !is_look) {
         session.markDirty();
         try session.flushSave();
         return;
     }
-    const orig = session.current.keyframes;
-    const copy = try allocator.dupe(stage_mod.Keyframe, orig);
+    const copy = try allocator.dupe(stage_mod.Keyframe, s.keyframes);
     defer allocator.free(copy);
     for (copy) |*kf| {
         if (is_fl) kf.camera.fov_deg = null;
         if (kf.overrides) |*ov| {
-            if (is_ap) ov.aperture_fstop = null;
             if (is_foc) ov.focus_point_uv = null;
             if (is_foc or is_target) {
                 ov.focus_distance_m = null;
                 ov.focus_object = null;
             }
-            if (is_ev) ov.exposure_ev = null;
-            if (is_lp) ov.light_pool_intensity = null;
-            if (is_bloom) ov.bloom_intensity = null;
-            if (is_subpx) ov.subpixel_strength = null;
-            if (is_glass) ov.glass_reflectivity = null;
-            if (is_ca) ov.chromatic_aberration = null;
-            if (is_axial) ov.axial_ca = null;
+        }
+        inline for (LOOK_PARAMS) |p| {
+            if (std.mem.eql(u8, param, p[0] ++ "." ++ p[1])) {
+                if (kf.overrides) |*ov| @field(ov, p[1]) = null;
+                if (@field(s.effectiveOverrides(kf), p[1]) != null) {
+                    if (kf.overrides == null) kf.overrides = .{};
+                    @field(kf.overrides.?, p[1]) = @field(@field(s, p[0]), p[1]);
+                }
+            }
         }
     }
     const prev = session.current.keyframes;
@@ -927,7 +901,11 @@ fn actUpsertKeyframe(
     var has_ov = existing_opt != null and existing_opt.?.overrides != null;
     if (args.?.get("focus_object")) |val| {
         ov.focus_object = try focusObjectId(s, val);
-        has_ov = has_ov or ov.focus_object != null;
+        if (ov.focus_object != null) {
+            // A kept distance would win over the new target. One given in this call is set below.
+            ov.focus_distance_m = null;
+            has_ov = true;
+        }
     }
     const look = if (args.?.get("look")) |val| try optionalId(val) else if (existing_opt) |ex| ex.look else null;
     if (getFloat(args, "aperture_fstop")) |a| {
@@ -1156,6 +1134,15 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
     if (std.mem.eql(u8, param, "lens.focus_object")) {
         s.lens.focus_object = try focusObjectId(s, val);
         if (s.lens.focus_object != null) s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        return;
+    }
+    if (std.mem.eql(u8, param, "film.lut_path")) {
+        const path = try readField(?[]const u8, val);
+        if (path) |p| {
+            if (!stage_mod.isProjectRelativePath(p)) return error.InvalidLutPath;
+            s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        }
+        s.film.lut_path = path;
         return;
     }
     if (std.mem.eql(u8, param, "surface.subpixel_layout")) {
@@ -1438,6 +1425,7 @@ fn saveEdit(session: *watcher_mod.StageSession, next: stage_mod.Stage, checkpoin
     var loaded = try stage_mod.loadFromSlice(session.allocator, bytes);
     errdefer loaded.deinit();
     if (checkpoint) session.checkpointWithSource(label, .agent);
+    errdefer if (checkpoint) session.discardCheckpoint();
     const prev = session.current;
     session.current = loaded.stage().*;
     errdefer session.current = prev;
@@ -1543,7 +1531,7 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
     switch (action) {
         .upsert_object => {
             var obj = if (s.findObjectIndex(id)) |i| s.objects.?[i] else stage_mod.StageObject{ .id = id };
-            try patchFields(&obj, args, .{ "label", "plane_width_m", "corner_radius_px", "bezel_mm", "alpha_mode", "mask", "uv_rect", "opacity", "exposure_ev", "space" });
+            try patchFields(&obj, args, .{ "label", "plane_width_m", "corner_radius_px", "bezel_mm", "thickness_mm", "glass_depth_mm", "alpha_mode", "mask", "uv_rect", "opacity", "exposure_ev", "space" });
             try patchFields(&obj.pose, args, .{ "position", "rotation_deg" });
             if (args.get("state_source")) |v| {
                 const src = try readField([]const u8, v);
@@ -1554,8 +1542,17 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
                 obj.states = try upsert(stage_mod.UiState, arena, obj.states, state);
             }
             if (obj.states.len == 0) return error.MissingSource;
-            s.objects = try upsert(stage_mod.StageObject, arena, s.objects orelse &.{}, obj);
-            s.promoteSchemaVersion(if (obj.uv_rect != null or obj.opacity != null or obj.exposure_ev != null or obj.space != null) stage_mod.SCHEMA_VERSION_V4 else stage_mod.SCHEMA_VERSION_V3);
+            var objs = s.objects orelse &.{};
+            // `objects` replaces root `states` on screen, so the first object keeps the page as an
+            // object underneath. An object called "page" is the page.
+            if (s.objects == null and s.states.len > 0 and !std.mem.eql(u8, id, "page")) {
+                objs = try arena.dupe(stage_mod.StageObject, &.{.{ .id = "page", .states = s.states }});
+                s.states = &.{};
+            }
+            s.objects = try upsert(stage_mod.StageObject, arena, objs, obj);
+            const v4 = obj.uv_rect != null or obj.opacity != null or obj.exposure_ev != null or obj.space != null or
+                obj.thickness_mm != null or obj.glass_depth_mm != null;
+            s.promoteSchemaVersion(if (v4) stage_mod.SCHEMA_VERSION_V4 else stage_mod.SCHEMA_VERSION_V3);
         },
         .delete_object => {
             const rest = try removeById(stage_mod.StageObject, arena, s.objects orelse &.{}, id);

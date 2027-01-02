@@ -16607,3 +16607,335 @@ test "Wave 3E: new settings validate, round-trip, and change nothing while unset
     try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), rig.pipeline.facet_vbo);
     for (rig.pipeline.bloom_x_fbo) |level| try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, level);
 }
+
+// === Review R1 Fix Batch 3 tests ===
+
+/// Runs an MCP `act` and checks which keyframe (if any) its override warning names.
+fn r1b3Warning(srv: *mcp_server.McpServer, args: []const u8, expected_keyframe: ?[]const u8) !void {
+    var res = try wsmCallTool(srv, "act", args);
+    defer res.deinit();
+    try std.testing.expect(!res.is_error);
+    var payload = try wsmParse(res.text);
+    defer payload.deinit();
+    const warning = payload.value.object.get("warning");
+    if (expected_keyframe) |id| {
+        try std.testing.expectEqualStrings("overridden_by_keyframes", warning.?.string);
+        try std.testing.expectEqualStrings(id, payload.value.object.get("overridden_by_keyframe").?.string);
+    } else {
+        try std.testing.expect(warning == null);
+    }
+}
+
+test "Review R1 B3: set_param warns about a value a named look sets, and apply_to_keyframes takes effect over it" {
+    const cam = FLAT_TEST_CAMERA[0].camera;
+    const s = stage_mod.Stage{
+        .schema_version = "0.4",
+        .states = &.{.{ .id = "root", .source = "root.png", .t_sec = 0 }},
+        .looks = &.{.{ .id = "warm", .exposure_ev = 1.5, .aperture_fstop = 1.4, .bloom_intensity = 0.9 }},
+        .keyframes = &.{
+            .{ .id = "plain", .t_sec = 0, .camera = cam },
+            .{ .id = "look", .t_sec = 1, .camera = cam, .look = "warm" },
+            .{ .id = "both", .t_sec = 2, .camera = cam, .look = "warm", .overrides = .{ .exposure_ev = 2.0, .axial_ca = 0.2 } },
+        },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(std.testing.allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+
+    try std.testing.expectEqualStrings("look", agent_domain.findShadowingKeyframe(cur).?);
+    try r1b3Warning(&srv,
+        \\{"action":"set_param","param":"film.exposure_ev","value":-1,"apply_to_keyframes":false}
+    , "look");
+    try std.testing.expectEqual(@as(f32, 1.5), agent_domain.evalAt(&srv.session, 1.0).exposure_ev);
+
+    try r1b3Warning(&srv,
+        \\{"action":"set_param","param":"film.exposure_ev","value":-1,"apply_to_keyframes":true}
+    , null);
+    try std.testing.expect(agent_domain.findOverridingKeyframeForParam(cur, "film.exposure_ev") == null);
+    for ([_]f64{ 0.0, 0.5, 1.0, 1.5, 2.0 }) |t| {
+        const ev = agent_domain.evalAt(&srv.session, t);
+        try std.testing.expectEqual(@as(f32, -1.0), ev.exposure_ev);
+        // The rest of the look and the other overrides are left alone.
+        if (t >= 1.0) try std.testing.expectEqual(@as(f32, 0.9), ev.bloom_intensity);
+    }
+    try std.testing.expect(cur.keyframes[0].overrides == null);
+    try std.testing.expectEqualStrings("warm", cur.keyframes[1].look.?);
+    try std.testing.expectEqual(@as(f32, 1.5), cur.findLook("warm").?.exposure_ev.?);
+    try std.testing.expectEqual(@as(f32, 0.2), cur.keyframes[2].overrides.?.axial_ca.?);
+
+    // The value written onto the keyframes hides the next base-only change, and says so.
+    try r1b3Warning(&srv,
+        \\{"action":"set_param","param":"film.exposure_ev","value":0.5}
+    , "look");
+
+    try r1b3Warning(&srv,
+        \\{"action":"set_param","param":"lens.aperture_fstop","value":8,"apply_to_keyframes":true}
+    , null);
+    try std.testing.expectEqual(@as(f32, 8.0), agent_domain.evalAt(&srv.session, 1.0).aperture_fstop);
+    try std.testing.expect(agent_domain.findShadowingKeyframe(cur) == null);
+}
+
+test "Review R1 B3: the first upsert_object on a single-plane stage keeps the root page as an object" {
+    const s = stage_mod.Stage{
+        .keyframes = &FLAT_TEST_CAMERA,
+        .states = &.{
+            .{ .id = "a", .source = "a.png", .t_sec = 0 },
+            .{ .id = "b", .source = "b.png", .t_sec = 1 },
+        },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(std.testing.allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+
+    // A refused object leaves the single-plane stage as it was.
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"card"}
+    , "MissingSource");
+    try std.testing.expect(cur.objects == null and cur.states.len == 2);
+
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"card","state_source":"card.png","position":[0,0,0.5]}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_object","id":"badge","state_source":"badge.png"}
+    , null);
+    var disk = try stage_mod.loadFromFile(std.testing.allocator, proj.stage_path);
+    defer disk.deinit();
+    for ([_]*const stage_mod.Stage{ cur, disk.stage() }) |got| {
+        try std.testing.expectEqual(@as(usize, 0), got.states.len);
+        const objs = got.objects.?;
+        try std.testing.expectEqual(@as(usize, 3), objs.len);
+        for ([_][]const u8{ "page", "card", "badge" }, objs) |id, obj| try std.testing.expectEqualStrings(id, obj.id);
+        try std.testing.expectEqual(@as(usize, 2), objs[0].states.len);
+        try std.testing.expectEqualStrings("b.png", objs[0].states[1].source);
+        try std.testing.expectEqual(@as(f64, 1.0), objs[0].states[1].t_sec);
+    }
+}
+
+test "Review R1 B3: upsert_keyframe focus_object replaces a kept focus_distance_m, and a failed save leaves no undo entry" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{
+        .schema_version = "0.4",
+        .objects = &.{
+            .{ .id = "page", .states = &.{.{ .id = "p", .source = "p.png", .t_sec = 0 }} },
+            .{ .id = "card", .pose = .{ .position = .{ 0, 0, 0.5 } }, .states = &.{.{ .id = "c", .source = "c.png", .t_sec = 0 }} },
+        },
+        .keyframes = &.{.{ .id = "k", .t_sec = 0, .camera = FLAT_TEST_CAMERA[0].camera, .overrides = .{ .focus_distance_m = 9.0 } }},
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","focus_object":"card"}
+    , null);
+    try std.testing.expect(cur.keyframes[0].overrides.?.focus_distance_m == null);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), agent_domain.evalAt(&srv.session, 0.0).focus_distance_m, 1e-4);
+
+    // A distance given in the same call is kept, and clearing the target doesn't drop it.
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","focus_object":"card","focus_distance_m":3}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"k","focus_object":null}
+    , null);
+    try std.testing.expectEqual(@as(f32, 3.0), cur.keyframes[0].overrides.?.focus_distance_m.?);
+
+    // Another program changed stage.json, so saveEdit's flush fails after its checkpoint.
+    const session = &srv.session;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, a, .limited(1 << 20));
+    defer a.free(bytes);
+    const edited = try std.mem.concat(a, u8, &.{ bytes, "\n\n" });
+    defer a.free(edited);
+    try std.testing.expect(session.last_seen_mtime != 0);
+    try stage_mod.writeBytesAtomic(proj.stage_path, edited);
+    const undo_len = session.undo_stack.items.len;
+    var args = try wsmParse(
+        \\{"action":"delete_object","id":"card"}
+    );
+    defer args.deinit();
+    var mode: pipe_mod.RenderMode = .film;
+    var stage_cam: gizmos_mod.StageCamera = .{};
+    var loupe: agent_domain.LoupeState = .{};
+    try std.testing.expectError(error.ExternalConflict, agent_domain.executeAct(a, session, 0.0, &mode, &stage_cam, &loupe, args.value.object, true));
+    try std.testing.expectEqual(undo_len, session.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 2), cur.objects.?.len);
+}
+
+test "Review R1 B3: MCP edits object slab fields and film.lut_path" {
+    const s = stage_mod.Stage{
+        .schema_version = "0.3",
+        .keyframes = &FLAT_TEST_CAMERA,
+        .objects = &.{.{ .id = "page", .states = &.{.{ .id = "p", .source = "p.png", .t_sec = 0 }} }},
+    };
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "thickness_mm", "glass_depth_mm" }) |field| {
+        try std.testing.expect(std.mem.find(u8, agent_domain.SCHEMA_ACT, field) != null);
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+        defer srv.deinit();
+        const set = try std.fmt.allocPrint(allocator, "{{\"action\":\"upsert_object\",\"id\":\"page\",\"{s}\":2.5}}", .{field});
+        defer allocator.free(set);
+        try wave2Act(&srv, set, null);
+        const cur = &srv.session.current;
+        try std.testing.expectEqualStrings("0.4", cur.schema_version);
+        const is_thickness = std.mem.eql(u8, field, "thickness_mm");
+        try std.testing.expectEqual(@as(?f32, if (is_thickness) 2.5 else null), cur.objects.?[0].thickness_mm);
+        try std.testing.expectEqual(@as(?f32, if (is_thickness) null else 2.5), cur.objects.?[0].glass_depth_mm);
+        const too_big = try std.fmt.allocPrint(allocator, "{{\"action\":\"upsert_object\",\"id\":\"page\",\"{s}\":51}}", .{field});
+        defer allocator.free(too_big);
+        try wave2Act(&srv, too_big, if (is_thickness) "InvalidThickness" else "InvalidGlassDepth");
+        const clear = try std.fmt.allocPrint(allocator, "{{\"action\":\"upsert_object\",\"id\":\"page\",\"{s}\":null}}", .{field});
+        defer allocator.free(clear);
+        try wave2Act(&srv, clear, null);
+        try std.testing.expect(cur.objects.?[0].thickness_mm == null and cur.objects.?[0].glass_depth_mm == null);
+    }
+
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(allocator, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.lut_path","value":null}
+    , null);
+    try std.testing.expectEqualStrings("0.3", cur.schema_version);
+    for ([_][]const u8{ "\"\"", "\"/etc/look.cube\"", "\"../look.cube\"", "\"luts/../../look.cube\"" }) |bad| {
+        const args = try std.fmt.allocPrint(allocator, "{{\"action\":\"set_param\",\"param\":\"film.lut_path\",\"value\":{s}}}", .{bad});
+        defer allocator.free(args);
+        try wave2Act(&srv, args, "InvalidLutPath");
+    }
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.lut_path","value":3}
+    , "ExpectedString");
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.lut_path","value":"luts/look.cube"}
+    , null);
+    // The stage owns its copy: the request it came from is freed by now.
+    try std.testing.expectEqualStrings("luts/look.cube", cur.film.lut_path.?);
+    try std.testing.expectEqualStrings("0.4", cur.schema_version);
+    {
+        var disk = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer disk.deinit();
+        try std.testing.expectEqualStrings("luts/look.cube", disk.stage().film.lut_path.?);
+    }
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.lut_path","value":null}
+    , null);
+    try std.testing.expect(cur.film.lut_path == null);
+}
+
+test "Review R1 B3: a live snapshot right after upsert_object renders the new object without a window repaint" {
+    const allocator = std.testing.allocator;
+    var probe = try initEglOrSkip();
+    probe.deinit();
+
+    var s = stage_mod.Stage{ .keyframes = &FLAT_TEST_CAMERA, .states = &.{.{ .id = "root", .source = "root.png", .t_sec = 0 }} };
+    s.lens.aperture_fstop = 22.0;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    for ([_][]const u8{ "root.png", "card.png" }, [_][4]u8{ .{ 30, 60, 230, 255 }, .{ 230, 40, 30, 255 } }) |name, rgba| {
+        const p = try proj.path(&.{name});
+        defer allocator.free(p);
+        try writeSolidTestPng(allocator, p, 160, 90, rgba);
+    }
+    const sock_dir = try makeShortTestSockDir(allocator, "r1b3");
+    defer {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, sock_dir) catch {};
+        allocator.free(sock_dir);
+    }
+
+    const app = try studio_app.StudioApp.init(allocator, proj.dir_path);
+    defer app.deinit();
+    gl_mod.preferSyncSoftwareJit();
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 1280, .height = 720, .format = .rgba8 });
+    defer egl.deinit();
+    defer app.passes.releaseGl(true);
+    const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
+        .fb_width = 1280,
+        .fb_height = 720,
+        .logical_width = 1280.0,
+        .logical_height = 720.0,
+    }, @embedFile("studio_atlas"));
+    defer renderer.deinit();
+    renderer.setMainFbo(egl.fbo);
+    const layout_ctx = try kiln.layout.clay.LayoutContext.init(
+        allocator,
+        .{ .width = 1280.0, .height = 720.0, .max_elements = 4096 },
+        kiln.text.atlas.TextAtlas.measureCallback,
+        renderer.text_atlas,
+    );
+    defer layout_ctx.deinit();
+    const host = try agent_bridge.LiveStudioHost.init(allocator, app, layout_ctx, .{
+        .dir_override = sock_dir,
+        .resilient = false,
+        .renderer = renderer,
+        .fb_w = 1280,
+        .fb_h = 720,
+        .logical_w = 1280.0,
+        .logical_h = 720.0,
+        .dpr = 1.0,
+    });
+    defer host.deinit();
+    defer host.releaseGl(true);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    // One painted frame, like a window that was visible before it was covered.
+    try host.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"ui.png\"}", &out.writer);
+    try std.testing.expect(app.vp.pipeline_ready and app.vp.media != null);
+    const painted = app.vp.prepare_calls;
+
+    const Shot = struct {
+        fn center(h: *agent_bridge.LiveStudioHost, pr: *const TestProject, w: *std.Io.Writer.Allocating, name: []const u8) ![4]u8 {
+            const a = std.testing.allocator;
+            const png = try pr.path(&.{name});
+            defer a.free(png);
+            const req = try std.fmt.allocPrint(a, "{{\"op\":\"dolly_snapshot\",\"args\":{{\"png_path\":{f},\"mode\":\"film\",\"width\":320,\"height\":180,\"dof_taps\":4}}}}", .{std.json.fmt(png, .{})});
+            defer a.free(req);
+            w.clearRetainingCapacity();
+            try h.handleCommandJson(req, &w.writer);
+            if (agent_bridge.responseIsError(a, w.written())) return error.LiveSnapshotFailed;
+            var img = try png_io.loadPng(a, png);
+            defer img.deinit(a);
+            return img.pixels[(90 * 320 + 160) * 4 ..][0..4].*;
+        }
+    };
+    const before = try Shot.center(host, &proj, &out, "before.png");
+    try std.testing.expect(before[2] > before[0]);
+
+    out.clearRetainingCapacity();
+    try host.handleCommandJson(
+        \\{"op":"dolly_act","args":{"action":"upsert_object","id":"card","state_source":"card.png","plane_width_m":0.4,"position":[0,0,0.3]}}
+    , &out.writer);
+    try std.testing.expect(!agent_bridge.responseIsError(allocator, out.written()));
+    try std.testing.expect(app.vp.loaded_sources_hash != app.session.sources_hash);
+
+    const after = try Shot.center(host, &proj, &out, "after.png");
+    try std.testing.expect(after[0] > after[2]);
+    try std.testing.expectEqual(app.session.sources_hash, app.vp.loaded_sources_hash);
+    try std.testing.expectEqual(@as(usize, 2), app.vp.media.?.objects.len);
+    try std.testing.expectEqual(painted, app.vp.prepare_calls);
+
+    // A missing source says so, keeps what was loaded, and the next good edit recovers.
+    out.clearRetainingCapacity();
+    try host.handleCommandJson(
+        \\{"op":"dolly_act","args":{"action":"upsert_object","id":"card","state_source":"missing.png"}}
+    , &out.writer);
+    try std.testing.expectError(error.LiveSnapshotFailed, Shot.center(host, &proj, &out, "missing-out.png"));
+    try std.testing.expect(std.mem.find(u8, out.written(), "LiveGpuNotReady") == null);
+    try std.testing.expect(app.vp.media != null);
+    out.clearRetainingCapacity();
+    try host.handleCommandJson(
+        \\{"op":"dolly_act","args":{"action":"upsert_object","id":"card","state_source":"card.png"}}
+    , &out.writer);
+    const again = try Shot.center(host, &proj, &out, "again.png");
+    try std.testing.expectEqualSlices(u8, &after, &again);
+}

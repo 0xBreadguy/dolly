@@ -50,7 +50,26 @@
         "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
         "plane_width_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 100.0 },
         "corner_radius_px": { "type": "number", "minimum": 0, "maximum": 256 },
-        "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50 }
+        "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50 },
+        "cast_shadows": {
+          "type": "boolean",
+          "default": false,
+          "description": "World-space objects cast soft shadows on the cyclorama and on the objects behind them, away from the primary light (lights[0], else surface.light_pool_pos). Shadows are tight near contact and soften with distance. The first 8 visible objects cast, each as its rounded panel outline (masks and texture alpha are not traced). Needs objects[]."
+        },
+        "lights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "description": "Softbox rig that replaces the surface.light_pool_* key light, including its per-object and keyframed intensity and position. The first light is the primary one: it casts the shadows and lights the bezel.",
+          "items": { "$ref": "#/$defs/studio_light" }
+        },
+        "screen_bounce": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0,
+          "description": "Strength of the glow that the primary panel's current picture throws on the cyclorama behind it."
+        }
       }
     },
     "lens": {
@@ -100,6 +119,11 @@
         "light_pool_pos": { "$ref": "#/$defs/vec3" },
         "light_pool_spread": { "$ref": "#/$defs/vec2" },
         "light_pool_color": { "$ref": "#/$defs/rgb_linear" },
+        "light_pool_roll_deg": {
+          "type": "number",
+          "default": 0,
+          "description": "Counter-clockwise turn of the key softbox in degrees. With a narrow light_pool_spread it reads as a diagonal strip light. Ignored when stage.lights is set."
+        },
         "alpha_mode": { "type": "string", "enum": ["opaque", "texture_alpha"], "default": "opaque" },
         "mask": { "type": "string", "minLength": 1 }
       }
@@ -498,6 +522,31 @@
       ],
       "minItems": 3,
       "maxItems": 3
+    },
+    "studio_light": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3", "default": [0.12, 0.45, 0.85] },
+        "spread": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "number", "exclusiveMinimum": 0 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [0.8, 0.5],
+          "description": "Softbox width and height in metres."
+        },
+        "roll_deg": {
+          "type": "number",
+          "default": 0,
+          "description": "Counter-clockwise turn of the softbox in its XY plane, in degrees."
+        },
+        "color": { "$ref": "#/$defs/rgb_linear", "default": [1.0, 0.97, 0.93] },
+        "intensity": { "type": "number", "minimum": 0, "default": 0.5 }
+      }
     },
     "object_pose": {
       "type": "object",

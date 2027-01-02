@@ -17,7 +17,100 @@ pub const FULLSCREEN_VERT = GLSL_HEADER ++
     \\}
 ;
 
-pub const BG_FRAG = GLSL_HEADER ++
+/// Opt-in lighting shared by `BG_FRAG_FX` and `WINDOW_FRAG_FX`: analytic panel shadows (#46) and the
+/// screen-lit cyclorama (#48). Both shaders light the wall through `fxLightWall`, so the backdrop
+/// drawn by Pass 1a and the one `evalBackdrop` puts behind antialiased panel edges can't drift apart.
+/// The plain programs never contain this code, which keeps older stages byte-identical.
+const SCENE_FX_GLSL =
+    \\const int FX_MAX_CASTERS = 8;     // stage.MAX_SHADOW_CASTERS
+    \\const float FX_SHADOW_DEPTH = 0.62;
+    \\uniform int uCasterCount;
+    \\uniform vec4 uCasterCenter[FX_MAX_CASTERS]; // world centre, opacity
+    \\uniform vec4 uCasterX[FX_MAX_CASTERS];      // world +X axis, half width
+    \\uniform vec4 uCasterY[FX_MAX_CASTERS];      // world +Y axis, half height
+    \\uniform vec4 uCasterN[FX_MAX_CASTERS];      // world normal, corner radius
+    \\uniform vec3 uShadowLightPos;
+    \\uniform float uShadowLightRadius;
+    \\
+    \\uniform sampler2D uBounceCurr;
+    \\uniform sampler2D uBounceNext;
+    \\uniform float uBounceMix;
+    \\uniform float uScreenBounce;      // includes the panel's opacity and exposure; 0 = off
+    \\uniform vec2 uBounceLod;          // mip of each texture where the crop is about 8 texels wide
+    \\uniform vec4 uBounceUvRect;
+    \\uniform vec2 uBounceInset;        // half a texel of that mip in panel uv
+    \\uniform int uBounceUseAlpha;
+    \\uniform vec3 uBounceCenter;
+    \\uniform vec4 uBounceX;            // world +X axis, half width
+    \\uniform vec4 uBounceY;            // world +Y axis, half height
+    \\uniform vec3 uBounceN;
+    \\
+    \\float fxRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + vec2(r);
+    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\
+    \\// Light reaching world point P from the primary light, 1.0 = unshadowed. `self` is the
+    \\// receiver's own caster slot (-1 = none).
+    \\float fxShadow(vec3 P, int self) {
+    \\    vec3 toLight = uShadowLightPos - P;
+    \\    float lightDist = length(toLight);
+    \\    float vis = 1.0;
+    \\    for (int i = 0; i < FX_MAX_CASTERS; ++i) {
+    \\        if (i >= uCasterCount) break;
+    \\        if (i == self) continue;
+    \\        vec3 N = uCasterN[i].xyz;
+    \\        vec3 rel = uCasterCenter[i].xyz - P;
+    \\        float denom = dot(toLight, N);
+    \\        if (abs(denom) < 1e-5) continue;
+    \\        float s = dot(rel, N) / denom;             // 0 at the receiver, 1 at the light
+    \\        float gap = s * lightDist;
+    \\        if (gap <= 0.0005 || s >= 1.0) continue;
+    \\        vec3 onPlane = toLight * s - rel;
+    \\        vec2 p = vec2(dot(onPlane, uCasterX[i].xyz), dot(onPlane, uCasterY[i].xyz));
+    \\        vec2 halfSize = vec2(uCasterX[i].w, uCasterY[i].w);
+    \\        // Seen from P, the area light covers a disc of this radius on the caster's plane, so the
+    \\        // penumbra is crisp at contact and widens in proportion to the gap.
+    \\        float pen = max(uShadowLightRadius * s, 0.0008);
+    \\        // Blur rounds corners too; without this the box distance leaves a mitred crease in them.
+    \\        float corner = min(max(uCasterN[i].w, pen), min(halfSize.x, halfSize.y));
+    \\        float cover = 1.0 - smoothstep(-pen, pen, fxRoundedBox(p, halfSize, corner));
+    \\        // A card smaller than that disc can only hide part of the light.
+    \\        cover *= min(1.0, halfSize.x / pen) * min(1.0, halfSize.y / pen);
+    \\        // Contact shadows are deepest: studio fill reaches in as the card lifts away.
+    \\        float depth = mix(0.72, 1.0, exp(-gap / 0.12));
+    \\        vis *= 1.0 - cover * depth * uCasterCenter[i].w;
+    \\    }
+    \\    return mix(1.0 - FX_SHADOW_DEPTH, 1.0, vis);
+    \\}
+    \\
+    \\// Glow of the primary panel's own picture on the wall point `hit`.
+    \\vec3 fxBounce(vec3 hit) {
+    \\    vec3 rel = hit - uBounceCenter;
+    \\    vec2 p = vec2(dot(rel, uBounceX.xyz), dot(rel, uBounceY.xyz));
+    \\    vec2 halfSize = vec2(uBounceX.w, uBounceY.w);
+    \\    vec2 uv = vec2(0.5) + vec2(p.x, -p.y) / (2.0 * halfSize);
+    \\    // Inset, so a cropped panel doesn't glow with the colors around its crop.
+    \\    vec2 wallUv = mix(uBounceUvRect.xy, uBounceUvRect.zw, clamp(uv, uBounceInset, vec2(1.0) - uBounceInset));
+    \\    vec4 c0 = textureLod(uBounceCurr, wallUv, uBounceLod.x);
+    \\    vec4 c1 = (uBounceMix > 0.001) ? textureLod(uBounceNext, wallUv, uBounceLod.y) : c0;
+    \\    if (uBounceUseAlpha != 0) { c0.rgb *= c0.a; c1.rgb *= c1.a; }
+    \\    // The same light spreads wider, and so thinner, the further the panel is from the wall.
+    \\    vec2 reach = halfSize + vec2(0.10 + abs(dot(rel, uBounceN)));
+    \\    vec2 q = p / reach;
+    \\    float falloff = exp(-dot(q, q)) * (halfSize.x * halfSize.y) / (reach.x * reach.y);
+    \\    return mix(c0.rgb, c1.rgb, uBounceMix) * (0.40 * uScreenBounce * falloff);
+    \\}
+    \\
+    \\vec3 fxLightWall(vec3 col, vec3 hit) {
+    \\    if (uCasterCount > 0) col *= fxShadow(hit, -1);
+    \\    if (uScreenBounce > 0.0) col += fxBounce(hit);
+    \\    return col;
+    \\}
+    \\
+;
+
+const BG_FRAG_BODY =
     \\in vec2 vUv;
     \\
     \\uniform int uBgMode;          // 0=void, 1=cyclorama, 2=transparent
@@ -73,6 +166,9 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\                    float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
     \\                    col *= (1.0 - 0.62 * shadow);
     \\                }
+    \\#if SCENE_FX
+    \\                col = fxLightWall(col, hit);
+    \\#endif
     \\            }
     \\        }
     \\    }
@@ -81,6 +177,10 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\    outCoverage = vec4(0.0);
     \\}
 ;
+
+pub const BG_FRAG = GLSL_HEADER ++ "#define SCENE_FX 0\n" ++ BG_FRAG_BODY;
+/// `BG_FRAG` with panel shadows and screen bounce on the cyclorama.
+pub const BG_FRAG_FX = GLSL_HEADER ++ "#define SCENE_FX 1\n" ++ SCENE_FX_GLSL ++ BG_FRAG_BODY;
 
 const WINDOW_VERT_BODY =
     \\layout(location = 0) in vec2 aPos; // Inflated [-0.515 .. +0.515] so straight edges get full AA ramp
@@ -134,6 +234,14 @@ const WINDOW_FRAG_BODY =
     \\uniform int uPass;                // 0=single-object legacy, 1=multi interior depth, 2=multi over color, 3=multi edge depth
     \\uniform int uShowShadow;
     \\uniform vec3 uPlaneNormal;        // world-space plane normal (unit vector)
+    \\#endif
+    \\#if SCENE_FX
+    \\const int FX_MAX_LIGHTS = 4;      // stage.MAX_STUDIO_LIGHTS
+    \\uniform int uCasterSelf;          // this panel's own caster slot, or -1
+    \\uniform int uLightCount;          // 1..4
+    \\uniform vec4 uLightPos[FX_MAX_LIGHTS];    // world position, intensity
+    \\uniform vec4 uLightShape[FX_MAX_LIGHTS];  // spread.xy, cos(roll), sin(roll)
+    \\uniform vec3 uLightColor[FX_MAX_LIGHTS];
     \\#endif
     \\
     \\uniform vec2 uPlaneSize;
@@ -249,6 +357,32 @@ const WINDOW_FRAG_BODY =
     \\    return uLightPoolColor * hotspot * (1.0 - smoothstep(-pen, pen, sd));
     \\}
     \\
+    \\#if SCENE_FX
+    \\// `softboxRefl` and the diffuse pool of `main` for one rig light, turned by its roll.
+    \\vec3 rigLight(int i, vec3 P, vec3 R, float rough, float fresnel) {
+    \\    vec3 lightPos = uLightPos[i].xyz;
+    \\    float intensity = uLightPos[i].w;
+    \\    vec2 spread = uLightShape[i].xy;
+    \\    vec2 cs = uLightShape[i].zw;
+    \\    vec2 dp = P.xy - lightPos.xy;
+    \\    vec2 pd = vec2(cs.x * dp.x + cs.y * dp.y, cs.x * dp.y - cs.y * dp.x) / max(vec2(0.05), spread);
+    \\    vec3 outCol = uLightColor[i] * intensity * exp(-dot(pd, pd)) * (0.008 + 0.12 * fresnel);
+    \\    float t = (R.z > 0.001) ? (lightPos.z - P.z) / R.z : 0.0;
+    \\    if (t > 0.0) {
+    \\        vec2 dh = (P + R * t).xy - lightPos.xy;
+    \\        vec2 h = vec2(cs.x * dh.x + cs.y * dh.y, cs.x * dh.y - cs.y * dh.x);
+    \\        vec2 halfSpread = max(spread * 0.5, vec2(0.05));
+    \\        vec2 q = abs(h) - halfSpread;
+    \\        float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    \\        float pen = mix(0.05, 0.45, rough) * t;
+    \\        vec2 qn = h / halfSpread;
+    \\        float hotspot = mix(0.45, 1.0, exp(-dot(qn, qn) * 0.9));
+    \\        outCol += uLightColor[i] * hotspot * (1.0 - smoothstep(-pen, pen, sd)) * intensity * 1.85 * fresnel;
+    \\    }
+    \\    return outCol;
+    \\}
+    \\#endif
+    \\
     \\vec3 sampleStudioEnv(vec3 R, float roughness) {
     \\    float overhead = smoothstep(0.05 - roughness * 0.2, 0.85, R.y);
     \\    float softboxDelta = R.x * (2.0 - roughness * 0.9);
@@ -282,6 +416,9 @@ const WINDOW_FRAG_BODY =
     \\            float sd = sdRoundedBox(hit.xy - shadowOff, 0.5 * uPlaneSize, uCornerRadiusM);
     \\            float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
     \\            col *= (1.0 - 0.62 * shadow);
+    \\#endif
+    \\#if SCENE_FX
+    \\            col = fxLightWall(col, hit);
     \\#endif
     \\            return col;
     \\        }
@@ -405,6 +542,14 @@ const WINDOW_FRAG_BODY =
     \\    float fresnel = 0.04 + 0.96 * (om2 * om2 * om);
     \\    vec3 R = reflect(-V, N);
     \\
+    \\#if SCENE_FX
+    \\    vec3 envRefl = sampleStudioEnv(R, uGlassRoughness) * uGlassReflectivity * fresnel;
+    \\    vec3 glassGlow = vec3(0.0);
+    \\    for (int i = 0; i < FX_MAX_LIGHTS; ++i) {
+    \\        if (i >= uLightCount) break;
+    \\        glassGlow += rigLight(i, vWorldPos, R, uGlassRoughness, fresnel);
+    \\    }
+    \\#else
     \\    vec2 poolDelta = (vWorldPos.xy - uLightPoolPos.xy) / max(vec2(0.05), uLightPoolSpread);
     \\    float lightPool = exp(-dot(poolDelta, poolDelta));
     \\    vec3 sbox = softboxRefl(vWorldPos, R, uGlassRoughness);
@@ -412,8 +557,12 @@ const WINDOW_FRAG_BODY =
     \\    // Crisp view-dependent softbox reflection + whisper-quiet diffuse ambient (keeps blacks deep!)
     \\    vec3 glassGlow = sbox * uLightPoolIntensity * 1.85 * fresnel +
     \\                     uLightPoolColor * uLightPoolIntensity * lightPool * (0.008 + 0.12 * fresnel);
+    \\#endif
     \\
     \\    vec3 radiance = panelLin + envRefl + glassGlow;
+    \\#if SCENE_FX
+    \\    if (uCasterCount > 0) radiance *= fxShadow(vWorldPos, uCasterSelf);
+    \\#endif
     \\
     \\#if WINDOW_MULTI
     \\    if (uPass == 2) {
@@ -442,8 +591,10 @@ const WINDOW_FRAG_BODY =
     \\}
 ;
 
-pub const WINDOW_FRAG = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n" ++ WINDOW_FRAG_BODY;
-pub const WINDOW_FRAG_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n" ++ WINDOW_FRAG_BODY;
+pub const WINDOW_FRAG = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n#define SCENE_FX 0\n" ++ WINDOW_FRAG_BODY;
+pub const WINDOW_FRAG_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n#define SCENE_FX 0\n" ++ WINDOW_FRAG_BODY;
+/// `WINDOW_FRAG_MULTI` with the softbox rig, panel shadows and the matching `evalBackdrop`.
+pub const WINDOW_FRAG_FX = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n#define SCENE_FX 1\n" ++ SCENE_FX_GLSL ++ WINDOW_FRAG_BODY;
 
 // Pass 2a (level 1): 4x4 depth/coverage reduction -> { minDepth, maxDepth, maxCoverage, minCoverage }.
 // Signed CoC is monotonic in depth, so per-tile CoC bounds follow exactly from depth bounds.

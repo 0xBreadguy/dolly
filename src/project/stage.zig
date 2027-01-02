@@ -291,6 +291,26 @@ pub const Meta = struct {
     seed: u32 = 1337,
 };
 
+/// v0.4: most softboxes in `StageSettings.lights`.
+pub const MAX_STUDIO_LIGHTS: usize = 4;
+/// v0.4: most panels that cast analytic shadows when `StageSettings.cast_shadows` is on.
+pub const MAX_SHADOW_CASTERS: usize = 8;
+/// v0.4: panels at or below this opacity cast no shadow.
+pub const MIN_CASTER_OPACITY: f32 = 0.01;
+/// v0.4: upper bound of `StageSettings.screen_bounce`.
+pub const MAX_SCREEN_BOUNCE: f32 = 2.0;
+
+/// v0.4: one rectangular softbox of the studio light rig. Defaults match the `light_pool_*` key.
+pub const StudioLight = struct {
+    position: [3]f32 = .{ 0.12, 0.45, 0.85 },
+    spread: [2]f32 = .{ 0.80, 0.50 },
+    /// Counter-clockwise turn of the softbox in its own XY plane, so a narrow `spread` becomes a
+    /// diagonal strip light.
+    roll_deg: f32 = 0.0,
+    color: [3]f32 = .{ 1.0, 0.97, 0.93 },
+    intensity: f32 = 0.50,
+};
+
 pub const StageSettings = struct {
     background_mode: []const u8 = "cyclorama",
     background_color: [3]f32 = .{ 0.01, 0.01, 0.012 },
@@ -299,6 +319,37 @@ pub const StageSettings = struct {
     plane_width_m: f32 = 1.6,
     corner_radius_px: f32 = 24.0,
     bezel_mm: f32 = 6.0,
+    /// v0.4: world-space objects shadow the cyclorama and each other (multi-object stages only).
+    cast_shadows: ?bool = null,
+    /// v0.4: 1 to `MAX_STUDIO_LIGHTS` softboxes that replace the `surface.light_pool_*` key light.
+    /// The first one is the primary light, which casts the shadows.
+    lights: ?[]const StudioLight = null,
+    /// v0.4: how strongly the primary panel's picture glows on the cyclorama, `0` (off) to `2`.
+    screen_bounce: ?f32 = null,
+
+    pub fn effectiveScreenBounce(self: StageSettings) f32 {
+        const v = self.screen_bounce orelse return 0.0;
+        return if (v > 0.0001) v else 0.0;
+    }
+
+    fn validateLighting(self: *const StageSettings) !void {
+        if (self.screen_bounce) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (v < 0.0 or v > MAX_SCREEN_BOUNCE) return error.InvalidScreenBounce;
+        }
+        const lights = self.lights orelse return;
+        if (lights.len == 0) return error.EmptyLights;
+        if (lights.len > MAX_STUDIO_LIGHTS) return error.TooManyLights;
+        for (lights) |*l| {
+            if (!Stage.isFiniteVec3(l.position) or !Stage.isFiniteVec2(l.spread) or
+                !std.math.isFinite(l.roll_deg) or !Stage.isFiniteVec3(l.color) or !std.math.isFinite(l.intensity))
+            {
+                return error.NonFiniteParameter;
+            }
+            if (l.spread[0] <= 0.0 or l.spread[1] <= 0.0) return error.InvalidLightSpread;
+            if (l.intensity < 0.0) return error.InvalidLightIntensity;
+        }
+    }
 };
 
 pub const OverscanSpec = union(enum) {
@@ -408,6 +459,8 @@ pub const SurfaceSettings = struct {
     light_pool_pos: [3]f32 = .{ 0.12, 0.45, 0.85 },
     light_pool_spread: [2]f32 = .{ 0.80, 0.50 },
     light_pool_color: [3]f32 = .{ 1.0, 0.97, 0.93 },
+    /// v0.4: counter-clockwise turn of the key softbox (see `StudioLight.roll_deg`).
+    light_pool_roll_deg: ?f32 = null,
     /// Optional shaped-object coverage mode (`"opaque"` when omitted, or `"texture_alpha"`).
     /// Kept optional so untouched v0.1/v0.2 stages stay byte-identical when re-serialized.
     alpha_mode: ?[]const u8 = null,
@@ -1151,9 +1204,10 @@ pub const Stage = struct {
         {
             return error.NonFiniteParameter;
         }
-        if (!isFiniteOptF32(self.film.shutter_angle_deg)) {
+        if (!isFiniteOptF32(self.film.shutter_angle_deg) or !isFiniteOptF32(self.surface.light_pool_roll_deg)) {
             return error.NonFiniteParameter;
         }
+        try self.stage.validateLighting();
         if (self.film.shutter_angle_deg) |angle| {
             if (angle < 0.0 or angle > 360.0) return error.InvalidShutterAngle;
         }

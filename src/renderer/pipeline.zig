@@ -461,6 +461,9 @@ pub const Pipeline = struct {
     bg_prog: gl.GLuint = 0,
     win_prog: gl.GLuint = 0,
     win_multi_prog: gl.GLuint = 0,
+    /// Linked on first use by stages with `cast_shadows`, `lights`, `screen_bounce` or a light roll.
+    bg_fx_prog: gl.GLuint = 0,
+    win_fx_prog: gl.GLuint = 0,
     tile_reduce_prog: gl.GLuint = 0,
     tile_build_prog: gl.GLuint = 0,
     tile_dilate_prog: gl.GLuint = 0,
@@ -618,6 +621,8 @@ pub const Pipeline = struct {
             if (self.bg_prog != 0) gl.glDeleteProgram(self.bg_prog);
             if (self.win_prog != 0) gl.glDeleteProgram(self.win_prog);
             if (self.win_multi_prog != 0) gl.glDeleteProgram(self.win_multi_prog);
+            if (self.bg_fx_prog != 0) gl.glDeleteProgram(self.bg_fx_prog);
+            if (self.win_fx_prog != 0) gl.glDeleteProgram(self.win_fx_prog);
             if (self.tile_reduce_prog != 0) gl.glDeleteProgram(self.tile_reduce_prog);
             if (self.tile_build_prog != 0) gl.glDeleteProgram(self.tile_build_prog);
             if (self.tile_dilate_prog != 0) gl.glDeleteProgram(self.tile_dilate_prog);
@@ -1071,6 +1076,8 @@ pub const Pipeline = struct {
             h13.putVec3(s.surface.light_pool_color);
         }
 
+        h13.putBytes(&stageLightingDigest(s));
+
         h13.putF32(s.lens.max_coc_px);
         h13.putU32(resolveOverscanPx(s, self.width, self.height, self.max_texture_size));
         h13.putU32(@min(quality.dof_taps, 256));
@@ -1408,21 +1415,28 @@ pub const Pipeline = struct {
         kiln.gfx.gl.clearDepth(1.0);
         gl.glClear(gl.GL_DEPTH_BUFFER_BIT);
 
-        gl.glUseProgram(self.bg_prog);
-        setInt(self.bg_prog, "uBgMode", bg_mode_i);
-        setVec3(self.bg_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
-        setVec3(self.bg_prog, "uCycInner", sample_eval.cyclorama_inner);
-        setVec3(self.bg_prog, "uCycOuter", sample_eval.cyclorama_outer);
-        setFloat(self.bg_prog, "uAspect", os_aspect);
-        setFloat(self.bg_prog, "uHalfTanY", os_half_tan_y);
-        setVec3(self.bg_prog, "uCamPos", active_pos);
-        setVec3(self.bg_prog, "uCamRight", cam_right);
-        setVec3(self.bg_prog, "uCamUp", cam_up);
-        setVec3(self.bg_prog, "uCamFwd", cam_fwd);
-        setVec2(self.bg_prog, "uPlaneSize", .{ plane_w, plane_h });
-        setFloat(self.bg_prog, "uCornerRadiusM", corner_m);
-        setVec3(self.bg_prog, "uLightPoolPos", sample_eval.light_pool_pos);
-        setInt(self.bg_prog, "uShowShadow", show_shadow);
+        const fx = SceneFx.init(s, sample_eval, media, bg_mode_i == 1, plane_w, plane_h);
+        const fx_fallback_tex = media.primaryTextures()[0].id;
+        if (fx.use_bg and self.bg_fx_prog == 0) {
+            self.bg_fx_prog = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.BG_FRAG_FX, "bg_fx") catch 0;
+        }
+        const bg_prog = if (fx.use_bg and self.bg_fx_prog != 0) self.bg_fx_prog else self.bg_prog;
+        gl.glUseProgram(bg_prog);
+        setInt(bg_prog, "uBgMode", bg_mode_i);
+        setVec3(bg_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
+        setVec3(bg_prog, "uCycInner", sample_eval.cyclorama_inner);
+        setVec3(bg_prog, "uCycOuter", sample_eval.cyclorama_outer);
+        setFloat(bg_prog, "uAspect", os_aspect);
+        setFloat(bg_prog, "uHalfTanY", os_half_tan_y);
+        setVec3(bg_prog, "uCamPos", active_pos);
+        setVec3(bg_prog, "uCamRight", cam_right);
+        setVec3(bg_prog, "uCamUp", cam_up);
+        setVec3(bg_prog, "uCamFwd", cam_fwd);
+        setVec2(bg_prog, "uPlaneSize", .{ plane_w, plane_h });
+        setFloat(bg_prog, "uCornerRadiusM", corner_m);
+        setVec3(bg_prog, "uLightPoolPos", fx.key_pos);
+        setInt(bg_prog, "uShowShadow", show_shadow);
+        if (bg_prog == self.bg_fx_prog) fx.upload(bg_prog, fx_fallback_tex);
         gl.glBindVertexArray(self.empty_vao);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
@@ -1545,13 +1559,17 @@ pub const Pipeline = struct {
         // 1b: Draw visible 3D UI plane(s)
         if (vis_count > 0) {
             const use_win_multi = is_multi_stage or legacy_shaped;
-            const active_win_prog: gl.GLuint = if (use_win_multi) blk_w: {
+            if (fx.use_window and self.win_fx_prog == 0) {
+                self.win_fx_prog = shaders.compileProgram(shaders.WINDOW_VERT_MULTI, shaders.WINDOW_FRAG_FX, "window_fx") catch 0;
+            }
+            const win_fx: ?*const SceneFx = if (fx.use_window and self.win_fx_prog != 0) &fx else null;
+            const active_win_prog: gl.GLuint = if (win_fx != null) self.win_fx_prog else if (use_win_multi) blk_w: {
                 if (self.win_multi_prog == 0) {
                     self.win_multi_prog = shaders.compileProgram(shaders.WINDOW_VERT_MULTI, shaders.WINDOW_FRAG_MULTI, "window_multi") catch self.win_prog;
                 }
                 break :blk_w self.win_multi_prog;
             } else self.win_prog;
-            const active_is_multi = use_win_multi and active_win_prog == self.win_multi_prog;
+            const active_is_multi = win_fx != null or (use_win_multi and active_win_prog == self.win_multi_prog);
 
             gl.glUseProgram(active_win_prog);
             setMat4(active_win_prog, "uProj", &os_proj);
@@ -1560,14 +1578,18 @@ pub const Pipeline = struct {
             setVec3(active_win_prog, "uCamUp", cam_up);
             setVec3(active_win_prog, "uCamFwd", cam_fwd);
             setFloat(active_win_prog, "uHalfTanY", os_half_tan_y);
-            setVec3(active_win_prog, "uLightPoolPos", sample_eval.light_pool_pos);
+            setVec3(active_win_prog, "uLightPoolPos", fx.key_pos);
             setVec2(active_win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
-            setVec3(active_win_prog, "uLightPoolColor", s.surface.light_pool_color);
+            setVec3(active_win_prog, "uLightPoolColor", fx.key_color);
             setInt(active_win_prog, "uBgMode", bg_mode_i);
             setVec3(active_win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
             setVec3(active_win_prog, "uCycInner", sample_eval.cyclorama_inner);
             setVec3(active_win_prog, "uCycOuter", sample_eval.cyclorama_outer);
             setVec2(active_win_prog, "uViewportRes", .{ sw_f, sh_f });
+            if (win_fx) |f| {
+                f.upload(active_win_prog, fx_fallback_tex);
+                f.uploadLights(active_win_prog);
+            }
 
             if (vis_count == 1) {
                 // Single visible object fast path (bit-identical to legacy single-plane render)
@@ -1576,7 +1598,7 @@ pub const Pipeline = struct {
                 gl.glDepthMask(gl.GL_TRUE);
                 gl.glDisable(gl.GL_BLEND);
                 gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
-                self.bindAndDrawObject(active_win_prog, &draw_objs[0], 0, show_shadow, active_is_multi);
+                self.bindAndDrawObject(active_win_prog, &draw_objs[0], 0, show_shadow, active_is_multi, win_fx);
             } else {
                 // Multi-object 3-draw Pass 1 (GLES 3.0 / OpenGL 4.1 Core compliant):
                 // Sort back-to-front by center view depth (deterministic tie-break by obj_idx).
@@ -1597,7 +1619,7 @@ pub const Pipeline = struct {
                 gl.glDisable(gl.GL_BLEND);
                 gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_TRUE);
                 for (vis_slice) |*obj| {
-                    self.bindAndDrawObject(active_win_prog, obj, 1, 0, active_is_multi);
+                    self.bindAndDrawObject(active_win_prog, obj, 1, 0, active_is_multi, win_fx);
                 }
 
                 // P2: Back-to-front premultiplied OVER color + coverage composite (scene.a protected)
@@ -1607,7 +1629,7 @@ pub const Pipeline = struct {
                 gl.glEnable(gl.GL_BLEND);
                 gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
                 for (vis_slice) |*obj| {
-                    self.bindAndDrawObject(active_win_prog, obj, 2, 0, active_is_multi);
+                    self.bindAndDrawObject(active_win_prog, obj, 2, 0, active_is_multi, win_fx);
                 }
 
                 // P3: Majority-coverage semi-transparent edge depth fill (0.5 <= cov < 0.998)
@@ -1616,7 +1638,7 @@ pub const Pipeline = struct {
                 gl.glDepthMask(gl.GL_TRUE);
                 gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_TRUE);
                 for (vis_slice) |*obj| {
-                    self.bindAndDrawObject(active_win_prog, obj, 3, 0, active_is_multi);
+                    self.bindAndDrawObject(active_win_prog, obj, 3, 0, active_is_multi, win_fx);
                 }
 
                 gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
@@ -1626,6 +1648,7 @@ pub const Pipeline = struct {
             gl.glDisable(gl.GL_BLEND);
             gl.glDisable(gl.GL_DEPTH_TEST);
         }
+        if (fx.use_bg or fx.use_window) SceneFx.unbind();
 
         // -------------------------------------------------------------------
         // STAGE MODE FAST PATH: Grade Pass 1 -> Copy Depth -> 3D Director Gizmos
@@ -1895,6 +1918,7 @@ pub const Pipeline = struct {
         pass_id: i32,
         show_shadow: i32,
         is_multi_prog: bool,
+        fx: ?*const SceneFx,
     ) void {
         _ = self;
         const subpixel_layout_enum = stage_mod.SubpixelLayout.fromString(obj.surface.subpixel_layout) catch .rgb_stripe;
@@ -1908,6 +1932,7 @@ pub const Pipeline = struct {
         } else {
             setMat4(prog, "uView", &obj.model_view);
         }
+        if (fx) |f| f.uploadObject(prog, obj.obj_idx, obj.light_pool_intensity);
 
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, obj.curr_tex.id);
@@ -2441,6 +2466,280 @@ pub const Pipeline = struct {
     }
 };
 
+/// Digest of the v0.4 lighting settings that no evaluated frame carries: `cast_shadows`,
+/// `screen_bounce`, `light_pool_roll_deg` and `lights`. Part of the Passes 1-3 digest; any other
+/// cache of rendered pixels that hashes settings field by field needs it too.
+pub fn stageLightingDigest(s: *const stage_mod.Stage) [32]u8 {
+    var h = OpticalHasher.init();
+    h.putBool(s.stage.cast_shadows orelse false);
+    h.putF32(s.stage.effectiveScreenBounce());
+    h.putF32(s.surface.light_pool_roll_deg orelse 0.0);
+    const lights = s.stage.lights orelse &.{};
+    h.putU32(@intCast(lights.len));
+    for (lights) |*l| {
+        h.putVec3(l.position);
+        h.putVec2(l.spread);
+        h.putF32(l.roll_deg);
+        h.putVec3(l.color);
+        h.putF32(l.intensity);
+    }
+    return h.final();
+}
+
+/// Resolved inputs of the opt-in lighting shaders (`BG_FRAG_FX`, `WINDOW_FRAG_FX`) for one sample.
+const SceneFx = struct {
+    const Casters = stage_mod.MAX_SHADOW_CASTERS;
+    const Lights = stage_mod.MAX_STUDIO_LIGHTS;
+    /// Texture units after the three that panels use.
+    const BOUNCE_UNIT: u32 = 3;
+
+    /// Panel frame as the shaders take it: unit axes with the half extents in `w`.
+    const Panel = struct {
+        center: [3]f32,
+        x: [4]f32,
+        y: [4]f32,
+        n: [3]f32,
+
+        fn init(model: *const cam_mod.Mat4, w: f32, h: f32) Panel {
+            return .{
+                .center = .{ model[12], model[13], model[14] },
+                .x = .{ model[0], model[1], model[2], 0.5 * w },
+                .y = .{ model[4], model[5], model[6], 0.5 * h },
+                .n = .{ model[8], model[9], model[10] },
+            };
+        }
+    };
+
+    const Bounce = struct {
+        gain: f32,
+        mix: f32,
+        tex: [2]tex_mod.UiTexture,
+        uv_rect: [4]f32,
+        use_alpha: bool,
+        panel: Panel,
+    };
+
+    use_bg: bool,
+    use_window: bool,
+
+    /// Position and color of the primary light: `lights[0]`, or the evaluated light pool.
+    key_pos: [3]f32,
+    key_color: [3]f32,
+    key_radius: f32,
+
+    light_count: usize,
+    light_pos: [Lights][4]f32 = @splat(@splat(0.0)),
+    light_shape: [Lights][4]f32 = @splat(@splat(0.0)),
+    light_color: [Lights][3]f32 = @splat(@splat(0.0)),
+    /// No rig: light 0 is the light pool, whose intensity objects may override.
+    pool_light: bool,
+
+    caster_count: usize = 0,
+    caster_obj: [Casters]usize = @splat(0),
+    caster_center: [Casters][4]f32 = @splat(@splat(0.0)),
+    caster_x: [Casters][4]f32 = @splat(@splat(0.0)),
+    caster_y: [Casters][4]f32 = @splat(@splat(0.0)),
+    caster_n: [Casters][4]f32 = @splat(@splat(0.0)),
+
+    bounce: ?Bounce = null,
+
+    fn init(
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        cyclorama: bool,
+        legacy_w: f32,
+        legacy_h: f32,
+    ) SceneFx {
+        const pool_roll = s.surface.light_pool_roll_deg orelse 0.0;
+        const pool = [1]stage_mod.StudioLight{.{
+            .position = eval.light_pool_pos,
+            .spread = s.surface.light_pool_spread,
+            .roll_deg = pool_roll,
+            .color = s.surface.light_pool_color,
+            .intensity = eval.light_pool_intensity,
+        }};
+        const rig = s.stage.lights orelse &.{};
+        const lights: []const stage_mod.StudioLight = if (rig.len > 0) rig[0..@min(rig.len, Lights)] else &pool;
+
+        const key = &lights[0];
+        var fx: SceneFx = .{
+            .use_bg = false,
+            .use_window = rig.len > 0 or pool_roll != 0.0,
+            .key_pos = key.position,
+            .key_color = key.color,
+            // Disc with about the softbox's area, floored like the shader floors `spread`.
+            .key_radius = 0.5 * @sqrt(@max(0.05, key.spread[0]) * @max(0.05, key.spread[1])),
+            .light_count = lights.len,
+            .pool_light = rig.len == 0,
+        };
+        for (lights, 0..) |*l, i| {
+            const roll: f64 = @as(f64, l.roll_deg) * (std.math.pi / 180.0);
+            fx.light_pos[i] = .{ l.position[0], l.position[1], l.position[2], l.intensity };
+            fx.light_shape[i] = .{
+                l.spread[0],
+                l.spread[1],
+                if (roll == 0.0) 1.0 else @floatCast(@cos(roll)),
+                if (roll == 0.0) 0.0 else @floatCast(@sin(roll)),
+            };
+            fx.light_color[i] = l.color;
+        }
+
+        if (s.stage.cast_shadows orelse false) fx.collectCasters(s, media, eval.time_sec);
+        if (cyclorama) fx.bounce = resolveBounce(s, eval, media, legacy_w, legacy_h);
+
+        fx.use_bg = cyclorama and (fx.caster_count > 0 or fx.bounce != null);
+        fx.use_window = fx.use_window or fx.caster_count > 0 or fx.bounce != null;
+        return fx;
+    }
+
+    fn objectSize(
+        s: *const stage_mod.Stage,
+        obj: *const stage_mod.StageObject,
+        oe: *const timeline_mod.EvaluatedObject,
+        om: *const video_source.ObjectMedia,
+    ) [2]f32 {
+        const tex0 = om.states.textures[0];
+        const tex_asp = @as(f32, @floatFromInt(tex0.width)) / @max(1.0, @as(f32, @floatFromInt(tex0.height)));
+        const w = obj.effectivePlaneWidth(s.stage);
+        return .{ w, w / stage_mod.croppedAspect(tex_asp, oe.uv_rect) };
+    }
+
+    /// The first `MAX_SHADOW_CASTERS` visible objects, in object order so the set is stable while
+    /// they move. Off-screen panels count: their shadows can still reach into the frame.
+    fn collectCasters(self: *SceneFx, s: *const stage_mod.Stage, media: *const video_source.SceneMediaSet, time_sec: f64) void {
+        for (s.objects orelse return, 0..) |*obj, oi| {
+            if (self.caster_count == Casters) return;
+            if (obj.effectiveSpace() != .world) continue;
+            const oe = timeline_mod.evaluateObject(obj, time_sec);
+            if (oe.opacity <= stage_mod.MIN_CASTER_OPACITY) continue;
+            const size = objectSize(s, obj, &oe, &media.objects[oi]);
+            const vres_h: f32 = @floatFromInt(@max(@as(u32, 1), obj.effectiveSurface(s.surface).virtual_resolution[1]));
+            const radius = obj.effectiveCornerRadiusPx(s.stage, s.surface) / vres_h * size[1];
+            const p = Panel.init(&oe.model, size[0], size[1]);
+            const i = self.caster_count;
+            self.caster_obj[i] = oi;
+            self.caster_center[i] = .{ p.center[0], p.center[1], p.center[2], oe.opacity };
+            self.caster_x[i] = p.x;
+            self.caster_y[i] = p.y;
+            self.caster_n[i] = .{ p.n[0], p.n[1], p.n[2], @min(radius, 0.5 * @min(size[0], size[1])) };
+            self.caster_count += 1;
+        }
+    }
+
+    fn resolveBounce(
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        legacy_w: f32,
+        legacy_h: f32,
+    ) ?Bounce {
+        const gain = s.stage.effectiveScreenBounce();
+        if (gain == 0.0) return null;
+        if (s.objects) |objs| {
+            const oi = timeline_mod.primaryFocusObject(s) orelse return null;
+            const obj = &objs[oi];
+            const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
+            if (!oe.isVisible()) return null;
+            const om = &media.objects[oi];
+            const size = objectSize(s, obj, &oe, om);
+            return .{
+                .gain = gain * oe.opacity * @exp2(oe.exposure_ev),
+                .mix = oe.transition_mix,
+                .tex = .{ om.states.textures[oe.curr_state_idx], om.states.textures[oe.next_state_idx] },
+                .uv_rect = oe.uv_rect,
+                .use_alpha = obj.effectiveAlphaMode(s.surface) == .texture_alpha,
+                .panel = .init(&oe.model, size[0], size[1]),
+            };
+        }
+        const textures = media.legacy.?.states.textures;
+        return .{
+            .gain = gain,
+            .mix = eval.transition_mix,
+            .tex = .{ textures[eval.curr_state_idx], textures[eval.next_state_idx] },
+            .uv_rect = stage_mod.FULL_UV_RECT,
+            .use_alpha = s.surface.effectiveAlphaMode() == .texture_alpha,
+            .panel = .init(&cam_mod.identityMat4(), legacy_w, legacy_h),
+        };
+    }
+
+    fn casterSlot(self: *const SceneFx, obj_idx: usize) i32 {
+        for (self.caster_obj[0..self.caster_count], 0..) |oi, i| {
+            if (oi == obj_idx) return @intCast(i);
+        }
+        return -1;
+    }
+
+    /// Uploads everything in `SCENE_FX_GLSL`. Leaves texture unit 0 active.
+    fn upload(self: *const SceneFx, prog: gl.GLuint, fallback_tex: gl.GLuint) void {
+        setInt(prog, "uCasterCount", @intCast(self.caster_count));
+        setVec4Array(prog, "uCasterCenter", &self.caster_center);
+        setVec4Array(prog, "uCasterX", &self.caster_x);
+        setVec4Array(prog, "uCasterY", &self.caster_y);
+        setVec4Array(prog, "uCasterN", &self.caster_n);
+        setVec3(prog, "uShadowLightPos", self.key_pos);
+        setFloat(prog, "uShadowLightRadius", self.key_radius);
+
+        // The samplers always get a complete texture, even while the bounce is off.
+        const ids: [2]gl.GLuint = if (self.bounce) |*b| .{ b.tex[0].id, b.tex[1].id } else .{ fallback_tex, fallback_tex };
+        for (ids, [_][:0]const u8{ "uBounceCurr", "uBounceNext" }, 0..) |id, name, i| {
+            const unit = BOUNCE_UNIT + i;
+            gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+            gl.glBindTexture(gl.GL_TEXTURE_2D, id);
+            setInt(prog, name, @intCast(unit));
+        }
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+
+        setFloat(prog, "uScreenBounce", if (self.bounce) |*b| b.gain else 0.0);
+        const b = if (self.bounce) |*b| b else return;
+        // Same blur whatever the capture scale or crop: the mip where the crop is 8 texels long.
+        var lod: [2]f32 = undefined;
+        var inset: [2]f32 = .{ 0.0, 0.0 };
+        for (b.tex, 0..) |tex, i| {
+            const w = @as(f32, @floatFromInt(@max(@as(u32, 1), tex.width))) * (b.uv_rect[2] - b.uv_rect[0]);
+            const h = @as(f32, @floatFromInt(@max(@as(u32, 1), tex.height))) * (b.uv_rect[3] - b.uv_rect[1]);
+            lod[i] = @max(0.0, @log2(@max(w, h)) - 3.0);
+            const half_texel = 0.5 * @exp2(lod[i]);
+            inset[0] = @max(inset[0], @min(0.5, half_texel / w));
+            inset[1] = @max(inset[1], @min(0.5, half_texel / h));
+        }
+        setVec2(prog, "uBounceLod", lod);
+        setVec2(prog, "uBounceInset", inset);
+        setFloat(prog, "uBounceMix", b.mix);
+        setVec4(prog, "uBounceUvRect", b.uv_rect);
+        setInt(prog, "uBounceUseAlpha", if (b.use_alpha) 1 else 0);
+        setVec3(prog, "uBounceCenter", b.panel.center);
+        setVec4(prog, "uBounceX", b.panel.x);
+        setVec4(prog, "uBounceY", b.panel.y);
+        setVec3(prog, "uBounceN", b.panel.n);
+    }
+
+    fn uploadLights(self: *const SceneFx, prog: gl.GLuint) void {
+        setInt(prog, "uLightCount", @intCast(self.light_count));
+        setVec4Array(prog, "uLightPos", &self.light_pos);
+        setVec4Array(prog, "uLightShape", &self.light_shape);
+        setVec3Array(prog, "uLightColor", &self.light_color);
+    }
+
+    /// Per-panel inputs, set before each draw with the window program.
+    fn uploadObject(self: *const SceneFx, prog: gl.GLuint, obj_idx: usize, pool_intensity: f32) void {
+        setInt(prog, "uCasterSelf", self.casterSlot(obj_idx));
+        if (self.pool_light) {
+            var l = self.light_pos[0];
+            l[3] = pool_intensity;
+            setVec4(prog, "uLightPos", l);
+        }
+    }
+
+    fn unbind() void {
+        for ([_]u32{ BOUNCE_UNIT, BOUNCE_UNIT + 1 }) |unit| {
+            gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+        }
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+    }
+};
+
 const OpticalHasher = struct {
     h: std.crypto.hash.sha2.Sha256,
 
@@ -2591,6 +2890,16 @@ fn setVec3(prog: gl.GLuint, name: [:0]const u8, v: [3]f32) void {
 fn setVec4(prog: gl.GLuint, name: [:0]const u8, v: [4]f32) void {
     const loc = gl.glGetUniformLocation(prog, name.ptr);
     if (loc >= 0) gl.glUniform4f(loc, v[0], v[1], v[2], v[3]);
+}
+
+fn setVec3Array(prog: gl.GLuint, name: [:0]const u8, v: []const [3]f32) void {
+    const loc = gl.glGetUniformLocation(prog, name.ptr);
+    if (loc >= 0) gl.glUniform3fv(loc, @intCast(v.len), @ptrCast(v.ptr));
+}
+
+fn setVec4Array(prog: gl.GLuint, name: [:0]const u8, v: []const [4]f32) void {
+    const loc = gl.glGetUniformLocation(prog, name.ptr);
+    if (loc >= 0) gl.glUniform4fv(loc, @intCast(v.len), @ptrCast(v.ptr));
 }
 
 fn setMat4(prog: gl.GLuint, name: [:0]const u8, m: *const cam_mod.Mat4) void {

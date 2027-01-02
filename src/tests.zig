@@ -15639,3 +15639,406 @@ test "Wave 3C: a failed verified target keeps its film while the next target can
     try std.testing.expect(std.mem.find(u8, text.written(), "FAIL checked") != null);
     try std.testing.expect(std.mem.find(u8, text.written(), "PASS unchecked") != null);
 }
+
+// === Wave 3A: Contact shadows (#46), multi-softbox rig (#47) & screen bounce (#48) tests ===
+
+/// A 320x180 pipeline plus a project whose `frames/` the test fills in.
+const W3aRig = struct {
+    egl: kiln.headless.egl.EglHeadless,
+    caps: gl_mod.GlCaps,
+    pipeline: pipe_mod.Pipeline,
+    proj: TestProject,
+
+    const W = 320;
+    const H = 180;
+    const Shot = [W * H * 4]u8;
+    const quality = pipe_mod.RenderQuality{ .dof_taps = 16 };
+
+    fn init() !W3aRig {
+        var egl = try initEglOrSkip();
+        errdefer egl.deinit();
+        const caps = gl_mod.GlCaps.queryLive();
+        var pipeline = try pipe_mod.Pipeline.init(caps, W, H);
+        errdefer pipeline.deinit();
+        var proj = try TestProject.init(null);
+        errdefer proj.deinit();
+        const frames_dir = try proj.path(&.{"frames"});
+        defer std.testing.allocator.free(frames_dir);
+        try safe_fs.ensureDirPath(frames_dir);
+        return .{ .egl = egl, .caps = caps, .pipeline = pipeline, .proj = proj };
+    }
+
+    fn deinit(self: *W3aRig) void {
+        self.proj.deinit();
+        self.pipeline.deinit();
+        self.egl.deinit();
+    }
+
+    /// Writes a 64x36 PNG whose right half may have its own color.
+    fn png(self: *W3aRig, name: []const u8, left: [4]u8, right: [4]u8) !void {
+        const path = try self.proj.path(&.{ "frames", name });
+        defer std.testing.allocator.free(path);
+        var px: [64 * 36 * 4]u8 = undefined;
+        for (0..64 * 36) |i| px[i * 4 ..][0..4].* = if (i % 64 < 32) left else right;
+        try png_io.savePng(std.testing.allocator, path, 64, 36, &px, false);
+    }
+
+    /// Renders one film frame and returns its Passes 1-3 digest.
+    fn shoot(self: *W3aRig, s: *const stage_mod.Stage, t: f64, out: *Shot) ![32]u8 {
+        try s.validate();
+        var media = try video_source.SceneMediaSet.init(std.testing.allocator, self.proj.dir_path, s, self.caps, false);
+        defer media.deinit(true);
+        const eval = timeline_mod.evaluateWithAspects(s, t, 0, media.planeAspect(), media.object_aspects);
+        self.pipeline.readbackRgba8(self.pipeline.renderScene(s, &eval, &media, .film, quality, false).fbo, out);
+        try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        return self.pipeline.computeSceneOpticalHashes(s, &eval, &media, .film, quality, false).pass13;
+    }
+
+    /// The opt-in shaders have never been needed, so every frame so far came from the same
+    /// programs that render v0.1-v0.3 stages.
+    fn onlyPlainPrograms(self: *const W3aRig) bool {
+        return self.pipeline.bg_fx_prog == 0 and self.pipeline.win_fx_prog == 0;
+    }
+};
+
+test "Wave 3A: a lifted card shadows the panel under it, softer with height and lighter with opacity" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("base.png", @splat(200), @splat(200));
+    try rig.png("card.png", .{ 40, 60, 200, 255 }, .{ 40, 60, 200, 255 });
+    const st_base = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/base.png" }};
+    const st_card = [_]stage_mod.UiState{.{ .id = "c", .t_sec = 0.0, .source = "frames/card.png" }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "base", .plane_width_m = 3.0, .states = &st_base },
+        .{ .id = "card", .plane_width_m = 0.3, .states = &st_card },
+    };
+    var s = flatTestStage("shadow", &FLAT_TEST_CAMERA);
+    s.surface.light_pool_pos = .{ 0.0, 0.45, 0.85 };
+    s.objects = &objs;
+
+    var plain: W3aRig.Shot = undefined;
+    var shot: W3aRig.Shot = undefined;
+    var steepest: [2]f64 = undefined;
+    for ([_]f32{ 0.05, 0.2 }, &steepest) |z, *steep| {
+        objs[1].pose.position = .{ 0.0, 0.0, z };
+        s.stage.cast_shadows = null;
+        const h_null = try rig.shoot(&s, 0.0, &plain);
+        s.stage.cast_shadows = false;
+        const h_off = try rig.shoot(&s, 0.0, &shot);
+        try std.testing.expectEqualSlices(u8, &plain, &shot);
+        try std.testing.expectEqualSlices(u8, &h_null, &h_off);
+        if (z < 0.1) try std.testing.expect(rig.onlyPlainPrograms());
+
+        s.stage.cast_shadows = true;
+        const h_on = try rig.shoot(&s, 0.0, &shot);
+        try std.testing.expect(!std.mem.eql(u8, &h_off, &h_on));
+
+        // Walk down from the card's lower edge (rows are bottom-up): dark next to it, clear further out.
+        var prev: ?f64 = null;
+        var darkest: f64 = 255.0;
+        var last: f64 = 0.0;
+        steep.* = 0.0;
+        var y: usize = 88;
+        while (y > 2) : (y -= 1) {
+            const ref = w2dMean(&plain, 160, y, 1, 0);
+            if (w2dMean(&plain, 160, y, 1, 2) > ref + 4.0) continue; // still on the blue card
+            const v = w2dMean(&shot, 160, y, 1, 0);
+            if (prev) |p| steep.* = @max(steep.*, v - p);
+            prev = v;
+            darkest = @min(darkest, v);
+            last = v;
+        }
+        const lit = w2dMean(&plain, 160, 10, 4, 0);
+        try std.testing.expect(darkest < lit - 30.0);
+        try std.testing.expect(last > lit - 4.0);
+        // The light is above, so nothing falls on the panel over the card, and the card never
+        // shadows itself.
+        try std.testing.expectApproxEqAbs(w2dMean(&plain, 160, 165, 4, 0), w2dMean(&shot, 160, 165, 4, 0), 1.0);
+        try std.testing.expectApproxEqAbs(w2dMean(&plain, 160, 90, 4, 2), w2dMean(&shot, 160, 90, 4, 2), 1.0);
+    }
+    try std.testing.expect(steepest[0] > 2.0 * steepest[1]);
+
+    // A fading card's shadow fades with it, and disappears with it.
+    const at = [2]usize{ 160, 50 };
+    const lit = w2dMean(&plain, at[0], at[1], 3, 0);
+    const full = lit - w2dMean(&shot, at[0], at[1], 3, 0);
+    objs[1].opacity = 0.4;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    const part = lit - w2dMean(&shot, at[0], at[1], 3, 0);
+    try std.testing.expect(part > 0.15 * full and part < 0.65 * full);
+    objs[1].opacity = 0.0;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expectApproxEqAbs(lit, w2dMean(&shot, at[0], at[1], 3, 0), 1.0);
+}
+
+test "Wave 3A: the cyclorama behind translucent panels matches the one beside them" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    // The right half is empty in one file, so Pass 1a shows there, and barely covered in the other,
+    // so `evalBackdrop` does.
+    try rig.png("hole.png", .{ 255, 150, 40, 255 }, .{ 0, 0, 0, 0 });
+    try rig.png("veil.png", .{ 255, 150, 40, 255 }, .{ 0, 0, 0, 3 });
+    const st_hole = [_]stage_mod.UiState{.{ .id = "h", .t_sec = 0.0, .source = "frames/hole.png" }};
+    const st_veil = [_]stage_mod.UiState{.{ .id = "v", .t_sec = 0.0, .source = "frames/veil.png" }};
+    var objs = [_]stage_mod.StageObject{.{ .id = "panel", .plane_width_m = 0.8, .alpha_mode = "texture_alpha", .states = &st_hole }};
+    var s = flatTestStage("backdrop", &FLAT_TEST_CAMERA);
+    s.stage.background_mode = "cyclorama";
+    s.stage.cyclorama_inner = .{ 0.3, 0.3, 0.3 };
+    s.stage.cyclorama_outer = .{ 0.2, 0.2, 0.2 };
+    s.objects = &objs;
+
+    var bare: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &bare);
+    s.stage.cast_shadows = true;
+    s.stage.screen_bounce = 1.0;
+    var hole: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &hole);
+    objs[0].states = &st_veil;
+    var veil: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &veil);
+
+    var changed: usize = 0;
+    for (60..120) |y| {
+        for (170..225) |x| {
+            const i = (y * W3aRig.W + x) * 4;
+            for (0..3) |c| {
+                if (@abs(@as(i32, hole[i + c]) - @as(i32, veil[i + c])) > 3) return error.TestUnexpectedPixel;
+            }
+            if (@as(i32, bare[i + 2]) - @as(i32, hole[i + 2]) > 12) changed += 1;
+        }
+    }
+    try std.testing.expect(changed > 2000);
+}
+
+test "Wave 3A: a softbox rig adds colored sheen, and roll turns its strips counter-clockwise" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("black.png", .{ 0, 0, 0, 255 }, .{ 0, 0, 0, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "k", .t_sec = 0.0, .source = "frames/black.png" }};
+    // Grazing view up the glass, symmetric in x.
+    const camera = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, -1.15, 0.55 }, .target = .{ 0.0, 0.0, 0.0 } } }};
+    var s = flatTestStage("rig", &camera);
+    s.states = &states;
+    s.stage.plane_width_m = 2.4;
+    s.lens.focal_length_mm = 30.0;
+    s.lens.focus_distance_m = 1.27;
+    s.surface.light_pool_intensity = 1.0;
+
+    const key = stage_mod.StudioLight{
+        .position = s.surface.light_pool_pos,
+        .spread = s.surface.light_pool_spread,
+        .color = s.surface.light_pool_color,
+        .intensity = 1.0,
+    };
+    var single: W3aRig.Shot = undefined;
+    var shot: W3aRig.Shot = undefined;
+    const h_single = try rig.shoot(&s, 0.0, &single);
+    s.surface.light_pool_roll_deg = 0.0;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expectEqualSlices(u8, &single, &shot);
+    try std.testing.expect(rig.onlyPlainPrograms());
+
+    // The pool written out as a rig of one looks the same.
+    s.stage.lights = &.{key};
+    const h_one = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expect(!std.mem.eql(u8, &h_single, &h_one));
+    for (single, shot) |a, b| try std.testing.expect(@abs(@as(i32, a) - @as(i32, b)) <= 1);
+
+    const Sheen = struct {
+        blue: f64 = 0.0,
+        /// Covariance of x and y weighted by brightness: negative when the strip leans left.
+        lean: f64 = 0.0,
+
+        fn of(px: *const W3aRig.Shot, base: *const W3aRig.Shot) @This() {
+            var w: f64 = 0.0;
+            var m = [3]f64{ 0.0, 0.0, 0.0 };
+            // Near glass only, where the softbox reflects. Its diffuse pool lights the far edge.
+            for (0..W3aRig.W * W3aRig.H / 2) |i| {
+                if (i % W3aRig.W < 90 or i % W3aRig.W >= 230) continue;
+                const d = @as(f64, @floatFromInt(px[i * 4 + 2])) - @as(f64, @floatFromInt(base[i * 4 + 2]));
+                if (d < 8.0) continue;
+                const x: f64 = @floatFromInt(i % W3aRig.W);
+                const y: f64 = @floatFromInt(i / W3aRig.W);
+                w += d;
+                m[0] += d * x;
+                m[1] += d * y;
+                m[2] += d * x * y;
+            }
+            if (w == 0.0) return .{};
+            return .{ .blue = w, .lean = m[2] / w - (m[0] / w) * (m[1] / w) };
+        }
+    };
+    const rim = stage_mod.StudioLight{ .position = .{ 0.0, 0.9, 0.9 }, .spread = .{ 0.12, 1.4 }, .color = .{ 0.3, 0.6, 1.0 }, .intensity = 4.0 };
+    var lean: [2]f64 = undefined;
+    for ([_]f32{ 35.0, -35.0 }, &lean) |roll, *l| {
+        var tilted = rim;
+        tilted.roll_deg = roll;
+        s.stage.lights = &.{ key, tilted };
+        _ = try rig.shoot(&s, 0.0, &shot);
+        const sheen = Sheen.of(&shot, &single);
+        try std.testing.expect(sheen.blue > 2000.0);
+        l.* = sheen.lean;
+    }
+    try std.testing.expect(lean[0] < -50.0 and lean[1] > 50.0);
+
+    // Rolling the single default softbox matches a rig of one with the same roll.
+    var strip = key;
+    strip.spread = .{ 0.12, 1.4 };
+    strip.roll_deg = 35.0;
+    s.stage.lights = &.{strip};
+    _ = try rig.shoot(&s, 0.0, &shot);
+    s.stage.lights = null;
+    s.surface.light_pool_spread = strip.spread;
+    s.surface.light_pool_roll_deg = 35.0;
+    var rolled: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &rolled);
+    try std.testing.expectEqualSlices(u8, &shot, &rolled);
+    try std.testing.expect(!std.mem.eql(u8, &single, &rolled));
+}
+
+test "Wave 3A: the cyclorama glows with the panel's picture, through crops and crossfades" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    const orange = [4]u8{ 255, 120, 20, 255 };
+    const blue = [4]u8{ 20, 70, 255, 255 };
+    try rig.png("orange.png", orange, orange);
+    try rig.png("blue.png", blue, blue);
+    try rig.png("split.png", orange, blue);
+    const st_orange = [_]stage_mod.UiState{.{ .id = "o", .t_sec = 0.0, .source = "frames/orange.png" }};
+    const st_blue = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/blue.png" }};
+    const st_split = [_]stage_mod.UiState{.{ .id = "s", .t_sec = 0.0, .source = "frames/split.png" }};
+    const st_fade = [_]stage_mod.UiState{
+        st_orange[0],
+        .{ .id = "b", .t_sec = 0.4, .source = "frames/blue.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    var s = flatTestStage("bounce", &FLAT_TEST_CAMERA);
+    s.stage.background_mode = "cyclorama";
+    s.stage.plane_width_m = 0.8;
+    s.states = &st_orange;
+
+    // Red minus blue on the wall above the panel.
+    const warmth = struct {
+        fn f(px: *const W3aRig.Shot) f64 {
+            return w2dMean(px, 160, 160, 6, 0) - w2dMean(px, 160, 160, 6, 2);
+        }
+    }.f;
+    var shot: W3aRig.Shot = undefined;
+    var off: W3aRig.Shot = undefined;
+    const h_null = try rig.shoot(&s, 0.0, &shot);
+    s.stage.screen_bounce = 0.0;
+    const h_off = try rig.shoot(&s, 0.0, &off);
+    try std.testing.expectEqualSlices(u8, &shot, &off);
+    try std.testing.expectEqualSlices(u8, &h_null, &h_off);
+    try std.testing.expect(rig.onlyPlainPrograms());
+
+    s.stage.screen_bounce = 0.8;
+    const h_on = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expect(!std.mem.eql(u8, &h_off, &h_on));
+    const warm = warmth(&shot);
+    try std.testing.expect(warm > warmth(&off) + 10.0);
+    // The panel itself is unchanged.
+    try std.testing.expectApproxEqAbs(w2dMean(&off, 160, 90, 6, 0), w2dMean(&shot, 160, 90, 6, 0), 1.0);
+
+    s.states = &st_blue;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    const cool = warmth(&shot);
+    try std.testing.expect(cool < warmth(&off) - 10.0);
+
+    s.states = &st_fade;
+    _ = try rig.shoot(&s, 0.6, &shot);
+    const mid = warmth(&shot);
+    try std.testing.expect(mid < warm - 5.0 and mid > cool + 5.0);
+
+    // Multi-object stages glow with the first 3D object, limited to its crop and dimmed with it.
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "overlay", .space = "screen", .plane_width_m = 0.05, .states = &st_blue },
+        .{ .id = "panel", .uv_rect = .{ 0.0, 0.0, 0.5, 1.0 }, .plane_width_m = 0.25, .states = &st_split },
+    };
+    s.states = &.{};
+    s.objects = &objs;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    const left = warmth(&shot);
+    try std.testing.expect(left > warmth(&off) + 4.0);
+    objs[1].uv_rect = .{ 0.5, 0.0, 1.0, 1.0 };
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expect(warmth(&shot) < warmth(&off) - 4.0);
+    objs[1].opacity = 0.0;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expectApproxEqAbs(warmth(&off), warmth(&shot), 1.0);
+
+    // No wall, no glow.
+    objs[1].opacity = null;
+    s.stage.background_mode = "void";
+    _ = try rig.shoot(&s, 0.0, &shot);
+    s.stage.screen_bounce = null;
+    _ = try rig.shoot(&s, 0.0, &off);
+    try std.testing.expectEqualSlices(u8, &off, &shot);
+}
+
+test "Wave 3A: lighting settings validate, round-trip, stay out of older stages, and key the optical hash" {
+    const allocator = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    var s = stage_mod.makePreset("light", .macro_reveal);
+    const light = stage_mod.StudioLight{};
+    const Case = struct { want: ?anyerror, lights: []const stage_mod.StudioLight };
+    for ([_]Case{
+        .{ .want = null, .lights = &.{ light, light, light, light } },
+        .{ .want = error.TooManyLights, .lights = &.{ light, light, light, light, light } },
+        .{ .want = error.EmptyLights, .lights = &.{} },
+        .{ .want = error.InvalidLightSpread, .lights = &.{ light, .{ .spread = .{ 0.0, 0.5 } } } },
+        .{ .want = error.InvalidLightSpread, .lights = &.{.{ .spread = .{ 0.5, -0.1 } }} },
+        .{ .want = error.InvalidLightIntensity, .lights = &.{.{ .intensity = -0.1 }} },
+        .{ .want = error.NonFiniteParameter, .lights = &.{.{ .position = .{ 0.0, nan, 0.0 } }} },
+        .{ .want = error.NonFiniteParameter, .lights = &.{.{ .roll_deg = std.math.inf(f32) }} },
+        .{ .want = error.NonFiniteParameter, .lights = &.{.{ .color = .{ nan, 1.0, 1.0 } }} },
+    }) |c| {
+        s.stage.lights = c.lights;
+        if (c.want) |e| try std.testing.expectError(e, s.validate()) else try s.validate();
+    }
+    s.stage.lights = null;
+    for ([_]f32{ -0.01, 2.01 }) |v| {
+        s.stage.screen_bounce = v;
+        try std.testing.expectError(error.InvalidScreenBounce, s.validate());
+    }
+    s.stage.screen_bounce = nan;
+    try std.testing.expectError(error.NonFiniteParameter, s.validate());
+    s.stage.screen_bounce = null;
+    s.surface.light_pool_roll_deg = nan;
+    try std.testing.expectError(error.NonFiniteParameter, s.validate());
+    s.surface.light_pool_roll_deg = null;
+
+    // Older stages never gain the new keys.
+    const old = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(old);
+    for ([_][]const u8{ "cast_shadows", "lights", "light_pool_roll_deg", "screen_bounce" }) |key| {
+        try std.testing.expect(std.mem.find(u8, old, key) == null);
+    }
+
+    var seen: [6][32]u8 = undefined;
+    for (&seen, 0..) |*digest, i| {
+        switch (i) {
+            0 => {},
+            1 => s.stage.cast_shadows = true,
+            2 => s.stage.screen_bounce = 0.8,
+            3 => s.surface.light_pool_roll_deg = -20.0,
+            4 => s.stage.lights = &.{ light, .{ .spread = .{ 0.1, 1.2 }, .intensity = 2.0 } },
+            else => s.stage.lights = &.{ light, .{ .spread = .{ 0.1, 1.2 }, .intensity = 2.0, .roll_deg = 30.0 } },
+        }
+        digest.* = pipe_mod.stageLightingDigest(&s);
+        for (seen[0..i]) |*prev| try std.testing.expect(!std.mem.eql(u8, prev, digest));
+    }
+
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    const first = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(first);
+    var loaded = try stage_mod.loadFromSlice(allocator, first);
+    defer loaded.deinit();
+    const got = loaded.stage();
+    try std.testing.expectEqual(@as(?bool, true), got.stage.cast_shadows);
+    try std.testing.expectEqual(@as(?f32, 0.8), got.stage.screen_bounce);
+    try std.testing.expectEqual(@as(?f32, -20.0), got.surface.light_pool_roll_deg);
+    try std.testing.expectEqualDeep(s.stage.lights.?, got.stage.lights.?);
+    const second = try stage_mod.serializeAlloc(allocator, got);
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings(first, second);
+}

@@ -1627,7 +1627,8 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v10"); // v10: per-object exposure, arc camera moves
+    h.putStr("dolly-seg-cache-v11"); // v11: contact shadows, multi-softbox rig, screen bounce
+    h.putBytes(&pipe_mod.stageLightingDigest(s));
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.

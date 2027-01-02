@@ -16939,3 +16939,264 @@ test "Review R1 B3: a live snapshot right after upsert_object renders the new ob
     const again = try Shot.center(host, &proj, &out, "again.png");
     try std.testing.expectEqualSlices(u8, &after, &again);
 }
+
+// === Review R1 Fix Batch 1 tests ===
+
+const cut_sheet_mod = @import("export/cut_sheet.zig");
+
+fn r1Run(a: std.mem.Allocator, argv: []const []const u8) !void {
+    const res = std.process.run(a, std.testing.io, .{ .argv = argv }) catch |err| return skipIfToolMissing(err);
+    try std.testing.expect(res.term == .exited and res.term.exited == 0);
+}
+
+test "Review R1: a film that misses a cue is published on request, and the Studio export offers it with its checks" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    const film = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "film.mp4" });
+    const manifest = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "manifest.json" });
+    const opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film, .manifest_path = manifest, .dof_taps = 4, .publish_on_verify_fail = true };
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(allocator, opts));
+    try std.testing.expectEqual(480, (try video_source.probeVideo(a, film)).width);
+    // The manifest describes the published film and says it failed.
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, manifest), .{})).object;
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(film), .lower), root.get("output").?.object.get("sha256").?.string);
+    const verification = root.get("verification").?.object;
+    try std.testing.expect(verification.get("ran").?.bool and !verification.get("passed").?.bool);
+
+    // Stands in for `dolly render`: leaves that film and report behind only when asked to publish.
+    const stub = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "fake-dolly.sh" });
+    try safe_fs.writeFileAtomicNoSymlink(stub,
+        \\#!/bin/sh
+        \\root="$2"; keep=0
+        \\while [ $# -gt 0 ]; do
+        \\  case "$1" in --out) out="$2"; shift ;; --publish-on-verify-fail) keep=1 ;; esac
+        \\  shift
+        \\done
+        \\cp "$root/verify-cues.json" "$root/out/verify-cues.json"
+        \\[ $keep = 1 ] && cp "$root/film.mp4" "$out"
+        \\exit 1
+        \\
+    );
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(try a.dupeSentinel(u8, stub, 0), 0o755));
+    var job = export_job.ExportJob.init(allocator);
+    defer job.deinit();
+    job.renderer_exe = stub;
+    try job.start(proj.dir_path, "studio.mp4", try wave3cRead(a, proj.stage_path));
+    while (!job.poll()) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    try std.testing.expectEqual(export_job.Phase.done, job.getPhase());
+    try std.testing.expect(job.result.has_report and !job.result.all_passed);
+    try std.testing.expectEqual(1, job.result.cue_count);
+    try std.testing.expect(!job.result.cues[0].passed);
+    try std.testing.expectEqualStrings("beat", job.result.cues[0].id());
+    try std.testing.expectEqualSlices(u8, &(try wsrSha256File(film)), &(try wsrSha256File(job.out_path.?)));
+}
+
+test "Review R1: no export output may overwrite the stage, its media or a remux source" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = stage_mod.makePreset("collide", .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.states = &.{ .{ .id = "a", .source = "frames/a.png", .t_sec = 0 }, .{ .id = "f", .source = "frames/frame_000000.png", .t_sec = 1 } };
+    s.surface.mask = "frames/mask.png";
+    s.film.lut_path = "look.cube";
+    s.audio = .{ .path = "bed.wav" };
+    s.cues = &.{};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const io = std.testing.io;
+    try proj.tmp.dir.createDir(io, "frames", .default_dir);
+    try proj.tmp.dir.symLink(io, "frames", "alias", .{});
+    const inputs = [_][]const u8{ "frames/a.png", "frames/frame_000000.png", "frames/mask.png", "look.cube", "bed.wav", "snapshot.json", "source.mp4" };
+    for (inputs) |name| try proj.tmp.dir.writeFile(io, .{ .sub_path = name, .data = if (std.mem.eql(u8, name, "snapshot.json")) try wave3cRead(a, proj.stage_path) else name });
+    const stage_before = try wave3cRead(a, proj.stage_path);
+    const root = proj.dir_path;
+    const film = try std.Io.Dir.path.join(a, &.{ root, "out", "film.mp4" });
+    const snapshot = try std.Io.Dir.path.join(a, &.{ root, "snapshot.json" });
+
+    for (inputs[0..6] ++ [_][]const u8{ "stage.json", "frames/../stage.json", "alias/a.png" }) |name| {
+        const target = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
+        const base = render_4k.RenderOptions{ .project_dir = root, .out_path = film, .stage_path = snapshot, .dof_taps = 4 };
+        var out = base;
+        out.out_path = target;
+        var still = out;
+        still.still_frame = 0;
+        var manifest = base;
+        manifest.manifest_path = target;
+        var report = base;
+        report.verify_report_path = target;
+        for ([_]render_4k.RenderOptions{ out, still, manifest, report }) |opts|
+            try std.testing.expectError(error.OutputPathCollision, render_4k.run(allocator, opts));
+    }
+    // A sequence replaces `frame_DDDDDD.png`, here a source.
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(allocator, .{
+        .project_dir = root,
+        .out_path = try std.Io.Dir.path.join(a, &.{ root, "frames" }),
+        .codec = .png_seq,
+    }));
+    // Only the film may replace the clip it was remuxed from.
+    const source = try std.Io.Dir.path.join(a, &.{ root, "source.mp4" });
+    try std.testing.expectError(error.OutputPathCollision, render_4k.remuxAudioWithOptions(allocator, source, .{ .project_dir = root, .out_path = film, .manifest_path = source }));
+    try std.testing.expectError(error.OutputPathCollision, render_4k.remuxAudioWithOptions(allocator, source, .{ .project_dir = root, .out_path = film, .verify_report_path = source }));
+
+    try std.testing.expectEqualStrings(stage_before, try wave3cRead(a, proj.stage_path));
+    for (inputs) |name| if (!std.mem.eql(u8, name, "snapshot.json"))
+        try std.testing.expectEqualStrings(name, try proj.tmp.dir.readFileAlloc(io, name, a, .limited(1024)));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(io, "out", .{}));
+}
+
+test "Review R1: a PNG sequence may still go into a folder that holds other sources" {
+    const allocator = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = proj.dir_path, .codec = .png_seq, .width = 160, .height = 90, .dof_taps = 4 });
+    _ = try proj.tmp.dir.statFile(std.testing.io, "frame_000005.png", .{});
+}
+
+test "Review R1: saveAtomic never replaces a project with a stage too big to reopen" {
+    const allocator = std.testing.allocator;
+    var s = stage_mod.makePreset("", .macro_reveal);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const empty = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(empty);
+    const name = try allocator.alloc(u8, stage_mod.MAX_STAGE_JSON_BYTES - empty.len);
+    defer allocator.free(name);
+    @memset(name, 'n');
+
+    // The largest stage that saves also loads.
+    s.meta.name = name[1..];
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    loaded.deinit();
+    const before = try wsrSha256File(proj.stage_path);
+
+    s.meta.name = name;
+    try std.testing.expectError(error.StageTooLarge, stage_mod.saveAtomic(allocator, proj.stage_path, &s));
+    try std.testing.expectEqualSlices(u8, &before, &(try wsrSha256File(proj.stage_path)));
+}
+
+test "Review R1: single-plane stages reject focus and anchors that name an object" {
+    var s = stage_mod.makePreset("dangling", .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    try s.validate();
+    s.lens.focus_object = "ghost";
+    try std.testing.expectError(error.UnknownFocusObject, s.validate());
+    s.lens.focus_object = null;
+    var kfs = [_]stage_mod.Keyframe{FLAT_TEST_CAMERA[0]};
+    kfs[0].overrides = .{ .focus_object = "ghost" };
+    const keyframes = s.keyframes;
+    s.keyframes = &kfs;
+    try std.testing.expectError(error.UnknownFocusObject, s.validate());
+    s.keyframes = keyframes;
+    s.anchors = &.{.{ .id = "cta", .object_id = "ghost", .uv_bounds = .{ 0.1, 0.1, 0.2, 0.2 } }};
+    try std.testing.expectError(error.UnknownAnchorObject, s.validate());
+    s.anchors = &.{.{ .id = "cta", .uv_bounds = .{ 0.1, 0.1, 0.2, 0.2 } }};
+    try s.validate();
+}
+
+test "Review R1: a remux manifest describes the delivered stream, not the flags or the stage" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = flatTestStage("remux", &FLAT_TEST_CAMERA);
+    s.cues = &.{};
+    s.states = &.{.{ .id = "a", .source = "a.png", .t_sec = 0 }};
+    s.audio = .{ .path = "bed.wav" };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const at = struct {
+        fn at(arena_a: std.mem.Allocator, p: *const TestProject, name: []const u8) ![]const u8 {
+            return std.Io.Dir.path.join(arena_a, &.{ p.dir_path, name });
+        }
+    }.at;
+    try writeSolidTestPng(allocator, try at(a, &proj, "a.png"), 96, 54, .{ 200, 110, 180, 255 });
+    const bed = try audio_wav.StereoBuffer.initZero(a, 48000);
+    try audio_wav.writeWavF32(a, try at(a, &proj, "bed.wav"), &bed);
+    const manifest = try at(a, &proj, "manifest.json");
+    const source = try at(a, &proj, "source.mp4");
+    try r1Run(a, &.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30000/1001", "-frames:v", "20", "-c:v", "mpeg4", source });
+    _ = try render_4k.remuxAudioWithOptions(allocator, source, .{
+        .project_dir = proj.dir_path,
+        .out_path = try at(a, &proj, "film.mp4"),
+        .manifest_path = manifest,
+        .verify_cues = false,
+    });
+    const settings = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, manifest), .{})).object.get("settings").?.object;
+    try std.testing.expect(settings.get("remux").?.bool);
+    try std.testing.expectEqualStrings("mpeg4", settings.get("codec").?.string);
+    try std.testing.expectEqual(160, settings.get("width").?.integer);
+    try std.testing.expectEqual(90, settings.get("height").?.integer);
+    try std.testing.expectApproxEqAbs(30000.0 / 1001.0, try jsonFloat(settings.get("fps").?), 1e-3);
+    try std.testing.expectEqual(20, settings.get("frame_end").?.integer);
+    try std.testing.expect(settings.get("dof_taps").? == .null);
+}
+
+test "Review R1: cut sheet measures CoC on the front object, not the z=0 plane" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    egl.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = flatTestStage("lifted", &FLAT_TEST_CAMERA);
+    s.cues = &.{};
+    s.lens.aperture_fstop = 1.4;
+    const still = [_]stage_mod.UiState{.{ .id = "a", .source = "a.png", .t_sec = 0 }};
+    s.objects = &.{
+        .{ .id = "page", .states = &still },
+        .{ .id = "card", .states = &still, .pose = .{ .position = .{ 0, 0, 0.5 } } },
+    };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const png = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "a.png" });
+    try writeSolidTestPng(allocator, png, 96, 54, .{ 200, 110, 180, 255 });
+    const report = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.json" });
+    var coc: [2]f64 = undefined;
+    for ([_][]const u8{ "card", "page" }, &coc) |focus, *out| {
+        s.lens.focus_object = focus;
+        s.lens.focus_point_uv = .{ 0.5, 0.5 };
+        try cut_sheet_mod.renderCutSheet(allocator, proj.dir_path, &s, .{
+            .out_path = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.png" }),
+            .report_path = report,
+            .max_tiles = 1,
+            .tile_width = 160,
+            .tile_height = 90,
+            .dof_taps = 4,
+        });
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, report), .{})).object;
+        out.* = try jsonFloat(root.get("tiles").?.array.items[0].object.get("center_coc_px").?);
+    }
+    // In focus on the card; the card is well in front of focus on the page behind it.
+    try std.testing.expectApproxEqAbs(0.0, coc[0], 0.05);
+    try std.testing.expect(coc[1] < -1.0);
+}
+
+test "Review R1: validate reports later problems after a bad LUT" {
+    var s = stage_mod.makePreset("bad-lut", .macro_reveal);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.states = &.{.{ .id = "a", .source = "a.png", .t_sec = 0 }};
+    s.film.lut_path = "bad.cube";
+    s.audio = .{ .path = "gone.wav" };
+    s.cues = &.{.{ .id = "late", .kind = "state_cut", .t_sec = s.meta.duration_sec + 1, .expect = .{ .state_id = "nope" } }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const png = try proj.path(&.{"a.png"});
+    defer std.testing.allocator.free(png);
+    try writeSolidTestPng(std.testing.allocator, png, 16, 9, .{ 1, 2, 3, 255 });
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.cube", .data = "not a lut" });
+    var report = try W2dReport.run(proj.dir_path, false);
+    defer report.parsed.deinit();
+    try report.expect(&.{
+        "error invalid_lut film.lut_path",
+        "error missing_asset audio.path",
+        "error unresolved_state_id cues[0].expect.state_id",
+        "warning cues_past_end cues",
+    });
+}

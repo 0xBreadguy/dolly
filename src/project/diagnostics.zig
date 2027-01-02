@@ -168,6 +168,18 @@ const Validator = struct {
         try self.add(p.severity, p.code, path, "{s}", .{p.message});
     }
 
+    fn checkLut(self: *Validator, rel: []const u8) !void {
+        const path = "film.lut_path";
+        if (try self.fileProblem(rel)) |p| return self.add(p.severity, p.code, path, "{s}", .{p.message});
+        const raw = lut_mod.readProjectFile(self.arena, self.project_dir, rel) catch |err| {
+            return self.add(.@"error", "invalid_lut", path, "can't read LUT {s} ({s})", .{ rel, @errorName(err) });
+        };
+        var cube = lut_mod.parse(self.arena, raw) catch |err| {
+            return self.add(.@"error", "invalid_lut", path, "invalid .cube LUT {s} ({s})", .{ rel, @errorName(err) });
+        };
+        cube.deinit(self.arena);
+    }
+
     /// Checks a WAV the mixer reads directly: 48 kHz, mono or stereo, in a sample format it decodes.
     fn checkWav(self: *Validator, rel: []const u8, path: []const u8) !void {
         if (try self.fileProblem(rel)) |p| return self.add(p.severity, p.code, path, "{s}", .{p.message});
@@ -280,21 +292,7 @@ const Validator = struct {
         if (s.surface.mask) |m| {
             if (base_mask_used) try self.checkMask(m, "surface.mask");
         }
-        if (s.film.lut_path) |lp| {
-            if (try self.fileProblem(lp)) |p| {
-                try self.add(p.severity, p.code, "film.lut_path", "{s}", .{p.message});
-            } else {
-                const raw = lut_mod.readProjectFile(self.arena, self.project_dir, lp) catch |err| {
-                    try self.add(.@"error", "invalid_lut", "film.lut_path", "can't read LUT {s} ({s})", .{ lp, @errorName(err) });
-                    return;
-                };
-                var cube = lut_mod.parse(self.arena, raw) catch |err| {
-                    try self.add(.@"error", "invalid_lut", "film.lut_path", "invalid .cube LUT {s} ({s})", .{ lp, @errorName(err) });
-                    return;
-                };
-                cube.deinit(self.arena);
-            }
-        }
+        if (s.film.lut_path) |lp| try self.checkLut(lp);
         if (s.audio) |*aud| try self.checkAudio(aud);
         try self.checkCues(s);
         try self.checkPastEnd(s);
@@ -303,7 +301,7 @@ const Validator = struct {
     /// Parses `stage.json` like `stage.loadFromSlice`, but says where the JSON is wrong.
     fn loadStage(self: *Validator) !?stage_mod.Stage {
         const full = try self.fullPath("stage.json");
-        const data = std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), full, self.arena, .limited(8 * 1024 * 1024)) catch |err| {
+        const data = std.Io.Dir.cwd().readFileAlloc(safe_fs.defaultIo(), full, self.arena, .limited(stage_mod.MAX_STAGE_JSON_BYTES)) catch |err| {
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.FileNotFound, error.NotDir => try self.add(.@"error", "stage_not_found", "stage.json", "no Dolly project at {s}", .{self.project_dir}),

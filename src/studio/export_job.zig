@@ -142,6 +142,8 @@ pub const ExportJob = struct {
     worker_finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     thread: ?std.Thread = null,
+    /// Program to run instead of this executable. Tests set it, because their own isn't `dolly`.
+    renderer_exe: ?[]const u8 = null,
 
     // Owned paths for the running or last export.
     project_dir: ?[]u8 = null,
@@ -430,13 +432,14 @@ pub const ExportJob = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const exe = try std.process.executablePathAlloc(io, a);
+        const exe = self.renderer_exe orelse try std.process.executablePathAlloc(io, a);
         const argv = [_][]const u8{
             exe,                "render",
             self.project_dir.?, "--4k",
             "--out",            self.tmp_path.?,
             "--stage-file",     self.snapshot_path.?,
-            "--progress",
+            // `--out` is private to this job, so a film that misses a cue can still be offered.
+            "--progress",       "--publish-on-verify-fail",
         };
 
         var child = try std.process.spawn(io, .{

@@ -5,6 +5,7 @@ pub const SCHEMA_VERSION = "0.1";
 pub const SCHEMA_VERSION_V2 = "0.2";
 pub const SCHEMA_VERSION_V3 = "0.3";
 pub const SCHEMA_VERSION_V4 = "0.4";
+pub const SCHEMA_VERSION_V5 = "0.5";
 pub const MAX_OBJECTS: usize = 256;
 
 /// Upper bound for `UiState.rate` (clip playback speed multiplier).
@@ -124,6 +125,84 @@ pub const BloomScaleMode = enum {
         return error.InvalidBloomScaleMode;
     }
 };
+
+/// v0.5: the space a focus pull is interpolated in.
+pub const FocusInterp = enum {
+    /// Linear in distance.
+    meters,
+    /// Linear in `1/distance`, like turning a real lens barrel: blur changes evenly through the pull.
+    diopter,
+
+    pub fn fromString(s: []const u8) !FocusInterp {
+        if (std.mem.eql(u8, s, "meters")) return .meters;
+        if (std.mem.eql(u8, s, "diopter")) return .diopter;
+        return error.InvalidFocusInterp;
+    }
+
+    pub fn toString(self: FocusInterp) []const u8 {
+        return switch (self) {
+            .meters => "meters",
+            .diopter => "diopter",
+        };
+    }
+};
+
+/// v0.5: how the highlight shoulder compresses bright colors.
+pub const ShoulderMode = enum {
+    /// Each RGB channel on its own, so very bright colors drift towards white.
+    channel,
+    /// All channels together, keeping their hue.
+    hue_preserving,
+
+    pub fn fromString(s: []const u8) !ShoulderMode {
+        if (std.mem.eql(u8, s, "channel")) return .channel;
+        if (std.mem.eql(u8, s, "hue_preserving")) return .hue_preserving;
+        return error.InvalidShoulderMode;
+    }
+
+    pub fn toString(self: ShoulderMode) []const u8 {
+        return switch (self) {
+            .channel => "channel",
+            .hue_preserving => "hue_preserving",
+        };
+    }
+};
+
+/// v0.5: transfer function of the delivered picture.
+pub const HdrTransfer = enum {
+    sdr,
+    pq,
+    hlg,
+
+    pub fn fromString(s: []const u8) !HdrTransfer {
+        if (std.mem.eql(u8, s, "sdr")) return .sdr;
+        if (std.mem.eql(u8, s, "pq")) return .pq;
+        if (std.mem.eql(u8, s, "hlg")) return .hlg;
+        return error.InvalidHdrTransfer;
+    }
+
+    pub fn toString(self: HdrTransfer) []const u8 {
+        return switch (self) {
+            .sdr => "sdr",
+            .pq => "pq",
+            .hlg => "hlg",
+        };
+    }
+};
+
+/// Finite and inside `[lo, hi]`, for optional fields where `null` means unset.
+fn validateOptRange(v: ?f32, lo: f32, hi: f32, err: anytype) (error{NonFiniteParameter} || @TypeOf(err))!void {
+    const x = v orelse return;
+    if (!std.math.isFinite(x)) return error.NonFiniteParameter;
+    if (x < lo or x > hi) return err;
+}
+
+/// v0.5: a `[t0, t1]` slice of a segment with `0 <= t0 < t1 <= 1`.
+fn validateFocusWindow(window: ?[2]f32) !void {
+    const fw = window orelse return;
+    if (!std.math.isFinite(fw[0]) or !std.math.isFinite(fw[1])) return error.NonFiniteParameter;
+    if (fw[0] < 0.0 or fw[1] > 1.0 or fw[0] >= fw[1]) return error.InvalidFocusWindow;
+}
 
 pub const TransitionKind = enum {
     cut,
@@ -484,6 +563,84 @@ pub const LensSettings = struct {
     /// (matches `max_coc_px * (1 + |axial_ca|)`). Omitted when unset/0 so default stages
     /// remain byte-identical and zero-cost.
     overscan_px: ?OverscanSpec = null,
+    /// v0.5: part `[t0, t1]` of every keyframe segment in which focus pulls happen (`0..1`), so focus
+    /// can land before the camera does. A keyframe's own `focus_window` wins.
+    focus_window: ?[2]f32 = null,
+    /// v0.5: `"meters"` (default) or `"diopter"`; see `FocusInterp`.
+    focus_interp: ?[]const u8 = null,
+    /// v0.5: seeded handheld camera drift, `0` (locked off, the default) to `1`.
+    handheld_amount: ?f32 = null,
+    /// v0.5: base frequency of the handheld drift in Hz, `0.1` to `4`.
+    handheld_freq_hz: ?f32 = null,
+    /// v0.5: tilt `[pitch_deg, yaw_deg]` of the plane of focus, each `[-30, 30]`.
+    tilt_deg: ?[2]f32 = null,
+    /// v0.5: how far the plane of focus turns to lie along the focused panel, `0` to `1`.
+    tilt_align_object: ?f32 = null,
+    /// v0.5: horizontal/vertical stretch of out-of-focus highlights, `0.5` to `2`.
+    bokeh_anamorphic: ?f32 = null,
+    /// v0.5: aperture blades: `0` (round, the default) or `5` to `9`.
+    iris_blades: ?u32 = null,
+    /// v0.5: turn of the bladed aperture, `[-180, 180]`.
+    iris_rotation_deg: ?f32 = null,
+    /// v0.5: mechanical vignetting of the blur discs towards the frame edges, `0` to `1`.
+    cats_eye: ?f32 = null,
+
+    pub const DEFAULT_HANDHELD_FREQ_HZ: f32 = 0.45;
+
+    pub fn effectiveFocusInterp(self: LensSettings) FocusInterp {
+        return FocusInterp.fromString(self.focus_interp orelse return .meters) catch .meters;
+    }
+
+    pub fn effectiveHandheldAmount(self: LensSettings) f32 {
+        const v = self.handheld_amount orelse return 0.0;
+        return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 1.0) else 0.0;
+    }
+
+    pub fn effectiveHandheldFreqHz(self: LensSettings) f32 {
+        const v = self.handheld_freq_hz orelse return DEFAULT_HANDHELD_FREQ_HZ;
+        return if (std.math.isFinite(v)) std.math.clamp(v, 0.1, 4.0) else DEFAULT_HANDHELD_FREQ_HZ;
+    }
+
+    pub fn effectiveTiltDeg(self: LensSettings) [2]f32 {
+        return self.tilt_deg orelse .{ 0.0, 0.0 };
+    }
+
+    pub fn effectiveTiltAlignObject(self: LensSettings) f32 {
+        return self.tilt_align_object orelse 0.0;
+    }
+
+    pub fn effectiveBokehAnamorphic(self: LensSettings) f32 {
+        return self.bokeh_anamorphic orelse 1.0;
+    }
+
+    pub fn effectiveIrisBlades(self: LensSettings) u32 {
+        return self.iris_blades orelse 0;
+    }
+
+    pub fn effectiveIrisRotationDeg(self: LensSettings) f32 {
+        return self.iris_rotation_deg orelse 0.0;
+    }
+
+    pub fn effectiveCatsEye(self: LensSettings) f32 {
+        return self.cats_eye orelse 0.0;
+    }
+
+    fn validateV5(self: *const LensSettings) !void {
+        try validateFocusWindow(self.focus_window);
+        if (self.focus_interp) |m| _ = try FocusInterp.fromString(m);
+        try validateOptRange(self.handheld_amount, 0.0, 1.0, error.InvalidHandheldAmount);
+        try validateOptRange(self.handheld_freq_hz, 0.1, 4.0, error.InvalidHandheldFreq);
+        if (self.tilt_deg) |tilt| {
+            for (tilt) |v| try validateOptRange(v, -30.0, 30.0, error.InvalidLensTilt);
+        }
+        try validateOptRange(self.tilt_align_object, 0.0, 1.0, error.InvalidTiltAlign);
+        try validateOptRange(self.bokeh_anamorphic, 0.5, 2.0, error.InvalidBokehAnamorphic);
+        if (self.iris_blades) |n| {
+            if (n != 0 and (n < 5 or n > 9)) return error.InvalidIrisBlades;
+        }
+        try validateOptRange(self.iris_rotation_deg, -180.0, 180.0, error.InvalidIrisRotation);
+        try validateOptRange(self.cats_eye, 0.0, 1.0, error.InvalidCatsEye);
+    }
 
     /// Effective overscan margin in 1080p height-scaled pixels (`0` when unset or `0`).
     pub fn effectiveOverscan1080p(self: LensSettings, axial_ca: f32) f32 {
@@ -554,6 +711,32 @@ pub const FilmSettings = struct {
     lut_path: ?[]const u8 = null,
     /// v0.4: blend between the ungraded (`0`) and the LUT-graded picture (`1`, the default).
     lut_strength: ?f32 = null,
+    /// v0.5: `"channel"` (default) or `"hue_preserving"`; see `ShoulderMode`.
+    shoulder_mode: ?[]const u8 = null,
+    /// v0.5: `"sdr"` (default), `"pq"` or `"hlg"`; see `HdrTransfer`.
+    hdr_transfer: ?[]const u8 = null,
+    /// v0.5: brightness of SDR white in an HDR delivery, `80` to `400` nits.
+    hdr_paper_white_nits: ?f32 = null,
+
+    pub const DEFAULT_HDR_PAPER_WHITE_NITS: f32 = 203.0;
+
+    pub fn effectiveShoulderMode(self: FilmSettings) ShoulderMode {
+        return ShoulderMode.fromString(self.shoulder_mode orelse return .channel) catch .channel;
+    }
+
+    pub fn effectiveHdrTransfer(self: FilmSettings) HdrTransfer {
+        return HdrTransfer.fromString(self.hdr_transfer orelse return .sdr) catch .sdr;
+    }
+
+    pub fn effectiveHdrPaperWhiteNits(self: FilmSettings) f32 {
+        return self.hdr_paper_white_nits orelse DEFAULT_HDR_PAPER_WHITE_NITS;
+    }
+
+    fn validateV5(self: *const FilmSettings) !void {
+        if (self.shoulder_mode) |m| _ = try ShoulderMode.fromString(m);
+        if (self.hdr_transfer) |m| _ = try HdrTransfer.fromString(m);
+        try validateOptRange(self.hdr_paper_white_nits, 80.0, 400.0, error.InvalidHdrPaperWhite);
+    }
 
     pub fn effectiveBloomScaleMode(self: FilmSettings) BloomScaleMode {
         return BloomScaleMode.fromString(self.bloom_scale_mode orelse return .texel) catch .texel;
@@ -623,6 +806,10 @@ pub const CameraPose = struct {
     /// v0.4: `true` orbits into this keyframe: the camera swings around the moving target by the
     /// shortest angle instead of cutting straight across. Ignored on `hold` cuts.
     arc: ?bool = null,
+    /// v0.5: `true` moves through this keyframe without stopping: position and target follow a
+    /// smooth curve whose speed carries over from the previous segment to the next. Needs a moving
+    /// segment on both sides; no effect at the ends of a shot or next to an `arc` move.
+    through: ?bool = null,
 };
 
 pub const KeyframeOverrides = struct {
@@ -642,6 +829,11 @@ pub const KeyframeOverrides = struct {
     axial_ca: ?f32 = null,
     /// v0.4: racks focus onto this `StageObject.id`; carried forward like `focus_point_uv`.
     focus_object: ?[]const u8 = null,
+    /// v0.5: key softbox color and size.
+    light_pool_color: ?[3]f32 = null,
+    light_pool_spread: ?[2]f32 = null,
+    /// v0.5: replaces `lens.focus_window` on the segment that arrives at this keyframe.
+    focus_window: ?[2]f32 = null,
 };
 
 /// Fields a `NamedLook` shares with `KeyframeOverrides` (same names and types in both).
@@ -649,6 +841,7 @@ const LOOK_FIELDS = .{
     "aperture_fstop",    "exposure_ev",        "light_pool_intensity", "light_pool_pos",
     "background_color",  "cyclorama_inner",    "cyclorama_outer",      "bloom_intensity",
     "subpixel_strength", "glass_reflectivity", "chromatic_aberration", "axial_ca",
+    "light_pool_color",  "light_pool_spread",
 };
 
 /// v0.4: a reusable grade/lighting preset that keyframes reference by id (`Keyframe.look`).
@@ -667,6 +860,9 @@ pub const NamedLook = struct {
     glass_reflectivity: ?f32 = null,
     chromatic_aberration: ?f32 = null,
     axial_ca: ?f32 = null,
+    /// v0.5: key softbox color and size.
+    light_pool_color: ?[3]f32 = null,
+    light_pool_spread: ?[2]f32 = null,
 };
 
 pub const Keyframe = struct {
@@ -1119,6 +1315,7 @@ pub const Stage = struct {
     }
 
     fn schemaVersionRank(v: []const u8) u8 {
+        if (std.mem.eql(u8, v, SCHEMA_VERSION_V5)) return 5;
         if (std.mem.eql(u8, v, SCHEMA_VERSION_V4)) return 4;
         if (std.mem.eql(u8, v, SCHEMA_VERSION_V3)) return 3;
         if (std.mem.eql(u8, v, SCHEMA_VERSION_V2)) return 2;
@@ -1131,6 +1328,32 @@ pub const Stage = struct {
         if (schemaVersionRank(self.schema_version) < schemaVersionRank(min_version)) {
             self.schema_version = min_version;
         }
+    }
+
+    /// True when any field that only schema v0.5 defines is set.
+    pub fn usesV5Fields(self: *const Stage) bool {
+        const lens = &self.lens;
+        if (lens.focus_window != null or lens.focus_interp != null or lens.handheld_amount != null or
+            lens.handheld_freq_hz != null or lens.tilt_deg != null or lens.tilt_align_object != null or
+            lens.bokeh_anamorphic != null or lens.iris_blades != null or lens.iris_rotation_deg != null or
+            lens.cats_eye != null) return true;
+        const film = &self.film;
+        if (film.shoulder_mode != null or film.hdr_transfer != null or film.hdr_paper_white_nits != null) return true;
+        for (self.looks orelse &.{}) |*lk| {
+            if (lk.light_pool_color != null or lk.light_pool_spread != null) return true;
+        }
+        for (self.keyframes) |*kf| {
+            if (kf.camera.through != null) return true;
+            const ov = kf.overrides orelse continue;
+            if (ov.light_pool_color != null or ov.light_pool_spread != null or ov.focus_window != null) return true;
+        }
+        return false;
+    }
+
+    /// Promotes to v0.5 when the stage uses a v0.5 field, and otherwise leaves the version alone.
+    /// Call it after an edit, never on load or on a plain save.
+    pub fn ensureV5(self: *Stage) void {
+        if (self.usesV5Fields()) self.promoteSchemaVersion(SCHEMA_VERSION_V5);
     }
 
     fn isFiniteVec2(v: [2]f32) bool {
@@ -1220,13 +1443,23 @@ pub const Stage = struct {
         if (self.objects.?[idx].effectiveSpace() == .screen) return error.FocusObjectIsScreenSpace;
     }
 
-    /// Shared finite check for `NamedLook` and the same fields of `KeyframeOverrides`.
+    /// Shared check for `NamedLook` and the same fields of `KeyframeOverrides`.
     fn validateLookFields(v: anytype) !void {
         inline for (LOOK_FIELDS) |name| {
             if (@field(v, name)) |val| {
-                const ok = if (@TypeOf(val) == [3]f32) isFiniteVec3(val) else std.math.isFinite(val);
+                const ok = switch (@TypeOf(val)) {
+                    [3]f32 => isFiniteVec3(val),
+                    [2]f32 => isFiniteVec2(val),
+                    else => std.math.isFinite(val),
+                };
                 if (!ok) return error.NonFiniteParameter;
             }
+        }
+        if (v.light_pool_color) |c| {
+            if (c[0] < 0.0 or c[1] < 0.0 or c[2] < 0.0) return error.InvalidLightColor;
+        }
+        if (v.light_pool_spread) |sp| {
+            if (sp[0] <= 0.0 or sp[1] <= 0.0) return error.InvalidLightSpread;
         }
     }
 
@@ -1277,7 +1510,8 @@ pub const Stage = struct {
         if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION) and
             !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2) and
             !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V3) and
-            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V4))
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V4) and
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V5))
         {
             return error.UnsupportedSchemaVersion;
         }
@@ -1311,6 +1545,8 @@ pub const Stage = struct {
         try self.stage.validateLighting();
         try validateSlab(self.stage.thickness_mm, self.stage.glass_depth_mm);
         try self.film.validateV4();
+        try self.film.validateV5();
+        try self.lens.validateV5();
         if (self.film.shutter_angle_deg) |angle| {
             if (angle < 0.0 or angle > 360.0) return error.InvalidShutterAngle;
         }
@@ -1436,6 +1672,7 @@ pub const Stage = struct {
                 if (ov.focus_point_uv) |uv| if (!isFiniteVec2(uv)) return error.NonFiniteParameter;
                 try validateLookFields(ov);
                 try self.validateFocusObject(ov.focus_object);
+                try validateFocusWindow(ov.focus_window);
             }
         }
         for (self.cues) |cue| {

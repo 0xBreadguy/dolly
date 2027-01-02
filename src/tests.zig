@@ -12707,7 +12707,7 @@ test "v0.6: schema v0.4 rejects malformed fields and dangling references" {
     const allocator = std.testing.allocator;
     const Case = struct { find: []const u8, put: []const u8, err: anyerror };
     for ([_]Case{
-        .{ .find = "\"0.4\"", .put = "\"0.5\"", .err = error.UnsupportedSchemaVersion },
+        .{ .find = "\"0.4\"", .put = "\"0.6\"", .err = error.UnsupportedSchemaVersion },
         .{ .find = "\"in_sec\": 1.5", .put = "\"in_sec\": -0.1", .err = error.InvalidStateInSec },
         .{ .find = "\"rate\": 0.5", .put = "\"rate\": 0", .err = error.InvalidStateRate },
         .{ .find = "\"rate\": 0.5", .put = "\"rate\": 16.5", .err = error.InvalidStateRate },
@@ -17790,4 +17790,453 @@ test "OTIO: escaped relative and file URLs, explicit legacy bed, and protected o
     opts.out_path = video;
     try std.testing.expectError(error.OutputPathCollision, otio.exportOtio(a, proj.dir_path, &s, opts));
     try std.testing.expectEqualStrings("original", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, video, scratch, .limited(65536)));
+}
+
+// ---------------------------------------------------------------------------
+// v0.7 Wave 1A: schema v0.5, camera and focus feel
+// ---------------------------------------------------------------------------
+
+/// Every v0.5 field once, at a value its validator accepts.
+const V5_STAGE_JSON =
+    \\{
+    \\  "schema_version": "0.5",
+    \\  "meta": { "name": "feel", "fps": 60, "duration_sec": 2, "resolution": [1280, 720], "seed": 7 },
+    \\  "lens": {
+    \\    "focus_window": [0.1, 0.6], "focus_interp": "diopter", "handheld_amount": 0.5, "handheld_freq_hz": 0.8,
+    \\    "tilt_deg": [5, -12.5], "tilt_align_object": 0.75, "bokeh_anamorphic": 1.33, "iris_blades": 7,
+    \\    "iris_rotation_deg": 15, "cats_eye": 0.4
+    \\  },
+    \\  "film": { "shoulder_mode": "hue_preserving", "hdr_transfer": "pq", "hdr_paper_white_nits": 250 },
+    \\  "states": [{ "id": "a", "t_sec": 0, "source": "frames/a.png" }],
+    \\  "looks": [{ "id": "warm", "light_pool_color": [1, 0.5, 0.25], "light_pool_spread": [0.3, 0.2] }],
+    \\  "keyframes": [
+    \\    { "id": "k0", "t_sec": 0, "camera": { "position": [0, 0, 2], "target": [0, 0, 0] }, "look": "warm" },
+    \\    { "id": "k1", "t_sec": 1, "camera": { "position": [1, 0, 2], "target": [0, 0, 0], "through": true },
+    \\      "overrides": { "light_pool_color": [0, 1, 2], "light_pool_spread": [0.9, 0.8], "focus_window": [0, 0.5] } },
+    \\    { "id": "k2", "t_sec": 2, "camera": { "position": [2, 0, 2], "target": [0, 0, 0] } }
+    \\  ]
+    \\}
+;
+
+test "v0.7: schema v0.5 round-trips, rejects bad values, and leaves older stages alone" {
+    const allocator = std.testing.allocator;
+
+    var loaded = try stage_mod.loadFromSlice(allocator, V5_STAGE_JSON);
+    defer loaded.deinit();
+    const s = loaded.stage();
+    const json1 = try stage_mod.serializeAlloc(allocator, s);
+    defer allocator.free(json1);
+    var again = try stage_mod.loadFromSlice(allocator, json1);
+    defer again.deinit();
+    const json2 = try stage_mod.serializeAlloc(allocator, again.stage());
+    defer allocator.free(json2);
+    try std.testing.expectEqualStrings(json1, json2);
+
+    const lens = again.stage().lens;
+    try std.testing.expectEqual([2]f32{ 0.1, 0.6 }, lens.focus_window.?);
+    try std.testing.expectEqual(stage_mod.FocusInterp.diopter, lens.effectiveFocusInterp());
+    try std.testing.expectEqual(@as(f32, 0.5), lens.effectiveHandheldAmount());
+    try std.testing.expectEqual(@as(f32, 0.8), lens.effectiveHandheldFreqHz());
+    try std.testing.expectEqual([2]f32{ 5.0, -12.5 }, lens.effectiveTiltDeg());
+    try std.testing.expectEqual(@as(f32, 0.75), lens.effectiveTiltAlignObject());
+    try std.testing.expectEqual(@as(f32, 1.33), lens.effectiveBokehAnamorphic());
+    try std.testing.expectEqual(@as(u32, 7), lens.effectiveIrisBlades());
+    try std.testing.expectEqual(@as(f32, 15.0), lens.effectiveIrisRotationDeg());
+    try std.testing.expectEqual(@as(f32, 0.4), lens.effectiveCatsEye());
+    const film = again.stage().film;
+    try std.testing.expectEqual(stage_mod.ShoulderMode.hue_preserving, film.effectiveShoulderMode());
+    try std.testing.expectEqual(stage_mod.HdrTransfer.pq, film.effectiveHdrTransfer());
+    try std.testing.expectEqual(@as(f32, 250.0), film.effectiveHdrPaperWhiteNits());
+    try std.testing.expectEqual(true, again.stage().keyframes[1].camera.through.?);
+    try std.testing.expectEqual([2]f32{ 0.0, 0.5 }, again.stage().keyframes[1].overrides.?.focus_window.?);
+
+    const Case = struct { find: []const u8, put: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.6, 0.1]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.6, 0.6]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.1, 1.1]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0, 0.5]", .put = "\"focus_window\": [-0.1, 0.5]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"diopter\"", .put = "\"dioptre\"", .err = error.InvalidFocusInterp },
+        .{ .find = "\"handheld_amount\": 0.5", .put = "\"handheld_amount\": 1.5", .err = error.InvalidHandheldAmount },
+        .{ .find = "\"handheld_freq_hz\": 0.8", .put = "\"handheld_freq_hz\": 0.05", .err = error.InvalidHandheldFreq },
+        .{ .find = "[5, -12.5]", .put = "[5, 45]", .err = error.InvalidLensTilt },
+        .{ .find = "\"tilt_align_object\": 0.75", .put = "\"tilt_align_object\": 1.1", .err = error.InvalidTiltAlign },
+        .{ .find = "\"bokeh_anamorphic\": 1.33", .put = "\"bokeh_anamorphic\": 0.4", .err = error.InvalidBokehAnamorphic },
+        .{ .find = "\"iris_blades\": 7", .put = "\"iris_blades\": 3", .err = error.InvalidIrisBlades },
+        .{ .find = "\"iris_blades\": 7", .put = "\"iris_blades\": 10", .err = error.InvalidIrisBlades },
+        .{ .find = "\"iris_rotation_deg\": 15", .put = "\"iris_rotation_deg\": 181", .err = error.InvalidIrisRotation },
+        .{ .find = "\"cats_eye\": 0.4", .put = "\"cats_eye\": -0.1", .err = error.InvalidCatsEye },
+        .{ .find = "\"hue_preserving\"", .put = "\"filmic\"", .err = error.InvalidShoulderMode },
+        .{ .find = "\"pq\"", .put = "\"hdr10\"", .err = error.InvalidHdrTransfer },
+        .{ .find = "\"hdr_paper_white_nits\": 250", .put = "\"hdr_paper_white_nits\": 10", .err = error.InvalidHdrPaperWhite },
+        .{ .find = "[1, 0.5, 0.25]", .put = "[1, -0.5, 0.25]", .err = error.InvalidLightColor },
+        .{ .find = "[0, 1, 2]", .put = "[0, 1, -2]", .err = error.InvalidLightColor },
+        .{ .find = "[0.3, 0.2]", .put = "[0.3, 0]", .err = error.InvalidLightSpread },
+        .{ .find = "[0.9, 0.8]", .put = "[-0.9, 0.8]", .err = error.InvalidLightSpread },
+    }) |case| {
+        const at = std.mem.find(u8, V5_STAGE_JSON, case.find) orelse return error.CaseTextNotFound;
+        const json = try std.mem.concat(allocator, u8, &.{ V5_STAGE_JSON[0..at], case.put, V5_STAGE_JSON[at + case.find.len ..] });
+        defer allocator.free(json);
+        if (stage_mod.loadFromSlice(allocator, json)) |ok| {
+            var l = ok;
+            l.deinit();
+            std.debug.print("accepted: {s}\n", .{case.put});
+            return error.ExpectedRejection;
+        } else |err| {
+            std.testing.expectEqual(case.err, err) catch |e| {
+                std.debug.print("case: {s}\n", .{case.put});
+                return e;
+            };
+        }
+    }
+    var nan = s.*;
+    nan.lens.tilt_deg = .{ std.math.nan(f32), 0.0 };
+    try std.testing.expectError(error.NonFiniteParameter, nan.validate());
+
+    // Saving a stage without v0.5 fields keeps its version and its exact bytes.
+    for ([_][]const u8{ "0.1", "0.2", "0.3", "0.4" }) |version| {
+        var old = stage_mod.makePreset("old", .cinematic_orbit);
+        old.schema_version = version;
+        var proj = try TestProject.init(&old);
+        defer proj.deinit();
+        const before = try stage_mod.serializeAlloc(allocator, &old);
+        defer allocator.free(before);
+        var reloaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer reloaded.deinit();
+        try stage_mod.saveAtomic(allocator, proj.stage_path, reloaded.stage());
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1 << 20));
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+
+        old.ensureV5();
+        try std.testing.expectEqualStrings(version, old.schema_version);
+        old.lens.cats_eye = 0.2;
+        old.ensureV5();
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, old.schema_version);
+        old.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, old.schema_version);
+    }
+}
+
+const V7_ASPECT: f32 = 16.0 / 9.0;
+
+fn v7Cam(x: f32, y: f32, z: f32) stage_mod.CameraPose {
+    return .{ .position = .{ x, y, z }, .target = .{ x * 0.2, 0.0, 0.0 } };
+}
+
+fn v7Stage(kfs: []const stage_mod.Keyframe) stage_mod.Stage {
+    var s = stage_mod.makePreset("v7", .macro_reveal);
+    s.meta.duration_sec = kfs[kfs.len - 1].t_sec;
+    s.keyframes = kfs;
+    return s;
+}
+
+/// Camera velocity over the `dt` after `t`.
+fn v7Velocity(s: *const stage_mod.Stage, t: f64, dt: f64, comptime field: []const u8) [3]f64 {
+    const a = @field(timeline_mod.evaluate(s, t, 0, V7_ASPECT), field);
+    const b = @field(timeline_mod.evaluate(s, t + dt, 0, V7_ASPECT), field);
+    var v: [3]f64 = undefined;
+    for (&v, a, b) |*out, x, y| out.* = (@as(f64, y) - x) / dt;
+    return v;
+}
+
+fn v7Len(v: [3]f64) f64 {
+    return @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+test "v0.7: a pass-through keyframe keeps the camera moving at a continuous speed" {
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.1, 1.2) },
+        .{ .id = "b", .t_sec = 1.5, .camera = v7Cam(0.0, -0.1, 0.9) },
+        .{ .id = "c", .t_sec = 4.0, .easing = "cubic_out", .camera = v7Cam(0.8, 0.2, 1.3) },
+    };
+    const s = v7Stage(&kfs);
+    const dt = 1.0 / 240.0;
+
+    // Without `through`, ease_in_out stops dead on the mark.
+    try std.testing.expect(v7Len(v7Velocity(&s, 1.5 - dt, dt, "camera_pos")) < 0.01);
+
+    kfs[1].camera.through = true;
+    try s.validate();
+    inline for (.{ "camera_pos", "camera_target" }) |field| {
+        const in = v7Velocity(&s, 1.5 - dt, dt, field);
+        const out = v7Velocity(&s, 1.5, dt, field);
+        const speed = v7Len(in);
+        try std.testing.expect(speed > 0.05);
+        for (in, out) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.03 * speed);
+    }
+    try std.testing.expect(timeline_mod.telemetry(&s, 1.5, V7_ASPECT).camera_speed > 0.25);
+    // Still starts from rest, hits every mark exactly, and settles at the end.
+    try std.testing.expect(v7Len(v7Velocity(&s, 0.0, dt, "camera_pos")) < 0.02);
+    try std.testing.expect(v7Len(v7Velocity(&s, 4.0 - dt, dt, "camera_pos")) < 0.02);
+    for (kfs) |kf| {
+        const ev = timeline_mod.evaluate(&s, kf.t_sec, 0, V7_ASPECT);
+        try std.testing.expectEqual(kf.camera.position, ev.camera_pos);
+        try std.testing.expectEqual(kf.camera.target, ev.camera_target);
+    }
+
+    // Next to an arc, or on the ends of a shot, there is no speed to carry: exact legacy motion.
+    for ([_]usize{ 0, 1, 2 }) |marked| {
+        var legacy = kfs;
+        legacy[1].camera.through = null;
+        if (marked == 1) legacy[2].camera.arc = true;
+        var flagged = legacy;
+        flagged[marked].camera.through = true;
+        const a = v7Stage(&legacy);
+        const b = v7Stage(&flagged);
+        for (0..97) |i| {
+            const t = @as(f64, @floatFromInt(i)) / 24.0;
+            try std.testing.expectEqual(
+                timeline_mod.evaluate(&a, t, i, V7_ASPECT),
+                timeline_mod.evaluate(&b, t, i, V7_ASPECT),
+            );
+        }
+    }
+
+    // A camera that rests on one side of the mark never runs past it.
+    var rest = kfs;
+    rest[2].camera = rest[1].camera;
+    const r = v7Stage(&rest);
+    for (0..97) |i| {
+        const ev = timeline_mod.evaluate(&r, @as(f64, @floatFromInt(i)) / 24.0, i, V7_ASPECT);
+        try std.testing.expect(ev.camera_pos[0] <= 1e-6);
+    }
+}
+
+test "v0.7: a pass-through curve never reads across a cut" {
+    // Shot 1 is a-b-c, shot 2 starts at c2 (same-time pair) or at a hold keyframe.
+    for ([_]bool{ false, true }) |use_hold| {
+        var kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.6, 0.0, 1.0) },
+            .{ .id = "b", .t_sec = 1.0, .camera = v7Cam(0.0, 0.1, 0.9) },
+            .{ .id = "c", .t_sec = 2.0, .camera = v7Cam(0.6, 0.0, 1.0) },
+            .{ .id = "c2", .t_sec = if (use_hold) 2.5 else 2.0, .easing = if (use_hold) "hold" else "linear", .camera = v7Cam(0.0, 0.0, 3.0) },
+            .{ .id = "d", .t_sec = 3.0, .camera = v7Cam(0.5, 0.0, 3.0) },
+            .{ .id = "e", .t_sec = 4.0, .camera = v7Cam(1.0, 0.3, 2.0) },
+        };
+        for (&kfs) |*kf| kf.camera.through = true;
+        const s = v7Stage(&kfs);
+        try s.validate();
+
+        // Moving everything on one side of the cut changes nothing on the other.
+        var late = kfs;
+        for (late[3..]) |*kf| kf.camera.position = .{ -50.0, 40.0, 30.0 };
+        const sl = v7Stage(&late);
+        var early = kfs;
+        for (early[0..3]) |*kf| kf.camera.position = .{ -50.0, 40.0, 30.0 };
+        const se = v7Stage(&early);
+        const cut = kfs[3].t_sec;
+        for (0..241) |i| {
+            const t = @as(f64, @floatFromInt(i)) / 60.0;
+            const other = if (t < cut) &sl else &se;
+            try std.testing.expectEqual(timeline_mod.evaluate(&s, t, i, V7_ASPECT), timeline_mod.evaluate(other, t, i, V7_ASPECT));
+        }
+        // Both shots do pass through their own middle mark.
+        try std.testing.expect(timeline_mod.telemetry(&s, 1.0, V7_ASPECT).camera_speed > 0.2);
+        try std.testing.expect(timeline_mod.telemetry(&s, 3.0, V7_ASPECT).camera_speed > 0.2);
+    }
+}
+
+test "v0.7: focus windows land early and dioptre pulls are even in 1/distance" {
+    const ov0 = stage_mod.KeyframeOverrides{ .focus_distance_m = 0.5 };
+    const ov1 = stage_mod.KeyframeOverrides{ .focus_distance_m = 1.85 };
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(0.0, 0.0, 0.6), .overrides = ov0 },
+        .{ .id = "b", .t_sec = 1.0, .easing = "ease_in_out", .camera = v7Cam(0.0, 0.0, 2.0), .overrides = ov1 },
+    };
+    var s = v7Stage(&kfs);
+    const H = struct {
+        fn focus(st: *const stage_mod.Stage, t: f64) f32 {
+            return timeline_mod.evaluate(st, t, 0, V7_ASPECT).focus_distance_m;
+        }
+    };
+
+    try std.testing.expectApproxEqAbs(@as(f32, 1.175), H.focus(&s, 0.5), 1e-5);
+    s.lens.focus_interp = "diopter";
+    try std.testing.expectApproxEqAbs(@as(f32, 0.787234), H.focus(&s, 0.5), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), H.focus(&s, 0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 1.0), 1e-6);
+
+    // Overshooting curves stay at a usable distance instead of passing through infinity.
+    kfs[1].bezier = .{ 0.3, 4.0, 0.6, 4.0 };
+    for (0..61) |i| {
+        const d = H.focus(&s, @as(f64, @floatFromInt(i)) / 60.0);
+        try std.testing.expect(std.math.isFinite(d) and d >= 0.05);
+    }
+    kfs[1].bezier = null;
+    s.lens.focus_interp = null;
+
+    // The pull waits for 0.2, lands at 0.6, and the camera keeps its own timing throughout.
+    const plain = s;
+    s.lens.focus_window = .{ 0.2, 0.6 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), H.focus(&s, 0.2), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.175), H.focus(&s, 0.4), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 0.6), 1e-5);
+    const mid = timeline_mod.evaluate(&s, 0.6, 0, V7_ASPECT);
+    try std.testing.expect(mid.camera_pos[2] < 1.9);
+    try std.testing.expectEqual(timeline_mod.evaluate(&plain, 0.6, 0, V7_ASPECT).camera_pos, mid.camera_pos);
+
+    // The keyframe's own window wins over the lens.
+    kfs[1].overrides.?.focus_window = .{ 0.0, 0.3 };
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 0.3), 1e-5);
+
+    // A dioptre slide between two points of an oblique panel is even in 1/depth too.
+    for (&kfs) |*kf| kf.camera = .{ .position = .{ -0.5, 0.0, 0.5 }, .target = .{ 0.1, 0.0, 0.0 } };
+    kfs[0].overrides = .{ .focus_point_uv = .{ 0.2, 0.5 } };
+    kfs[1].overrides = .{ .focus_point_uv = .{ 0.9, 0.5 } };
+    s.lens.focus_window = null;
+    s.lens.focus_interp = "diopter";
+    const d0 = H.focus(&s, 0.0);
+    const d1 = H.focus(&s, 1.0);
+    try std.testing.expect(d1 > d0 * 1.5);
+    try std.testing.expectApproxEqAbs(0.5 * (1.0 / d0 + 1.0 / d1), 1.0 / H.focus(&s, 0.5), 1e-4);
+}
+
+test "v0.7: key light color and size animate through looks and overrides" {
+    const looks = [_]stage_mod.NamedLook{
+        .{ .id = "warm", .light_pool_color = .{ 1.0, 0.5, 0.0 }, .light_pool_spread = .{ 0.2, 0.4 } },
+    };
+    const cam = v7Cam(0.0, 0.0, 2.0);
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "base", .t_sec = 0.0, .camera = cam },
+        .{ .id = "look", .t_sec = 1.0, .easing = "linear", .camera = cam, .look = "warm" },
+        .{ .id = "both", .t_sec = 2.0, .easing = "linear", .camera = cam, .look = "warm", .overrides = .{ .light_pool_color = .{ 0.0, 0.0, 1.0 } } },
+    };
+    var s = v7Stage(&kfs);
+    s.looks = &looks;
+    s.surface.light_pool_color = .{ 0.0, 1.0, 1.0 };
+    s.surface.light_pool_spread = .{ 1.0, 0.8 };
+    try s.validate();
+
+    const Want = struct { t: f64, color: [3]f32, spread: [2]f32 };
+    for ([_]Want{
+        .{ .t = 0.0, .color = .{ 0.0, 1.0, 1.0 }, .spread = .{ 1.0, 0.8 } },
+        .{ .t = 0.5, .color = .{ 0.5, 0.75, 0.5 }, .spread = .{ 0.6, 0.6 } },
+        .{ .t = 1.0, .color = .{ 1.0, 0.5, 0.0 }, .spread = .{ 0.2, 0.4 } },
+        // The override replaces the look's color; its size still comes from the look.
+        .{ .t = 1.5, .color = .{ 0.5, 0.25, 0.5 }, .spread = .{ 0.2, 0.4 } },
+        .{ .t = 2.0, .color = .{ 0.0, 0.0, 1.0 }, .spread = .{ 0.2, 0.4 } },
+    }) |want| {
+        const ev = timeline_mod.evaluate(&s, want.t, 0, V7_ASPECT);
+        for (want.color, ev.light_pool_color) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (want.spread, ev.light_pool_spread) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+    }
+
+    // Overshoot never makes a light negative or turns its size inside out.
+    kfs[1].bezier = .{ 0.3, 4.0, 0.6, 4.0 };
+    for (0..61) |i| {
+        const ev = timeline_mod.evaluate(&s, @as(f64, @floatFromInt(i)) / 60.0, i, V7_ASPECT);
+        for (ev.light_pool_color) |c| try std.testing.expect(c >= 0.0);
+        for (ev.light_pool_spread) |c| try std.testing.expect(c > 0.0);
+    }
+}
+
+test "v0.7: handheld drift is seeded, fps-independent, and silent to audio rides" {
+    const allocator = std.testing.allocator;
+    const cam = v7Cam(0.4, 0.1, 1.5);
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = cam },
+        .{ .id = "b", .t_sec = 4.0, .camera = cam },
+    };
+    const still = v7Stage(&kfs);
+    var s = still;
+    s.lens.handheld_amount = 0.0;
+    s.lens.handheld_freq_hz = 2.0;
+    for (0..97) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 24.0;
+        try std.testing.expectEqual(timeline_mod.evaluate(&still, t, i, V7_ASPECT), timeline_mod.evaluate(&s, t, i, V7_ASPECT));
+    }
+
+    s.lens.handheld_amount = 1.0;
+    s.lens.handheld_freq_hz = null;
+    var reseeded = s;
+    reseeded.meta.seed +%= 1;
+    var half = s;
+    half.lens.handheld_amount = 0.5;
+
+    var travel: f32 = 0.0;
+    var seed_gap: f32 = 0.0;
+    for (0..97) |i| {
+        // The same instant on the 24, 30 (when it lands there) and 60 fps frame grids.
+        const t = timeline_mod.timeSecForFrame(i, 24);
+        const ev = timeline_mod.evaluate(&s, t, i, V7_ASPECT);
+        try std.testing.expectEqual(ev, timeline_mod.evaluate(&s, t, i, V7_ASPECT));
+        for ([_]u32{ 30, 60 }) |fps| {
+            if (i * fps % 24 != 0) continue;
+            var other = s;
+            other.meta.fps = fps;
+            const tf = timeline_mod.timeSecForFrame(i * fps / 24, fps);
+            const oe = timeline_mod.evaluate(&other, tf, i, V7_ASPECT);
+            for (ev.camera_pos, oe.camera_pos) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+            try std.testing.expectApproxEqAbs(ev.roll_deg, oe.roll_deg, 1e-6);
+        }
+        const re = timeline_mod.evaluate(&reseeded, t, i, V7_ASPECT);
+        const he = timeline_mod.evaluate(&half, t, i, V7_ASPECT);
+        for (0..3) |axis| {
+            const d = ev.camera_pos[axis] - cam.position[axis];
+            travel = @max(travel, @abs(d));
+            seed_gap = @max(seed_gap, @abs(re.camera_pos[axis] - ev.camera_pos[axis]));
+            try std.testing.expectApproxEqAbs(d * 0.5, he.camera_pos[axis] - cam.position[axis], 1e-6);
+        }
+        try std.testing.expect(@abs(ev.roll_deg) <= 0.45);
+    }
+    // Visible but subtle at 1.5 m.
+    try std.testing.expect(travel > 0.003 and travel < 0.03);
+    try std.testing.expect(seed_gap > 0.003);
+
+    // Every ride input of a static handheld shot equals the locked-off one, and nothing moves.
+    try std.testing.expectEqual(@as(f32, 0.0), timeline_mod.telemetry(&s, 1.3, V7_ASPECT).camera_speed);
+    const samples = 4 * 48_000;
+    var track = try audio_mod.TelemetryTrack.bake(allocator, &s, samples, V7_ASPECT);
+    defer track.deinit(allocator);
+    var locked = try audio_mod.TelemetryTrack.bake(allocator, &still, samples, V7_ASPECT);
+    defer locked.deinit(allocator);
+    for (track.camera_speed, track.camera_velocity_z) |speed, vz| {
+        try std.testing.expectEqual(@as(f32, 0.0), speed);
+        try std.testing.expectEqual(@as(f32, 0.0), vz);
+    }
+    try std.testing.expectEqualSlices(f32, locked.camera_distance_m, track.camera_distance_m);
+    try std.testing.expectEqualSlices(f32, locked.focus_distance_m, track.focus_distance_m);
+}
+
+test "v0.7: an inserted keyframe keeps the move passing through and never records handheld drift" {
+    const allocator = std.testing.allocator;
+    const looks = [_]stage_mod.NamedLook{.{ .id = "warm", .light_pool_color = .{ 1.0, 0.4, 0.1 } }};
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.2, 0.5 }, .light_pool_spread = .{ 0.2, 0.2 } } },
+        .{ .id = "b", .t_sec = 2.0, .camera = .{ .position = .{ 0.0, 0.1, 0.8 }, .target = .{ 0.0, 0.0, 0.0 }, .through = true }, .look = "warm", .overrides = .{ .focus_point_uv = .{ 0.8, 0.5 }, .focus_window = .{ 0.1, 0.7 } } },
+        .{ .id = "c", .t_sec = 4.0, .camera = v7Cam(0.7, 0.0, 1.0) },
+    };
+    var s = v7Stage(&kfs);
+    s.looks = &looks;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.lens.focus_interp = "diopter";
+    s.lens.handheld_amount = 1.0;
+
+    for ([_]f64{ 0.75, 3.0 }) |t| {
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer session.deinit();
+        const before = timeline_mod.evaluate(&session.current, t, 0, session.plane_aspect);
+        const base = timeline_mod.evaluateForTelemetry(&session.current, t, session.plane_aspect, &.{});
+
+        const idx = try edit_mod.insertKeyAt(&session, t);
+        const key = &session.current.keyframes[idx];
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, session.current.schema_version);
+        try std.testing.expectEqual(true, key.camera.through.?);
+        try std.testing.expectEqual(base.camera_pos, key.camera.position);
+        try std.testing.expectEqual(if (t < 2.0) kfs[1].overrides.?.focus_window else null, key.overrides.?.focus_window);
+
+        const after = timeline_mod.evaluate(&session.current, t, 0, session.plane_aspect);
+        for (before.camera_pos, after.camera_pos) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (before.light_pool_color, after.light_pool_color) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (before.light_pool_spread, after.light_pool_spread) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        try std.testing.expectApproxEqAbs(before.focus_distance_m, after.focus_distance_m, 1e-3);
+        try std.testing.expect(timeline_mod.telemetry(&session.current, t, session.plane_aspect).camera_speed > 0.1);
+
+        const copy = try edit_mod.duplicateKey(&session, edit_mod.keyIndexAt(&session.current, 2.0).?);
+        try std.testing.expectEqual(true, session.current.keyframes[copy].camera.through.?);
+        try std.testing.expectEqual(kfs[1].overrides.?.focus_window, session.current.keyframes[copy].overrides.?.focus_window);
+    }
 }

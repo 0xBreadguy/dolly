@@ -94,9 +94,12 @@ pub fn snapToFrame(s: *const stage_mod.Stage, t_sec: f64) f64 {
 /// Swaps in an edited keyframe list and re-homes the stage so the list may be freed afterwards.
 fn commitKeyframes(session: *Session, next: []const Keyframe) !void {
     const prev = session.current.keyframes;
+    const prev_version = session.current.schema_version;
     session.current.keyframes = next;
+    session.current.ensureV5();
     session.rebuild() catch |err| {
         session.current.keyframes = prev;
+        session.current.schema_version = prev_version;
         return err;
     };
     session.markDirty();
@@ -164,7 +167,8 @@ fn baseLookValue(s: *const stage_mod.Stage, comptime name: []const u8) @FieldTyp
 }
 
 /// Builds a keyframe that reproduces exactly what the film shows at `t_sec`, so adding it
-/// changes nothing at that instant.
+/// changes nothing at that instant. Handheld drift is left out: it is added on top of keyframes, so
+/// recording it would apply it twice.
 fn captureKeyframe(
     s: *const stage_mod.Stage,
     t_sec: f64,
@@ -172,7 +176,7 @@ fn captureKeyframe(
     object_aspects: []const f32,
     id: []const u8,
 ) Keyframe {
-    const ev = timeline_mod.evaluateWithAspects(s, t_sec, 0, plane_aspect, object_aspects);
+    const ev = timeline_mod.evaluateWithOptions(s, t_sec, 0, plane_aspect, object_aspects, .{ .apply_handheld = false });
     const next_idx = neighbourKey(s, t_sec, 1);
     const prev_idx = neighbourKey(s, t_sec, -1);
 
@@ -199,20 +203,30 @@ fn captureKeyframe(
             const a = s.keyframes[k0];
             const b = s.keyframes[k1];
             const span = b.t_sec - a.t_sec;
-            const w: f32 = if (span > 1e-9)
-                @floatCast(timeline_mod.evalEasing(
-                    stage_mod.EasingKind.fromString(b.easing) catch .ease_in_out,
-                    b.bezier,
-                    (t_sec - a.t_sec) / span,
-                ))
-            else
-                0.0;
+            var w: f32 = if (span > 1e-9) timeline_mod.focusWeight(s, &b, (t_sec - a.t_sec) / span) else 0.0;
+            if (s.lens.effectiveFocusInterp() == .diopter) {
+                // Dioptre pulls blend depths, so find the point whose depth is the one shown.
+                const obj_idx = if (f0.object) |oid| s.findObjectIndex(oid) else null;
+                const d0 = timeline_mod.focusDepthAt(s, obj_idx, f0.uv.?, ev.camera_pos, ev.camera_target, t_sec, plane_aspect, object_aspects);
+                const d1 = timeline_mod.focusDepthAt(s, obj_idx, f1.uv.?, ev.camera_pos, ev.camera_target, t_sec, plane_aspect, object_aspects);
+                if (@abs(d1 - d0) > 1e-5) w = (ev.focus_distance_m - d0) / (d1 - d0);
+            }
             ov.focus_point_uv = .{
                 f0.uv.?[0] + (f1.uv.?[0] - f0.uv.?[0]) * w,
                 f0.uv.?[1] + (f1.uv.?[1] - f0.uv.?[1]) * w,
             };
         } else {
             ov.focus_distance_m = ev.focus_distance_m;
+        }
+    }
+
+    // Like easing, a focus window shapes the move that arrives at the keyframe.
+    if (next_idx) |i| {
+        if (s.keyframes[i].overrides) |nov| {
+            if (nov.focus_window) |win| {
+                ov.focus_window = win;
+                has_ov = true;
+            }
         }
     }
 
@@ -252,6 +266,11 @@ fn captureKeyframe(
             .roll_deg = ev.roll_deg,
             .fov_deg = fov,
             .arc = if (next_idx) |i| s.keyframes[i].camera.arc else null,
+            // A keyframe added on a pass-through curve must not stop the camera there.
+            .through = if (next_idx) |i|
+                (if (timeline_mod.isThroughSegment(s.keyframes, i)) true else s.keyframes[i].camera.through)
+            else
+                null,
         },
         .overrides = if (has_ov) ov else null,
         .look = look_id,

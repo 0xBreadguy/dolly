@@ -173,8 +173,8 @@ jobs:
   macos:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15
-    # The full software-GL suite plus Studio/recording smoke can exceed 25 minutes.
-    timeout-minutes: 40
+    # The full software-GL suite (267+ tests) plus Studio/recording/Action smoke takes ~41–44 min.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

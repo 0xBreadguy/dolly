@@ -126,6 +126,7 @@ pub const CaptureOptions = struct {
     script_path: ?[]const u8 = null,
     /// Optional CLI shorthand to record top-level script steps as one interactive clip state with this ID.
     clip_id: ?[]const u8 = null,
+    retake_clip: ?struct { file: []const u8, t_sec: f64 } = null,
     /// Optional explicit clip FPS (`24`, `30`, or `60`). Defaults to existing stage FPS or `60`.
     fps: ?u32 = null,
     /// Inject a high-DPI deterministic SVG cursor overlay into captured clips.
@@ -328,6 +329,7 @@ fn serializeConfigJsonWithStage(
         .storageState = opts.storage_state,
         .objectId = opts.object_id,
         .retake = retake,
+        .retakeClip = opts.retake_clip,
         .colorScheme = opts.color_scheme,
         .locale = opts.locale,
         .timezone = opts.timezone,
@@ -580,7 +582,7 @@ const CDP_CAPTURE_MJS =
     \\  window.__dollyNative = native;
     \\  let active = false;
     \\  let nowMs = 0;
-    \\  const basePerf = 0, baseDate = 0;
+    \\  let basePerf, baseDate;
     \\  let nextId = 1;
     \\  const timers = new Map();
     \\  const rafs = new Map();
@@ -651,6 +653,8 @@ const CDP_CAPTURE_MJS =
     \\
     \\  window.__dollyClock = {
     \\    activate() {
+    \\      basePerf = origPerfNow();
+    \\      baseDate = OrigDate.now();
     \\      Math.random = (${mulberry32.toString()})(${cfg.seed});
     \\      nowMs = 0;
     \\      timers.clear();
@@ -1261,6 +1265,9 @@ const CDP_CAPTURE_MJS =
     \\  const layers = subjects.filter(s => s.mode !== 'anchor');
     \\  const needFull = !layers.length || layers.some(s => s.mode === 'crop');
     \\  const ext = codec === 'libx264rgb' ? 'mp4' : 'mov';
+    \\  // A crop's page state names the clean plate, while its sidecar and full frame share a stem.
+    \\  const prior = cfg.retakeClip?.file;
+    \\  if (prior) clipStep.file = layers.length && needFull ? prior.replace(/\.plate(\.[^.]+)$/, '$1') : prior;
     \\  const file = mediaName(clipStep.file || `${String(clipStateIdx).padStart(2, '0')}-${clipId}.${ext}`, clipId, layers);
     \\  const { framesRoot } = validateOutputFile(cfg.framesDir, file);
     \\  const eventsFile = file.replace(/\.[^.]+$/, '') + '.events.json';
@@ -1631,7 +1638,7 @@ const CDP_CAPTURE_MJS =
     \\    if (alreadyClip) steps[0].id = cfg.clipId;
     \\    else if (steps?.some(s => s.action === 'clip')) {
     \\      if (!steps.some(s => s.action === 'clip' && s.id === cfg.clipId)) throw new Error('Clip not found: ' + cfg.clipId);
-    \\      steps = steps.filter(s => s.action !== 'clip' || s.id === cfg.clipId);
+    \\      steps = steps.filter(s => s.action === 'clip' ? s.id === cfg.clipId : !cfg.retake || s.action !== 'screenshot');
     \\    }
     \\    else {
     \\      steps = [{
@@ -1679,7 +1686,7 @@ const CDP_CAPTURE_MJS =
     \\    process.exit(0);
     \\  }
     \\  reserveMedia();
-    \\  const url = await navigate(cdp, sessionId, cfg.url);
+    \\  await navigate(cdp, sessionId, cfg.url);
     \\  touchProgress();
     \\
     \\  const captured = [];
@@ -1752,7 +1759,7 @@ const CDP_CAPTURE_MJS =
     \\      nextAutoT = Math.max(nextAutoT, tSec + cfg.stateIntervalSec);
     \\    } else if (step.action === 'clip') {
     \\      idx++;
-    \\      const tSec = typeof step.t_sec === 'number' ? step.t_sec : nextAutoT;
+    \\      const tSec = cfg.retakeClip?.t_sec ?? (typeof step.t_sec === 'number' ? step.t_sec : nextAutoT);
     \\      const res = await recordClip(cdp, sessionId, step, idx, tSec);
     \\      captured.push(res.state);
     \\      for (const c of res.cues) cues.push(c);
@@ -1767,7 +1774,7 @@ const CDP_CAPTURE_MJS =
     \\    subject.frames = subject.frames.filter((f,i,a) => !i || f.visible !== a[i-1].visible ||
     \\      f.corner_radius_px !== a[i-1].corner_radius_px || String(f.bounds) !== String(a[i-1].bounds));
     \\  }
-    \\  await new Promise(r => process.stdout.write(JSON.stringify({ ok: true, captured, cues, url }) + '\n', r));
+    \\  await new Promise(r => process.stdout.write(JSON.stringify({ ok: true, captured, cues }) + '\n', r));
     \\  cleanup();
     \\  process.exit(0);
     \\}
@@ -1781,7 +1788,6 @@ const CDP_CAPTURE_MJS =
 
 const CaptureOutput = struct {
     ok: bool,
-    url: []const u8,
     captured: []CapturedState,
     cues: []CapturedCue = &.{},
 };
@@ -1841,11 +1847,7 @@ fn runCapture(allocator: std.mem.Allocator, opts: CaptureOptions, summary: ?*Ret
         }
     }
 
-    if (opts.update_stage) {
-        var effective = opts;
-        effective.url = parsed.value.url;
-        try syncCapture(allocator, effective, captured, parsed.value.cues, summary);
-    }
+    if (opts.update_stage) try syncCapture(allocator, opts, captured, parsed.value.cues, summary);
     return captured.len;
 }
 
@@ -2112,7 +2114,20 @@ pub fn runRetake(allocator: std.mem.Allocator, opts: RetakeOptions) !RetakeSumma
     defer allocator.free(path);
     var loaded = try stage_mod.loadFromFile(allocator, path);
     defer loaded.deinit();
-    const c = loaded.stage().capture orelse return error.NoCaptureMetadata;
+    const o = try retakeOptions(loaded.stage(), opts);
+    var result = RetakeSummary{};
+    errdefer result.deinit(allocator);
+    result.captured = try runCapture(allocator, o, &result);
+    return result;
+}
+
+/// Resolve the selected state before the driver filters the script and renumbers its outputs.
+/// Strings borrow the loaded stage and the caller's overrides.
+pub fn retakeOptions(s: *const stage_mod.Stage, opts: RetakeOptions) !CaptureOptions {
+    const c = s.capture orelse return error.NoCaptureMetadata;
+    if (opts.object_id) |id| {
+        if (s.findObjectIndex(id) == null) return error.UnknownCaptureObject;
+    }
     var o = CaptureOptions{
         .project_dir = opts.project_dir,
         .url = opts.url orelse c.url,
@@ -2123,6 +2138,7 @@ pub fn runRetake(allocator: std.mem.Allocator, opts: RetakeOptions) !RetakeSumma
         .width = c.width,
         .height = c.height,
         .scale = c.scale,
+        .wait_ms = c.wait_ms orelse 800,
         .fps = c.fps,
         .cursor = c.cursor,
         .foley = c.foley,
@@ -2136,10 +2152,26 @@ pub fn runRetake(allocator: std.mem.Allocator, opts: RetakeOptions) !RetakeSumma
         .live_studio_probe = opts.live_studio_probe,
     };
     for (c.layers orelse &.{}) |layer| try o.addLayer(layer);
-    var result = RetakeSummary{};
-    errdefer result.deinit(allocator);
-    result.captured = try runCapture(allocator, o, &result);
-    return result;
+    if (o.clip_id) |id| {
+        const objects = s.objects orelse &.{};
+        owners: for (0..@max(1, objects.len)) |i| {
+            const owner = if (objects.len == 0) null else objects[i].id;
+            if (owner) |name| {
+                if (opts.object_id) |target| {
+                    if (!eq(name, target)) continue;
+                } else for (c.layers orelse &.{}) |layer| {
+                    if (eq(name, layer.id)) continue :owners;
+                }
+            }
+            for (if (owner == null) s.states else objects[i].states) |st| {
+                if (!eq(st.id, id)) continue;
+                if (o.retake_clip != null) return error.AmbiguousRetakeTarget;
+                o.object_id = owner;
+                o.retake_clip = .{ .file = std.Io.Dir.path.basename(st.source), .t_sec = st.t_sec };
+            }
+        }
+    }
+    return o;
 }
 
 pub fn syncCapturedStatesIntoStage(
@@ -2257,7 +2289,8 @@ pub fn syncCapture(allocator: std.mem.Allocator, opts: CaptureOptions, captured:
     defer new_cues.deinit(allocator);
 
     for (s.cues) |existing| {
-        if (replacedCue(existing, captured)) continue;
+        // A filtered retake has no preceding output to regenerate its state-cut cue.
+        if (replacedCue(existing, captured) and !(opts.retake_clip != null and eq(existing.kind, "state_cut"))) continue;
         if (all_prior_were_starters and target == 0) {
             if (eq(existing.id, "palette_open") and eq(existing.kind, "state_cut")) continue;
             if (eq(existing.id, "palette_tick") and eq(existing.kind, "audio_beat")) continue;
@@ -2583,6 +2616,21 @@ fn missingSelectors(allocator: std.mem.Allocator, old: []const stage_mod.StageAn
     return missing.toOwnedSlice(allocator);
 }
 
+fn recipeUrl(url: []const u8) ?[]const u8 {
+    const sep = std.mem.findScalar(u8, url, ':') orelse return url;
+    const rest = std.mem.trimStart(u8, url[sep + 1 ..], "/\\");
+    const end = std.mem.findAny(u8, rest, "/\\?#") orelse rest.len;
+    if (std.mem.findScalar(u8, rest[0..end], '@') != null) {
+        std.log.warn("capture recipe omitted because the URL includes credentials. Run capture with a clean URL before using retake --url.", .{});
+        return null;
+    }
+    if (std.mem.findAny(u8, url, "?#")) |cut| {
+        std.log.warn("omitted the query or fragment from the capture recipe. Retake may need --url.", .{});
+        return url[0..cut];
+    }
+    return url;
+}
+
 fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: []const stage_mod.UiState, opts: CaptureOptions, captured: []const CapturedState) !void {
     var layers: std.ArrayList(Layer) = .empty;
     for (captured) |cap| for (cap.subjects) |subj| {
@@ -2647,13 +2695,16 @@ fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: 
     s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     // The stage recipe has no field for CLI masks. Never save a retake
     // that could silently recapture without them. Script masks replay by path.
-    s.capture = if (opts.mask_count != 0) null else .{
-        .url = opts.url,
+    const url = recipeUrl(opts.url);
+    const recipe = if (opts.retake_clip != null) s.capture else null;
+    s.capture = if (opts.mask_count != 0 or url == null) null else .{
+        .url = url.?,
         .script = opts.script_path,
-        .clip_id = opts.clip_id,
+        .clip_id = if (recipe) |c| c.clip_id else opts.clip_id,
         .width = opts.width,
         .height = opts.height,
         .scale = opts.scale,
+        .wait_ms = opts.wait_ms,
         .fps = opts.fps orelse s.meta.fps,
         .cursor = opts.cursor,
         .foley = opts.foley,
@@ -2664,7 +2715,7 @@ fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: 
         .locale = opts.locale,
         .timezone = opts.timezone,
         .transparent = opts.transparent,
-        .layers = if (layers.items.len > 0) layers.items else null,
+        .layers = if (recipe) |c| c.layers else if (layers.items.len > 0) layers.items else null,
     };
     var anchors: std.ArrayList(stage_mod.StageAnchor) = .empty;
     for (captured) |cap| for (cap.subjects) |subj| {
@@ -2674,8 +2725,13 @@ fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: 
         } else try anchors.append(a, .{ .id = subj.id, .selector = subj.selector, .object_id = if (eq(subj.mode, "anchor")) base_id else subj.id, .uv_bounds = frame.bounds.?, .t_sec = frame.t_sec });
     };
     for (s.anchors orelse &.{}) |old| {
-        for (anchors.items) |an| {
-            if (eq(an.id, old.id)) break;
+        for (anchors.items) |*an| {
+            if (!eq(an.id, old.id)) continue;
+            // The first visible sample can belong to an earlier clip.
+            if (opts.retake_clip) |clip| {
+                if ((old.t_sec orelse clip.t_sec) < clip.t_sec) an.* = old;
+            }
+            break;
         } else try anchors.append(a, old);
     }
     if (anchors.items.len > 0) s.anchors = anchors.items;
@@ -2683,6 +2739,18 @@ fn applyMedia(a: std.mem.Allocator, s: *stage_mod.Stage, target: usize, states: 
 
 fn layerPosition(bounds: [4]f32, width: f32, height: f32, z: f32) [3]f32 {
     return .{ ((bounds[0] + bounds[2]) * 0.5 - 0.5) * width, (0.5 - (bounds[1] + bounds[3]) * 0.5) * height, z };
+}
+
+// A layer has one physical width. Pad smaller crops in page UVs, shifting the
+// window at a page edge so its full span and pixel scale stay unchanged.
+fn paddedCrop(bounds: [4]f32, span: [2]f32) [4]f32 {
+    var rect = bounds;
+    for (span, 0..) |size, i| {
+        if (size <= bounds[i + 2] - bounds[i]) continue;
+        rect[i] = std.math.clamp((bounds[i] + bounds[i + 2] - size) * 0.5, 0, 1 - size);
+        rect[i + 2] = rect[i] + size;
+    }
+    return rect;
 }
 
 fn buildLayer(a: std.mem.Allocator, layer: Layer, captured: []const CapturedState, base_states: []const stage_mod.UiState, existing: ?stage_mod.StageObject, width: f32, size: [2]u32) !stage_mod.StageObject {
@@ -2699,21 +2767,44 @@ fn buildLayer(a: std.mem.Allocator, layer: Layer, captured: []const CapturedStat
     const height = width * h / w;
     var reference: ?SubjectFrame = null;
     var padded = false;
+    var span: [2]f32 = .{ 0, 0 };
     for (captured) |cap| for (cap.subjects) |subj| {
-        if (eq(subj.id, layer.id) and reference == null) {
+        if (!eq(subj.id, layer.id)) continue;
+        if (reference == null) {
             reference = subj.representative();
             padded = subj.pad_px > 0;
         }
+        for (subj.frames) |f| {
+            if (!f.visible) continue;
+            const b = f.bounds orelse continue;
+            for (&span, 0..) |*v, i| v.* = @max(v.*, b[i + 2] - b[i]);
+        }
     };
-    const rect = if (reference) |f| f.bounds.? else obj.uv_rect orelse stage_mod.FULL_UV_RECT;
+    // Other clips may still use this layer after a single-clip retake.
+    for (keys.items) |key| {
+        if (!std.mem.startsWith(u8, key.id, "live.")) continue;
+        const b = key.pose.uv_rect orelse continue;
+        for (&span, 0..) |*v, i| v.* = @max(v.*, b[i + 2] - b[i]);
+    }
+    for (keys.items) |*key| {
+        if (!std.mem.startsWith(u8, key.id, "live.")) continue;
+        const b = key.pose.uv_rect orelse continue;
+        const uv = paddedCrop(b, span);
+        if (std.meta.eql(b, uv)) continue;
+        key.pose.uv_rect = uv;
+        key.pose.position = layerPosition(uv, width, height, key.pose.position[2]);
+    }
+    const earlier = keys.items.len > 0 and keys.items[0].t_sec < captured[0].t_sec;
+    const bounds = if (!earlier and reference != null) reference.?.bounds.? else obj.uv_rect orelse stage_mod.FULL_UV_RECT;
+    const rect = paddedCrop(bounds, span);
     obj.uv_rect = rect;
-    obj.opacity = 0;
+    if (!earlier) obj.opacity = 0;
     obj.pose.position = layerPosition(rect, width, height, 0);
     obj.plane_width_m = width * (rect[2] - rect[0]);
     obj.bezel_mm = 0;
     const rgba = eq(layer.mode orelse "crop", "rgba");
     obj.alpha_mode = if (rgba) "texture_alpha" else "opaque";
-    obj.corner_radius_px = if (rgba or padded or reference == null) 0 else reference.?.corner_radius_px;
+    if (!earlier) obj.corner_radius_px = if (rgba or padded or reference == null) 0 else reference.?.corner_radius_px;
     var surface = obj.surface orelse stage_mod.ObjectSurfaceOverrides{};
     surface.virtual_resolution = .{ @intFromFloat(@max(1, @round(w * (rect[2] - rect[0])))), @intFromFloat(@max(1, @round(h * (rect[3] - rect[1])))) };
     obj.surface = surface;
@@ -2735,7 +2826,7 @@ fn buildLayer(a: std.mem.Allocator, layer: Layer, captured: []const CapturedStat
         const lift_start = if (first) |f| f.t_sec else cap.t_sec;
         const lift_end = lift_start + 0.25;
         for (subj.frames, 0..) |f, fi| {
-            const uv = f.bounds orelse rect;
+            const uv = paddedCrop(f.bounds orelse rect, span);
             const progress: f32 = @floatCast(std.math.clamp((f.t_sec - lift_start) / 0.25, 0, 1));
             const pose = stage_mod.ObjectPose{ .position = layerPosition(uv, width, height, layer.z_lift_m * progress), .opacity = if (f.visible) 1 else 0, .uv_rect = uv };
             if (f.t_sec == 0) obj.opacity = pose.opacity;

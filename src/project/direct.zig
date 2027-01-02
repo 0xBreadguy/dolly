@@ -610,6 +610,7 @@ const PosedState = struct {
     position: [3]f32,
     rotation: [3]f32,
     opacity: f32,
+    exposure_ev: f32,
     uv_rect: [4]f32,
 };
 
@@ -626,6 +627,7 @@ const Track = struct {
             .position = oe.pose.position,
             .rotation = oe.pose.rotation_deg,
             .opacity = oe.opacity,
+            .exposure_ev = oe.exposure_ev,
             .uv_rect = oe.uv_rect,
         };
         for (self.actions.items) |*a| {
@@ -742,7 +744,7 @@ const Track = struct {
     }
 
     fn makeKey(
-        _: *const Track,
+        self: *const Track,
         arena: Allocator,
         n: usize,
         t: f64,
@@ -759,6 +761,7 @@ const Track = struct {
                 .position = p.position,
                 .rotation_deg = p.rotation,
                 .opacity = if (with_opacity) p.opacity else null,
+                .exposure_ev = if (p.exposure_ev == (self.base.pose.exposure_ev orelse self.base.exposure_ev orelse 0)) null else p.exposure_ev,
                 .uv_rect = if (with_uv) p.uv_rect else null,
             },
         };
@@ -995,15 +998,17 @@ const Compiler = struct {
     // -- cues --------------------------------------------------------------
 
     fn cueTime(self: *const Compiler, id: []const u8) ?f64 {
-        for (self.stage.cues) |cue| {
-            if (std.mem.eql(u8, cue.id, id)) return cue.t_sec;
-        }
+        // Capture markers record the original take. The active state may have moved or been trimmed.
+        const saved = for (self.stage.cues) |cue| {
+            if (std.mem.eql(u8, cue.id, id)) break cue.t_sec;
+        } else null;
+        if (saved != null and !std.mem.startsWith(u8, id, "ix.")) return saved;
         for (self.in.manifests) |*m| {
             for (m.events) |*ev| {
                 if (std.mem.eql(u8, ev.id, id)) return self.eventTime(m, ev);
             }
         }
-        return null;
+        return saved;
     }
 
     fn resolveCue(self: *Compiler, shot: *const Shot, ref: []const u8) !f64 {
@@ -1256,7 +1261,6 @@ const Compiler = struct {
         if (shot.amount != null and shot.end_fill != null) return self.fail("shot \"{s}\": use amount or end_fill, not both", .{shot.id});
         if (shot.delta_yaw_deg != null and shot.move != .orbit) return self.fail("shot \"{s}\": delta_yaw_deg is for orbit", .{shot.id});
         if (shot.delta_yaw_deg) |d| {
-            // The camera travels the chord between both ends, so a wide arc would swing too close.
             if (@abs(d) > 60.0) return self.fail("shot \"{s}\": delta_yaw_deg is limited to 60 degrees per shot; chain orbits for more", .{shot.id});
         }
         if (shot.amount) |a| {
@@ -1517,6 +1521,7 @@ const Compiler = struct {
             } else {
                 try self.pushKey(shot.id, "", end, shot.easing, views.end);
             }
+            if (shot.move == .orbit) self.keys.items[self.keys.items.len - 1].camera.arc = true;
             prev = views.end;
         }
         self.stage.keyframes = self.keys.items;
@@ -1555,6 +1560,7 @@ const Compiler = struct {
             return;
         }
         for (self.stage.keyframes) |kf| {
+            if (kf.camera.arc orelse false) self.stage.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
             if (std.mem.eql(u8, kf.easing, "hold")) self.stage.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V2);
         }
     }
@@ -1819,6 +1825,36 @@ fn mediaAspect(arena: Allocator, path: []const u8) ?f32 {
     return if (video_source.isVideoPath(path)) video_source.probeVideoAspect(arena, path) else timeline_mod.readPngAspect(path);
 }
 
+// Preflight every destination against the original stage, including shared
+// references and files on disk that no state claims.
+fn checkDestination(arena: Allocator, dir: []const u8, existing: ?*const Stage, file: []const u8, owner: ?*const stage_mod.UiState, diag: *Diagnostics) !void {
+    const rel = try std.mem.concat(arena, u8, &.{ "frames/", file });
+    if (existing) |s| {
+        const objects = s.objects orelse &.{};
+        for (0..objects.len + 1) |i| {
+            for (if (i == 0) s.states else objects[i - 1].states) |*st| {
+                if (st != owner and std.mem.eql(u8, st.source, rel))
+                    return bundleFail(diag, "{s} belongs to another state", .{rel});
+            }
+        }
+    }
+    const path = try std.Io.Dir.path.join(arena, &.{ dir, rel });
+    const stat = std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind == .file) {
+        if (owner) |st| {
+            if (std.mem.eql(u8, st.source, rel)) return;
+            if (std.mem.endsWith(u8, file, ".events.json")) {
+                const previous = try readManifest(arena, path, diag);
+                if (std.mem.eql(u8, previous.clip_id, st.id) and std.mem.eql(u8, previous.file, std.Io.Dir.path.basename(st.source))) return;
+            }
+        }
+    }
+    return bundleFail(diag, "refusing to overwrite unrelated file {s}", .{rel});
+}
+
 fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage, diag: *Diagnostics) !Imported {
     const manifest_path = try findBundleManifest(arena, opts.bundle_dir, diag);
     var m = try readManifest(arena, manifest_path, diag);
@@ -1860,6 +1896,12 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
     const page_idx = edit_mod.primaryFocusObject(&s);
     if (s.objects != null and page_idx == null) return bundleFail(diag, "the stage only has screen plates, so there is no panel for the clip", .{});
     const old_states = if (page_idx) |oi| s.objects.?[oi].states else s.states;
+    const old_clip = for (old_states) |*st| {
+        if (std.mem.eql(u8, st.id, m.clip_id)) break st;
+    } else null;
+    const manifest_name = try std.fmt.allocPrint(arena, "{s}.events.json", .{m.clip_id});
+    try checkDestination(arena, opts.project_dir, existing, clip_file, old_clip, diag);
+    try checkDestination(arena, opts.project_dir, existing, manifest_name, old_clip, diag);
 
     var only_starters = old_states.len > 0;
     for (old_states) |st| {
@@ -1930,7 +1972,14 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
             page_id = "page";
             try objects.append(arena, .{ .id = "page", .states = states.items });
         }
-        const page = objects.items[page_idx orelse 0];
+        var page = objects.items[page_idx orelse 0];
+        if (layers.len > 0 and page.keyframes.len == 0 and (page.pose.position[2] == 0 or page.pose.position[2] == -0.0002)) {
+            objects.items[page_idx orelse 0].pose.position[2] = -0.0002;
+            page.pose.position[2] = 0; // Keep the layer flush on re-import as well.
+        }
+        const next_cut = for (states.items) |st| {
+            if (st.t_sec > at_sec) break st.t_sec;
+        } else null;
         const page_w = page.effectivePlaneWidth(s.stage);
         const page_h = page_w / page_aspect;
         for (layers, 0..) |*ly, i| {
@@ -1947,13 +1996,24 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
                 return bundleFail(diag, "layer \"{s}\": the image is {d:.3}:1 but its bounds are {d:.3}:1", .{ ly.id, layer_aspect, want });
             }
             const file = try std.fmt.allocPrint(arena, "{s}-{s}{s}", .{ m.clip_id, ly.id, std.Io.Dir.path.extension(ly.file) });
+            const prior = s.findObjectIndex(ly.id);
+            if (prior) |oi| {
+                const old = s.objects.?[oi].states;
+                if (old.len != 1 or !std.mem.eql(u8, std.Io.Dir.path.dirname(old[0].source) orelse "", "frames") or
+                    !std.mem.eql(u8, std.Io.Dir.path.stem(old[0].source), std.Io.Dir.path.stem(file)))
+                {
+                    diag.set("capture bundle: layer \"{s}\" belongs to another object", .{ly.id});
+                    return error.ObjectIdCollision;
+                }
+            }
+            try checkDestination(arena, opts.project_dir, existing, file, if (prior) |oi| &s.objects.?[oi].states[0] else null, diag);
             try copies.append(arena, .{ .from = layer_media, .to = file });
             ly.file = file;
 
             const st = try arena.alloc(stage_mod.UiState, 1);
             st[0] = .{ .id = ly.id, .t_sec = at_sec, .source = try std.fmt.allocPrint(arena, "frames/{s}", .{file}) };
             const base_pos = page.pose.position;
-            const obj = StageObject{
+            var obj = StageObject{
                 .id = ly.id,
                 .label = ly.label,
                 .pose = .{ .position = .{
@@ -1965,12 +2025,16 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
                 .alpha_mode = "texture_alpha",
                 .states = st,
             };
-            for (objects.items) |*have| {
-                if (std.mem.eql(u8, have.id, ly.id)) {
-                    have.* = obj;
-                    break;
-                }
-            } else try objects.append(arena, obj);
+            var keys: std.ArrayList(stage_mod.ObjectKeyframe) = .empty;
+            var pose = obj.pose;
+            pose.opacity = 0;
+            if (at_sec > 0) try keys.append(arena, .{ .id = "bundle.pre", .t_sec = 0, .easing = "hold", .pose = pose });
+            pose.opacity = 1;
+            try keys.append(arena, .{ .id = "bundle.start", .t_sec = at_sec, .easing = "hold", .pose = pose });
+            pose.opacity = 0;
+            if (next_cut) |t| try keys.append(arena, .{ .id = "bundle.end", .t_sec = t, .easing = "hold", .pose = pose });
+            obj.keyframes = keys.items;
+            if (prior) |oi| objects.items[oi] = obj else try objects.append(arena, obj);
         }
         s.objects = objects.items;
         s.states = &.{};
@@ -2029,7 +2093,7 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
         .stage = s,
         .summary = .{ .clip_id = m.clip_id, .at_sec = at_sec, .cues = events.len, .anchors = anchor_count, .layers = layers.len },
         .copies = copies.items,
-        .manifest_name = try std.fmt.allocPrint(arena, "{s}.events.json", .{m.clip_id}),
+        .manifest_name = manifest_name,
         .manifest_bytes = out.written(),
     };
 }

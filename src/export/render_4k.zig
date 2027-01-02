@@ -1521,6 +1521,15 @@ fn runCachedSegments(
         try argv.appendSlice(allocator, &.{ "-map", "0:v:0" });
     }
     try argv.appendSlice(allocator, &.{ "-c:v", "copy", "-video_track_timescale", timescale_str });
+    const transfer = opts.transfer(s);
+    if (transfer != .sdr) {
+        try argv.appendSlice(allocator, &.{
+            "-colorspace",      "bt2020nc",
+            "-color_primaries", "bt2020",
+            "-color_trc",       transferTag(transfer),
+            "-color_range",     "tv",
+        });
+    }
     if (opts.codec == .hevc10) {
         try argv.appendSlice(allocator, &.{ "-tag:v", "hvc1" });
     }
@@ -1677,8 +1686,13 @@ fn probeSegmentValid(
     const cname = vs.codec_name orelse return false;
     if (!std.mem.eql(u8, cname, expectedCodecName(codec))) return false;
     if (transfer != .sdr) {
+        const range = vs.color_range orelse "";
+        // QuickTime MOV `nclc` `colr` atoms carry primaries/transfer/matrix without a range flag,
+        // so older FFmpeg (6.x) leaves `color_range` unset/unknown on ProRes while 7+ reports `tv`.
+        const range_ok = std.mem.eql(u8, range, "tv") or
+            (codec == .prores4444 and (range.len == 0 or std.mem.eql(u8, range, "unknown")));
         if (!std.mem.eql(u8, vs.color_transfer orelse "", transferTag(transfer)) or
-            !std.mem.eql(u8, vs.color_range orelse "", "tv") or
+            !range_ok or
             !std.mem.eql(u8, vs.color_space orelse "", "bt2020nc") or
             !std.mem.eql(u8, vs.color_primaries orelse "", "bt2020")) return false;
         const fmt = vs.pix_fmt orelse return false;

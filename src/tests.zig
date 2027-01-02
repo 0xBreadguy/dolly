@@ -19534,7 +19534,13 @@ fn wave2cProbe(path: []const u8, trc: []const u8, prores: bool) !void {
     try otioExpectString(stream, "color_space", "bt2020nc");
     try otioExpectString(stream, "color_primaries", "bt2020");
     try otioExpectString(stream, "color_transfer", trc);
-    try otioExpectString(stream, "color_range", "tv");
+    if (prores) {
+        if (stream.object.get("color_range")) |cr| {
+            try std.testing.expect(cr == .string and (std.mem.eql(u8, cr.string, "tv") or std.mem.eql(u8, cr.string, "unknown")));
+        }
+    } else {
+        try otioExpectString(stream, "color_range", "tv");
+    }
     try otioExpectString(stream, "nb_frames", "6");
     if (prores) {
         const fmt = stream.object.get("pix_fmt").?.string;

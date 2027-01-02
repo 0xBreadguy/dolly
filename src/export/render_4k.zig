@@ -289,6 +289,9 @@ pub const RenderOptions = struct {
     /// null follows the CLI default (explicit cues or audio).
     verify_cues: ?bool = null,
     verify_report_path: ?[]const u8 = null,
+    /// Keep the film at `out_path` even when it misses a cue. The render still returns
+    /// `error.CueVerificationFailed`; by default the previous file is left in place instead.
+    publish_on_verify_fail: bool = false,
     /// Receives the same JSON saved to disk, even on error.CueVerificationFailed.
     verification_writer: ?*std.Io.Writer = null,
     manifest_path: ?[]const u8 = null,
@@ -1476,11 +1479,57 @@ const ProbeStreamJson = struct {
     width: ?u32 = null,
     height: ?u32 = null,
     nb_frames: ?[]const u8 = null,
+    avg_frame_rate: ?[]const u8 = null,
+    r_frame_rate: ?[]const u8 = null,
 };
 
 const ProbeOutputJson = struct {
     streams: []const ProbeStreamJson = &.{},
 };
+
+/// The video stream a remux delivered. It was copied from someone else's file, so neither the stage
+/// nor the render flags describe it.
+const DeliveredVideo = struct {
+    codec_name: []const u8,
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: u64,
+};
+
+fn probeDeliveredVideo(a: std.mem.Allocator, path: []const u8) !DeliveredVideo {
+    const res = try std.process.run(a, safe_fs.defaultIo(), .{
+        .argv = &.{
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate",
+            "-of",
+            "json",
+            path,
+        },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    if (res.term != .exited or res.term.exited != 0) return error.VideoProbeFailed;
+    const probe = try std.json.parseFromSliceLeaky(ProbeOutputJson, a, res.stdout, .{ .ignore_unknown_fields = true });
+    if (probe.streams.len == 0) return error.VideoProbeFailed;
+    const v = probe.streams[0];
+    var fps = video_source.parseFraction(v.avg_frame_rate orelse "0");
+    if (fps <= 0) fps = video_source.parseFraction(v.r_frame_rate orelse "0");
+    if (!std.math.isFinite(fps) or fps <= 0) return error.VideoProbeFailed;
+    return .{
+        .codec_name = v.codec_name orelse return error.VideoProbeFailed,
+        .width = v.width orelse return error.VideoProbeFailed,
+        .height = v.height orelse return error.VideoProbeFailed,
+        .fps = fps,
+        // Remuxes are always staged as MP4 or MOV, which store the frame count.
+        .frames = std.fmt.parseInt(u64, v.nb_frames orelse return error.VideoProbeFailed, 10) catch return error.VideoProbeFailed,
+    };
+}
 
 fn expectedCodecName(codec: VideoCodec) []const u8 {
     return switch (codec) {
@@ -2054,10 +2103,9 @@ fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOp
     defer allocator.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) return error.FfmpegRemuxFailed;
 
-    const info = if (opts.manifest_path != null) try video_source.probeVideo(allocator, out_path) else null;
     return .{
-        .width = if (info) |i| i.width else s.meta.resolution[0],
-        .height = if (info) |i| i.height else s.meta.resolution[1],
+        .width = s.meta.resolution[0],
+        .height = s.meta.resolution[1],
         .frames_rendered = s.totalFrames(),
         .elapsed_ms = 0,
         .audio_master_sha256 = bounced.report.master_sha256,
@@ -2067,12 +2115,11 @@ fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOp
 /// One publication boundary for direct encoding, cached concatenation and stream-copy remux.
 fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, remux_source: ?[]const u8) !RenderSummary {
     const still = opts.still_frame != null or opts.still_sec != null;
-    if (!still and opts.codec == .png_seq) {
+    const sequence = !still and opts.codec == .png_seq;
+    if (sequence) {
         if (opts.manifest_path != null) return error.ManifestRequiresSingleFile;
         if (opts.verify_cues == true) return error.ExpectedVideo;
-        return encode(allocator, s, opts);
     }
-    if (still and opts.manifest_path == null) return encode(allocator, s, opts);
 
     var timer = safe_fs.Timer.start();
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -2081,11 +2128,14 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     const io = safe_fs.defaultIo();
     const cwd = std.Io.Dir.cwd();
     const dir = paths.dirname(opts.out_path) orelse ".";
-    const should_verify = !still and (opts.verify_cues orelse (s.cues.len > 0 or s.audio != null));
+    const should_verify = !still and !sequence and (opts.verify_cues orelse (s.cues.len > 0 or s.audio != null));
     const report_path: ?[]const u8 = if (should_verify)
         opts.verify_report_path orelse try paths.join(a, &.{ dir, "verify-cues.json" })
     else
         null;
+    try rejectInputCollisions(a, io, s, opts, sequence, report_path, remux_source);
+    if (sequence or (still and opts.manifest_path == null)) return encode(allocator, s, opts);
+
     const range = if (still) blk: {
         const frame = opts.still_frame orelse @as(u64, @intFromFloat(@round(@max(0.0, opts.still_sec.?) * @as(f64, @floatFromInt(s.meta.fps)))));
         break :blk ResolvedFrameRange{ .start = frame, .end = std.math.add(u64, frame, 1) catch return error.InvalidFrameRange };
@@ -2122,20 +2172,77 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
 
     if (report_path) |rp| {
         if (opts.progress) |p| p.emit(.verify, range.count(), range.count());
-        try verifyCandidate(allocator, s, opts, tmp, range, rp);
-        summary.verified = true;
+        if (verifyCandidate(allocator, s, opts, tmp, range, rp)) {
+            summary.verified = true;
+        } else |err| {
+            if (err != error.CueVerificationFailed or !opts.publish_on_verify_fail) return err;
+        }
     }
     try ensureSafeProjectOutputPath(a, io, opts.project_dir, opts.out_path);
     if (opts.manifest_path != null or opts.hash_output) {
         const output = try fileDigest(io, tmp);
         summary.output_sha256 = std.fmt.bytesToHex(output.digest, .lower);
         if (opts.manifest_path) |manifest| {
-            try writeManifest(a, manifest, s, opts, &summary, assets, range, output.bytes, report_path);
+            const delivered = if (remux_source != null) try probeDeliveredVideo(a, tmp) else null;
+            try writeManifest(a, manifest, s, opts, &summary, assets, range, output.bytes, report_path, delivered);
         }
     }
     try cwd.rename(tmp, cwd, opts.out_path, io);
+    if (report_path != null and !summary.verified) return error.CueVerificationFailed;
     summary.elapsed_ms = timer.readMs();
     return summary;
+}
+
+/// Refuses an export that would write over what it reads: the stage, its media, or a remux source.
+/// Only the film itself may replace the remux source (an in-place remux).
+fn rejectInputCollisions(
+    a: std.mem.Allocator,
+    io: std.Io,
+    s: *const stage_mod.Stage,
+    opts: RenderOptions,
+    sequence: bool,
+    report_path: ?[]const u8,
+    remux_source: ?[]const u8,
+) !void {
+    var inputs: std.ArrayList([]const u8) = .empty;
+    try appendInput(a, io, &inputs, try paths.join(a, &.{ opts.project_dir, "stage.json" }));
+    if (opts.stage_path) |p| try appendInput(a, io, &inputs, p);
+    for (try assetReferences(a, s)) |ref| try appendInput(a, io, &inputs, try paths.join(a, &.{ opts.project_dir, ref }));
+
+    const film = try entryPath(a, io, opts.out_path);
+    for (inputs.items) |input| {
+        if (pathsOverlap(film, input)) {
+            // A sequence goes into a folder and replaces only its own frame files there.
+            const inside = sequence and input.len > film.len;
+            const replaced = input.len == film.len or (std.mem.findScalarPos(u8, input, film.len + 1, '/') == null and
+                parseSequenceFrameIndex(paths.basename(input)) != null);
+            if (!inside or replaced) return error.OutputPathCollision;
+        }
+    }
+    if (remux_source) |p| try appendInput(a, io, &inputs, p);
+    for ([_]?[]const u8{ opts.manifest_path, report_path }) |item| {
+        const dest = try entryPath(a, io, item orelse continue);
+        for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
+    }
+}
+
+/// Adds both the directory entry and the file it links to, since a write to either loses the input.
+fn appendInput(a: std.mem.Allocator, io: std.Io, inputs: *std.ArrayList([]const u8), path: []const u8) !void {
+    try inputs.append(a, try entryPath(a, io, path));
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, a)) |real| {
+        try inputs.append(a, real);
+    } else |err| if (err == error.OutOfMemory) return err;
+}
+
+/// Absolute path of the directory entry `path` names, with links in its parent resolved.
+fn entryPath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    const lexical = try resolveTargetForSymlinkCheck(a, io, path);
+    const parent = std.Io.Dir.cwd().realPathFileAlloc(io, paths.dirname(path) orelse ".", a) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // No such folder yet, so nothing in it can be overwritten.
+        else => return lexical,
+    };
+    return paths.resolve(a, &.{ parent, paths.basename(path) });
 }
 
 /// Compare normalized absolute destinations, including file-versus-directory conflicts.
@@ -2226,7 +2333,7 @@ fn collectAssets(a: std.mem.Allocator, project_dir: []const u8, s: *const stage_
     return assets.items;
 }
 
-fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod.Stage, opts: RenderOptions, summary: *const RenderSummary, assets: []const Asset, range: ResolvedFrameRange, bytes: u64, report_path: ?[]const u8) !void {
+fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod.Stage, opts: RenderOptions, summary: *const RenderSummary, assets: []const Asset, range: ResolvedFrameRange, bytes: u64, report_path: ?[]const u8, delivered: ?DeliveredVideo) !void {
     // Fail closed if an asset changed while a video decoder or mixer was using it.
     for (assets) |asset| {
         const full = try paths.join(a, &.{ opts.project_dir, asset.rel_path });
@@ -2235,6 +2342,8 @@ fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod
     }
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(try stage_mod.serializeAlloc(a, s), &digest, .{});
+    const still = opts.still_frame != null or opts.still_sec != null;
+    const fps = if (delivered) |d| d.fps else @as(f64, @floatFromInt(s.meta.fps));
     var json: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(.{
         .schema_version = "1",
@@ -2242,19 +2351,22 @@ fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod
         .stage_sha256 = &std.fmt.bytesToHex(digest, .lower),
         .assets = assets,
         .settings = .{
-            .width = summary.width,
-            .height = summary.height,
-            .fps = s.meta.fps,
-            .codec = if (opts.still_frame != null or opts.still_sec != null) "png" else @tagName(opts.codec),
-            .transparent = opts.transparent,
-            .dof_taps = opts.dof_taps,
+            .remux = delivered != null,
+            .width = if (delivered) |d| d.width else summary.width,
+            .height = if (delivered) |d| d.height else summary.height,
+            // Whole rates stay JSON integers; a remuxed clip can be 29.97.
+            .fps = if (@trunc(fps) == fps) std.json.Value{ .integer = @intFromFloat(fps) } else std.json.Value{ .float = fps },
+            .codec = if (delivered) |d| d.codec_name else if (still) "png" else @tagName(opts.codec),
+            // A remux copies frames rendered earlier, so these are unknown.
+            .transparent = if (delivered == null) opts.transparent else null,
+            .dof_taps = if (delivered == null) opts.dof_taps else null,
             .frame_start = range.start,
-            .frame_end = range.end,
+            .frame_end = if (delivered) |d| d.frames else range.end,
             .seed = s.meta.seed,
         },
         .output = .{ .path_basename = paths.basename(opts.out_path), .sha256 = summary.output_sha256.?[0..], .bytes = bytes },
         .audio_master_sha256 = if (summary.audio_master_sha256) |*hash| hash[0..] else null,
-        .verification = .{ .ran = summary.verified, .passed = summary.verified, .report_basename = if (report_path) |rp| paths.basename(rp) else null },
+        .verification = .{ .ran = report_path != null, .passed = summary.verified, .report_basename = if (report_path) |rp| paths.basename(rp) else null },
     }, .{ .whitespace = .indent_2 }, &json.writer);
     try json.writer.writeByte('\n');
     try stage_mod.writeBytesAtomic(manifest, json.written());

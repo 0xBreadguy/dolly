@@ -123,6 +123,14 @@ fn focusTarget(s: *const stage.Stage, t: f64) ?[]const u8 {
     return if (manual) null else target;
 }
 
+/// Signed CoC radius at view depth `depth_m`, in 1080p pixels (same lens model as `viewport.probeAtUv`).
+fn cocPx(s: *const stage.Stage, eval: *const timeline.EvaluatedFrame, depth_m: f32) f32 {
+    const f_m = eval.focal_length_mm * 0.001;
+    const denom = @max(0.01, eval.aperture_fstop * @max(0.02, eval.focus_distance_m - f_m));
+    const diam_m = (f_m * f_m / denom) * ((depth_m - eval.focus_distance_m) / depth_m);
+    return std.math.clamp(0.5 * diam_m * (1080.0 / 0.024), -s.lens.max_coc_px, s.lens.max_coc_px);
+}
+
 const margin = 12;
 const header = 42;
 const Color = [4]u8;
@@ -229,7 +237,9 @@ pub fn renderCutSheet(allocator: std.mem.Allocator, project_dir: []const u8, s: 
         tile.focus_distance_m = eval.focus_distance_m;
         tile.focus_object = focusTarget(s, t);
         tile.camera_speed = timeline.telemetry(s, t, aspect).camera_speed;
-        tile.center_coc_px = viewport.probeAtUv(s, &eval, aspect, viewport.filmAspect(s), .{ 0.5, 0.5 }).coc_px;
+        // The frontmost object under the centre, wherever it sits in depth (not the z=0 plane).
+        const center = viewport.pickFocus(s, &eval, aspect, media.object_aspects, viewport.filmAspect(s), .{ 0.5, 0.5 });
+        tile.center_coc_px = if (center) |hit| cocPx(s, &eval, hit.distance_m) else 0;
         if (s.objects) |objs| {
             for (objs) |*obj| tile.visible_objects += @intFromBool(timeline.evaluateObject(obj, t).isVisible());
         } else tile.visible_objects = 1;

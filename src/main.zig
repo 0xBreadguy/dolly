@@ -46,7 +46,7 @@ const USAGE =
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
     \\                     [--cache] [--cache-dir <path>] [--remux <existing_video>]
     \\                     [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>]
-    \\                     [--verify-cues | --no-verify-cues] [--out <path>]
+    \\                     [--verify-cues | --no-verify-cues] [--publish-on-verify-fail] [--out <path>]
     \\                     [--stage-file <path>] [--progress]
     \\  dolly deliver <dir> --spec <deliverables.json> [--only <id1,id2>] [--json] [--dry-run]
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
@@ -846,7 +846,7 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound|cut_sheet] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound|cut_sheet] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>] [--verify-cues|--no-verify-cues] [--publish-on-verify-fail] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
@@ -868,6 +868,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var cache_dir: ?[]const u8 = null;
     var remux_src: ?[]const u8 = null;
     var verify_override: ?bool = null;
+    var publish_on_verify_fail = false;
     var out_path_opt: ?[]const u8 = null;
     var stage_file: ?[]const u8 = null;
     var report_progress = false;
@@ -956,6 +957,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             verify_override = true;
         } else if (std.mem.eql(u8, arg, "--no-verify-cues")) {
             verify_override = false;
+        } else if (std.mem.eql(u8, arg, "--publish-on-verify-fail")) {
+            publish_on_verify_fail = true;
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
@@ -969,6 +972,9 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         }
     }
 
+    if (cut_sheet_report != null and !cut_sheet_mode) {
+        failExit(stderr, "--cut-sheet-report requires --cut-sheet <png> or --mode cut_sheet.\n", .{});
+    }
     if (frame_range != null) {
         if (sound_sheet_mode or cut_sheet_mode) failExit(stderr, "Cannot combine --frames with --mode sound or cut_sheet.\n", .{});
         if (still_sec != null or still_frame != null) failExit(stderr, "Cannot combine --frames with --still or --frame.\n", .{});
@@ -991,6 +997,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         try cut_sheet_mod.renderCutSheet(allocator, dir, loaded.stage(), .{
             .out_path = cs_path,
             .report_path = cut_sheet_report,
+            .tile_width = width orelse 480,
+            .tile_height = height orelse 270,
             .dof_taps = @min(dof_taps, 64),
         });
         const ms = timer.readMs();
@@ -1038,9 +1046,13 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             .write_stems = write_stems,
             .stage_path = stage_file,
             .verify_cues = verify_override,
+            .publish_on_verify_fail = publish_on_verify_fail,
             .manifest_path = manifest_path,
         }) catch |err| switch (err) {
-            error.CueVerificationFailed => failExit(stderr, "Remux aborted: cue/loudness verification failed (existing file at '{s}' preserved).\n", .{out_remux}),
+            error.CueVerificationFailed => if (publish_on_verify_fail)
+                failExit(stderr, "Remux failed cue/loudness verification (written to '{s}' anyway).\n", .{out_remux})
+            else
+                failExit(stderr, "Remux aborted: cue/loudness verification failed (existing file at '{s}' preserved).\n", .{out_remux}),
             else => return err,
         };
         try stdout.print("Remuxed deterministic 48 kHz audio onto {s} -> {s} ({d:.1} ms)\n", .{ src_vid, out_remux, ms });
@@ -1087,6 +1099,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .cache_dir = cache_dir,
         .stage_path = stage_file,
         .verify_cues = verify_override,
+        .publish_on_verify_fail = publish_on_verify_fail,
         .manifest_path = manifest_path,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
     }) catch |err| switch (err) {
@@ -1094,7 +1107,11 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         error.CueVerificationFailed => {
             if (report_progress) printExportProgress(null, .done, 0, 0);
             const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
-            failExit(stderr, "Render failed cue/loudness verification (see {s}/verify-cues.json; destination '{s}' not overwritten).\n", .{ out_dir, out_path });
+            failExit(stderr, "Render failed cue/loudness verification (see {s}/verify-cues.json; destination '{s}' {s}).\n", .{
+                out_dir,
+                out_path,
+                if (publish_on_verify_fail) "written anyway" else "not overwritten",
+            });
         },
         else => return err,
     };
@@ -1173,12 +1190,8 @@ fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
     defer if (egl_opt) |*e| e.deinit();
     var caps_opt: ?gl_mod.GlCaps = null;
     if (want_gpu or !json_out) {
-        if (kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 })) |e| {
-            egl_opt = e;
-            caps_opt = gl_mod.GlCaps.queryLive();
-        } else |err| {
-            if (want_gpu or !json_out) return err;
-        }
+        egl_opt = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
+        caps_opt = gl_mod.GlCaps.queryLive();
     }
 
     if (json_out) {

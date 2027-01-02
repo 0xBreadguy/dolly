@@ -1216,9 +1216,8 @@ pub const Stage = struct {
     /// Focus needs a depth, so it can only target an object in the 3D scene.
     fn validateFocusObject(self: *const Stage, focus_object: ?[]const u8) !void {
         const id = focus_object orelse return;
-        const objs = self.objects orelse return;
         const idx = self.findObjectIndex(id) orelse return error.UnknownFocusObject;
-        if (objs[idx].effectiveSpace() == .screen) return error.FocusObjectIsScreenSpace;
+        if (self.objects.?[idx].effectiveSpace() == .screen) return error.FocusObjectIsScreenSpace;
     }
 
     /// Shared finite check for `NamedLook` and the same fields of `KeyframeOverrides`.
@@ -1265,7 +1264,7 @@ pub const Stage = struct {
                 if (std.mem.eql(u8, prev.id, an.id)) return error.DuplicateAnchorId;
             }
             if (an.object_id) |oid| {
-                if (self.objects != null and self.findObjectIndex(oid) == null) return error.UnknownAnchorObject;
+                if (self.findObjectIndex(oid) == null) return error.UnknownAnchorObject;
             }
             try validateUvRect(an.uv_bounds);
             if (an.t_sec) |t| {
@@ -1774,9 +1773,13 @@ pub const LoadedStage = struct {
     }
 };
 
+/// Every reader of `stage.json` stops here. `std.Io.Dir.readFileAlloc` refuses a file that reaches
+/// its limit, so the largest stage Dolly can open is one byte smaller.
+pub const MAX_STAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !LoadedStage {
     const io = safe_fs.defaultIo();
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(MAX_STAGE_JSON_BYTES));
     defer allocator.free(data);
     return loadFromSlice(allocator, data);
 }
@@ -1813,6 +1816,8 @@ pub fn serializeAlloc(allocator: std.mem.Allocator, s: *const Stage) ![]u8 {
     return try out.toOwnedSlice();
 }
 
+/// Never replaces `path` with a stage `loadFromFile` would refuse: an invalid one, or one that is
+/// too big (`error.StageTooLarge`).
 pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
     try s.validate();
     if (std.Io.Dir.path.dirname(path)) |dir| {
@@ -1820,6 +1825,7 @@ pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stag
     }
     const bytes = try serializeAlloc(allocator, s);
     defer allocator.free(bytes);
+    if (bytes.len >= MAX_STAGE_JSON_BYTES) return error.StageTooLarge;
     try writeBytesAtomic(path, bytes);
 }
 

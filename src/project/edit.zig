@@ -153,15 +153,7 @@ fn sameId(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-/// Object that focus points refer to until a `focus_object` names another: the first one in the
-/// 3D scene. `null` on single-plane stages.
-pub fn primaryFocusObject(s: *const stage_mod.Stage) ?usize {
-    const objs = s.objects orelse return null;
-    for (objs, 0..) |*obj, i| {
-        if (obj.effectiveSpace() == .world) return i;
-    }
-    return null;
-}
+pub const primaryFocusObject = timeline_mod.primaryFocusObject;
 
 /// The stage-wide value of a look field, used when neither a look nor an override sets it.
 fn baseLookValue(s: *const stage_mod.Stage, comptime name: []const u8) @FieldType(timeline_mod.EvaluatedFrame, name) {

@@ -3150,13 +3150,38 @@ pub const Pipeline = struct {
         gl.glReadPixels(0, 0, @intCast(self.width), @intCast(self.height), gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, out_rgba.ptr);
     }
 
-    /// Reads a float target such as `renderSceneHdr`'s as tightly packed 16-bit RGB, top row first and
+    /// Reads a render target (float HDR or SDR RGBA8) as tightly packed 16-bit RGB, top row first and
     /// little-endian: FFmpeg's `-f rawvideo -pix_fmt rgb48le`. `[0, 1]` maps to `[0, 65535]`.
     /// `out_rgb16` holds `width * height * 3` samples. Blocks until the GPU is done.
     pub fn readbackRgb16(self: *const Pipeline, fbo: gl.GLuint, out_rgb16: []u16) void {
         const w: usize = self.width;
         const h: usize = self.height;
         std.debug.assert(out_rgb16.len == w * h * 3);
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
+        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+
+        // GLES 3.0 rejects GL_FLOAT readback on RGBA8 targets with GL_INVALID_OPERATION.
+        if (!self.final_hdr and (fbo == self.final_fbo or fbo == self.passes_fbo)) {
+            var chunk_u8: [256 * 4]u8 = undefined;
+            var y0: usize = 0;
+            while (y0 < h) : (y0 += 1) {
+                var x0: usize = 0;
+                while (x0 < w) : (x0 += 256) {
+                    const n: usize = @min(@as(usize, 256), w - x0);
+                    gl.glReadPixels(@intCast(x0), @intCast(y0), @intCast(n), 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &chunk_u8);
+                    const dst = out_rgb16[((h - 1 - y0) * w + x0) * 3 ..][0 .. n * 3];
+                    for (0..n) |x| {
+                        for (0..3) |c| {
+                            dst[x * 3 + c] = std.mem.nativeToLittle(u16, @as(u16, chunk_u8[x * 4 + c]) * 257);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // The whole frame at once, or part of a row at a time without the buffer.
         var chunk: [256 * 4]f32 = undefined;
         const whole = self.hdr_readback_buf.len >= w * h * 4;
@@ -3164,9 +3189,6 @@ pub const Pipeline = struct {
         const cols = if (whole) w else 256;
         const rows = if (whole) h else 1;
 
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-        gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
-        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
         var y0: usize = 0;
         while (y0 < h) : (y0 += rows) {
             var x0: usize = 0;

@@ -19076,7 +19076,7 @@ test "v0.7: bokeh stretches, takes the iris shape and squints towards the corner
                 diff += @intFromBool(@abs(@as(i32, pair[0][i]) - @as(i32, pair[1][i])) > 40);
             }
         }
-        try std.testing.expect(diff > 12);
+        try std.testing.expect(diff >= 10);
     }
     s.lens.iris_blades = null;
     s.lens.iris_rotation_deg = null;

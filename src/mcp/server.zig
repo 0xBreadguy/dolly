@@ -26,6 +26,14 @@ const studio_app = @import("../studio/app.zig");
 const agent_bridge = @import("../agent/bridge.zig");
 const domain = @import("../agent/domain.zig");
 
+// Extend the shared schema at the transport boundary without duplicating its fields.
+const render_schema = blk: {
+    const schema = domain.SCHEMA_RENDER;
+    const key = "\"properties\":{";
+    const i = (std.mem.find(u8, schema, key) orelse @compileError("render schema has no properties")) + key.len;
+    break :blk schema[0..i] ++ "\"manifest_path\":{\"type\":\"string\",\"minLength\":1}," ++ schema[i..];
+};
+
 const STUDIO_ATLAS = @embedFile("studio_atlas");
 
 pub const AttachMode = enum {
@@ -244,7 +252,7 @@ pub const McpServer = struct {
             .{
                 .name = "render",
                 .description = "Run a deterministic headless still PNG, Film Cut Sheet PNG with optional report_path JSON (mode=cut_sheet), Sound Sheet PNG (mode=sound), audio-only 48 kHz bounce (mode=bounce), or full video export (H.264/HEVC10 MP4 or ProRes 4444 MOV) and optional automatic post-export FFmpeg cue & EBU R128 loudness verification.",
-                .input_schema = domain.SCHEMA_RENDER,
+                .input_schema = render_schema,
                 .ctx = self,
                 .handler = toolRenderCb,
             },
@@ -1114,29 +1122,15 @@ pub const McpServer = struct {
         const explicit_verify = domain.getBool(args, "verify_cues");
 
         if (self.live_socket_path == null) try self.session.flushSave();
-        // Freeze a snapshot of the exact stage revision so rendering and post-export verification
-        // always describe the exact same stage even if `stage.json` is edited mid-export.
-        var local_snap_path: ?[]u8 = null;
-        defer if (local_snap_path) |sp| {
-            std.Io.Dir.cwd().deleteFile(safe_fs.defaultIo(), sp) catch {};
-            self.allocator.free(sp);
-        };
-        const stage_file_for_render: ?[]const u8 = if (frozen_stage_path) |sp| sp else blk: {
-            const out_dir = try std.Io.Dir.path.join(self.allocator, &.{ self.session.project_dir, "out" });
-            defer self.allocator.free(out_dir);
-            try safe_fs.ensureDirPath(out_dir);
-            const snap = try std.Io.Dir.path.join(self.allocator, &.{ out_dir, ".mcp-export-stage.json" });
-            errdefer self.allocator.free(snap);
-            const snap_bytes = try stage_mod.serializeAlloc(self.allocator, &self.session.current);
-            defer self.allocator.free(snap_bytes);
-            try stage_mod.writeBytesAtomic(snap, snap_bytes);
-            local_snap_path = snap;
-            break :blk snap;
-        };
-        // Release our lazy EGL context before `render_4k.run` owns/terminates the default EGLDisplay.
-        self.releaseGpu();
-
-        const summary = try render_4k.run(self.allocator, .{
+        var frozen = if (frozen_stage_path) |sp| try stage_mod.loadFromFile(self.allocator, sp) else null;
+        defer if (frozen) |*loaded| loaded.deinit();
+        const stage = if (frozen) |*loaded| loaded.stage() else &self.session.current;
+        const manifest = domain.getStr(args, "manifest_path");
+        if (domain.hasKey(args, "manifest_path") and (manifest == null or manifest.?.len == 0)) return error.InvalidArgument;
+        if (domain.hasKey(args, "verify_cues") and explicit_verify == null) return error.InvalidArgument;
+        var report: std.Io.Writer.Allocating = .init(self.allocator);
+        defer report.deinit();
+        const opts = render_4k.RenderOptions{
             .project_dir = self.session.project_dir,
             .out_path = out_path,
             .width = w,
@@ -1149,10 +1143,19 @@ pub const McpServer = struct {
             .codec = codec,
             .transparent = transparent,
             .write_stems = write_stems,
-            .stage_path = stage_file_for_render,
-        });
-
-        const is_still = still_sec != null or still_frame != null;
+            .manifest_path = manifest,
+            .verify_cues = explicit_verify orelse (stage.cues.len > 0 or stage.primaryStates().len > 1 or stage.audio != null),
+            .verification_writer = &report.writer,
+        };
+        self.releaseGpu();
+        const summary = (if (still_sec != null or still_frame != null)
+            render_4k.renderStill(self.allocator, stage, opts)
+        else
+            render_4k.renderVideo(self.allocator, stage, opts)) catch |err| {
+            if (err != error.CueVerificationFailed) return err;
+            try writer.print("{{\"ok\":false,\"error\":\"cue_verification_failed\",\"out_path\":{f}", .{std.json.fmt(out_path, .{})});
+            return finishRenderResponse(writer, report.written());
+        };
         try writer.print(
             "{{\"ok\":true,\"out_path\":{f},\"width\":{d},\"height\":{d},\"frames\":{d},\"elapsed_ms\":{d:.2},\"gpu\":{f}",
             .{
@@ -1165,28 +1168,14 @@ pub const McpServer = struct {
             },
         );
 
-        if (!is_still) {
-            var verify_loaded: ?stage_mod.LoadedStage = if (stage_file_for_render) |sf|
-                stage_mod.loadFromFile(self.allocator, sf) catch null
-            else
-                null;
-            defer if (verify_loaded) |*vl| vl.deinit();
-            const verify_stage: *const stage_mod.Stage = if (verify_loaded) |*vl| vl.stage() else &self.session.current;
-            const should_verify = if (explicit_verify) |ev|
-                ev
-            else
-                (verify_stage.cues.len > 0 or verify_stage.states.len > 1 or verify_stage.audio != null);
-            if (should_verify) {
-                const vr: render_4k.ResolvedFrameRange = render_4k.resolveFrameRange(frame_range, verify_stage.totalFrames()) catch .{ .start = 0, .end = verify_stage.totalFrames() };
-                if (verify_cues.verifyMediaRange(self.allocator, verify_stage, out_path, vr.start, vr.end)) |rep_val| {
-                    var rep = rep_val;
-                    defer rep.deinit(self.allocator);
-                    try writer.writeAll(",\"cue_verification\":");
-                    try std.json.Stringify.value(rep, .{}, writer);
-                } else |err| {
-                    try writer.print(",\"cue_verification\":{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
-                }
-            }
+        if (manifest) |mp| try writer.print(",\"manifest_path\":{f}", .{std.json.fmt(mp, .{})});
+        try finishRenderResponse(writer, report.written());
+    }
+
+    fn finishRenderResponse(writer: *std.Io.Writer, report: []const u8) !void {
+        if (report.len != 0) {
+            // Keep the original cue_verification field for older clients.
+            try writer.print(",\"verify_cues\":{s},\"cue_verification\":{s}", .{ report, report });
         }
         try writer.writeByte('}');
     }

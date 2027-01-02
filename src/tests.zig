@@ -15349,3 +15349,293 @@ test "Wave 2D: doctor, inspect and meta JSON are well-formed" {
     try std.testing.expect(p.value.object.get("changed").?.bool);
     try std.testing.expectEqualStrings("keyframes_past_end", p.value.object.get("warnings").?.array.items[0].string);
 }
+
+// === Wave 3C: Atomic publication, render manifest (#53) & deliverables (#55) tests ===
+
+const deliver_mod = @import("export/deliver.zig");
+const wave3c_previous = "previous published film";
+
+fn wave3cProject(fail: bool) !TestProject {
+    var probe = try initEglOrSkip();
+    probe.deinit();
+    if (!try hasFfmpegEncoder(std.testing.allocator, "libx264")) {
+        if (strictIntegration()) return error.MissingLibx264Encoder;
+        return error.SkipZigTest;
+    }
+    var s = flatTestStage("private-stage-label", &FLAT_TEST_CAMERA);
+    s.meta.duration_sec = 0.2;
+    s.meta.resolution = .{ 480, 270 };
+    const states = [_]stage_mod.UiState{
+        .{ .id = "a", .source = "z.png", .t_sec = 0 },
+        .{ .id = "b", .source = "a.png", .t_sec = 0.1 },
+        .{ .id = "c", .source = "z.png", .t_sec = 0.15 },
+    };
+    s.states = &states;
+    const cues = [_]stage_mod.Cue{.{ .id = "beat", .kind = if (fail) "audio_beat" else "marker", .t_sec = 0.1 }};
+    s.cues = &cues;
+    var proj = try TestProject.init(&s);
+    errdefer proj.deinit();
+    for ([_][]const u8{ "a.png", "z.png" }, 0..) |name, i| {
+        const p = try proj.path(&.{name});
+        defer std.testing.allocator.free(p);
+        try writeSolidTestPng(std.testing.allocator, p, 96, 54, .{ if (i == 0) 72 else 205, 110, 180, 255 });
+    }
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "film.mp4", .data = wave3c_previous });
+    return proj;
+}
+
+fn wave3cRead(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1024 * 1024));
+}
+
+fn wave3cCheckFailure(proj: *TestProject) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = proj.tmp.dir;
+    try std.testing.expectEqualStrings(wave3c_previous, try dir.readFileAlloc(std.testing.io, "film.mp4", a, .limited(1024)));
+    const bytes = try dir.readFileAlloc(std.testing.io, "verify-cues.json", a, .limited(65536));
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try std.testing.expect(!json.object.get("ok").?.bool);
+    try std.testing.expectEqual(1, json.object.get("failed_cues").?.integer);
+    var scan = try dir.openDir(std.testing.io, ".", .{ .iterate = true });
+    defer scan.close(std.testing.io);
+    var iter = scan.iterate();
+    while (try iter.next(std.testing.io)) |file| try std.testing.expect(std.mem.find(u8, file.name, ".dolly-tmp-") == null);
+}
+
+test "Wave 3C: cue failure preserves prior film and report, verified success replaces atomically" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    const out = try proj.path(&.{"film.mp4"});
+    defer a.free(out);
+    const old = try proj.tmp.dir.openFile(std.testing.io, "film.mp4", .{});
+    defer old.close(std.testing.io);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = out, .dof_taps = 4, .verify_cues = true };
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
+    try wave3cCheckFailure(&proj);
+    opts.use_cache = true;
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
+    try wave3cCheckFailure(&proj);
+
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var fixed = loaded.stage().*;
+    fixed.cues = &.{.{ .id = "note", .kind = "marker", .t_sec = 0.1 }};
+    try stage_mod.saveAtomic(a, proj.stage_path, &fixed);
+    const film = try render_4k.run(a, opts);
+    try std.testing.expect(film.verified);
+    const info = try video_source.probeVideo(a, out);
+    try std.testing.expectEqual(480, info.width);
+    var buf: [wave3c_previous.len]u8 = undefined;
+    try std.testing.expectEqual(buf.len, try old.readPositional(std.testing.io, &.{&buf}, 0));
+    try std.testing.expectEqualStrings(wave3c_previous, &buf);
+}
+
+test "Wave 3C: MCP render defaults to verification and returns a structured failure without publishing" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const out = try proj.path(&.{"film.mp4"});
+    defer a.free(out);
+    const args = try std.json.Stringify.valueAlloc(a, .{ .out_path = out, .dof_taps = 4 }, .{});
+    defer a.free(args);
+    var response = try wsmCallTool(&srv, "render", args);
+    defer response.deinit();
+    var body = try wsmParse(response.text);
+    defer body.deinit();
+    const result = body.value.object;
+    try std.testing.expect(!result.get("ok").?.bool);
+    try std.testing.expectEqualStrings("cue_verification_failed", result.get("error").?.string);
+    try std.testing.expectEqual(1, result.get("verify_cues").?.object.get("failed_cues").?.integer);
+    try wave3cCheckFailure(&proj);
+}
+
+test "Wave 3C: reproducible render manifest hashes canonical stage, unique sorted assets and final bytes" {
+    const allocator = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "film.mp4" });
+    const manifest = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "render-manifest.json" });
+    const opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = out, .manifest_path = manifest, .dof_taps = 4 };
+    _ = try render_4k.run(allocator, opts);
+    const bytes = try wave3cRead(a, manifest);
+    for ([_][]const u8{ "/Users/", "/home/", proj.dir_path, "dolly-tmp-", "private-stage-label" }) |leak| try std.testing.expect(std.mem.find(u8, bytes, leak) == null);
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{})).object;
+    try std.testing.expectEqualStrings("1", root.get("schema_version").?.string);
+    try std.testing.expectEqualStrings(build_options.version, root.get("dolly_version").?.string);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(proj.stage_path), .lower), root.get("stage_sha256").?.string);
+    const assets = root.get("assets").?.array.items;
+    try std.testing.expectEqual(2, assets.len);
+    for (assets, [_][]const u8{ "a.png", "z.png" }) |asset, name| {
+        try std.testing.expectEqualStrings(name, asset.object.get("rel_path").?.string);
+        const p = try std.Io.Dir.path.join(a, &.{ proj.dir_path, name });
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(p), .lower), asset.object.get("sha256").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast((try wave3cRead(a, p)).len)), asset.object.get("bytes").?.integer);
+    }
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(out), .lower), root.get("output").?.object.get("sha256").?.string);
+    try std.testing.expect(root.get("verification").?.object.get("passed").?.bool);
+    try std.testing.expect(root.get("audio_master_sha256").? == .null);
+    _ = try render_4k.run(allocator, opts);
+    try std.testing.expectEqualStrings(bytes, try wave3cRead(a, manifest));
+}
+
+test "Wave 3C: delivery preflight rejects duplicate, normalized, nested and cross-kind destinations" {
+    const a = std.testing.allocator;
+    const s = stage_mod.makePreset("plan only", .macro_reveal);
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    const opts = try deliver_mod.parseCliArgs(&.{ proj.dir_path, "--spec", spec });
+    const prefix =
+        \\{"targets":[{"id":"one","out":"out/one.mp4","verify_cues":true,"poster_out":"out/poster.png","poster_frame":0},
+    ;
+    for ([_][]const u8{
+        prefix ++
+            \\{"id":"two","out":"out/nested/../one.mp4"}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/two.mp4","poster_out":"out/./poster.png","poster_frame":1}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/two.mp4","manifest":"out/one.verify-cues.json"}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/one.mp4/two.mp4"}]}
+        ,
+    }) |bytes| {
+        try stage_mod.writeBytesAtomic(spec, bytes);
+        try std.testing.expectError(error.OutputPathCollision, deliver_mod.runDeliver(a, opts));
+    }
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[{"id":"one","out":"out/one.mp4","width":"320","height":180}]}
+    );
+    try std.testing.expectError(error.InvalidTargetField, deliver_mod.runDeliver(a, opts));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+}
+
+test "Wave 3C: two aspect ratios have separate reports, manifests, film hashes and portrait poster" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[
+        \\{"id":"landscape","out":"out/wide.mp4","size":"160x90","dof_taps":4,"manifest":"out/wide.json","verify_cues":true},
+        \\{"id":"vertical","out":"out/tall.mp4","width":90,"height":160,"codec":"h264","dof_taps":4,"frames":"1..5","manifest":"out/tall.json","poster_frame":2,"poster_out":"out/cover.png"}
+        \\]}
+    );
+    const dry = try deliver_mod.parseCliArgs(&.{ proj.dir_path, "--spec", spec, "--only", "vertical", "--json", "--dry-run" });
+    var plan = try deliver_mod.runDeliver(a, dry);
+    defer plan.deinit();
+    try std.testing.expectEqual(1, plan.targets.len);
+    try std.testing.expectEqualStrings("vertical", plan.targets[0].id);
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+    var summary = try deliver_mod.runDeliver(a, .{ .project_dir = proj.dir_path, .spec_path = spec });
+    defer summary.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try summary.write(&output.writer, dry.json);
+    var parsed = try wsmParse(output.written());
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("ok").?.bool);
+    try std.testing.expectEqual(2, summary.targets.len);
+    for (summary.targets, [_][]const u8{ "wide.verify-cues.json", "tall.verify-cues.json" }, 0..) |t, report, i| {
+        try std.testing.expect(t.ok and t.verification_passed == true);
+        try std.testing.expectEqualStrings(report, std.Io.Dir.path.basename(t.report_path.?));
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(t.out_path), .lower), t.sha256.?);
+        const bytes = try wave3cRead(a, t.report_path.?);
+        defer a.free(bytes);
+        var rep = try wsmParse(bytes);
+        defer rep.deinit();
+        try std.testing.expectEqualStrings(t.out_path, rep.value.object.get("media_path").?.string);
+        const stream = rep.value.object.get("stream").?.object;
+        try std.testing.expectEqual(@as(i64, if (i == 0) 6 else 4), stream.get("nb_frames").?.integer);
+        try std.testing.expectEqual(t.width, stream.get("width").?.integer);
+        try std.testing.expectEqual(t.height, stream.get("height").?.integer);
+        const manifest = try wave3cRead(a, t.manifest_path.?);
+        defer a.free(manifest);
+        var m = try wsmParse(manifest);
+        defer m.deinit();
+        try std.testing.expectEqualStrings(report, m.value.object.get("verification").?.object.get("report_basename").?.string);
+    }
+    var poster = try png_io.loadPng(a, summary.targets[1].poster_out.?);
+    defer poster.deinit(a);
+    try std.testing.expectEqual(90, poster.width);
+    try std.testing.expectEqual(160, poster.height);
+}
+
+test "Wave 3C: remux failure leaves the previous film intact and successful in-place remux fingerprints audio" {
+    const allocator = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "film.mp4" });
+    const manifest = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "manifest.json" });
+    const wav = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "bed.wav" });
+    const source = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "source.mp4" });
+    _ = try render_4k.run(allocator, .{ .project_dir = proj.dir_path, .out_path = source, .width = 160, .height = 90, .dof_taps = 4 });
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    defer loaded.deinit();
+    var stage = loaded.stage().*;
+    const bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    try audio_wav.writeWavF32(a, wav, &bed);
+    stage.audio = .{ .path = "bed.wav" };
+    stage.cues = &.{.{ .id = "beat", .kind = "audio_beat", .t_sec = 0.1 }};
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &stage);
+    try std.testing.expectError(error.FfmpegRemuxFailed, render_4k.remuxAudio(allocator, proj.dir_path, wav, out, .h264, false));
+    try std.testing.expectEqualStrings(wave3c_previous, try wave3cRead(a, out));
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.remuxAudio(allocator, proj.dir_path, source, out, .h264, false));
+    try wave3cCheckFailure(&proj);
+
+    stage.cues = &.{};
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &stage);
+    _ = try render_4k.remuxAudioWithOptions(allocator, source, .{ .project_dir = proj.dir_path, .out_path = source, .manifest_path = manifest, .verify_cues = false });
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, manifest), .{})).object;
+    try std.testing.expectEqualStrings("bed.wav", root.get("assets").?.array.items[1].object.get("rel_path").?.string);
+    try std.testing.expectEqualStrings(&bed.sha256Hex(), root.get("audio_master_sha256").?.string);
+    try std.testing.expectEqual(160, root.get("settings").?.object.get("width").?.integer);
+    try std.testing.expect(!root.get("verification").?.object.get("ran").?.bool);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(try wsrSha256File(source), .lower), root.get("output").?.object.get("sha256").?.string);
+}
+
+test "Wave 3C: a failed verified target keeps its film while the next target can opt out" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[
+        \\{"id":"checked","out":"film.mp4","size":"160x90","dof_taps":4,"manifest":"failed.json"},
+        \\{"id":"unchecked","out":"out/unchecked.mp4","size":"90x160","dof_taps":4,"verify_cues":false}
+        \\]}
+    );
+    var summary = try deliver_mod.runDeliver(a, .{ .project_dir = proj.dir_path, .spec_path = spec });
+    defer summary.deinit();
+    try std.testing.expect(!summary.ok);
+    const failed = summary.targets[0];
+    try std.testing.expect(!failed.ok and failed.verification_passed == false and failed.sha256 == null);
+    try std.testing.expectEqualStrings("CueVerificationFailed", failed.@"error".?);
+    const prior = try wave3cRead(a, failed.out_path);
+    defer a.free(prior);
+    try std.testing.expectEqualStrings(wave3c_previous, prior);
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "failed.json", .{}));
+    const passed = summary.targets[1];
+    try std.testing.expect(passed.ok and passed.verification_passed == null and passed.sha256 != null);
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    try summary.write(&text.writer, false);
+    try std.testing.expect(std.mem.find(u8, text.written(), "FAIL checked") != null);
+    try std.testing.expect(std.mem.find(u8, text.written(), "PASS unchecked") != null);
+}

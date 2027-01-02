@@ -1564,6 +1564,13 @@ const HDR_GLSL =
     \\                        dot(lin, vec3(0.0163916, 0.0880132, 0.8955950)));
     \\    vec3 nits = max(rec2020, vec3(0.0)) * uPaperWhiteNits;
     \\    if (uHdrTransfer == 1) {
+    \\        // Delivery declares a 1000-nit mastering display. Above 800 nits all channels roll off
+    \\        // together towards that peak; everything below keeps its exact light level.
+    \\        float peakNits = max(nits.r, max(nits.g, nits.b));
+    \\        if (peakNits > 800.0) {
+    \\            float over = peakNits - 800.0;
+    \\            nits *= (800.0 + 200.0 * (over / (over + 200.0))) / peakNits;
+    \\        }
     \\        const float M1 = 2610.0 / 16384.0;
     \\        const float M2 = 2523.0 / 4096.0 * 128.0;
     \\        const float C1 = 3424.0 / 4096.0;

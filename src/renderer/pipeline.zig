@@ -39,6 +39,8 @@ pub const RenderQuality = struct {
 };
 
 pub const RenderOutput = struct {
+    /// 0 when the GPU couldn't link a program or make a target that the stage asks for (logged).
+    /// There is no frame then; exports must fail instead of reading it.
     fbo: gl.GLuint,
     tex: gl.GLuint,
     passes13_skipped: bool = false,
@@ -728,6 +730,8 @@ pub const Pipeline = struct {
     screen_plate_prog: gl.GLuint = 0,
     screen_plate_hdr_prog: gl.GLuint = 0,
     line_prog: gl.GLuint = 0,
+    /// Links the v0.5 optics and shoulder programs. Tests replace it to simulate a driver that can't.
+    compile_v5: *const fn ([]const u8, []const u8, []const u8) anyerror!gl.GLuint = shaders.compileProgram,
 
     // FBOs & attachments
     scene_fbo: gl.GLuint = 0,
@@ -776,12 +780,12 @@ pub const Pipeline = struct {
     final_tex: gl.GLuint = 0,
     final_depth_rb: gl.GLuint = 0,
     final_hdr: bool = false,
-    /// PQ/HLG frame, made by the first `renderSceneHdr`. The copy exists only for plates over a
-    /// transparent film, which read the frame they write.
+    /// PQ/HLG frame, made by the first `renderSceneHdr`.
     final_hdr_fbo: gl.GLuint = 0,
     final_hdr_tex: gl.GLuint = 0,
-    hdr_copy_fbo: gl.GLuint = 0,
-    hdr_copy_tex: gl.GLuint = 0,
+    /// Reused by `readbackRgb16`: one RGBA float frame, made with the target above. Empty when memory
+    /// is short.
+    hdr_readback_buf: []f32 = &.{},
 
     passes_fbo: gl.GLuint = 0,
     passes_tex: gl.GLuint = 0,
@@ -876,6 +880,7 @@ pub const Pipeline = struct {
         self.gizmos.teardown(gl_valid);
         self.facets.deinit(std.heap.page_allocator);
         self.facet_verts.deinit(std.heap.page_allocator);
+        self.freeHdrReadback();
         if (gl_valid) {
             self.destroyTargets();
             if (self.plane_vbo != 0) gl.glDeleteBuffers(1, &self.plane_vbo);
@@ -995,30 +1000,32 @@ pub const Pipeline = struct {
     }
 
     fn destroyHdrTargets(self: *Pipeline) void {
-        for ([_]*gl.GLuint{ &self.final_hdr_fbo, &self.hdr_copy_fbo }) |fbo| {
-            if (fbo.* != 0) gl.glDeleteFramebuffers(1, fbo);
-            fbo.* = 0;
-        }
-        for ([_]*gl.GLuint{ &self.final_hdr_tex, &self.hdr_copy_tex }) |tex| {
-            if (tex.* != 0) gl.glDeleteTextures(1, tex);
-            tex.* = 0;
-        }
+        if (self.final_hdr_fbo != 0) gl.glDeleteFramebuffers(1, &self.final_hdr_fbo);
+        if (self.final_hdr_tex != 0) gl.glDeleteTextures(1, &self.final_hdr_tex);
+        self.final_hdr_fbo = 0;
+        self.final_hdr_tex = 0;
+        self.freeHdrReadback();
     }
 
-    /// Makes one output-sized RGBA16F target if it doesn't exist yet.
-    fn ensureHdrTarget(self: *const Pipeline, fbo: *gl.GLuint, tex: *gl.GLuint) bool {
-        if (fbo.* != 0) return true;
-        tex.* = createRenderTex(self.width, self.height, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
-        gl.glGenFramebuffers(1, fbo);
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo.*);
-        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex.*, 0);
+    fn freeHdrReadback(self: *Pipeline) void {
+        std.heap.page_allocator.free(self.hdr_readback_buf);
+        self.hdr_readback_buf = &.{};
+    }
+
+    /// Makes the output-sized RGBA16F target and its readback buffer if they don't exist yet.
+    fn ensureHdrTargets(self: *Pipeline) bool {
+        if (self.final_hdr_fbo != 0) return true;
+        self.final_hdr_tex = createRenderTex(self.width, self.height, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+        gl.glGenFramebuffers(1, &self.final_hdr_fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_hdr_fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.final_hdr_tex, 0);
         checkFbo("final_hdr") catch {
-            gl.glDeleteFramebuffers(1, fbo);
-            gl.glDeleteTextures(1, tex);
-            fbo.* = 0;
-            tex.* = 0;
+            self.destroyHdrTargets();
             return false;
         };
+        // `readbackRgb16` still works without it, in small pieces.
+        const len = @as(usize, self.width) * self.height * 4;
+        self.hdr_readback_buf = std.heap.page_allocator.alloc(f32, len) catch &.{};
         return true;
     }
 
@@ -1466,7 +1473,10 @@ pub const Pipeline = struct {
             h4.putBytes(&l.sha256);
             h4.putF32(s.film.effectiveLutStrength());
         }
-        h4.putBytes(&stageV5OpticsDigest(s));
+        // The other v0.5 settings shape Passes 1-3 and reached `pass13` in resolved form.
+        h4.putU32(@backingInt(s.film.effectiveShoulderMode()));
+        h4.putU32(@backingInt(s.film.effectiveHdrTransfer()));
+        h4.putF32(s.film.effectiveHdrPaperWhiteNits());
         hashScreenPlates(&h4, s, media, eval.time_sec);
 
         return .{
@@ -2082,7 +2092,8 @@ pub const Pipeline = struct {
 
         const max_coc_px = s.lens.max_coc_px * coc_scale;
         const bokeh = BokehOptics.of(s);
-        const optics_prog: ?gl.GLuint = if (bokeh.active) self.ensureOpticsPrograms(is_multi_stage, is_transparent != 0) else null;
+        // `renderSceneTo` linked both programs, or gave up on the frame.
+        const optics_prog: ?gl.GLuint = if (bokeh.active) self.dof_optics_prog[@intFromBool(is_multi_stage)][@intFromBool(is_transparent != 0)] else null;
         const optics_uniforms: OpticsUniforms = if (optics_prog != null) .{
             .focus_plane = resolveFocusPlane(s, sample_eval, media, &view),
             .tan_half = .{ os_half_tan_y * os_aspect, os_half_tan_y },
@@ -2255,13 +2266,34 @@ pub const Pipeline = struct {
         const mi = @intFromBool(multi);
         const ti = @intFromBool(transparent);
         if (self.tile_build_optics_prog == 0) {
-            self.tile_build_optics_prog = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.DOF_TILE_BUILD_OPTICS_FRAG, "dof_tile_build_optics") catch return null;
+            self.tile_build_optics_prog = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.DOF_TILE_BUILD_OPTICS_FRAG, "dof_tile_build_optics") catch return null;
         }
         const slot = &self.dof_optics_prog[mi][ti];
         if (slot.* == 0) {
-            slot.* = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.DOF_FRAG_OPTICS[mi][ti], "dof_optics") catch return null;
+            slot.* = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.DOF_FRAG_OPTICS[mi][ti], "dof_optics") catch return null;
         }
         return slot.*;
+    }
+
+    /// False (logged) when the stage asks for v0.5 optics or the hue-preserving shoulder and the GPU
+    /// can't link the program.
+    fn ensureV5Programs(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        multi: bool,
+        transparent: bool,
+        has_lut: bool,
+        hdr: stage_mod.HdrTransfer,
+    ) bool {
+        if (BokehOptics.of(s).active and self.ensureOpticsPrograms(multi, transparent) == null) return false;
+        // HDR has no shoulder.
+        if (hdr == .sdr and s.film.effectiveShoulderMode() == .hue_preserving) {
+            const slot = &self.comp_hue_prog[@intFromBool(has_lut)];
+            if (slot.* == 0) {
+                slot.* = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_HUE[@intFromBool(has_lut)], "composite_hue") catch return false;
+            }
+        }
+        return true;
     }
 
     pub fn renderFrameWithStageCam(
@@ -2307,9 +2339,11 @@ pub const Pipeline = struct {
     /// Passes 1-3 are the ones `renderScene` runs, and share its held-frame cache. Pass 4 differs:
     /// - Linear 1.0 (SDR white, and the white of screen plates) shows at `film.hdr_paper_white_nits`.
     /// - `film.highlight_shoulder` and `shoulder_mode` don't apply. Highlights keep their real
-    ///   intensity: PQ clips at 10,000 nits, HLG rolls off from about 820 nits towards 1000.
+    ///   intensity up to 800 nits (PQ) or about 820 (HLG), then roll off towards 1000.
     /// - A film LUT grades colors up to SDR white exactly as in SDR. Brighter ones are graded at the
     ///   brightest SDR version of their hue, then get their intensity back.
+    ///
+    /// The frame is always opaque; `transparent_override` is ignored.
     ///
     /// `hdr_transfer` comes from the caller, so a delivery can override the stage. `.sdr` is the same
     /// as `renderScene` in film mode. When the GPU can't make the HDR target or program, the error is
@@ -2323,7 +2357,8 @@ pub const Pipeline = struct {
         transparent_override: bool,
         hdr_transfer: stage_mod.HdrTransfer,
     ) RenderOutput {
-        return self.renderSceneTo(s, eval, media, .film, quality, transparent_override, null, hdr_transfer);
+        _ = transparent_override;
+        return self.renderSceneTo(s, eval, media, .film, quality, false, null, hdr_transfer);
     }
 
     const DrawObject = struct {
@@ -2513,7 +2548,8 @@ pub const Pipeline = struct {
 
     /// Pass 4b: draws visible `space == "screen"` objects into the finished frame (`final_fbo`, or
     /// `final_hdr_fbo` for HDR), ordered by `pose.position[2]` (higher on top, ties by object order).
-    /// Plates bypass DoF, bloom, grade, grain and shutter blur. False when they couldn't be drawn.
+    /// Plates bypass DoF, bloom, grade, grain and shutter blur. `transparent` is for SDR only. False when
+    /// they couldn't be drawn.
     fn drawScreenPlates(
         self: *Pipeline,
         s: *const stage_mod.Stage,
@@ -2550,12 +2586,7 @@ pub const Pipeline = struct {
             };
         }
         const prog = slot.*;
-        // Straight-alpha OVER has to read the frame it writes, so it samples a copy. In SDR `passes_tex`
-        // has the same size and format, and Pass 5 repaints it afterwards.
-        if (is_hdr and transparent and !self.ensureHdrTarget(&self.hdr_copy_fbo, &self.hdr_copy_tex)) return false;
         const dst_fbo = if (is_hdr) self.final_hdr_fbo else self.final_fbo;
-        const copy_fbo = if (is_hdr) self.hdr_copy_fbo else self.passes_fbo;
-        const copy_tex = if (is_hdr) self.hdr_copy_tex else self.passes_tex;
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
 
@@ -2593,11 +2624,13 @@ pub const Pipeline = struct {
             const sin_r: f32 = if (roll == 0.0) 0.0 else @sin(roll);
             const vres_h: f32 = @floatFromInt(@max(@as(u32, 1), obj.effectiveSurface(s.surface).virtual_resolution[1]));
 
+            // Straight-alpha OVER has to read the frame it writes, so it samples a copy. `passes_tex`
+            // has the same size and format, and Pass 5 repaints it afterwards.
             if (transparent) {
                 gl.glActiveTexture(gl.GL_TEXTURE3);
                 gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
                 gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, dst_fbo);
-                gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, copy_fbo);
+                gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.passes_fbo);
                 gl.glBlitFramebuffer(
                     0,
                     0,
@@ -2610,7 +2643,7 @@ pub const Pipeline = struct {
                     gl.GL_COLOR_BUFFER_BIT,
                     gl.GL_NEAREST,
                 );
-                gl.glBindTexture(gl.GL_TEXTURE_2D, copy_tex);
+                gl.glBindTexture(gl.GL_TEXTURE_2D, self.passes_tex);
             }
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dst_fbo);
 
@@ -2747,7 +2780,7 @@ pub const Pipeline = struct {
             if (slot.* == 0) {
                 slot.* = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_HDR[@intFromBool(has_lut)], "composite_hdr") catch return .{ .fbo = 0, .tex = 0 };
             }
-            if (!self.ensureHdrTarget(&self.final_hdr_fbo, &self.final_hdr_tex)) return .{ .fbo = 0, .tex = 0 };
+            if (!self.ensureHdrTargets()) return .{ .fbo = 0, .tex = 0 };
         }
         const desired_overscan = resolveOverscanPx(s, self.width, self.height, self.max_texture_size);
         self.ensureOverscan(desired_overscan);
@@ -2789,6 +2822,11 @@ pub const Pipeline = struct {
             .transparent => 2,
         };
         const is_transparent: i32 = if (bg_mode_enum == .transparent) 1 else 0;
+        // Link the v0.5 programs this frame needs before drawing anything. Without one the frame would
+        // silently miss an effect the stage asks for, so there is no frame.
+        if (!is_stage and !self.ensureV5Programs(s, is_multi_stage, is_transparent != 0, has_lut, hdr)) {
+            return .{ .fbo = 0, .tex = 0 };
+        }
         const legacy_shaped = !is_multi_stage and s.surface.isShaped();
         const show_shadow: i32 = if (!is_multi_stage and !legacy_shaped) 1 else 0;
 
@@ -3008,11 +3046,7 @@ pub const Pipeline = struct {
         if (hdr != .sdr) {
             special_prog = self.comp_hdr_prog[@intFromBool(has_lut)];
         } else if (s.film.effectiveShoulderMode() == .hue_preserving) {
-            const slot = &self.comp_hue_prog[@intFromBool(has_lut)];
-            if (slot.* == 0) {
-                slot.* = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_HUE[@intFromBool(has_lut)], "composite_hue") catch 0;
-            }
-            special_prog = slot.*;
+            special_prog = self.comp_hue_prog[@intFromBool(has_lut)];
         }
         const lut: ?*const lut_mod.LutTexture = blk_lut: {
             const l = activeLut(s, media) orelse break :blk_lut null;
@@ -3059,14 +3093,16 @@ pub const Pipeline = struct {
         // keep spatial +/-0.5 LSB anti-banding dither static (`0`) so held frames are bit-identical.
         setUint(comp_prog, "uFrameIndex", if (has_grain) @truncate(eval.frame_index) else 0);
         setUint(comp_prog, "uSeed", s.meta.seed);
-        setInt(comp_prog, "uTransparentBg", is_transparent);
+        // HDR frames are always opaque: no HDR delivery format carries alpha.
+        const transparent_out = hdr == .sdr and is_transparent != 0;
+        setInt(comp_prog, "uTransparentBg", @intFromBool(transparent_out));
         setFloat(comp_prog, "uAspect", aspect);
         setVec2(comp_prog, "uCropScale", crop_scale);
         setVec2(comp_prog, "uCropOffset", crop_offset);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
         if (lut != null) lut_mod.LutTexture.unbind(LUT_UNIT);
 
-        const plates_ok = self.drawScreenPlates(s, media, eval.time_sec, is_transparent != 0, hdr);
+        const plates_ok = self.drawScreenPlates(s, media, eval.time_sec, transparent_out, hdr);
 
         if (mode == .film) {
             gl.glBindVertexArray(0);
@@ -3123,30 +3159,33 @@ pub const Pipeline = struct {
         const w: usize = self.width;
         const h: usize = self.height;
         std.debug.assert(out_rgb16.len == w * h * 3);
-        // The whole frame at once, or a row at a time when memory is short.
-        const gpa = std.heap.page_allocator;
-        var row_buf: [32768 * 4]f32 = undefined;
-        const frame: ?[]f32 = gpa.alloc(f32, w * h * 4) catch null;
-        defer if (frame) |f| gpa.free(f);
-        const buf = frame orelse row_buf[0..];
-        const band: usize = if (frame != null) h else 1;
+        // The whole frame at once, or part of a row at a time without the buffer.
+        var chunk: [256 * 4]f32 = undefined;
+        const whole = self.hdr_readback_buf.len >= w * h * 4;
+        const buf: []f32 = if (whole) self.hdr_readback_buf else &chunk;
+        const cols = if (whole) w else 256;
+        const rows = if (whole) h else 1;
 
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
         gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
         gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
         var y0: usize = 0;
-        while (y0 < h) : (y0 += band) {
-            // RGBA + FLOAT is the one pair both GLES 3.0 and desktop GL accept for float targets.
-            gl.glReadPixels(0, @intCast(y0), @intCast(w), @intCast(band), gl.GL_RGBA, gl.GL_FLOAT, buf.ptr);
-            for (0..band) |r| {
-                const src = buf[r * w * 4 ..][0 .. w * 4];
-                const dst = out_rgb16[(h - 1 - (y0 + r)) * w * 3 ..][0 .. w * 3];
-                for (0..w) |x| {
-                    const px: @Vector(4, f32) = src[x * 4 ..][0..4].*;
-                    // `@max` and `@min` drop NaN, so a bad pixel can't trap the conversion.
-                    const unit = @min(@max(px, @as(@Vector(4, f32), @splat(0.0))), @as(@Vector(4, f32), @splat(1.0)));
-                    const q: [4]u16 = @as(@Vector(4, u16), @intFromFloat(unit * @as(@Vector(4, f32), @splat(65535.0)) + @as(@Vector(4, f32), @splat(0.5))));
-                    for (0..3) |c| dst[x * 3 + c] = std.mem.nativeToLittle(u16, q[c]);
+        while (y0 < h) : (y0 += rows) {
+            var x0: usize = 0;
+            while (x0 < w) : (x0 += cols) {
+                const n = @min(cols, w - x0);
+                // RGBA + FLOAT is the one pair both GLES 3.0 and desktop GL accept for float targets.
+                gl.glReadPixels(@intCast(x0), @intCast(y0), @intCast(n), @intCast(rows), gl.GL_RGBA, gl.GL_FLOAT, buf.ptr);
+                for (0..rows) |r| {
+                    const src = buf[r * n * 4 ..][0 .. n * 4];
+                    const dst = out_rgb16[((h - 1 - (y0 + r)) * w + x0) * 3 ..][0 .. n * 3];
+                    for (0..n) |x| {
+                        const px: @Vector(4, f32) = src[x * 4 ..][0..4].*;
+                        // `@max` and `@min` drop NaN, so a bad pixel can't trap the conversion.
+                        const unit = @min(@max(px, @as(@Vector(4, f32), @splat(0.0))), @as(@Vector(4, f32), @splat(1.0)));
+                        const q: [4]u16 = @as(@Vector(4, u16), @intFromFloat(unit * @as(@Vector(4, f32), @splat(65535.0)) + @as(@Vector(4, f32), @splat(0.5))));
+                        for (0..3) |c| dst[x * 3 + c] = std.mem.nativeToLittle(u16, q[c]);
+                    }
                 }
             }
         }
@@ -3201,10 +3240,11 @@ fn hashLensV5(h: *OpticalHasher, s: *const stage_mod.Stage) void {
     h.putF32(lens.effectiveCatsEye());
 }
 
-/// Digest of every v0.5 setting that changes pixels and isn't a field of the evaluated frame that
-/// older caches hash: lens tilt and bokeh, highlight shoulder, HDR output, the key light's animated
-/// color and size, and which panel a tilted focus plane follows. Needed wherever `stageLightingDigest`
-/// is. A delivery that overrides the stage's HDR transfer has to add its own choice to the key.
+/// Digest of every v0.5 setting that changes pixels and isn't a field of `EvaluatedFrame`: lens tilt
+/// and bokeh, highlight shoulder, HDR output, and which panel a tilted focus plane follows. For caches
+/// of whole segments, which also hash each evaluated frame and `stageLightingDigest`. Too slow to run
+/// per frame; `computeSceneOpticalHashes` hashes the resolved values instead. A delivery that
+/// overrides the stage's HDR transfer has to add its own choice to the key.
 pub fn stageV5OpticsDigest(s: *const stage_mod.Stage) [32]u8 {
     var h = OpticalHasher.init();
     hashLensV5(&h, s);
@@ -3218,14 +3258,8 @@ pub fn stageV5OpticsDigest(s: *const stage_mod.Stage) [32]u8 {
     putOptional(&h, s.lens.focus_window);
 
     const aims = s.lens.effectiveTiltAlignObject() > 0.0;
-    var animated_light = false;
-    for (s.keyframes) |*kf| {
-        const ov = s.effectiveOverrides(kf);
-        if (ov.light_pool_color != null or ov.light_pool_spread != null) animated_light = true;
-    }
     h.putBool(aims);
-    h.putBool(animated_light);
-    if (!aims and !animated_light) return h.final();
+    if (!aims) return h.final();
 
     for (s.keyframes, 0..) |*kf, i| {
         const ov = s.effectiveOverrides(kf);
@@ -3234,9 +3268,6 @@ pub fn stageV5OpticsDigest(s: *const stage_mod.Stage) [32]u8 {
         h.putBytes(kf.easing);
         putOptional(&h, kf.bezier);
         putOptional(&h, ov.focus_window);
-        h.putVec3(ov.light_pool_color orelse s.surface.light_pool_color);
-        h.putVec2(ov.light_pool_spread orelse s.surface.light_pool_spread);
-        if (!aims) continue;
         const target = FocusTarget.ofKeyframe(s, i);
         h.putU64(target.obj orelse std.math.maxInt(u64));
         putOptional(&h, target.uv);
@@ -3443,6 +3474,19 @@ fn resolveFocusPlane(
         n = limitFocusTilt(turned);
     }
     return .{ @floatCast(n[0]), @floatCast(n[1]), @floatCast(n[2]), @floatCast(n[2] * axis_m) };
+}
+
+/// View depth that is sharp at the centre of the frame. `focus_distance_m`, unless `tilt_align_object`
+/// turned the focus plane about a focus point away from the centre.
+pub fn resolveFocusPlaneDistanceAtCenter(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    media: *const video_source.SceneMediaSet,
+) f32 {
+    if (!BokehOptics.of(s).tilted) return eval.focus_distance_m;
+    const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+    const plane = resolveFocusPlane(s, eval, media, &view);
+    return plane[3] / plane[2];
 }
 
 /// Which slab features any 3D panel of the stage uses. Independent of visibility, so a film never

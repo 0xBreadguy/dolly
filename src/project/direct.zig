@@ -1530,7 +1530,8 @@ const Compiler = struct {
     }
 
     /// The shot language doesn't author through, focus windows or key light overrides.
-    /// Keep those edits by stable shot key id, and retain hand-inserted keys carrying them.
+    /// Keep those edits by stable shot key id, and retain hand-inserted keys carrying them. A key
+    /// that an earlier compile made for a shot or move that is gone is dropped. Both are reported.
     fn keepAuthoredKeys(self: *Compiler) !void {
         const generated = self.keys.items.len;
         var by_id: std.StringHashMapUnmanaged(usize) = .empty;
@@ -1547,7 +1548,10 @@ const Compiler = struct {
                 key.overrides.?.focus_window = ov.focus_window;
                 key.overrides.?.light_pool_color = ov.light_pool_color;
                 key.overrides.?.light_pool_spread = ov.light_pool_spread;
+            } else if (self.isStaleShotKey(old.id, &by_id)) {
+                try self.warn("keyframe \"{s}\" ({d:.3} s) belonged to a shot or move that is no longer in the script; dropped it with its through, focus window and key light edits", .{ old.id, old.t_sec });
             } else {
+                try self.warn("keyframe \"{s}\" ({d:.3} s) matches no shot; kept it because it has through, focus window or key light edits. Delete it if it's left over from an earlier script", .{ old.id, old.t_sec });
                 try self.keys.append(self.arena, old);
             }
         }
@@ -1558,6 +1562,23 @@ const Compiler = struct {
                 return !ids.contains(a.id) and ids.contains(b.id);
             }
         }.earlier);
+    }
+
+    /// True when `id`, which the script didn't produce, can only come from an earlier compile. `pushKey`
+    /// writes `<shot>.out`, `.from` and `.end` only next to a plain `<shot>` key, so a pair in the old
+    /// stage, or a suffix on a current shot, gives it away. A lone key could be anyone's.
+    fn isStaleShotKey(self: *const Compiler, id: []const u8, by_id: *const std.StringHashMapUnmanaged(usize)) bool {
+        for ([_][]const u8{ ".out", ".from", ".end" }) |suffix| {
+            if (std.mem.endsWith(u8, id, suffix)) {
+                const shot = id[0 .. id.len - suffix.len];
+                if (by_id.contains(shot)) return true;
+                for (self.stage.keyframes) |kf| if (std.mem.eql(u8, kf.id, shot)) return true;
+            }
+            for (self.stage.keyframes) |kf| {
+                if (kf.id.len == id.len + suffix.len and std.mem.startsWith(u8, kf.id, id) and std.mem.endsWith(u8, kf.id, suffix)) return true;
+            }
+        }
+        return false;
     }
 
     fn shotFrames(self: *const Compiler, shot: *const Shot) ?u32 {

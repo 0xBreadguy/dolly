@@ -604,9 +604,10 @@ pub fn focusWindowFor(s: *const stage_mod.Stage, kf: *const stage_mod.Keyframe) 
 }
 
 /// Eased focus weight on the segment arriving at `kf` at raw progress `raw_u`: the segment's easing,
-/// squeezed into its focus window.
+/// squeezed into its focus window. A `hold` still steps at the keyframe itself, whatever the window.
 pub fn focusWeight(s: *const stage_mod.Stage, kf: *const stage_mod.Keyframe, raw_u: f64) f32 {
     const kind = stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out;
+    if (kind == .hold) return if (raw_u >= 1.0) 1.0 else 0.0;
     const u = if (focusWindowFor(s, kf)) |win|
         std.math.clamp((raw_u - win[0]) / (@as(f64, win[1]) - win[0]), 0.0, 1.0)
     else
@@ -1046,7 +1047,7 @@ pub fn evaluateWithOptions(
     const primary_idx = primaryFocusObject(s);
     const rf0 = resolveKeyframeFocus(s, k0_idx, primary_idx);
     const rf1 = resolveKeyframeFocus(s, k1_idx, primary_idx);
-    const w_f = if (ease_kind == .hold or focusWindowFor(s, &kf1) == null) w else focusWeight(s, &kf1, raw_u);
+    const w_f = if (focusWindowFor(s, &kf1) == null) w else focusWeight(s, &kf1, raw_u);
     const diopter = s.lens.effectiveFocusInterp() == .diopter;
     const focus_dist: f32 = blk: {
         if (rf0.uv) |uv0| {

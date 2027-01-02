@@ -266,9 +266,10 @@ fn captureKeyframe(
             .roll_deg = ev.roll_deg,
             .fov_deg = fov,
             .arc = if (next_idx) |i| s.keyframes[i].camera.arc else null,
-            // A keyframe added on a pass-through curve must not stop the camera there.
+            // A keyframe added on a pass-through curve must not stop the camera there. Elsewhere the
+            // next keyframe's flag has no effect, and copying it would bend a straight move.
             .through = if (next_idx) |i|
-                (if (timeline_mod.isThroughSegment(s.keyframes, i)) true else s.keyframes[i].camera.through)
+                (if (timeline_mod.isThroughSegment(s.keyframes, i)) true else null)
             else
                 null,
         },

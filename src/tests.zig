@@ -18240,3 +18240,678 @@ test "v0.7: an inserted keyframe keeps the move passing through and never record
         try std.testing.expectEqual(kfs[1].overrides.?.focus_window, session.current.keyframes[copy].overrides.?.focus_window);
     }
 }
+
+// === v0.7 Wave 2A: lens optics, hue-preserving shoulder & HDR output tests ===
+
+const w7a_camera = [_]stage_mod.Keyframe{
+    .{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+};
+
+fn w7aFile(rig: *W3aRig, name: []const u8, w: u32, h: u32, ctx: anytype, comptime at: fn (@TypeOf(ctx), usize, usize) [4]u8) !void {
+    const a = std.testing.allocator;
+    const path = try rig.proj.path(&.{ "frames", name });
+    defer a.free(path);
+    const px = try a.alloc(u8, @as(usize, w) * h * 4);
+    defer a.free(px);
+    for (0..h) |y| {
+        for (0..w) |x| px[(y * w + x) * 4 ..][0..4].* = at(ctx, x, y);
+    }
+    try png_io.savePng(a, path, w, h, px, false);
+}
+
+fn w7aShot(rig: *W3aRig, s: *const stage_mod.Stage, taps: u32, transparent: bool, out: *W3aRig.Shot) !void {
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    rig.pipeline.readbackRgba8(rig.pipeline.renderScene(s, &eval, &media, .film, .{ .dof_taps = taps }, transparent).fbo, out);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "v0.7: an animated key light changes the color and width of the glass sheen" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("black.png", .{ 0, 0, 0, 255 }, .{ 0, 0, 0, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "k", .t_sec = 0.0, .source = "frames/black.png" }};
+    const pose = stage_mod.CameraPose{ .position = .{ 0.0, -1.15, 0.55 }, .target = .{ 0.0, 0.0, 0.0 } };
+    const red = [3]f32{ 1.0, 0.1, 0.05 };
+    const blue = [3]f32{ 0.05, 0.1, 1.0 };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = pose, .overrides = .{ .light_pool_color = red, .light_pool_spread = .{ 0.15, 0.5 } } },
+        .{ .id = "b", .t_sec = 0.9, .easing = "linear", .camera = pose, .overrides = .{ .light_pool_color = blue, .light_pool_spread = .{ 1.0, 0.5 } } },
+    };
+    var s = flatTestStage("key", &kfs);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.states = &states;
+    s.stage.plane_width_m = 2.4;
+    s.lens.focal_length_mm = 30.0;
+    s.lens.focus_distance_m = 1.27;
+    s.surface.light_pool_intensity = 4.0;
+    s.surface.glass_reflectivity = 0.8;
+
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .plane_width_m = 2.4, .states = &states }};
+    for ([_]bool{ false, true }) |multi| {
+        s.objects = if (multi) &objs else null;
+        var shots: [3]W3aRig.Shot = undefined;
+        var digests: [3][32]u8 = undefined;
+        for ([_]f64{ 0.0, 0.45, 0.9 }, &shots, &digests) |t, *shot, *digest| digest.* = try rig.shoot(&s, t, shot);
+        try std.testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
+        try std.testing.expect(!std.mem.eql(u8, &digests[1], &digests[2]));
+
+        // What the softbox adds on the near glass: its color, and how many pixels get at least half as
+        // much as the brightest one.
+        var dark = s;
+        dark.surface.light_pool_intensity = 0.0;
+        var unlit: W3aRig.Shot = undefined;
+        _ = try rig.shoot(&dark, 0.0, &unlit);
+        var total: [3][2]f64 = @splat(.{ 0.0, 0.0 });
+        var width: [3]usize = @splat(0);
+        for (&shots, &total, &width) |*shot, *sum, *n| {
+            var added: [W3aRig.W * 60]f64 = undefined;
+            var top: f64 = 0.0;
+            for (&added, 0..) |*v, i| {
+                const r = @as(f64, @floatFromInt(shot[i * 4])) - @as(f64, @floatFromInt(unlit[i * 4]));
+                const b = @as(f64, @floatFromInt(shot[i * 4 + 2])) - @as(f64, @floatFromInt(unlit[i * 4 + 2]));
+                sum[0] += r;
+                sum[1] += b;
+                v.* = @max(r, b);
+                top = @max(top, v.*);
+            }
+            for (added) |v| n.* += @intFromBool(v >= 0.5 * top);
+        }
+        try std.testing.expect(total[0][0] > 2.0 * total[0][1]);
+        try std.testing.expect(total[2][1] > 2.0 * total[2][0]);
+        try std.testing.expect(width[2] > 2 * width[0]);
+
+        // The last frame is exactly the stage that has those values as its surface settings.
+        var fixed = s;
+        fixed.keyframes = &.{.{ .id = "a", .t_sec = 0.0, .camera = pose }};
+        fixed.surface.light_pool_color = blue;
+        fixed.surface.light_pool_spread = .{ 1.0, 0.5 };
+        var still: W3aRig.Shot = undefined;
+        _ = try rig.shoot(&fixed, 0.0, &still);
+        try std.testing.expectEqualSlices(u8, &still, &shots[2]);
+    }
+    try std.testing.expect(rig.onlyPlainPrograms());
+
+    // Shutter subframes see the light change too, even with everything else at rest.
+    s.film.shutter_angle_deg = 360.0;
+    s.film.shutter_samples = 4;
+    var blurred: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.45, &blurred);
+    try std.testing.expect(rig.pipeline.shutter_fbo[0] != 0);
+}
+
+/// Mean squared step between neighbouring columns around `(cx, 90)`. Blur spreads an edge's step over
+/// more pixels, which lowers this at any bar width.
+fn w7aDetail(px: *const W3aRig.Shot, cx: usize) f64 {
+    var sum: f64 = 0.0;
+    for (70..110) |y| {
+        for (cx - 16..cx + 16) |x| {
+            const i = (y * W3aRig.W + x) * 4;
+            const step = @as(f64, @floatFromInt(px[i + 1])) - @as(f64, @floatFromInt(px[i + 5]));
+            sum += step * step;
+        }
+    }
+    return sum / (40.0 * 32.0);
+}
+
+test "v0.7: a tilted focus plane keeps an angled panel sharp from edge to edge" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try w7aFile(&rig, "bars.png", 640, 360, {}, struct {
+        fn at(_: void, x: usize, _: usize) [4]u8 {
+            return if ((x / 10) % 2 == 0) .{ 230, 230, 230, 255 } else .{ 10, 10, 10, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/bars.png" }};
+    var objs = [_]stage_mod.StageObject{.{ .id = "panel", .plane_width_m = 1.6, .pose = .{ .rotation_deg = .{ 0.0, 35.0, 0.0 } }, .states = &states }};
+    var s = flatTestStage("tilt", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.lens.max_coc_px = 60.0;
+
+    const cols = [3]usize{ 50, 160, 270 };
+    // Focus in the middle, then near the panel's left edge: the plane turns about the focus point.
+    for ([_]f32{ 0.5, 0.15 }) |u| {
+        s.lens.focus_point_uv = .{ u, 0.5 };
+        s.lens.tilt_align_object = null;
+        s.lens.aperture_fstop = 64.0;
+        var pinhole: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &pinhole);
+        s.lens.aperture_fstop = 1.2;
+        var flat: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &flat);
+        s.lens.tilt_align_object = 1.0;
+        var aligned: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &aligned);
+        for (cols) |c| try std.testing.expect(w7aDetail(&aligned, c) > 0.85 * w7aDetail(&pinhole, c));
+        try std.testing.expect(w7aDetail(&flat, 270) < 0.5 * w7aDetail(&pinhole, 270));
+        if (u == 0.5) try std.testing.expect(w7aDetail(&flat, 50) < 0.5 * w7aDetail(&pinhole, 50));
+    }
+
+    // Turning the plane by hand by the panel's own pitch and yaw is the same as aligning it fully.
+    s.lens.focus_point_uv = .{ 0.5, 0.5 };
+    s.lens.max_coc_px = 200.0;
+    var auto: W3aRig.Shot = undefined;
+    var manual: W3aRig.Shot = undefined;
+    for ([_][2]f32{ .{ 25.0, 0.0 }, .{ 0.0, 25.0 } }) |turn| {
+        objs[0].pose.rotation_deg = .{ turn[0], turn[1], 0.0 };
+        s.lens.tilt_deg = null;
+        s.lens.tilt_align_object = 1.0;
+        try w7aShot(&rig, &s, 64, false, &auto);
+        s.lens.tilt_align_object = null;
+        s.lens.tilt_deg = turn;
+        try w7aShot(&rig, &s, 64, false, &manual);
+        for (auto, manual) |x, y| try std.testing.expect(@abs(@as(i32, x) - @as(i32, y)) <= 2);
+    }
+    // The other way it only gets worse.
+    s.lens.tilt_deg = .{ 0.0, -25.0 };
+    try w7aShot(&rig, &s, 64, false, &manual);
+    for ([_]usize{ 50, 270 }) |c| try std.testing.expect(w7aDetail(&manual, c) < 0.4 * w7aDetail(&auto, c));
+
+    // Racking between two panels at the same distance turns the plane, which the held-frame digest
+    // has to notice although camera and focus distance stand still.
+    const pair = [_]stage_mod.StageObject{
+        .{ .id = "left", .plane_width_m = 0.5, .pose = .{ .rotation_deg = .{ 0.0, 30.0, 0.0 } }, .states = &states },
+        .{ .id = "right", .plane_width_m = 0.5, .pose = .{ .rotation_deg = .{ 0.0, -30.0, 0.0 } }, .states = &states },
+    };
+    const rack = [_]stage_mod.Keyframe{
+        .{ .id = "l", .t_sec = 0.0, .camera = w7a_camera[0].camera, .overrides = .{ .focus_object = "left" } },
+        .{ .id = "r", .t_sec = 0.9, .camera = w7a_camera[0].camera, .overrides = .{ .focus_object = "right" } },
+    };
+    s.objects = &pair;
+    s.keyframes = &rack;
+    s.lens.tilt_deg = null;
+    for ([_]?f32{ null, 1.0 }) |aligned| {
+        s.lens.tilt_align_object = aligned;
+        var shot: W3aRig.Shot = undefined;
+        const h0 = try rig.shoot(&s, 0.0, &shot);
+        const h1 = try rig.shoot(&s, 0.9, &shot);
+        try std.testing.expectEqual(aligned == null, std.mem.eql(u8, &h0, &h1));
+    }
+}
+
+test "v0.7: the hue-preserving shoulder keeps an overexposed brand orange orange" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    const orange = [4]u8{ 0xFF, 0x7A, 0x1A, 255 };
+    try rig.png("orange.png", orange, orange);
+    const states = [_]stage_mod.UiState{.{ .id = "o", .t_sec = 0.0, .source = "frames/orange.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .plane_width_m = 3.0, .states = &states }};
+    var s = flatTestStage("hue", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+
+    const linear = struct {
+        fn f(v: f64) f64 {
+            const c = v / 255.0;
+            return if (c <= 0.04045) c / 12.92 else std.math.pow(f64, (c + 0.055) / 1.055, 2.4);
+        }
+    }.f;
+    const want = linear(0x7A) / linear(0xFF);
+
+    s.film.exposure_ev = 1.5;
+    var ratio: [2]f64 = undefined;
+    for ([_]?[]const u8{ null, "hue_preserving" }, &ratio) |mode, *r| {
+        s.film.shoulder_mode = mode;
+        var shot: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 8, false, &shot);
+        r.* = linear(w2dMean(&shot, 160, 90, 20, 1)) / linear(w2dMean(&shot, 160, 90, 20, 0));
+        try std.testing.expect(w2dMean(&shot, 160, 90, 20, 0) > 245.0);
+    }
+    try std.testing.expectApproxEqAbs(want, ratio[1], 0.02 * want);
+    try std.testing.expect(ratio[0] > 2.0 * want);
+
+    // Under the shoulder the modes agree, and a shoulder of 1 leaves white alone.
+    s.film.exposure_ev = -1.0;
+    var shots: [2]W3aRig.Shot = undefined;
+    for ([_]?[]const u8{ "channel", "hue_preserving" }, &shots) |mode, *shot| {
+        s.film.shoulder_mode = mode;
+        try w7aShot(&rig, &s, 8, false, shot);
+    }
+    try std.testing.expectEqualSlices(u8, &shots[0], &shots[1]);
+    try rig.png("orange.png", @splat(255), @splat(255));
+    s.film.exposure_ev = 0.0;
+    s.film.highlight_shoulder = 1.0;
+    try w7aShot(&rig, &s, 8, false, &shots[1]);
+    for (shots[1]) |v| try std.testing.expect(v >= 254);
+}
+
+/// Centre, spread along x, y and the diagonals, and bright area of the blur disc near `(cx, cy)`.
+const W7aDisc = struct {
+    xx: f64 = 0.0,
+    yy: f64 = 0.0,
+    /// Positive when the disc leans from bottom left to top right.
+    xy: f64 = 0.0,
+    area: f64 = 0.0,
+
+    fn of(px: *const W3aRig.Shot, cx: usize, cy: usize, r: usize) W7aDisc {
+        var w: f64 = 0.0;
+        var m = [2]f64{ 0.0, 0.0 };
+        var top: f64 = 0.0;
+        var d = W7aDisc{};
+        for ([_]bool{ false, true }) |second| {
+            for (cy - r..cy + r) |y| {
+                for (cx - r..cx + r) |x| {
+                    const v: f64 = @floatFromInt(px[(y * W3aRig.W + x) * 4 + 1]);
+                    const fx: f64 = @floatFromInt(x);
+                    const fy: f64 = @floatFromInt(y);
+                    if (second) {
+                        d.xx += v * (fx - m[0]) * (fx - m[0]) / w;
+                        d.yy += v * (fy - m[1]) * (fy - m[1]) / w;
+                        d.xy += v * (fx - m[0]) * (fy - m[1]) / w;
+                        d.area += @floatFromInt(@intFromBool(v > 0.5 * top));
+                    } else {
+                        w += v;
+                        m[0] += v * fx;
+                        m[1] += v * fy;
+                        top = @max(top, v);
+                    }
+                }
+            }
+            if (!second) {
+                m[0] /= w;
+                m[1] /= w;
+            }
+        }
+        return d;
+    }
+};
+
+test "v0.7: bokeh stretches, takes the iris shape and squints towards the corners" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    // Two lights on black: one in the middle of the frame, one towards the top right.
+    try w7aFile(&rig, "dots.png", 640, 360, {}, struct {
+        fn at(_: void, x: usize, y: usize) [4]u8 {
+            const mid = x >= 316 and x < 324 and y >= 176 and y < 184;
+            const corner = x >= 556 and x < 564 and y >= 41 and y < 49;
+            return if (mid or corner) .{ 255, 255, 255, 255 } else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "d", .t_sec = 0.0, .source = "frames/dots.png" }};
+    // Fills the frame exactly, so texture and frame positions match.
+    const width = 2.0 * (24.0 / 100.0) * (16.0 / 9.0);
+    const objs = [_]stage_mod.StageObject{.{ .id = "d", .plane_width_m = width, .states = &states }};
+    var s = flatTestStage("bokeh", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.keyframes = &.{.{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } }};
+    s.stage.plane_width_m = width;
+    s.lens.focal_length_mm = 50.0;
+    s.lens.focus_distance_m = 0.45;
+    s.lens.aperture_fstop = 0.95;
+    // Blur radius of 10 px at 180p.
+    s.lens.max_coc_px = 60.0;
+    s.film.exposure_ev = 5.0;
+    s.film.highlight_shoulder = 0.5;
+
+    const mid = [3]usize{ 160, 90, 32 };
+    const corner = [3]usize{ 280, 157, 22 };
+    const Rig = struct {
+        fn disc(r: *W3aRig, st: *const stage_mod.Stage, at: [3]usize) !W7aDisc {
+            var shot: W3aRig.Shot = undefined;
+            try w7aShot(r, st, 256, false, &shot);
+            return W7aDisc.of(&shot, at[0], at[1], at[2]);
+        }
+    };
+
+    // The single plane goes through other programs than objects do.
+    for ([_]bool{ true, false }) |multi| {
+        s.objects = if (multi) &objs else null;
+        s.states = if (multi) &.{} else &states;
+        s.lens.bokeh_anamorphic = null;
+        const round = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(round.area > 100.0);
+        try std.testing.expectApproxEqRel(round.xx, round.yy, 0.12);
+        s.lens.bokeh_anamorphic = 0.5;
+        const tall = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(tall.yy > 2.5 * tall.xx);
+        try std.testing.expectApproxEqRel(round.xx, tall.xx, 0.25);
+        s.lens.bokeh_anamorphic = 2.0;
+        const wide = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(wide.xx > 2.5 * wide.yy);
+        try std.testing.expectApproxEqRel(tall.yy, wide.xx, 0.12);
+    }
+    s.lens.bokeh_anamorphic = null;
+    s.objects = &objs;
+    s.states = &.{};
+
+    // A bladed iris keeps the blur's strength and changes its outline, which turns with the iris.
+    var round_px: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &round_px);
+    const round = W7aDisc.of(&round_px, mid[0], mid[1], mid[2]);
+    for ([_]u32{ 5, 6, 9 }) |blades| {
+        s.lens.iris_blades = blades;
+        const poly = try Rig.disc(&rig, &s, mid);
+        try std.testing.expectApproxEqRel(round.area, poly.area, 0.15);
+    }
+    s.lens.iris_blades = 6;
+    var hex: [2]W3aRig.Shot = undefined;
+    for ([_]f32{ 0.0, 30.0 }, &hex) |deg, *px| {
+        s.lens.iris_rotation_deg = deg;
+        try w7aShot(&rig, &s, 256, false, px);
+    }
+    // Corners of the unrotated hexagon point left and right, flats up and down.
+    const upright = W7aDisc.of(&hex[0], mid[0], mid[1], mid[2]);
+    try std.testing.expect(upright.area > 100.0);
+    for ([_][2]*const W3aRig.Shot{ .{ &round_px, &hex[0] }, .{ &hex[0], &hex[1] } }) |pair| {
+        var diff: usize = 0;
+        for (mid[1] - 20..mid[1] + 20) |y| {
+            for (mid[0] - 20..mid[0] + 20) |x| {
+                const i = (y * W3aRig.W + x) * 4;
+                diff += @intFromBool(@abs(@as(i32, pair[0][i]) - @as(i32, pair[1][i])) > 40);
+            }
+        }
+        try std.testing.expect(diff > 12);
+    }
+    s.lens.iris_blades = null;
+    s.lens.iris_rotation_deg = null;
+
+    // Cat's eye: untouched in the middle, squeezed along the radius (here up and to the right) out at
+    // the corner.
+    const open = W7aDisc.of(&round_px, corner[0], corner[1], corner[2]);
+    s.lens.cats_eye = 0.9;
+    var eye_px: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &eye_px);
+    const centre = W7aDisc.of(&eye_px, mid[0], mid[1], mid[2]);
+    try std.testing.expectApproxEqRel(round.area, centre.area, 0.05);
+    const eye = W7aDisc.of(&eye_px, corner[0], corner[1], corner[2]);
+    try std.testing.expect(eye.area < 0.8 * open.area);
+    try std.testing.expect(eye.xx < 0.75 * open.xx);
+    try std.testing.expect(eye.xy < -0.1 * eye.yy and @abs(open.xy) < 0.1 * open.yy);
+
+    // Overscan adds hidden margins without moving the cat's eyes.
+    s.lens.overscan_px = .{ .px = 96.0 };
+    var margins: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &margins);
+    const eye_over = W7aDisc.of(&margins, corner[0], corner[1], corner[2]);
+    try std.testing.expectApproxEqRel(eye.xx, eye_over.xx, 0.05);
+    try std.testing.expectApproxEqRel(eye.yy, eye_over.yy, 0.05);
+    s.lens.overscan_px = null;
+
+    // Transparent films shape their edges too, and every program links.
+    for ([_]bool{ true, false }) |multi| {
+        s.objects = if (multi) &objs else null;
+        s.states = if (multi) &.{} else &states;
+        try w7aShot(&rig, &s, 64, true, &margins);
+        try std.testing.expect(margins[(90 * W3aRig.W + 160) * 4 + 3] == 255);
+    }
+    try std.testing.expect(rig.pipeline.tile_build_optics_prog != 0);
+    for (rig.pipeline.dof_optics_prog) |row| for (row) |prog| try std.testing.expect(prog != 0);
+}
+
+test "v0.7: stretched bokeh reaches its full length across tile borders" {
+    // At a 240 px reach the blur spans more tiles than one dilation pass covers. Every pixel of the
+    // light's disc has to find it, so the stretched disc is as long as the formula says.
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.pipeline.resize(1280, 720);
+    try w7aFile(&rig, "dot.png", 1280, 720, {}, struct {
+        fn at(_: void, x: usize, y: usize) [4]u8 {
+            return if (x >= 616 and x < 664 and y >= 336 and y < 384) @splat(255) else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "d", .t_sec = 0.0, .source = "frames/dot.png" }};
+    const width = 2.0 * (24.0 / 100.0) * (16.0 / 9.0);
+    const objs = [_]stage_mod.StageObject{.{ .id = "d", .plane_width_m = width, .states = &states }};
+    var s = flatTestStage("reach", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.lens.focus_distance_m = 0.2;
+    s.lens.aperture_fstop = 0.95;
+    s.lens.max_coc_px = 225.0; // 150 px here
+    s.lens.bokeh_anamorphic = 2.0;
+    s.film.exposure_ev = 6.0;
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const px = try std.testing.allocator.alloc(u8, 1280 * 720 * 4);
+    defer std.testing.allocator.free(px);
+    rig.pipeline.readbackRgba8(rig.pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 128 }, false).fbo, px);
+
+    var lit = [2]usize{ 0, 0 };
+    for (40..600) |d| {
+        for ([_]usize{ 640 - d, 640 + d - 1 }, &lit) |x, *n| {
+            var any = false;
+            for (352..368) |y| any = any or px[(y * 1280 + x) * 4] > 20;
+            n.* = if (any) d else n.*;
+        }
+    }
+    // 2 x 150 px plus half the light's width.
+    for (lit) |n| try std.testing.expectApproxEqAbs(324.0, @as(f64, @floatFromInt(n)), 16.0);
+}
+
+/// Reference PQ and HLG signals of a neutral `linear` value at `white` nits, straight from ST 2084
+/// and BT.2100.
+fn w7aPq(linear: f64, white: f64) f64 {
+    const y = std.math.pow(f64, linear * white / 10000.0, 0.1593017578125);
+    return std.math.pow(f64, (0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+fn w7aHlg(linear: f64, white: f64) f64 {
+    const e = std.math.pow(f64, linear * white / 1000.0, 1.0 / 1.2);
+    return if (e <= 1.0 / 12.0) @sqrt(3.0 * e) else 0.17883277 * @log(12.0 * e - 0.28466892) + 0.55991073;
+}
+
+test "v0.7: PQ and HLG frames put white at paper white and keep highlights above it" {
+    const a = std.testing.allocator;
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("white.png", @splat(255), @splat(255));
+    // Top half white, bottom half black: catches a flipped readback.
+    try w7aFile(&rig, "halves.png", 64, 36, {}, struct {
+        fn at(_: void, _: usize, y: usize) [4]u8 {
+            return if (y < 18) @splat(255) else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    try rig.png("orange.png", .{ 0xFF, 0x7A, 0x1A, 255 }, .{ 0xFF, 0x7A, 0x1A, 255 });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try rig.proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "swap.cube", .data = try w3eCube(arena.allocator(), 2, "", w3eSwap) });
+
+    const st_halves = [_]stage_mod.UiState{.{ .id = "h", .t_sec = 0.0, .source = "frames/halves.png" }};
+    const st_white = [_]stage_mod.UiState{.{ .id = "w", .t_sec = 0.0, .source = "frames/white.png" }};
+    const st_orange = [_]stage_mod.UiState{.{ .id = "o", .t_sec = 0.0, .source = "frames/orange.png" }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "panel", .plane_width_m = 3.0, .states = &st_halves },
+        .{ .id = "title", .space = "screen", .plane_width_m = 0.2, .states = &st_white },
+    };
+    // The frame shows the middle of the big panel, so its two halves split the picture.
+    var s = flatTestStage("hdr", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.film.highlight_shoulder = 0.85;
+
+    const Hdr = struct {
+        rig: *W3aRig,
+        px: []u16,
+
+        fn shoot(self: *@This(), st: *const stage_mod.Stage, hdr: stage_mod.HdrTransfer, transparent: bool) !void {
+            try st.validate();
+            var media = try video_source.SceneMediaSet.init(a, self.rig.proj.dir_path, st, self.rig.caps, false);
+            defer media.deinit(true);
+            const eval = timeline_mod.evaluateWithAspects(st, 0.0, 0, media.planeAspect(), media.object_aspects);
+            const p = &self.rig.pipeline;
+            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, transparent, hdr);
+            try std.testing.expect(out.fbo != 0);
+            try std.testing.expectEqual(hdr == .sdr, out.fbo == p.final_fbo);
+            p.readbackRgb16(out.fbo, self.px);
+            try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        }
+
+        /// Mean signal of a 16x16 patch, `y` counted from the top.
+        fn at(self: *const @This(), x: usize, y: usize, c: usize) f64 {
+            var sum: f64 = 0.0;
+            for (y - 8..y + 8) |py| {
+                for (x - 8..x + 8) |px| sum += @floatFromInt(std.mem.littleToNative(u16, self.px[(py * W3aRig.W + px) * 3 + c]));
+            }
+            return sum / (256.0 * 65535.0);
+        }
+    };
+    var shot = Hdr{ .rig = &rig, .px = try a.alloc(u16, W3aRig.W * W3aRig.H * 3) };
+    defer a.free(shot.px);
+
+    try std.testing.expectApproxEqAbs(0.5807, w7aPq(1.0, 203.0), 5e-4);
+    try std.testing.expectApproxEqAbs(0.75, w7aHlg(1.0, 203.0), 5e-4);
+    for ([_]stage_mod.HdrTransfer{ .pq, .hlg }) |hdr| {
+        const ref: *const fn (f64, f64) f64 = if (hdr == .pq) w7aPq else w7aHlg;
+        for ([_]?f32{ null, 100.0, 400.0 }) |nits| {
+            s.film.hdr_paper_white_nits = nits;
+            const white = nits orelse 203.0;
+            s.film.exposure_ev = 0.0;
+            try shot.shoot(&s, hdr, false);
+            for (0..3) |c| {
+                try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(40, 30, c), 1.5e-3);
+                try std.testing.expectApproxEqAbs(0.0, shot.at(40, 150, c), 1.5e-3);
+                try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(160, 90, c), 1.5e-3);
+            }
+            // Two stops up the panel passes paper white with room to spare; the title stays put.
+            s.film.exposure_ev = 2.0;
+            try shot.shoot(&s, hdr, false);
+            const hot = shot.at(40, 30, 1);
+            try std.testing.expect(hot > ref(1.0, white) + 0.1 and hot < 0.995);
+            if (hdr == .pq or white < 205.0) try std.testing.expectApproxEqAbs(ref(4.0, white), hot, 1.5e-3);
+            try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(160, 90, 1), 1.5e-3);
+        }
+        s.film.hdr_paper_white_nits = null;
+        // Three and four stops still differ: HLG rolls off instead of clipping.
+        var prev: f64 = 0.0;
+        for ([_]f32{ 2.0, 3.0, 4.0 }) |ev| {
+            s.film.exposure_ev = ev;
+            try shot.shoot(&s, hdr, false);
+            try std.testing.expect(shot.at(40, 30, 1) > prev + 2e-3);
+            prev = shot.at(40, 30, 1);
+        }
+        // Plates over a transparent film take the other blending path.
+        s.film.exposure_ev = 0.0;
+        try shot.shoot(&s, hdr, true);
+        try std.testing.expectApproxEqAbs(ref(1.0, 203.0), shot.at(160, 90, 1), 1.5e-3);
+    }
+
+    // `renderScene` stays SDR whatever the stage asks for, and so does `.sdr` on the HDR entry.
+    var plain: W3aRig.Shot = undefined;
+    var asked: W3aRig.Shot = undefined;
+    s.film.hdr_transfer = null;
+    try w7aShot(&rig, &s, 8, false, &plain);
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 300.0;
+    try w7aShot(&rig, &s, 8, false, &asked);
+    try std.testing.expectEqualSlices(u8, &plain, &asked);
+    try shot.shoot(&s, .sdr, false);
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(plain[(150 * W3aRig.W + 40) * 4])) / 255.0, shot.at(40, 30, 0), 3e-3);
+
+    // A LUT grades SDR colors as it does in SDR and keeps the intensity of brighter ones. The swap
+    // turns (r, g, b) into (b, r, g), so undoing it on the plain frame's light gives the same color.
+    s.film.hdr_paper_white_nits = null;
+    objs[0].states = &st_orange;
+    const Light = struct {
+        fn of(sh: *const Hdr) [3]f64 {
+            var nits: [3]f64 = undefined;
+            for (&nits, 0..) |*n, c| {
+                const p = std.math.pow(f64, sh.at(40, 30, c), 1.0 / 78.84375);
+                n.* = 1e4 * std.math.pow(f64, @max(0.0, p - 0.8359375) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
+            }
+            // Rec.2020 -> Rec.709
+            return .{
+                1.660491 * nits[0] - 0.587641 * nits[1] - 0.072850 * nits[2],
+                -0.124550 * nits[0] + 1.132900 * nits[1] - 0.008349 * nits[2],
+                -0.018151 * nits[0] - 0.100579 * nits[1] + 1.118730 * nits[2],
+            };
+        }
+    };
+    for ([_]f32{ 0.0, 2.0 }) |ev| {
+        s.film.exposure_ev = ev;
+        s.film.lut_path = null;
+        try shot.shoot(&s, .pq, false);
+        const before = Light.of(&shot);
+        try std.testing.expectApproxEqRel(203.0 * std.math.exp2(ev), before[0], 0.02);
+        s.film.lut_path = "swap.cube";
+        try shot.shoot(&s, .pq, false);
+        const after = Light.of(&shot);
+        const in: [3]f32 = .{ 0.0, 1.0, 2.0 };
+        for (w3eSwap(in), after) |from, got| {
+            try std.testing.expectApproxEqAbs(before[@intFromFloat(from)], got, 0.03 * before[0]);
+        }
+    }
+}
+
+test "v0.7: optics and HDR settings key the digests, and older stages never link their programs" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("ui.png", .{ 250, 240, 230, 255 }, .{ 20, 60, 120, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "u", .t_sec = 0.0, .source = "frames/ui.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .states = &states }};
+
+    for ([_]bool{ false, true }) |multi| {
+        var look = stage_mod.makePreset("default-optics", .hero_tilt);
+        look.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        look.states = &states;
+        look.cues = &.{};
+        if (multi) look.objects = &objs;
+        var unset: W3aRig.Shot = undefined;
+        var spelled: W3aRig.Shot = undefined;
+        const h_unset = try rig.shoot(&look, 0.5, &unset);
+        const d_unset = pipe_mod.stageV5OpticsDigest(&look);
+        look.lens.tilt_deg = .{ 0.0, 0.0 };
+        look.lens.tilt_align_object = 0.0;
+        look.lens.bokeh_anamorphic = 1.0;
+        look.lens.iris_blades = 0;
+        look.lens.iris_rotation_deg = 0.0;
+        look.lens.cats_eye = 0.0;
+        look.film.shoulder_mode = "channel";
+        look.film.hdr_transfer = "sdr";
+        look.film.hdr_paper_white_nits = 203.0;
+        const h_spelled = try rig.shoot(&look, 0.5, &spelled);
+        try std.testing.expectEqualSlices(u8, &unset, &spelled);
+        try std.testing.expectEqualSlices(u8, &h_unset, &h_spelled);
+        try std.testing.expectEqualSlices(u8, &d_unset, &pipe_mod.stageV5OpticsDigest(&look));
+    }
+    const p = &rig.pipeline;
+    try std.testing.expectEqual([2][2]gl_mod.c.GLuint{ .{ 0, 0 }, .{ 0, 0 } }, p.dof_optics_prog);
+    try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, p.comp_hue_prog);
+    try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, p.comp_hdr_prog);
+    for ([_]gl_mod.c.GLuint{ p.tile_build_optics_prog, p.screen_plate_hdr_prog, p.final_hdr_fbo, p.final_hdr_tex }) |id| {
+        try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), id);
+    }
+
+    // Each setting changes the stage digest. Lens settings also change Passes 1-3; the shoulder and
+    // HDR only change the finished frame, so held frames are reused across them.
+    var media: video_source.SceneMediaSet = undefined;
+    const kfs = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } }};
+    const base = blk: {
+        var s = flatTestStage("keys", &kfs);
+        s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        s.states = &states;
+        break :blk s;
+    };
+    media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &base, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&base, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const h_base = p.computeSceneOpticalHashes(&base, &eval, &media, .film, W3aRig.quality, false);
+    for (0..9) |i| {
+        var s = base;
+        switch (i) {
+            0 => s.lens.tilt_deg = .{ 0.0, 5.0 },
+            1 => s.lens.tilt_align_object = 0.5,
+            2 => s.lens.bokeh_anamorphic = 1.5,
+            3 => s.lens.iris_blades = 7,
+            4 => s.lens.iris_rotation_deg = 10.0,
+            5 => s.lens.cats_eye = 0.5,
+            6 => s.film.shoulder_mode = "hue_preserving",
+            7 => s.film.hdr_transfer = "hlg",
+            else => s.film.hdr_paper_white_nits = 300.0,
+        }
+        const h = p.computeSceneOpticalHashes(&s, &eval, &media, .film, W3aRig.quality, false);
+        try std.testing.expectEqual(i >= 6, std.mem.eql(u8, &h_base.pass13, &h.pass13));
+        try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h.pass4));
+        try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&s)));
+    }
+    // So does an animated key light, which exists only in keyframes and looks.
+    var lit = base;
+    const red = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = kfs[0].camera, .overrides = .{ .light_pool_color = .{ 1.0, 0.0, 0.0 } } }};
+    lit.keyframes = &red;
+    try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&lit)));
+}

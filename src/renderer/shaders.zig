@@ -724,8 +724,31 @@ pub const DOF_TILE_REDUCE_FRAG = GLSL_HEADER ++
     \\}
 ;
 
+/// v0.5 tilted focus plane, shared by the `DOF_OPTICS` variants of Pass 2a and 2c so a tile's blur
+/// bound and the gather agree. The plain programs never contain this code.
+const DOF_OPTICS_GLSL =
+    \\#define DOF_OPTICS 1
+    \\uniform vec4 uFocusPlane; // Camera space: dot(xyz, P) = -w, xyz facing the camera
+    \\uniform vec2 uTanHalf;    // Tangents of the scene target's half angles (overscan included)
+    \\uniform vec4 uOpticsLens; // Focal length (m), f-stop, sensor-to-pixel scale (px/m), max CoC (px)
+    \\
+    \\// View depth at which the ray through `uv` is in focus.
+    \\float opticsFocusM(vec2 uv) {
+    \\    vec2 ray = (uv * 2.0 - 1.0) * uTanHalf;
+    \\    return uFocusPlane.w / max(0.05, uFocusPlane.z - dot(uFocusPlane.xy, ray));
+    \\}
+    \\
+    \\float opticsCocPx(float depthM, float focusM) {
+    \\    float d = max(0.05, depthM);
+    \\    float denom = max(0.01, uOpticsLens.y * max(0.02, focusM - uOpticsLens.x));
+    \\    float cocDiamM = (uOpticsLens.x * uOpticsLens.x / denom) * ((d - focusM) / d);
+    \\    return clamp(0.5 * cocDiamM * uOpticsLens.z, -uOpticsLens.w, uOpticsLens.w);
+    \\}
+    \\
+;
+
 // Pass 2a (level 2): Classify each 16x16 tile -> { maxAbsCoc, maxNearCoc, minCov, hasPlane + 2*hasGeom }
-pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
+const DOF_TILE_BUILD_BODY =
     \\uniform sampler2D uReduceTex;
     \\uniform ivec2 uReduceSize;
     \\uniform float uViewportHeight;
@@ -733,6 +756,9 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\uniform float uApertureFstop;
     \\uniform float uFocusDistanceM;
     \\uniform float uMaxCocPx;
+    \\#ifdef DOF_OPTICS
+    \\uniform vec2 uSceneSize;
+    \\#endif
     \\out vec4 outTile;
     \\
     \\const float SENSOR_HEIGHT_M = 0.024;
@@ -752,6 +778,10 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\    float maxD = 0.0;
     \\    float maxCov = 0.0;
     \\    float minCov = 1.0;
+    \\#ifdef DOF_OPTICS
+    \\    float cocLo = 1e4;
+    \\    float cocHi = -1e4;
+    \\#endif
     \\    for (int y = 0; y < 4; ++y) {
     \\        int py = min(base.y + y, uReduceSize.y - 1);
     \\        for (int x = 0; x < 4; ++x) {
@@ -760,6 +790,20 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\            if (r.y > 0.0) {
     \\                minD = min(minD, r.x);
     \\                maxD = max(maxD, r.y);
+    \\#ifdef DOF_OPTICS
+    \\                // Focus distance changes monotonically along any line across the frame, so its
+    \\                // extremes over a 4x4 cell sit in the corners, and the CoC's in the corners of
+    \\                // {depth} x {focus}. Half a pixel more covers bilinear taps. Bounding cells rather
+    \\                // than the tile keeps a panel lying in the focus plane from looking blurred.
+    \\                vec2 lo = (vec2(px, py) * 4.0 - 0.5) / uSceneSize;
+    \\                vec2 hi = lo + 5.0 / uSceneSize;
+    \\                vec4 f = vec4(opticsFocusM(lo), opticsFocusM(vec2(hi.x, lo.y)), opticsFocusM(vec2(lo.x, hi.y)), opticsFocusM(hi));
+    \\                float fMin = min(min(f.x, f.y), min(f.z, f.w));
+    \\                float fMax = max(max(f.x, f.y), max(f.z, f.w));
+    \\                vec4 coc = vec4(opticsCocPx(r.x, fMin), opticsCocPx(r.x, fMax), opticsCocPx(r.y, fMin), opticsCocPx(r.y, fMax));
+    \\                cocLo = min(cocLo, min(min(coc.x, coc.y), min(coc.z, coc.w)));
+    \\                cocHi = max(cocHi, max(max(coc.x, coc.y), max(coc.z, coc.w)));
+    \\#endif
     \\            }
     \\            maxCov = max(maxCov, r.z);
     \\            minCov = min(minCov, r.w);
@@ -768,16 +812,25 @@ pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++
     \\    float maxAbs = 0.0;
     \\    float maxNear = 0.0;
     \\    if (maxD > 0.0) {
+    \\#ifdef DOF_OPTICS
+    \\        maxAbs = max(abs(cocLo), abs(cocHi));
+    \\        maxNear = max(0.0, -cocLo);
+    \\#else
     \\        float cocNear = computeSignedCocRadiusPx(minD);
     \\        float cocFar = computeSignedCocRadiusPx(maxD);
     \\        maxAbs = max(abs(cocNear), abs(cocFar));
     \\        maxNear = max(0.0, -cocNear);
+    \\#endif
     \\    }
     \\    // w = plane-coverage bit + 2 * any-geometry bit (transparent backdrop depth is 100)
     \\    float hasPlane = ((maxCov > 0.001) ? 1.0 : 0.0) + ((maxD > 0.0) ? 2.0 : 0.0);
     \\    outTile = vec4(maxAbs, maxNear, minCov, hasPlane);
     \\}
 ;
+
+pub const DOF_TILE_BUILD_FRAG = GLSL_HEADER ++ DOF_TILE_BUILD_BODY;
+/// Bounds the blur of each tile against a tilted focus plane.
+pub const DOF_TILE_BUILD_OPTICS_FRAG = GLSL_HEADER ++ DOF_OPTICS_GLSL ++ DOF_TILE_BUILD_BODY;
 
 // Pass 2b: Dilate tile bounds by ceil(maxCoc / 16) so foreground bokeh bleed is never clipped
 // (separable max: one horizontal + one vertical pass of the same square neighbourhood).
@@ -842,6 +895,29 @@ const DOF_FRAG_BODY =
     \\const float GOLDEN_ANGLE = 2.399963229728653;
     \\const float SENSOR_HEIGHT_M = 0.024;
     \\
+    \\#ifdef DOF_OPTICS
+    \\uniform vec2 uFrameNdc;     // vUv - 0.5 to frame-height units: +/-1 at the output frame's top edge
+    \\uniform vec2 uBokehStretch; // Anamorphic stretch of the blur disc, each >= 1
+    \\uniform vec3 uIris;         // Blades (0 = round), rotation (rad), radius that matches a disc's area
+    \\uniform float uCatsEye;
+    \\vec3 gCatsEye = vec3(0.0);  // Radial direction, and the share of the disc's reach to remove along it
+    \\
+    \\float computeSignedCocRadiusPx(float depthM) {
+    \\    return opticsCocPx(depthM, opticsFocusM(vUv));
+    \\}
+    \\
+    \\// Outline of the aperture at `theta`, in units of a round aperture's radius. Taps are spread over
+    \\// this shape while their weights keep using the round radius, so the same CoC test bounds both.
+    \\vec2 apertureEdge(float theta) {
+    \\    vec2 e = vec2(cos(theta), sin(theta));
+    \\    if (uIris.x > 4.5) {
+    \\        float sector = 6.28318530718 / uIris.x;
+    \\        e *= uIris.z / cos(mod(theta - uIris.y, sector) - 0.5 * sector);
+    \\    }
+    \\    e *= uBokehStretch;
+    \\    return e - gCatsEye.xy * (dot(e, gCatsEye.xy) * gCatsEye.z);
+    \\}
+    \\#else
     \\float computeSignedCocRadiusPx(float depthM) {
     \\    float d = max(0.05, depthM);
     \\    float denom = max(0.01, uApertureFstop * max(0.02, uFocusDistanceM - uFocalLengthM));
@@ -849,6 +925,7 @@ const DOF_FRAG_BODY =
     \\    float cocRadPx = 0.5 * cocDiamM * (uViewportHeight / SENSOR_HEIGHT_M);
     \\    return clamp(cocRadPx, -uMaxCocPx, uMaxCocPx);
     \\}
+    \\#endif
     \\
     \\// Deterministic Interleaved Gradient Noise (Jimenez)
     \\float ign(vec2 p) {
@@ -874,7 +951,11 @@ const DOF_FRAG_BODY =
     \\    float rNorm = sqrt((fi + radJitter) / fTaps);
     \\    float rPx = rNorm * maxRadius;
     \\    float theta = (fi + 0.5) * GOLDEN_ANGLE + angleJitter;
+    \\#ifdef DOF_OPTICS
+    \\    vec2 offset = apertureEdge(theta) * rPx * uTexelSize;
+    \\#else
     \\    vec2 offset = vec2(cos(theta), sin(theta)) * rPx * uTexelSize;
+    \\#endif
     \\    return vec3(clamp(vUv + offset, vec2(0.0005), vec2(0.9995)), rPx);
     \\}
     \\
@@ -896,7 +977,11 @@ const DOF_FRAG_BODY =
     \\        }
     \\        return;
     \\    }
+    \\#ifdef DOF_OPTICS
+    \\    float sCoc = opticsCocPx(s.a, opticsFocusM(p.xy));
+    \\#else
     \\    float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\#endif
     \\    vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
     \\    vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
     \\    if (DOF_TRANSPARENT != 0 && centerEmpty) {
@@ -941,7 +1026,11 @@ const DOF_FRAG_BODY =
     \\    if (DOF_TRANSPARENT != 0 && s.a >= 99.0) {
     \\        w = centerReach;
     \\    } else {
+    \\#ifdef DOF_OPTICS
+    \\        float sCoc = opticsCocPx(s.a, opticsFocusM(p.xy));
+    \\#else
     \\        float sCoc = clamp(cocK - cocKF / max(0.05, s.a), -uMaxCocPx, uMaxCocPx);
+    \\#endif
     \\        vec2 ts = clamp(caS3 * sCoc + (abs(sCoc) * (1.0 / 3.0) + 0.5 - rP3), 0.0, 1.0);
     \\        vec2 sampleReach = ts * ts * (3.0 - 2.0 * ts);
     \\        if (DOF_TRANSPARENT != 0 && centerEmpty) {
@@ -1051,6 +1140,11 @@ const DOF_FRAG_BODY =
     \\#endif
     \\
     \\void main() {
+    \\#ifdef DOF_OPTICS
+    \\    vec2 ndc = (vUv - 0.5) * uFrameNdc;
+    \\    float ndcLen = length(ndc);
+    \\    gCatsEye = vec3(ndc / max(ndcLen, 1e-4), uCatsEye * 0.55 * smoothstep(0.15, 1.2, ndcLen));
+    \\#endif
     \\    vec4 center = texture(uSceneTex, vUv);
     \\    float centerCov = (DOF_TRANSPARENT != 0) ? texture(uCoverageTex, vUv).r : 1.0;
     \\    bool centerEmpty = (DOF_TRANSPARENT != 0) && (center.a >= 99.0);
@@ -1340,6 +1434,19 @@ pub const DOF_FRAG_MULTI_TRANSPARENT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1
 /// Compact single-loop DoF variants for Apple Software Renderer (avoids multi-second GLVM sync-JIT).
 pub const DOF_FRAG_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 0\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
 pub const DOF_FRAG_TRANSPARENT_COMPACT = GLSL_HEADER ++ "#define DOF_TRANSPARENT 1\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG 0\n" ++ DOF_FRAG_BODY;
+/// v0.5 optics: tilted focus plane, anamorphic and bladed bokeh, cat's-eye vignetting. Linked only for
+/// stages that use one of them. Always the exact single-loop gather: the fast path assumes a round
+/// aperture and a focus distance that is constant across the frame.
+/// Indexed by [multi-object][transparent].
+pub const DOF_FRAG_OPTICS = [2][2][]const u8{
+    .{ dofOptics("0", "0"), dofOptics("1", "0") },
+    .{ dofOptics("0", "1"), dofOptics("1", "1") },
+};
+
+fn dofOptics(comptime transparent: []const u8, comptime multi: []const u8) []const u8 {
+    return GLSL_HEADER ++ "#define DOF_TRANSPARENT " ++ transparent ++ "\n#define DOF_FAST_PATH 0\n#define DOF_MULTI_FG " ++ multi ++ "\n" ++
+        DOF_OPTICS_GLSL ++ DOF_FRAG_BODY;
+}
 
 /// Deterministic linear HDR + coverage subframe accumulator for shutter motion blur.
 /// Runs only when `film.shutter_angle_deg > 0` and `shutter_samples > 1` on moving frames.
@@ -1444,6 +1551,46 @@ pub const BLOOM_BLUR_FRAG = GLSL_HEADER ++
     \\}
 ;
 
+/// v0.5 HDR10 (PQ) and HLG encoding of linear Rec.709, where 1.0 is SDR white. Shared by Pass 4 and 4b
+/// so title cards land on the same paper white as the scene.
+const HDR_GLSL =
+    \\#define HDR_MODE 1
+    \\uniform int uHdrTransfer;      // 1 = PQ (SMPTE ST 2084), 2 = HLG (ITU-R BT.2100)
+    \\uniform float uPaperWhiteNits; // Display light of linear 1.0
+    \\
+    \\vec3 hdrEncode(vec3 lin) {
+    \\    vec3 rec2020 = vec3(dot(lin, vec3(0.6274040, 0.3292820, 0.0433136)),
+    \\                        dot(lin, vec3(0.0690970, 0.9195400, 0.0113612)),
+    \\                        dot(lin, vec3(0.0163916, 0.0880132, 0.8955950)));
+    \\    vec3 nits = max(rec2020, vec3(0.0)) * uPaperWhiteNits;
+    \\    if (uHdrTransfer == 1) {
+    \\        const float M1 = 2610.0 / 16384.0;
+    \\        const float M2 = 2523.0 / 4096.0 * 128.0;
+    \\        const float C1 = 3424.0 / 4096.0;
+    \\        const float C2 = 2413.0 / 4096.0 * 32.0;
+    \\        const float C3 = 2392.0 / 4096.0 * 32.0;
+    \\        vec3 p = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(M1));
+    \\        return pow((C1 + C2 * p) / (1.0 + C3 * p), vec3(M2));
+    \\    }
+    \\    // HLG carries scene light. Undo the nominal 1000-nit display's system gamma of 1.2, so the
+    \\    // picture shows at the same brightness as the PQ version and 203 nits is 75% signal (BT.2408).
+    \\    vec3 disp = nits / 1000.0;
+    \\    float y = dot(disp, vec3(0.2627, 0.6780, 0.0593));
+    \\    vec3 e = disp * pow(max(y, 1e-6), -1.0 / 6.0);
+    \\    // Above about 820 nits all channels roll off together towards the format's peak.
+    \\    const float KNEE = 0.85;
+    \\    float peak = max(e.r, max(e.g, e.b));
+    \\    if (peak > KNEE) {
+    \\        float over = peak - KNEE;
+    \\        e *= (KNEE + (1.0 - KNEE) * (over / (over + 1.0 - KNEE))) / peak;
+    \\    }
+    \\    vec3 lo = sqrt(3.0 * e);
+    \\    vec3 hi = 0.17883277 * log(max(12.0 * e - 0.28466892, vec3(1e-4))) + 0.55991073;
+    \\    return clamp(mix(lo, hi, step(vec3(1.0 / 12.0), e)), 0.0, 1.0);
+    \\}
+    \\
+;
+
 const COMPOSITE_FRAG_BODY =
     \\in vec2 vUv;
     \\
@@ -1481,12 +1628,29 @@ const COMPOSITE_FRAG_BODY =
     \\    return mix(x, compressed, step(vec3(knee), x));
     \\}
     \\
+    \\#ifdef HUE_SHOULDER
+    \\// Same roll-off driven by the brightest channel and applied to all three, so colors keep their hue.
+    \\vec3 uiHighlightShoulderHuePreserving(vec3 hdr, float shoulder) {
+    \\    float peak = max(hdr.r, max(hdr.g, hdr.b));
+    \\    if (peak <= shoulder || shoulder >= 0.999) return hdr;
+    \\    float over = peak - shoulder;
+    \\    float cPeak = shoulder + (1.0 - shoulder) * (over / (over + 1.0 - shoulder));
+    \\    return hdr * (cPeak / peak);
+    \\}
+    \\#endif
+    \\
     \\vec3 linearToSrgb(vec3 lin) {
     \\    vec3 c = clamp(lin, 0.0, 1.0);
     \\    vec3 lo = c * 12.92;
     \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
     \\    return mix(lo, hi, step(vec3(0.0031308), c));
     \\}
+    \\
+    \\#ifdef HDR_MODE
+    \\vec3 srgbToLinear(vec3 c) {
+    \\    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    \\}
+    \\#endif
     \\
     \\float pcgHash(uvec2 p, uint frameIdx, uint seed) {
     \\    uint h = p.x * 374761393u + p.y * 668265263u + frameIdx * 2246822519u + seed * 3266489917u;
@@ -1547,7 +1711,37 @@ const COMPOSITE_FRAG_BODY =
     \\        hdr *= vig;
     \\    }
     \\
+    \\#ifdef HDR_MODE
+    \\    // No highlight shoulder: it exists to fit highlights under SDR white, and here they have room.
+    \\    vec3 scene = clamp(hdr, 0.0, 1e4);
+    \\#if FILM_LUT
+    \\    // A .cube maps SDR display values. Colors up to white go through it unchanged from SDR; brighter
+    \\    // ones are graded at the brightest SDR version of their hue and get their intensity back after.
+    \\    float headroom = max(1.0, max(scene.r, max(scene.g, scene.b)));
+    \\    vec3 sdr = linearToSrgb(scene / headroom);
+    \\    vec3 lutPos = clamp((sdr - uLutMin) / (uLutMax - uLutMin), 0.0, 1.0);
+    \\    vec3 lutCol = textureLod(uLutTex, (lutPos * (uLutSize - 1.0) + 0.5) / uLutSize, 0.0).rgb;
+    \\    scene = srgbToLinear(clamp(mix(sdr, lutCol, uLutStrength), 0.0, 1.0)) * headroom;
+    \\#endif
+    \\    vec3 signal = hdrEncode(scene);
+    \\    if (uGrainAmount > 0.0001) {
+    \\        // The SDR grain, measured against paper white's share of the signal range.
+    \\        float paper = hdrEncode(vec3(1.0)).g;
+    \\        float g = filmGrain(gl_FragCoord.xy, max(1.0, uGrainSize), uFrameIndex, uSeed);
+    \\        float luma = dot(signal, vec3(0.2627, 0.6780, 0.0593)) / paper;
+    \\        float weight = mix(0.85, 0.25, smoothstep(0.2, 0.95, luma));
+    \\        signal += vec3(g * uGrainAmount * 0.55 * weight * paper);
+    \\    } else {
+    \\        // +/-0.5 LSB of the 10-bit delivery
+    \\        signal += vec3((pcgHash(uvec2(gl_FragCoord.xy), uFrameIndex, uSeed) - 0.5) / 1023.0);
+    \\    }
+    \\    outColor = vec4(clamp(signal, 0.0, 1.0), alpha);
+    \\#else
+    \\#ifdef HUE_SHOULDER
+    \\    vec3 graded = uiHighlightShoulderHuePreserving(max(hdr, vec3(0.0)), uHighlightShoulder);
+    \\#else
     \\    vec3 graded = uiHighlightShoulder(max(hdr, vec3(0.0)), uHighlightShoulder);
+    \\#endif
     \\    vec3 srgb = linearToSrgb(graded);
     \\#if FILM_LUT
     \\    // The first and last LUT entries sit on texel centres, half a texel in from the texture's edge.
@@ -1569,12 +1763,23 @@ const COMPOSITE_FRAG_BODY =
     \\    }
     \\
     \\    outColor = vec4(srgb, alpha);
+    \\#endif
     \\}
 ;
 
 pub const COMPOSITE_FRAG = GLSL_HEADER ++ "#define FILM_LUT 0\n" ++ COMPOSITE_FRAG_BODY;
 /// `COMPOSITE_FRAG` with a display-space 3D LUT between the grade and the grain.
 pub const COMPOSITE_FRAG_LUT = GLSL_HEADER ++ "#define FILM_LUT 1\n" ++ COMPOSITE_FRAG_BODY;
+/// `film.shoulder_mode == "hue_preserving"`, without and with a LUT.
+pub const COMPOSITE_FRAG_HUE = [2][]const u8{
+    GLSL_HEADER ++ "#define FILM_LUT 0\n#define HUE_SHOULDER 1\n" ++ COMPOSITE_FRAG_BODY,
+    GLSL_HEADER ++ "#define FILM_LUT 1\n#define HUE_SHOULDER 1\n" ++ COMPOSITE_FRAG_BODY,
+};
+/// PQ/HLG output for `Pipeline.renderSceneHdr`, without and with a LUT.
+pub const COMPOSITE_FRAG_HDR = [2][]const u8{
+    GLSL_HEADER ++ "#define FILM_LUT 0\n" ++ HDR_GLSL ++ COMPOSITE_FRAG_BODY,
+    GLSL_HEADER ++ "#define FILM_LUT 1\n" ++ HDR_GLSL ++ COMPOSITE_FRAG_BODY,
+};
 
 /// Screen-space plate quad: two triangles from `gl_VertexID`, no vertex buffer.
 pub const SCREEN_PLATE_VERT = GLSL_HEADER ++
@@ -1595,7 +1800,12 @@ pub const SCREEN_PLATE_VERT = GLSL_HEADER ++
 /// Composites one screen-space plate over the graded film, in display (sRGB) space like a design
 /// tool would. Opaque films use fixed-function blending; transparent films hold straight alpha,
 /// which needs the destination in the shader (`uDstTex`).
-pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++
+pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++ SCREEN_PLATE_BODY;
+/// The same over a PQ/HLG frame: the plate's white is paper white, and edges and fades blend in the
+/// transfer function's signal space.
+pub const SCREEN_PLATE_FRAG_HDR = GLSL_HEADER ++ HDR_GLSL ++ SCREEN_PLATE_BODY;
+
+const SCREEN_PLATE_BODY =
     \\in vec2 vUv;
     \\uniform sampler2D uFrameCurr;
     \\uniform sampler2D uFrameNext;
@@ -1645,7 +1855,11 @@ pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++
     \\    // so transparent pixels outside the plate are never overwritten with nonzero RGB and 0 alpha.
     \\    float a = clamp(cov * texAlpha * mask * uOpacity, 0.0, 1.0);
     \\    if (a <= 1e-4) discard;
+    \\#ifdef HDR_MODE
+    \\    vec3 srgb = hdrEncode(lin);
+    \\#else
     \\    vec3 srgb = linearToSrgb(lin);
+    \\#endif
     \\
     \\    if (uStraightDst != 0) {
     \\        vec4 dst = texelFetch(uDstTex, ivec2(gl_FragCoord.xy), 0);

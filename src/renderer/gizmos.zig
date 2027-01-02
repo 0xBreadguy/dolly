@@ -277,7 +277,8 @@ pub const GizmoBatch = struct {
         var prev_t: f64 = 0.0;
         for (0..steps + 1) |i| {
             const t = (s.meta.duration_sec * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(steps));
-            const ev = timeline_mod.evaluate(s, t, 0, plane_aspect);
+            // The directed move: handheld drift would fray the line.
+            const ev = timeline_mod.evaluateForTelemetry(s, t, plane_aspect, &.{});
             if (i > 0 and !timeline_mod.hasCameraCutIn(s, prev_t, t)) {
                 self.line(prev_pos, ev.camera_pos, spline_col);
             }
@@ -291,7 +292,7 @@ pub const GizmoBatch = struct {
         // 5. Overhead softbox light pool gizmo (neutral white so it never competes with amber track)
         const lp = eval.light_pool_pos;
         const light_col = [4]f32{ 0.92, 0.94, 0.98, 0.42 };
-        self.rect3(lp, .{ 1, 0, 0 }, .{ 0, 1, 0 }, s.surface.light_pool_spread[0] * 0.5, s.surface.light_pool_spread[1] * 0.5, light_col);
+        self.rect3(lp, .{ 1, 0, 0 }, .{ 0, 1, 0 }, eval.light_pool_spread[0] * 0.5, eval.light_pool_spread[1] * 0.5, light_col);
         self.line(lp, .{ lp[0], lp[1], 0.0 }, .{ 0.92, 0.94, 0.98, 0.18 });
         self.diamond(lp, 0.024, light_col);
     }

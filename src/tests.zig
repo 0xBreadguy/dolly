@@ -19214,7 +19214,7 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
             defer media.deinit(true);
             const eval = timeline_mod.evaluateWithAspects(st, 0.0, 0, media.planeAspect(), media.object_aspects);
             const p = &self.rig.pipeline;
-            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, false, hdr);
+            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, hdr);
             try std.testing.expect(out.fbo != 0);
             try std.testing.expectEqual(hdr == .sdr, out.fbo == p.final_fbo);
             p.readbackRgb16(out.fbo, self.px);
@@ -19468,7 +19468,7 @@ test "v0.7: a v0.5 program that doesn't link fails the frame and leaves the held
             // HDR shares the optics but has no shoulder.
             p.last_pass13_hash = held;
         }
-        try std.testing.expectEqual(i == 2, p.renderSceneHdr(&s, &eval, &media, W3aRig.quality, false, .pq).fbo != 0);
+        try std.testing.expectEqual(i == 2, p.renderSceneHdr(&s, &eval, &media, W3aRig.quality, .pq).fbo != 0);
         // The Director view uses neither, and a stage that asks for nothing isn't affected.
         try std.testing.expect(p.renderScene(&s, &eval, &media, .stage, W3aRig.quality, false).fbo != 0);
         var after: W3aRig.Shot = undefined;

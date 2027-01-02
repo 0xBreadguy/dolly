@@ -1056,7 +1056,7 @@ fn renderFrameRangeToPipe(
         };
 
         if (readback.* == .hdr) {
-            const out = pipeline.renderSceneHdr(s, &eval, media, quality, false, transfer);
+            const out = pipeline.renderSceneHdr(s, &eval, media, quality, transfer);
             if (out.fbo == 0) return error.HdrRenderFailed;
             if (out.passes13_skipped) held_passes_skipped.* += 1;
             pipeline.readbackRgb16(out.fbo, readback.hdr);

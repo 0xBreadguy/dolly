@@ -2354,10 +2354,8 @@ pub const Pipeline = struct {
         eval: *const timeline_mod.EvaluatedFrame,
         media: *const video_source.SceneMediaSet,
         quality: RenderQuality,
-        transparent_override: bool,
         hdr_transfer: stage_mod.HdrTransfer,
     ) RenderOutput {
-        _ = transparent_override;
         return self.renderSceneTo(s, eval, media, .film, quality, false, null, hdr_transfer);
     }
 

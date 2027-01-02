@@ -53,6 +53,8 @@ The project is a plain folder you can commit to Git: `stage.json`, your frames, 
 ### Optics and light that hold up at macro distance
 
 - **A physical lens.** Shallow depth of field, visible RGB LCD or OLED subpixels, glass sheen, and shutter blur. Turn on physical bloom and the glow matches at 1080p and 4K. UI textures are never block-compressed, so small text stays clean.
+- **Cinema glass.** Tilt the plane of focus (`tilt_deg`, or `tilt_align_object` to lay it along a panel) so a whole row of UI stays sharp at an angle. Stretch bokeh into anamorphic ovals (`bokeh_anamorphic`), shape it with 5–9 iris blades (`iris_blades`, `iris_rotation_deg`), and pinch it into cat's eyes toward the corners (`cats_eye`). `shoulder_mode: "hue_preserving"` rolls off bright highlights without bleaching saturated color to white.
+- **A camera that moves like one.** `through` keyframes carry speed through a waypoint instead of stopping there. `focus_window` lands a focus pull before the camera arrives, and `focus_interp: "diopter"` racks in `1/distance` like a real focus barrel, so blur changes evenly. The key light's color and spread can animate per keyframe, and seeded handheld breathing (`handheld_amount`) adds life that renders the same every time.
 - **A small photo studio.** Light the set with up to four softboxes, then add contact shadows and screen glow on the backdrop. Panels can have real edge thickness and a layer of cover glass. Finish with a `.cube` film LUT (a color grade file from tools like Resolve).
 - **Sharp titles.** `dolly card` makes title cards that sit flat on top of the finished picture. Lens blur, bloom, and grading never touch the type.
 
@@ -62,6 +64,8 @@ The project is a plain folder you can commit to Git: `stage.json`, your frames, 
 - **The whole edit at a glance.** `--cut-sheet` renders both sides of each cut and the key interactions into one contact sheet, up to 16 frames.
 - **Exports you can trust.** When a project has cues or sound, a new video replaces the old file only after its timing and loudness checks pass. `--manifest` records hashes of the stage, every source file, and the output.
 - **Every size from one project.** `dolly deliver` renders widescreen, vertical, and square versions, with posters, from one spec. `dolly validate` catches broken projects before you render, and `dolly doctor` checks the machine.
+
+When the film leaves Dolly, it can go further than an MP4. `--hdr pq` (HDR10) or `--hdr hlg` delivers 10-bit BT.2020 video as `hevc10` or `prores4444`, and the cue checks read the picture in its own transfer. Stills and posters stay SDR PNGs, so one HDR stage still gives you a normal thumbnail. `--otio` writes an OpenTimelineIO (`.otio`) timeline next to the film, with the master or separate stems on their own tracks and your cues as markers, so you can keep editing in DaVinci Resolve. And the `0xBreadguy/dolly@v0.7.0` GitHub Action validates, renders, cut-sheets, and cue-checks a stage on every pull request, then uploads the results ([docs/github-action.md](docs/github-action.md)).
 
 ## Inside the studio
 
@@ -189,9 +193,11 @@ Rendering doesn't need a display. `dolly render`, `deliver`, `bounce`, and `mcp`
 | Command | What it does |
 | :--- | :--- |
 | `dolly render <dir>` | Renders stills (`--still`, `--frame`), frame ranges (`--frames a..b` or `a..=b`), or full video at `--4k`/`--1080p`/`--size`, with `--taps <1..256>`, `--mode film\|stage\|passes\|sound\|cut_sheet`, `--codec h264\|hevc10\|prores4444\|png-seq` (`--transparent` on `prores4444`/`png-seq`), `--cache`/`--cache-dir`, `--stems`, `--remux`, `--stage-file`, and `--progress`. |
+| ↳ HDR and handoff | `--hdr sdr\|pq\|hlg` picks the transfer (overriding `film.hdr_transfer`). PQ and HLG need `--codec hevc10` or `prores4444` and an opaque background. `--otio <path>` writes an OpenTimelineIO timeline for the video (with stems when you pass `--stems`), and `--otio-file-urls` writes absolute `file://` URLs instead of relative paths. |
 | ↳ review and proof | `--cut-sheet <png>` draws the contact sheet, and `--cut-sheet-report <json>` adds focus, speed, and timing for each tile. `--manifest <path>` records hashes, settings, and check results for a still or video. |
 | ↳ safe publishing | Cue and loudness checks run automatically when the stage has cues or audio (`--verify-cues`/`--no-verify-cues`). A failed check leaves the previous file alone unless you pass `--publish-on-verify-fail`, and still exits non-zero. |
-| `dolly deliver <dir> --spec <deliverables.json>` | Renders every target in a spec: size, codec, frame range, poster, and manifest. Output paths are checked for collisions before anything renders. Options: `--only <id1,id2>`, `--dry-run`, `--json`. |
+| `dolly otio <dir> <video>` | Writes an `.otio` timeline for a film you already rendered (`--out`, default `<video>.otio`). Options: `--stems`, `--master-audio <wav>`, `--frames <a..b>`, `--audio-range full\|trimmed`, `--file-urls`, `--stage-file`. |
+| `dolly deliver <dir> --spec <deliverables.json>` | Renders every target in a spec: size, codec, HDR transfer, frame range, poster, manifest, and `.otio` timeline. Output paths are checked for collisions before anything renders. Options: `--only <id1,id2>`, `--dry-run`, `--json`. |
 | `dolly bounce <dir>` | Bounces the soundtrack to a deterministic 48 kHz `master.wav` (`--out`) with an EBU R128 loudness report. Add `--stems` for per-stem WAVs and `--sound-sheet <png>` for a visual waveform and camera-ride sheet. |
 
 **Check**
@@ -209,9 +215,13 @@ A deliverables spec is short. Every target renders again from the stage instead 
 { "targets": [
   { "id": "wide", "out": "out/film.mp4", "size": "3840x2160", "manifest": "out/film.manifest.json",
     "poster_frame": 120, "poster_out": "out/poster.png" },
-  { "id": "vertical", "out": "out/film-vertical.mp4", "size": "1080x1920" }
+  { "id": "vertical", "out": "out/film-vertical.mp4", "size": "1080x1920" },
+  { "id": "hdr", "out": "out/film-hdr.mov", "size": "3840x2160", "codec": "prores4444",
+    "hdr_transfer": "pq", "otio": true }
 ] }
 ```
+
+`"otio": true` writes `film-hdr.otio` next to that target's video.
 
 Run `dolly` with no arguments for the full flag list.
 
@@ -298,7 +308,8 @@ GPU tests skip without a headless EGL/CGL stack, and ffmpeg tests skip without `
 - [`docs/recording.md`](docs/recording.md) covers scripted offscreen Studio recording (`--record`).
 - [`packaging/README.md`](packaging/README.md) covers release tarballs, Homebrew, and Arch AUR packaging.
 - [`docs/capture-bundle.md`](docs/capture-bundle.md) covers importing recordings from other tools, and the `shots.json` format for `dolly direct`.
-- [`schemas/stage.v0.4.schema.json`](schemas/stage.v0.4.schema.json) is the current `stage.json` format. Projects written as [v0.1](schemas/stage.v0.schema.json), [v0.2](schemas/stage.v0.2.schema.json), and [v0.3](schemas/stage.v0.3.schema.json) still load, and Dolly leaves their version alone until you use a newer feature.
+- [`docs/github-action.md`](docs/github-action.md) covers the GitHub Action for headless review films and multi-target delivery in CI.
+- [`schemas/stage.v0.5.schema.json`](schemas/stage.v0.5.schema.json) is the current `stage.json` format. Projects written as [v0.1](schemas/stage.v0.schema.json), [v0.2](schemas/stage.v0.2.schema.json), [v0.3](schemas/stage.v0.3.schema.json), and [v0.4](schemas/stage.v0.4.schema.json) still load, and Dolly leaves their version alone until you use a newer feature.
 
 ## License
 

@@ -369,6 +369,7 @@
         "width": { "type": "integer", "minimum": 1, "default": 1280 },
         "height": { "type": "integer", "minimum": 1, "default": 720 },
         "scale": { "type": "integer", "minimum": 0, "default": 3 },
+        "wait_ms": { "type": "integer", "minimum": 0 },
         "fps": { "type": "integer", "enum": [24, 30, 60] },
         "cursor": { "type": "boolean", "default": false },
         "foley": { "type": "boolean", "default": false },

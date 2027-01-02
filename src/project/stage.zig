@@ -1034,6 +1034,7 @@ pub const CaptureSpec = struct {
     width: u32 = 1280,
     height: u32 = 720,
     scale: u32 = 3,
+    wait_ms: ?u32 = null,
     fps: ?u32 = null,
     cursor: bool = false,
     foley: bool = false,

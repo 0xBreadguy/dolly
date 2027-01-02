@@ -6,6 +6,10 @@ const safe_fs = @import("project/safe_fs.zig");
 const sample_assets = @import("project/sample_assets.zig");
 const render_4k = @import("export/render_4k.zig");
 const verify_cues = @import("export/verify_cues.zig");
+const cut_sheet_mod = @import("export/cut_sheet.zig");
+const deliver_mod = @import("export/deliver.zig");
+const direct_mod = @import("project/direct.zig");
+const diagnostics_mod = @import("project/diagnostics.zig");
 const pipe_mod = @import("renderer/pipeline.zig");
 const gl_mod = @import("renderer/gl.zig");
 const studio_app = @import("studio/app.zig");
@@ -22,26 +26,37 @@ const USAGE =
     \\Usage:
     \\  dolly init <dir> [--preset macro_reveal|cinematic_orbit|focus_rack|hero_tilt] [--scored]
     \\                   [--duration <sec, 2..600; scored 2..300>] [--fps 24|30|60]
-    \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]
-    \\  dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json]
+    \\  dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>] [--json]
+    \\  dolly capture <url|file.html> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json]
     \\                    [--clip <id>] [--fps 24|30|60] [--cursor] [--foley]
     \\                    [--clock virtual|realtime] [--clip-codec png|libx264rgb] [--wait-ms N] [--gpu]
+    \\                    [--storage-state <json>] [--color-scheme light|dark] [--locale <tag>] [--timezone <tz>]
+    \\                    [--transparent] [--object <id>] [--layer <id:sel[:z[:crop|rgba]]>] [--mask <sel[=#hex]>]
+    \\  dolly retake <dir> [--url <url>] [--storage-state <json>] [--clip <id>] [--object <id>] [--gpu]
+    \\  dolly card --text <str> --out <png> [--subtitle <str>] [--font sans|mono|serif|<css>]
+    \\             [--color <#hex>] [--bg transparent|<#hex>] [--font-size <px>] [--size WxH] [--scale 3|4]
+    \\             [--into <dir> [--id <obj_id>] [--at <sec>] [--duration <sec>]]
+    \\  dolly direct <dir> [--script shots.json | --auto] [--bundle <dir> [--at <sec>]]
+    \\               [--events <events.json>] [--out-stage <path>] [--dry-run]
     \\  dolly open <dir> [--verify-studio <out_dir>]
     \\                   [--record <script.json> --out <film.mp4> [--size WxH] [--dpr F] [--fps 24|30|60]
     \\                    [--codec h264|hevc10|prores4444] [--audio | --no-audio] [--log <mcp-log.jsonl>]]
-    \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound]
+    \\  dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound|cut_sheet]
     \\                     [--still <sec> | --frame <N> | --frames <a..b>] [--taps <1..256>]
     \\                     [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems]
-    \\                     [--cache] [--cache-dir <path>]
-    \\                     [--remux <existing_video>]
-    \\                     [--verify-cues | --no-verify-cues] [--out <path>]
+    \\                     [--cache] [--cache-dir <path>] [--remux <existing_video>]
+    \\                     [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>]
+    \\                     [--verify-cues | --no-verify-cues] [--publish-on-verify-fail] [--out <path>]
     \\                     [--stage-file <path>] [--progress]
+    \\  dolly deliver <dir> --spec <deliverables.json> [--only <id1,id2>] [--json] [--dry-run]
     \\  dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out <master.wav>]
     \\  dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."]
     \\                     [--seed <N>] [--take <id> [--activate]]
-    \\  dolly verify-cues <dir> <media_path> [--out verify-cues.json]
+    \\  dolly verify-cues <dir> <media_path> [--frames <a..b>] [--out verify-cues.json]
+    \\  dolly validate <dir> [--strict] [--json]
+    \\  dolly doctor [--capture] [--json]
     \\  dolly mcp <dir> [--attach | --headless] [--gpu]
-    \\  dolly inspect <dir>
+    \\  dolly inspect <dir> [--gpu] [--json]
     \\  dolly --version
     \\
     ;
@@ -85,16 +100,28 @@ pub fn main(init: std.process.Init) !void {
         try cmdMeta(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "capture")) {
         try cmdCapture(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "retake")) {
+        try cmdRetake(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "card")) {
+        try cmdCard(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "direct")) {
+        try cmdDirect(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "open")) {
         try cmdOpen(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "render")) {
         try cmdRender(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "deliver")) {
+        try cmdDeliver(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "bounce")) {
         try cmdBounce(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "audio")) {
         try cmdAudio(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "verify-cues")) {
         try cmdVerifyCues(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "validate")) {
+        try cmdValidate(allocator, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "doctor")) {
+        try cmdDoctor(allocator, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "mcp")) {
         stdout.flush() catch {};
         stderr.flush() catch {};
@@ -188,19 +215,157 @@ fn cmdCapture(allocator: std.mem.Allocator, args: []const []const u8, stdout: *s
     });
 }
 
+fn cmdRetake(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly retake <dir> [--url <url>] [--storage-state <json>] [--clip <id>] [--object <id>] [--gpu]\n", .{});
+    }
+    const opts = capture_mod.parseRetakeArgs(args) catch |err| {
+        failExit(stderr, "Invalid `dolly retake` arguments: {s}\n", .{@errorName(err)});
+    };
+    var summary = capture_mod.runRetake(allocator, opts) catch |err| switch (err) {
+        error.NoCaptureMetadata => failExit(stderr, "No saved capture metadata in '{s}/stage.json'. Run `dolly capture` first.\n", .{opts.project_dir}),
+        else => return err,
+    };
+    defer summary.deinit(allocator);
+
+    try stdout.print("Retook {d} state(s) into {s}/frames\n", .{ summary.captured, opts.project_dir });
+    if (summary.missing_selectors.len > 0) {
+        try stderr.writeAll("warning: missing selector(s) during retake:");
+        for (summary.missing_selectors, 0..) |sel, idx| {
+            try stderr.print("{s}{s}", .{ if (idx == 0) " " else ", ", sel });
+        }
+        try stderr.writeByte('\n');
+        try stderr.flush();
+    }
+}
+
+fn cmdCard(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly card --text <str> --out <png> [--subtitle <str>] [--font sans|mono|serif|<css>] [--color <#hex>] [--bg transparent|<#hex>] [--font-size <px>] [--size WxH] [--scale 3|4] [--into <dir> [--id <obj_id>] [--at <sec>] [--duration <sec>]]\n", .{});
+    }
+    const opts = capture_mod.parseCardArgs(args) catch |err| {
+        failExit(stderr, "Invalid `dolly card` arguments: {s}\n", .{@errorName(err)});
+    };
+    try capture_mod.runCard(allocator, opts);
+    try stdout.print("Rendered card ({d}x{d} @{d}x) -> {s}", .{ opts.width, opts.height, opts.scale, opts.out });
+    if (opts.into) |dir| {
+        try stdout.print(" (wired screen plate '{s}' into {s}/stage.json @ {d:.2}s..{d:.2}s)", .{ opts.id, dir, opts.at, opts.at + opts.duration });
+    }
+    try stdout.writeByte('\n');
+}
+
+fn cmdDirect(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly direct <dir> [--script shots.json | --auto] [--bundle <dir> [--at <sec>]] [--events <events.json>] [--out-stage <path>] [--dry-run]\n", .{});
+    }
+    var opts = direct_mod.parseCliArgs(args) catch |err| {
+        failExit(stderr, "Invalid `dolly direct` arguments: {s}\n", .{@errorName(err)});
+    };
+    var diag = direct_mod.Diagnostics{};
+    opts.diag = &diag;
+    var res = direct_mod.runDirect(allocator, opts) catch |err| {
+        if (diag.len > 0) {
+            failExit(stderr, "dolly direct failed: {s}\n", .{diag.message()});
+        }
+        failExit(stderr, "dolly direct failed: {s}\n", .{@errorName(err)});
+    };
+    defer res.deinit();
+
+    for (res.warnings) |w| {
+        try stderr.print("warning: {s}\n", .{w});
+    }
+    if (res.warnings.len > 0) try stderr.flush();
+
+    if (opts.dry_run) {
+        try stdout.writeAll(res.stage_json);
+        if (res.stage_json.len == 0 or res.stage_json[res.stage_json.len - 1] != '\n') try stdout.writeByte('\n');
+        return;
+    }
+    if (res.imported_clip) |cid| {
+        try stdout.print("Imported Capture Bundle clip '{s}' into {s}\n", .{ cid, res.stage_path });
+    }
+    if (res.shots > 0 or res.keyframes > 0) {
+        try stdout.print("Compiled {d} shot(s) -> {d} camera keyframe(s), {d} object keyframe(s) in {s}\n", .{
+            res.shots,
+            res.keyframes,
+            res.object_keyframes,
+            res.stage_path,
+        });
+    }
+}
+
+fn cmdDeliver(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly deliver <dir> --spec <deliverables.json> [--only <id1,id2>] [--json] [--dry-run]\n", .{});
+    }
+    const opts = deliver_mod.parseCliArgs(args) catch |err| {
+        failExit(stderr, "Invalid `dolly deliver` arguments: {s}\n", .{@errorName(err)});
+    };
+    var summary = deliver_mod.runDeliver(allocator, opts) catch |err| switch (err) {
+        error.OutputPathCollision => failExit(stderr, "dolly deliver aborted: two or more target outputs/reports collide.\n", .{}),
+        else => return err,
+    };
+    defer summary.deinit();
+    try summary.write(stdout, opts.json);
+    try stdout.flush();
+    if (!summary.ok) std.process.exit(1);
+}
+
+fn cmdValidate(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (args.len < 1) {
+        failExit(stderr, "Usage: dolly validate <dir> [--strict] [--json]\n", .{});
+    }
+    const dir = args[0];
+    var opts = diagnostics_mod.ValidateOptions{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--strict")) {
+            opts.strict = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            opts.json = true;
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly validate`.\n", .{args[i]});
+        }
+    }
+    const ok = try diagnostics_mod.runValidate(allocator, dir, opts, stdout);
+    try stdout.flush();
+    if (!ok) std.process.exit(1);
+}
+
+fn cmdDoctor(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    var opts = diagnostics_mod.DoctorOptions{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--capture")) {
+            opts.check_capture = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            opts.json = true;
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly doctor`.\n", .{args[i]});
+        }
+    }
+    const ok = try diagnostics_mod.runDoctor(allocator, opts, stdout);
+    try stdout.flush();
+    if (!ok) std.process.exit(1);
+}
+
 fn cmdVerifyCues(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 2) {
-        failExit(stderr, "Usage: dolly verify-cues <dir> <media_path> [--out verify-cues.json]\n", .{});
+        failExit(stderr, "Usage: dolly verify-cues <dir> <media_path> [--frames <a..b>] [--out verify-cues.json]\n", .{});
     }
     const dir = args[0];
     const media_path = args[1];
     var out_json: ?[]const u8 = null;
+    var frame_range: ?render_4k.FrameRange = null;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
-            i += 1;
-            out_json = args[i];
+        if (std.mem.eql(u8, args[i], "--out")) {
+            out_json = flagValue(args, &i, "verify-cues", stderr);
+        } else if (std.mem.eql(u8, args[i], "--frames")) {
+            const v = flagValue(args, &i, "verify-cues", stderr);
+            frame_range = render_4k.parseFrameRange(v) catch
+                failExit(stderr, "Invalid --frames '{s}': expected a..b (half-open), a..=b (inclusive), a.., or ..b.\n", .{v});
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly verify-cues`.\n", .{args[i]});
         }
@@ -211,7 +376,11 @@ fn cmdVerifyCues(allocator: std.mem.Allocator, args: []const []const u8, stdout:
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
 
-    var report = try verify_cues.verifyMedia(allocator, loaded.stage(), media_path);
+    var report = if (frame_range != null) blk: {
+        const vr = render_4k.resolveFrameRange(frame_range, loaded.stage().totalFrames()) catch
+            failExit(stderr, "Invalid --frames range for this stage's total frame count.\n", .{});
+        break :blk try verify_cues.verifyMediaRange(allocator, loaded.stage(), media_path, vr.start, vr.end);
+    } else try verify_cues.verifyMedia(allocator, loaded.stage(), media_path);
     defer report.deinit(allocator);
 
     if (out_json) |p| {
@@ -432,13 +601,14 @@ fn cmdInit(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 
 fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]\n", .{});
+        failExit(stderr, "Usage: dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>] [--json]\n", .{});
     }
     const dir = args[0];
     var duration_sec: ?f64 = null;
     var fps: ?u32 = null;
     var seed: ?u32 = null;
     var name: ?[]const u8 = null;
+    var json_out = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -457,6 +627,8 @@ fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
             const v = flagValue(args, &i, "meta", stderr);
             if (v.len == 0) failExit(stderr, "Invalid --name: must be non-empty.\n", .{});
             name = v;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json_out = true;
         } else {
             failExit(stderr, "Unknown flag '{s}' for `dolly meta`.\n", .{arg});
         }
@@ -476,6 +648,11 @@ fn cmdMeta(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     const changed = stage_mod.applyMetaEdit(&s, .{ .duration_sec = duration_sec, .fps = fps, .seed = seed, .name = name });
     if (changed) {
         try stage_mod.saveAtomic(allocator, stage_path, &s);
+    }
+
+    if (json_out) {
+        try diagnostics_mod.writeMetaJson(&s, changed, stdout);
+        return;
     }
 
     // A new fps moves the frame grid too, so it can strand items just like a new duration.
@@ -669,13 +846,17 @@ fn cmdAudio(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std
 
 fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--verify-cues|--no-verify-cues] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
+        failExit(stderr, "Usage: dolly render <dir> [--4k|--1080p|--size WxH] [--mode film|stage|passes|sound|cut_sheet] [--still <sec>|--frame <N>|--frames <a..b>] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--cache] [--cache-dir <path>] [--remux <existing_video>] [--cut-sheet <png>] [--cut-sheet-report <json>] [--manifest <path>] [--verify-cues|--no-verify-cues] [--publish-on-verify-fail] [--out <path>] [--stage-file <path>] [--progress]\n", .{});
     }
     const dir = args[0];
     var width: ?u32 = null;
     var height: ?u32 = null;
     var mode: pipe_mod.RenderMode = .film;
     var sound_sheet_mode = false;
+    var cut_sheet_mode = false;
+    var cut_sheet_out: ?[]const u8 = null;
+    var cut_sheet_report: ?[]const u8 = null;
+    var manifest_path: ?[]const u8 = null;
     var dof_taps: u32 = 256;
     var still_sec: ?f64 = null;
     var still_frame: ?u64 = null;
@@ -687,6 +868,7 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
     var cache_dir: ?[]const u8 = null;
     var remux_src: ?[]const u8 = null;
     var verify_override: ?bool = null;
+    var publish_on_verify_fail = false;
     var out_path_opt: ?[]const u8 = null;
     var stage_file: ?[]const u8 = null;
     var report_progress = false;
@@ -717,9 +899,18 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
                 mode = .passes;
             } else if (std.mem.eql(u8, args[i], "sound")) {
                 sound_sheet_mode = true;
+            } else if (std.mem.eql(u8, args[i], "cut_sheet")) {
+                cut_sheet_mode = true;
             } else {
-                failExit(stderr, "Invalid mode '{s}' (expected film, stage, passes, or sound).\n", .{args[i]});
+                failExit(stderr, "Invalid mode '{s}' (expected film, stage, passes, sound, or cut_sheet).\n", .{args[i]});
             }
+        } else if (std.mem.eql(u8, arg, "--cut-sheet")) {
+            cut_sheet_mode = true;
+            cut_sheet_out = flagValue(args, &i, "render", stderr);
+        } else if (std.mem.eql(u8, arg, "--cut-sheet-report")) {
+            cut_sheet_report = flagValue(args, &i, "render", stderr);
+        } else if (std.mem.eql(u8, arg, "--manifest")) {
+            manifest_path = flagValue(args, &i, "render", stderr);
         } else if (std.mem.eql(u8, arg, "--still") and i + 1 < args.len) {
             i += 1;
             still_sec = try std.fmt.parseFloat(f64, args[i]);
@@ -766,6 +957,8 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             verify_override = true;
         } else if (std.mem.eql(u8, arg, "--no-verify-cues")) {
             verify_override = false;
+        } else if (std.mem.eql(u8, arg, "--publish-on-verify-fail")) {
+            publish_on_verify_fail = true;
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
@@ -779,11 +972,40 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         }
     }
 
+    if (cut_sheet_report != null and !cut_sheet_mode) {
+        failExit(stderr, "--cut-sheet-report requires --cut-sheet <png> or --mode cut_sheet.\n", .{});
+    }
     if (frame_range != null) {
-        if (sound_sheet_mode) failExit(stderr, "Cannot combine --frames with --mode sound.\n", .{});
+        if (sound_sheet_mode or cut_sheet_mode) failExit(stderr, "Cannot combine --frames with --mode sound or cut_sheet.\n", .{});
         if (still_sec != null or still_frame != null) failExit(stderr, "Cannot combine --frames with --still or --frame.\n", .{});
         if (remux_src != null) failExit(stderr, "Cannot combine --frames with --remux.\n", .{});
         if (use_cache) failExit(stderr, "Cannot combine --frames with --cache or --cache-dir.\n", .{});
+    }
+
+    if (cut_sheet_mode) {
+        var default_cs: ?[]u8 = null;
+        defer if (default_cs) |p| allocator.free(p);
+        const cs_path = cut_sheet_out orelse out_path_opt orelse blk: {
+            default_cs = try std.Io.Dir.path.join(allocator, &.{ dir, "out", "cut-sheet.png" });
+            break :blk default_cs.?;
+        };
+        const default_stage = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
+        defer allocator.free(default_stage);
+        var loaded = try stage_mod.loadFromFile(allocator, stage_file orelse default_stage);
+        defer loaded.deinit();
+        var timer = safe_fs.Timer.start();
+        try cut_sheet_mod.renderCutSheet(allocator, dir, loaded.stage(), .{
+            .out_path = cs_path,
+            .report_path = cut_sheet_report,
+            .stage_path = stage_file,
+            .tile_width = width orelse 480,
+            .tile_height = height orelse 270,
+            .dof_taps = @min(dof_taps, 64),
+        });
+        const ms = timer.readMs();
+        try stdout.print("Rendered Film Cut Sheet -> {s} ({d:.1} ms)\n", .{ cs_path, ms });
+        if (cut_sheet_report) |rp| try stdout.print("  report: {s}\n", .{rp});
+        return;
     }
 
     if (sound_sheet_mode) {
@@ -818,7 +1040,22 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
             default_remux = try allocator.dupe(u8, src_vid);
             break :blk default_remux.?;
         };
-        const ms = try render_4k.remuxAudio(allocator, dir, src_vid, out_remux, codec, write_stems);
+        const ms = render_4k.remuxAudioWithOptions(allocator, src_vid, .{
+            .project_dir = dir,
+            .out_path = out_remux,
+            .codec = codec,
+            .write_stems = write_stems,
+            .stage_path = stage_file,
+            .verify_cues = verify_override,
+            .publish_on_verify_fail = publish_on_verify_fail,
+            .manifest_path = manifest_path,
+        }) catch |err| switch (err) {
+            error.CueVerificationFailed => if (publish_on_verify_fail)
+                failExit(stderr, "Remux failed cue/loudness verification (written to '{s}' anyway).\n", .{out_remux})
+            else
+                failExit(stderr, "Remux aborted: cue/loudness verification failed (existing file at '{s}' preserved).\n", .{out_remux}),
+            else => return err,
+        };
         try stdout.print("Remuxed deterministic 48 kHz audio onto {s} -> {s} ({d:.1} ms)\n", .{ src_vid, out_remux, ms });
         return;
     }
@@ -862,9 +1099,21 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         .use_cache = use_cache,
         .cache_dir = cache_dir,
         .stage_path = stage_file,
+        .verify_cues = verify_override,
+        .publish_on_verify_fail = publish_on_verify_fail,
+        .manifest_path = manifest_path,
         .progress = if (report_progress) .{ .report = printExportProgress } else null,
     }) catch |err| switch (err) {
         error.InvalidFrameRange => failExit(stderr, "Invalid --frames range for this stage's total frame count.\n", .{}),
+        error.CueVerificationFailed => {
+            if (report_progress) printExportProgress(null, .done, 0, 0);
+            const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
+            failExit(stderr, "Render failed cue/loudness verification (see {s}/verify-cues.json; destination '{s}' {s}).\n", .{
+                out_dir,
+                out_path,
+                if (publish_on_verify_fail) "written anyway" else "not overwritten",
+            });
+        },
         else => return err,
     };
 
@@ -891,55 +1140,12 @@ fn cmdRender(allocator: std.mem.Allocator, args: []const []const u8, stdout: *st
         });
     }
     try stdout.print("  time:  {d:.1} ms total ({d:.2} ms/frame)\n", .{ summary.elapsed_ms, ms_per_frame });
-
-    // Automated post-export cue-sync verification for rendered video clips
-    if (!is_still and codec != .png_seq) {
-        const default_stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
-        defer allocator.free(default_stage_path);
-        // Check against the same stage the frames were rendered from.
-        var loaded = try stage_mod.loadFromFile(allocator, stage_file orelse default_stage_path);
-        defer loaded.deinit();
-
-        const should_verify = verify_override orelse (loaded.stage().cues.len > 0 or loaded.stage().audio != null);
-        if (should_verify) {
-            if (report_progress) printExportProgress(null, .verify, 0, 0);
-            const vr = try render_4k.resolveFrameRange(frame_range, loaded.stage().totalFrames());
-            var report = try verify_cues.verifyMediaRange(allocator, loaded.stage(), out_path, vr.start, vr.end);
-            defer report.deinit(allocator);
-
-            const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
-            const report_path = try std.Io.Dir.path.join(allocator, &.{ out_dir, "verify-cues.json" });
-            defer allocator.free(report_path);
-            try report.saveAtomic(allocator, report_path);
-
-            try stdout.print("  cues:  {s} ({d}/{d} passed, max |delta|={d:.1} ms) -> {s}\n", .{
-                if (report.ok) "PASS" else "FAIL",
-                report.passed_cues,
-                report.total_cues,
-                report.max_abs_delta_ms,
-                report_path,
-            });
-            if (!report.ok) {
-                if (report.loudness) |lr| {
-                    if (lr.gated and !lr.passed) {
-                        try stdout.print("  audio: FAIL ({s}: {d:.2} LUFS, TP {d:.2} dBTP)\n", .{
-                            lr.reason,
-                            lr.integrated_lufs,
-                            lr.true_peak_dbtp,
-                        });
-                    }
-                }
-                if (report.stream.fps_mismatch) {
-                    try stdout.print("  frame: FAIL (fps_mismatch: stream={d:.2} fps)\n", .{report.stream.fps});
-                } else if (report.stream.nonuniform_timing) {
-                    try stdout.print("  frame: FAIL (nonuniform_timing: variable frame timestamps)\n", .{});
-                }
-            }
-            if (report_progress) printExportProgress(null, .done, 0, 0);
-            try stdout.flush();
-            if (!report.ok) std.process.exit(1);
-            return;
-        }
+    if (summary.verified) {
+        const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
+        try stdout.print("  cues:  PASS -> {s}/verify-cues.json\n", .{out_dir});
+    }
+    if (manifest_path) |mp| {
+        try stdout.print("  manifest: {s}\n", .{mp});
     }
     if (report_progress) printExportProgress(null, .done, 0, 0);
 }
@@ -958,19 +1164,43 @@ fn printExportProgress(_: ?*anyopaque, stage: render_4k.ProgressStage, frame: u6
 
 fn cmdInspect(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (args.len < 1) {
-        failExit(stderr, "Usage: dolly inspect <dir>\n", .{});
+        failExit(stderr, "Usage: dolly inspect <dir> [--gpu] [--json]\n", .{});
     }
-    const stage_path = try std.Io.Dir.path.join(allocator, &.{ args[0], "stage.json" });
+    const dir = args[0];
+    var json_out = false;
+    var want_gpu = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--json")) {
+            json_out = true;
+        } else if (std.mem.eql(u8, args[i], "--gpu")) {
+            want_gpu = true;
+        } else {
+            failExit(stderr, "Unknown flag '{s}' for `dolly inspect`.\n", .{args[i]});
+        }
+    }
+
+    const stage_path = try std.Io.Dir.path.join(allocator, &.{ dir, "stage.json" });
     defer allocator.free(stage_path);
 
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
     const s = loaded.stage();
 
-    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
-    defer egl.deinit();
-    const caps = gl_mod.GlCaps.queryLive();
+    var egl_opt: ?kiln.headless.egl.EglHeadless = null;
+    defer if (egl_opt) |*e| e.deinit();
+    var caps_opt: ?gl_mod.GlCaps = null;
+    if (want_gpu or !json_out) {
+        egl_opt = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });
+        caps_opt = gl_mod.GlCaps.queryLive();
+    }
 
+    if (json_out) {
+        try diagnostics_mod.writeInspectJson(s, caps_opt, stdout);
+        return;
+    }
+
+    const caps = caps_opt.?;
     try stdout.print("Dolly Stage: {s} (schema v{s})\n", .{ s.meta.name, s.schema_version });
     try stdout.print("  output:  {d}x{d} @ {d}fps ({d:.2}s = {d} frames)\n", .{
         s.meta.resolution[0],

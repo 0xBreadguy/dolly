@@ -17,7 +17,100 @@ pub const FULLSCREEN_VERT = GLSL_HEADER ++
     \\}
 ;
 
-pub const BG_FRAG = GLSL_HEADER ++
+/// Opt-in lighting shared by `BG_FRAG_FX` and `WINDOW_FRAG_FX`: analytic panel shadows (#46) and the
+/// screen-lit cyclorama (#48). Both shaders light the wall through `fxLightWall`, so the backdrop
+/// drawn by Pass 1a and the one `evalBackdrop` puts behind antialiased panel edges can't drift apart.
+/// The plain programs never contain this code, which keeps older stages byte-identical.
+const SCENE_FX_GLSL =
+    \\const int FX_MAX_CASTERS = 8;     // stage.MAX_SHADOW_CASTERS
+    \\const float FX_SHADOW_DEPTH = 0.62;
+    \\uniform int uCasterCount;
+    \\uniform vec4 uCasterCenter[FX_MAX_CASTERS]; // world centre, opacity
+    \\uniform vec4 uCasterX[FX_MAX_CASTERS];      // world +X axis, half width
+    \\uniform vec4 uCasterY[FX_MAX_CASTERS];      // world +Y axis, half height
+    \\uniform vec4 uCasterN[FX_MAX_CASTERS];      // world normal, corner radius
+    \\uniform vec3 uShadowLightPos;
+    \\uniform float uShadowLightRadius;
+    \\
+    \\uniform sampler2D uBounceCurr;
+    \\uniform sampler2D uBounceNext;
+    \\uniform float uBounceMix;
+    \\uniform float uScreenBounce;      // includes the panel's opacity and exposure; 0 = off
+    \\uniform vec2 uBounceLod;          // mip of each texture where the crop is about 8 texels wide
+    \\uniform vec4 uBounceUvRect;
+    \\uniform vec2 uBounceInset;        // half a texel of that mip in panel uv
+    \\uniform int uBounceUseAlpha;
+    \\uniform vec3 uBounceCenter;
+    \\uniform vec4 uBounceX;            // world +X axis, half width
+    \\uniform vec4 uBounceY;            // world +Y axis, half height
+    \\uniform vec3 uBounceN;
+    \\
+    \\float fxRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + vec2(r);
+    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\
+    \\// Light reaching world point P from the primary light, 1.0 = unshadowed. `self` is the
+    \\// receiver's own caster slot (-1 = none).
+    \\float fxShadow(vec3 P, int self) {
+    \\    vec3 toLight = uShadowLightPos - P;
+    \\    float lightDist = length(toLight);
+    \\    float vis = 1.0;
+    \\    for (int i = 0; i < FX_MAX_CASTERS; ++i) {
+    \\        if (i >= uCasterCount) break;
+    \\        if (i == self) continue;
+    \\        vec3 N = uCasterN[i].xyz;
+    \\        vec3 rel = uCasterCenter[i].xyz - P;
+    \\        float denom = dot(toLight, N);
+    \\        if (abs(denom) < 1e-5) continue;
+    \\        float s = dot(rel, N) / denom;             // 0 at the receiver, 1 at the light
+    \\        float gap = s * lightDist;
+    \\        if (gap <= 0.0005 || s >= 1.0) continue;
+    \\        vec3 onPlane = toLight * s - rel;
+    \\        vec2 p = vec2(dot(onPlane, uCasterX[i].xyz), dot(onPlane, uCasterY[i].xyz));
+    \\        vec2 halfSize = vec2(uCasterX[i].w, uCasterY[i].w);
+    \\        // Seen from P, the area light covers a disc of this radius on the caster's plane, so the
+    \\        // penumbra is crisp at contact and widens in proportion to the gap.
+    \\        float pen = max(uShadowLightRadius * s, 0.0008);
+    \\        // Blur rounds corners too; without this the box distance leaves a mitred crease in them.
+    \\        float corner = min(max(uCasterN[i].w, pen), min(halfSize.x, halfSize.y));
+    \\        float cover = 1.0 - smoothstep(-pen, pen, fxRoundedBox(p, halfSize, corner));
+    \\        // A card smaller than that disc can only hide part of the light.
+    \\        cover *= min(1.0, halfSize.x / pen) * min(1.0, halfSize.y / pen);
+    \\        // Contact shadows are deepest: studio fill reaches in as the card lifts away.
+    \\        float depth = mix(0.72, 1.0, exp(-gap / 0.12));
+    \\        vis *= 1.0 - cover * depth * uCasterCenter[i].w;
+    \\    }
+    \\    return mix(1.0 - FX_SHADOW_DEPTH, 1.0, vis);
+    \\}
+    \\
+    \\// Glow of the primary panel's own picture on the wall point `hit`.
+    \\vec3 fxBounce(vec3 hit) {
+    \\    vec3 rel = hit - uBounceCenter;
+    \\    vec2 p = vec2(dot(rel, uBounceX.xyz), dot(rel, uBounceY.xyz));
+    \\    vec2 halfSize = vec2(uBounceX.w, uBounceY.w);
+    \\    vec2 uv = vec2(0.5) + vec2(p.x, -p.y) / (2.0 * halfSize);
+    \\    // Inset, so a cropped panel doesn't glow with the colors around its crop.
+    \\    vec2 wallUv = mix(uBounceUvRect.xy, uBounceUvRect.zw, clamp(uv, uBounceInset, vec2(1.0) - uBounceInset));
+    \\    vec4 c0 = textureLod(uBounceCurr, wallUv, uBounceLod.x);
+    \\    vec4 c1 = (uBounceMix > 0.001) ? textureLod(uBounceNext, wallUv, uBounceLod.y) : c0;
+    \\    if (uBounceUseAlpha != 0) { c0.rgb *= c0.a; c1.rgb *= c1.a; }
+    \\    // The same light spreads wider, and so thinner, the further the panel is from the wall.
+    \\    vec2 reach = halfSize + vec2(0.10 + abs(dot(rel, uBounceN)));
+    \\    vec2 q = p / reach;
+    \\    float falloff = exp(-dot(q, q)) * (halfSize.x * halfSize.y) / (reach.x * reach.y);
+    \\    return mix(c0.rgb, c1.rgb, uBounceMix) * (0.40 * uScreenBounce * falloff);
+    \\}
+    \\
+    \\vec3 fxLightWall(vec3 col, vec3 hit) {
+    \\    if (uCasterCount > 0) col *= fxShadow(hit, -1);
+    \\    if (uScreenBounce > 0.0) col += fxBounce(hit);
+    \\    return col;
+    \\}
+    \\
+;
+
+const BG_FRAG_BODY =
     \\in vec2 vUv;
     \\
     \\uniform int uBgMode;          // 0=void, 1=cyclorama, 2=transparent
@@ -73,6 +166,9 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\                    float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
     \\                    col *= (1.0 - 0.62 * shadow);
     \\                }
+    \\#if SCENE_FX
+    \\                col = fxLightWall(col, hit);
+    \\#endif
     \\            }
     \\        }
     \\    }
@@ -81,6 +177,10 @@ pub const BG_FRAG = GLSL_HEADER ++
     \\    outCoverage = vec4(0.0);
     \\}
 ;
+
+pub const BG_FRAG = GLSL_HEADER ++ "#define SCENE_FX 0\n" ++ BG_FRAG_BODY;
+/// `BG_FRAG` with panel shadows and screen bounce on the cyclorama.
+pub const BG_FRAG_FX = GLSL_HEADER ++ "#define SCENE_FX 1\n" ++ SCENE_FX_GLSL ++ BG_FRAG_BODY;
 
 const WINDOW_VERT_BODY =
     \\layout(location = 0) in vec2 aPos; // Inflated [-0.515 .. +0.515] so straight edges get full AA ramp
@@ -127,9 +227,31 @@ const WINDOW_FRAG_BODY =
     \\uniform sampler2D uMaskTex;       // Optional linear GL_R8 cutout mask
     \\uniform int uUseTextureAlpha;     // 0=opaque, 1=texture_alpha
     \\uniform int uHasMask;             // 0=none, 1=multiply coverage by uMaskTex.r
+    \\uniform vec4 uUvRect;             // Source crop (u0, v0, u1, v1); (0, 0, 1, 1) = whole texture
+    \\uniform vec2 uUvInset;            // Half a source texel in panel uv when cropped, else 0
+    \\uniform float uOpacity;
+    \\uniform float uObjExposureEv;     // Panel exposure in stops
     \\uniform int uPass;                // 0=single-object legacy, 1=multi interior depth, 2=multi over color, 3=multi edge depth
     \\uniform int uShowShadow;
     \\uniform vec3 uPlaneNormal;        // world-space plane normal (unit vector)
+    \\#endif
+    \\#if SCENE_FX
+    \\const int FX_MAX_LIGHTS = 4;      // stage.MAX_STUDIO_LIGHTS
+    \\uniform int uCasterSelf;          // this panel's own caster slot, or -1
+    \\uniform int uLightCount;          // 1..4
+    \\uniform vec4 uLightPos[FX_MAX_LIGHTS];    // world position, intensity
+    \\uniform vec4 uLightShape[FX_MAX_LIGHTS];  // spread.xy, cos(roll), sin(roll)
+    \\uniform vec3 uLightColor[FX_MAX_LIGHTS];
+    \\#endif
+    \\#if SLAB
+    \\uniform mat4 uModel;              // rigid panel (or edge facet) frame
+    \\uniform float uGlassDepthM;       // cover glass between the face and the pixels; 0 = none
+    \\uniform int uEdge;                // 1 = drawing one facet of the slab's side instead of its face
+    \\uniform vec2 uEdgeSize;           // facet length along the outline, slab thickness
+    \\uniform vec4 uEdgeQuad;           // drawn quad: length, height, padding before the facet, padding in front
+    \\uniform ivec2 uEdgeAa;            // facet start/end is part of the silhouette
+    \\uniform vec3 uEdgeN0;             // outward normals at the facet's start and end
+    \\uniform vec3 uEdgeN1;
     \\#endif
     \\
     \\uniform vec2 uPlaneSize;
@@ -245,6 +367,32 @@ const WINDOW_FRAG_BODY =
     \\    return uLightPoolColor * hotspot * (1.0 - smoothstep(-pen, pen, sd));
     \\}
     \\
+    \\#if SCENE_FX
+    \\// `softboxRefl` and the diffuse pool of `main` for one rig light, turned by its roll.
+    \\vec3 rigLight(int i, vec3 P, vec3 R, float rough, float fresnel) {
+    \\    vec3 lightPos = uLightPos[i].xyz;
+    \\    float intensity = uLightPos[i].w;
+    \\    vec2 spread = uLightShape[i].xy;
+    \\    vec2 cs = uLightShape[i].zw;
+    \\    vec2 dp = P.xy - lightPos.xy;
+    \\    vec2 pd = vec2(cs.x * dp.x + cs.y * dp.y, cs.x * dp.y - cs.y * dp.x) / max(vec2(0.05), spread);
+    \\    vec3 outCol = uLightColor[i] * intensity * exp(-dot(pd, pd)) * (0.008 + 0.12 * fresnel);
+    \\    float t = (R.z > 0.001) ? (lightPos.z - P.z) / R.z : 0.0;
+    \\    if (t > 0.0) {
+    \\        vec2 dh = (P + R * t).xy - lightPos.xy;
+    \\        vec2 h = vec2(cs.x * dh.x + cs.y * dh.y, cs.x * dh.y - cs.y * dh.x);
+    \\        vec2 halfSpread = max(spread * 0.5, vec2(0.05));
+    \\        vec2 q = abs(h) - halfSpread;
+    \\        float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    \\        float pen = mix(0.05, 0.45, rough) * t;
+    \\        vec2 qn = h / halfSpread;
+    \\        float hotspot = mix(0.45, 1.0, exp(-dot(qn, qn) * 0.9));
+    \\        outCol += uLightColor[i] * hotspot * (1.0 - smoothstep(-pen, pen, sd)) * intensity * 1.85 * fresnel;
+    \\    }
+    \\    return outCol;
+    \\}
+    \\#endif
+    \\
     \\vec3 sampleStudioEnv(vec3 R, float roughness) {
     \\    float overhead = smoothstep(0.05 - roughness * 0.2, 0.85, R.y);
     \\    float softboxDelta = R.x * (2.0 - roughness * 0.9);
@@ -279,13 +427,92 @@ const WINDOW_FRAG_BODY =
     \\            float shadow = 1.0 - smoothstep(-0.08, 0.24, sd);
     \\            col *= (1.0 - 0.62 * shadow);
     \\#endif
+    \\#if SCENE_FX
+    \\            col = fxLightWall(col, hit);
+    \\#endif
     \\            return col;
     \\        }
     \\    }
     \\    return uCycOuter;
     \\}
     \\
+    \\#if SLAB
+    \\// Shift, in panel uv, from a point on the glass to the pixel seen through it: the view ray bent by
+    \\// Snell's law (IOR 1.5) and followed down to the display `uGlassDepthM` below.
+    \\vec2 glassParallax() {
+    \\    vec3 V = normalize(uCamPos - vWorldPos);
+    \\    if (uGlassDepthM <= 0.0 || dot(uPlaneNormal, V) <= 0.0) return vec2(0.0);
+    \\    vec3 T = refract(-V, uPlaneNormal, 1.0 / 1.5);
+    \\    vec3 hit = T * (uGlassDepthM / -dot(T, uPlaneNormal));
+    \\    return vec2(dot(hit, uModel[0].xyz), -dot(hit, uModel[1].xyz)) / uPlaneSize;
+    \\}
+    \\
+    \\// Bead-blasted aluminum: too rough to mirror the softboxes, so each one gives a broad sheen.
+    \\vec3 edgeMetal(vec3 n, vec3 V) {
+    \\    vec3 light = vec3(0.075, 0.080, 0.090) + sampleStudioEnv(reflect(-V, n), 0.6);
+    \\    for (int i = 0; i < FX_MAX_LIGHTS; ++i) {
+    \\        if (i >= uLightCount) break;
+    \\        vec3 toLight = normalize(uLightPos[i].xyz - vWorldPos);
+    \\        float wrap = max(0.0, (dot(n, toLight) + 0.3) / 1.3);
+    \\        float sheen = pow(max(0.0, dot(n, normalize(toLight + V))), 24.0);
+    \\        light += uLightColor[i] * (uLightPos[i].w * wrap * (0.9 * wrap + 1.8 * sheen));
+    \\    }
+    \\    return light * vec3(0.56, 0.57, 0.59);
+    \\}
+    \\
+    \\void drawEdge() {
+    \\    float along = vUv.x * uEdgeQuad.x - uEdgeQuad.z;  // metres from the facet's start
+    \\    float down = vUv.y * uEdgeQuad.y - uEdgeQuad.w;   // metres behind the face
+    \\    float pxAlong = max(fwidth(along), 1e-7);
+    \\    float pxDown = max(fwidth(down), 1e-7);
+    \\    // In front the facet runs on under the face's antialiased rim. Where it meets a visible
+    \\    // neighbour it overlaps by half a pixel, so only the silhouette is antialiased.
+    \\    float cover = step(-pxDown, down) * smoothstep(-0.5, 0.5, (uEdgeSize.y - down) / pxDown);
+    \\    vec2 ends = vec2(along, uEdgeSize.x - along) / pxAlong;
+    \\    cover *= (uEdgeAa.x != 0) ? smoothstep(-0.5, 0.5, ends.x) : step(-0.5, ends.x);
+    \\    cover *= (uEdgeAa.y != 0) ? smoothstep(-0.5, 0.5, ends.y) : step(-0.5, ends.y);
+    \\    cover *= uOpacity;
+    \\
+    \\    if (uPass != 2) {
+    \\        // Depth passes, as in main(). The run under the face must not hide the face.
+    \\        bool keep = (uPass == 1) ? cover >= 0.998 : (cover >= 0.5 && cover < 0.998);
+    \\        if (!keep || down < 0.0) discard;
+    \\        outScene = vec4(0.0, 0.0, 0.0, vViewDepth);
+    \\        outGather = vec4(0.0);
+    \\        outCoverage = vec4(cover, 0.0, 0.0, cover);
+    \\        return;
+    \\    }
+    \\    if (cover <= 0.002) discard;
+    \\
+    \\    // Polished 45 degree chamfers along the front and back rims catch the light.
+    \\    vec3 V = normalize(uCamPos - vWorldPos);
+    \\    vec3 side = normalize(mix(uEdgeN0, uEdgeN1, clamp(along / uEdgeSize.x, 0.0, 1.0)));
+    \\    float chamfer = min(0.0012, 0.2 * uEdgeSize.y);
+    \\    float front = 1.0 - smoothstep(-0.5, 0.5, (down - chamfer) / pxDown);
+    \\    float back = smoothstep(-0.5, 0.5, (down - uEdgeSize.y + chamfer) / pxDown);
+    \\    vec3 col = edgeMetal(side, V) * (1.0 - front - back);
+    \\    col += edgeMetal(normalize(side + uPlaneNormal), V) * (1.6 * front);
+    \\    col += edgeMetal(normalize(side - uPlaneNormal), V) * (1.6 * back);
+    \\    if (uCasterCount > 0) col *= fxShadow(vWorldPos, uCasterSelf);
+    \\    outScene = vec4(col * cover, cover);
+    \\    outGather = vec4(col * cover, cover);
+    \\    outCoverage = vec4(cover, 0.0, 0.0, cover);
+    \\}
+    \\
+    \\// The picture is sampled where the ray meets the display, everything on the glass stays at vUv.
+    \\#define UI_UV uiUv
+    \\#else
+    \\#define UI_UV vUv
+    \\#endif
+    \\
     \\void main() {
+    \\#if SLAB
+    \\    if (uEdge != 0) {
+    \\        drawEdge();
+    \\        return;
+    \\    }
+    \\    vec2 uiUv = vUv + glassParallax();
+    \\#endif
     \\    float planeAspect = uPlaneSize.x / max(0.001, uPlaneSize.y);
     \\    vec2 boxP = vec2((vUv.x - 0.5) * planeAspect, vUv.y - 0.5);
     \\    vec2 halfExt = vec2(0.5 * planeAspect, 0.5);
@@ -294,21 +521,27 @@ const WINDOW_FRAG_BODY =
     \\    float rectAlpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
     \\
     \\    // Virtual display pixel grid + anti-shimmer pullback fade (derivatives strictly above discard)
-    \\    vec2 px = vUv * uVirtualRes;
+    \\    vec2 px = UI_UV * uVirtualRes;
     \\    vec2 fw = max(fwidth(px), vec2(0.0005));
-    \\    vec2 dUdx = dFdx(vUv);
-    \\    vec2 dUdy = dFdy(vUv);
+    \\    vec2 dUdx = dFdx(UI_UV);
+    \\    vec2 dUdy = dFdy(UI_UV);
     \\
     \\#if WINDOW_MULTI
-    \\    vec2 clampedUv = clamp(vUv, vec2(0.0002), vec2(0.9998));
+    \\    // Corners, mask and the subpixel grid stay in panel uv; only source sampling is cropped.
+    \\    vec2 uvLo = max(vec2(0.0002), uUvInset);
+    \\    vec2 uvHi = min(vec2(0.9998), vec2(1.0) - uUvInset);
+    \\    vec2 uvSpan = uUvRect.zw - uUvRect.xy;
+    \\    vec2 dTdx = dUdx * uvSpan;
+    \\    vec2 dTdy = dUdy * uvSpan;
+    \\    vec2 clampedUv = mix(uUvRect.xy, uUvRect.zw, clamp(UI_UV, uvLo, uvHi));
     \\    float texAlpha = 1.0;
     \\    if (uUseTextureAlpha != 0) {
-    \\        float a0 = textureGrad(uFrameCurr, clampedUv, dUdx, dUdy).a;
-    \\        float a1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, clampedUv, dUdx, dUdy).a : a0;
+    \\        float a0 = textureGrad(uFrameCurr, clampedUv, dTdx, dTdy).a;
+    \\        float a1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, clampedUv, dTdx, dTdy).a : a0;
     \\        texAlpha = mix(a0, a1, uTransitionMix);
     \\    }
-    \\    float maskVal = (uHasMask != 0) ? textureGrad(uMaskTex, clampedUv, dUdx, dUdy).r : 1.0;
-    \\    float edgeAlpha = rectAlpha * texAlpha * maskVal;
+    \\    float maskVal = (uHasMask != 0) ? textureGrad(uMaskTex, clamp(vUv, vec2(0.0002), vec2(0.9998)), dUdx, dUdy).r : 1.0;
+    \\    float edgeAlpha = rectAlpha * texAlpha * maskVal * uOpacity;
     \\
     \\    // Multi-object depth-only prepass / edge-depth passes skip full surface shading.
     \\    if (uPass == 1) {
@@ -336,11 +569,10 @@ const WINDOW_FRAG_BODY =
     \\    // Snap sampling toward virtual pixel centers when magnified so each emitter cell is crisp
     \\    // while keeping continuous derivatives for clean hardware trilinear + anisotropic mip selection.
     \\    vec2 snappedUv = (floor(px) + 0.5) / uVirtualRes;
-    \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
-    \\
     \\#if WINDOW_MULTI
-    \\    vec4 tex0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy);
-    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy) : tex0;
+    \\    vec2 sampleUv = mix(uUvRect.xy, uUvRect.zw, clamp(mix(UI_UV, snappedUv, subpixelVis * 0.85), uvLo, uvHi));
+    \\    vec4 tex0 = textureGrad(uFrameCurr, sampleUv, dTdx, dTdy);
+    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dTdx, dTdy) : tex0;
     \\    vec3 rawLin;
     \\    if (uUseTextureAlpha != 0 && uTransitionMix > 0.001) {
     \\        float aMix = mix(tex0.a, tex1.a, uTransitionMix);
@@ -350,6 +582,7 @@ const WINDOW_FRAG_BODY =
     \\        rawLin = mix(tex0.rgb, tex1.rgb, uTransitionMix);
     \\    }
     \\#else
+    \\    vec2 sampleUv = clamp(mix(vUv, snappedUv, subpixelVis * 0.85), vec2(0.0002), vec2(0.9998));
     \\    vec3 lin0 = textureGrad(uFrameCurr, sampleUv, dUdx, dUdy).rgb;
     \\    vec3 lin1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, sampleUv, dUdx, dUdy).rgb : lin0;
     \\    vec3 rawLin = mix(lin0, lin1, uTransitionMix);
@@ -364,6 +597,20 @@ const WINDOW_FRAG_BODY =
     \\    vec3 ped = clamp((peak - vec3(uSubpixelPeak)) / max(peak - rawLin, vec3(1e-4)), 0.0, 1.0);
     \\    vec3 maskedLin = rawLin * mix(unit, vec3(1.0), ped);
     \\    vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
+    \\#if WINDOW_MULTI
+    \\    // Only the panel's own light: bezel and glass reflections below keep their level. The guard
+    \\    // keeps 0 EV exact, since exp2(0.0) may be off by an ulp on some drivers.
+    \\    if (uObjExposureEv != 0.0) panelLin *= exp2(uObjExposureEv);
+    \\#endif
+    \\#if SLAB
+    \\    if (uGlassDepthM > 0.0) {
+    \\        // Past the display's own edge the glass shows the black frame around it.
+    \\        vec2 uiP = vec2((uiUv.x - 0.5) * planeAspect, uiUv.y - 0.5);
+    \\        float uiD = sdRoundedBox(uiP, halfExt, uCornerRadiusNorm);
+    \\        float uiAa = max(fwidth(uiD), 0.0005);
+    \\        panelLin *= 1.0 - smoothstep(-uiAa * 0.5, uiAa * 0.5, uiD);
+    \\    }
+    \\#endif
     \\
     \\    // Anodized glass bezel + overhead directional chamfer catchlight (strictly ascending smoothstep)
     \\    if (uBezelNorm > 0.0001) {
@@ -390,6 +637,14 @@ const WINDOW_FRAG_BODY =
     \\    float fresnel = 0.04 + 0.96 * (om2 * om2 * om);
     \\    vec3 R = reflect(-V, N);
     \\
+    \\#if SCENE_FX
+    \\    vec3 envRefl = sampleStudioEnv(R, uGlassRoughness) * uGlassReflectivity * fresnel;
+    \\    vec3 glassGlow = vec3(0.0);
+    \\    for (int i = 0; i < FX_MAX_LIGHTS; ++i) {
+    \\        if (i >= uLightCount) break;
+    \\        glassGlow += rigLight(i, vWorldPos, R, uGlassRoughness, fresnel);
+    \\    }
+    \\#else
     \\    vec2 poolDelta = (vWorldPos.xy - uLightPoolPos.xy) / max(vec2(0.05), uLightPoolSpread);
     \\    float lightPool = exp(-dot(poolDelta, poolDelta));
     \\    vec3 sbox = softboxRefl(vWorldPos, R, uGlassRoughness);
@@ -397,8 +652,12 @@ const WINDOW_FRAG_BODY =
     \\    // Crisp view-dependent softbox reflection + whisper-quiet diffuse ambient (keeps blacks deep!)
     \\    vec3 glassGlow = sbox * uLightPoolIntensity * 1.85 * fresnel +
     \\                     uLightPoolColor * uLightPoolIntensity * lightPool * (0.008 + 0.12 * fresnel);
+    \\#endif
     \\
     \\    vec3 radiance = panelLin + envRefl + glassGlow;
+    \\#if SCENE_FX
+    \\    if (uCasterCount > 0) radiance *= fxShadow(vWorldPos, uCasterSelf);
+    \\#endif
     \\
     \\#if WINDOW_MULTI
     \\    if (uPass == 2) {
@@ -427,8 +686,12 @@ const WINDOW_FRAG_BODY =
     \\}
 ;
 
-pub const WINDOW_FRAG = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n" ++ WINDOW_FRAG_BODY;
-pub const WINDOW_FRAG_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n" ++ WINDOW_FRAG_BODY;
+pub const WINDOW_FRAG = GLSL_HEADER ++ "#define WINDOW_MULTI 0\n#define SCENE_FX 0\n#define SLAB 0\n" ++ WINDOW_FRAG_BODY;
+pub const WINDOW_FRAG_MULTI = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n#define SCENE_FX 0\n#define SLAB 0\n" ++ WINDOW_FRAG_BODY;
+/// `WINDOW_FRAG_MULTI` with the softbox rig, panel shadows and the matching `evalBackdrop`.
+pub const WINDOW_FRAG_FX = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n#define SCENE_FX 1\n#define SLAB 0\n" ++ SCENE_FX_GLSL ++ WINDOW_FRAG_BODY;
+/// `WINDOW_FRAG_FX` with cover-glass parallax and the slab's metal side (`thickness_mm`, `glass_depth_mm`).
+pub const WINDOW_FRAG_SLAB = GLSL_HEADER ++ "#define WINDOW_MULTI 1\n#define SCENE_FX 1\n#define SLAB 1\n" ++ SCENE_FX_GLSL ++ WINDOW_FRAG_BODY;
 
 // Pass 2a (level 1): 4x4 depth/coverage reduction -> { minDepth, maxDepth, maxCoverage, minCoverage }.
 // Signed CoC is monotonic in depth, so per-tile CoC bounds follow exactly from depth bounds.
@@ -1181,7 +1444,7 @@ pub const BLOOM_BLUR_FRAG = GLSL_HEADER ++
     \\}
 ;
 
-pub const COMPOSITE_FRAG = GLSL_HEADER ++
+const COMPOSITE_FRAG_BODY =
     \\in vec2 vUv;
     \\
     \\uniform sampler2D uDofTex;
@@ -1201,6 +1464,13 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\uniform float uAspect;
     \\uniform vec2 uCropScale;
     \\uniform vec2 uCropOffset;
+    \\#if FILM_LUT
+    \\uniform highp sampler3D uLutTex;  // sRGB in, sRGB out; red along x
+    \\uniform float uLutSize;
+    \\uniform float uLutStrength;
+    \\uniform vec3 uLutMin;
+    \\uniform vec3 uLutMax;
+    \\#endif
     \\
     \\out vec4 outColor;
     \\
@@ -1279,6 +1549,12 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\
     \\    vec3 graded = uiHighlightShoulder(max(hdr, vec3(0.0)), uHighlightShoulder);
     \\    vec3 srgb = linearToSrgb(graded);
+    \\#if FILM_LUT
+    \\    // The first and last LUT entries sit on texel centres, half a texel in from the texture's edge.
+    \\    vec3 lutPos = clamp((srgb - uLutMin) / (uLutMax - uLutMin), 0.0, 1.0);
+    \\    vec3 lutCol = textureLod(uLutTex, (lutPos * (uLutSize - 1.0) + 0.5) / uLutSize, 0.0).rgb;
+    \\    srgb = clamp(mix(srgb, lutCol, uLutStrength), 0.0, 1.0);
+    \\#endif
     \\
     \\    if (uGrainAmount > 0.0001) {
     \\        float g = filmGrain(gl_FragCoord.xy, max(1.0, uGrainSize), uFrameIndex, uSeed);
@@ -1293,6 +1569,92 @@ pub const COMPOSITE_FRAG = GLSL_HEADER ++
     \\    }
     \\
     \\    outColor = vec4(srgb, alpha);
+    \\}
+;
+
+pub const COMPOSITE_FRAG = GLSL_HEADER ++ "#define FILM_LUT 0\n" ++ COMPOSITE_FRAG_BODY;
+/// `COMPOSITE_FRAG` with a display-space 3D LUT between the grade and the grain.
+pub const COMPOSITE_FRAG_LUT = GLSL_HEADER ++ "#define FILM_LUT 1\n" ++ COMPOSITE_FRAG_BODY;
+
+/// Screen-space plate quad: two triangles from `gl_VertexID`, no vertex buffer.
+pub const SCREEN_PLATE_VERT = GLSL_HEADER ++
+    \\uniform vec2 uCenter;  // NDC
+    \\uniform vec2 uAxisX;   // NDC half-extent vectors (rolled, aspect-corrected)
+    \\uniform vec2 uAxisY;
+    \\uniform vec2 uInflate; // Extra margin for the anti-aliased edge, as a multiple of each half-extent
+    \\out vec2 vUv;          // Panel uv, v = 0 at the top
+    \\void main() {
+    \\    vec2 corner = vec2((gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4) ? 1.0 : -1.0,
+    \\                       (gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5) ? 1.0 : -1.0);
+    \\    corner *= uInflate;
+    \\    vUv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    \\    gl_Position = vec4(uCenter + uAxisX * corner.x + uAxisY * corner.y, 0.0, 1.0);
+    \\}
+;
+
+/// Composites one screen-space plate over the graded film, in display (sRGB) space like a design
+/// tool would. Opaque films use fixed-function blending; transparent films hold straight alpha,
+/// which needs the destination in the shader (`uDstTex`).
+pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++
+    \\in vec2 vUv;
+    \\uniform sampler2D uFrameCurr;
+    \\uniform sampler2D uFrameNext;
+    \\uniform sampler2D uMaskTex;
+    \\uniform sampler2D uDstTex;
+    \\uniform float uTransitionMix;
+    \\uniform int uUseTextureAlpha;
+    \\uniform int uHasMask;
+    \\uniform int uStraightDst;
+    \\uniform vec4 uUvRect;
+    \\uniform vec2 uUvInset;
+    \\uniform float uOpacity;
+    \\uniform vec2 uPlatePx;       // Plate size in output pixels
+    \\uniform float uCornerPx;
+    \\out vec4 outColor;
+    \\
+    \\vec3 linearToSrgb(vec3 lin) {
+    \\    vec3 c = clamp(lin, 0.0, 1.0);
+    \\    vec3 lo = c * 12.92;
+    \\    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    \\    return mix(lo, hi, step(vec3(0.0031308), c));
+    \\}
+    \\
+    \\void main() {
+    \\    vec2 dUdx = dFdx(vUv);
+    \\    vec2 dUdy = dFdy(vUv);
+    \\    vec2 span = uUvRect.zw - uUvRect.xy;
+    \\    vec2 uv = mix(uUvRect.xy, uUvRect.zw, clamp(vUv, uUvInset, vec2(1.0) - uUvInset));
+    \\    vec4 tex0 = textureGrad(uFrameCurr, uv, dUdx * span, dUdy * span);
+    \\    vec4 tex1 = (uTransitionMix > 0.001) ? textureGrad(uFrameNext, uv, dUdx * span, dUdy * span) : tex0;
+    \\    vec3 lin = mix(tex0.rgb, tex1.rgb, uTransitionMix);
+    \\    float texAlpha = 1.0;
+    \\    if (uUseTextureAlpha != 0) {
+    \\        texAlpha = mix(tex0.a, tex1.a, uTransitionMix);
+    \\        if (uTransitionMix > 0.001 && texAlpha > 1e-4) {
+    \\            lin = mix(tex0.rgb * tex0.a, tex1.rgb * tex1.a, uTransitionMix) / texAlpha;
+    \\        }
+    \\    }
+    \\
+    \\    // One-pixel box-filtered edge: pixel-aligned plates stay perfectly sharp.
+    \\    float r = min(uCornerPx, 0.5 * min(uPlatePx.x, uPlatePx.y));
+    \\    vec2 q = abs((vUv - 0.5) * uPlatePx) - 0.5 * uPlatePx + vec2(r);
+    \\    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\    float cov = clamp(0.5 - d, 0.0, 1.0);
+    \\    float mask = (uHasMask != 0) ? textureGrad(uMaskTex, clamp(vUv, 0.0, 1.0), dUdx, dUdy).r : 1.0;
+    \\    // Discard sub-LSB edge coverage (e.g. ~1e-6 interpolation dust at d == 0.5 on Mesa llvmpipe)
+    \\    // so transparent pixels outside the plate are never overwritten with nonzero RGB and 0 alpha.
+    \\    float a = clamp(cov * texAlpha * mask * uOpacity, 0.0, 1.0);
+    \\    if (a <= 1e-4) discard;
+    \\    vec3 srgb = linearToSrgb(lin);
+    \\
+    \\    if (uStraightDst != 0) {
+    \\        vec4 dst = texelFetch(uDstTex, ivec2(gl_FragCoord.xy), 0);
+    \\        float dstA = dst.a * (1.0 - a);
+    \\        float outA = a + dstA;
+    \\        outColor = (outA > 1e-4) ? vec4((srgb * a + dst.rgb * dstA) / outA, outA) : vec4(0.0);
+    \\        return;
+    \\    }
+    \\    outColor = vec4(srgb, a);
     \\}
 ;
 

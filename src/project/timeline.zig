@@ -36,6 +36,16 @@ pub const EvaluatedObject = struct {
     curr_state_idx: usize,
     next_state_idx: usize,
     transition_mix: f32,
+    /// Resolved source crop `[u0, v0, u1, v1]` (full texture when unset).
+    uv_rect: [4]f32 = stage_mod.FULL_UV_RECT,
+    /// Resolved surface opacity (`1.0` when unset).
+    opacity: f32 = 1.0,
+    /// Resolved panel exposure in stops (`0.0` when unset).
+    exposure_ev: f32 = 0.0,
+
+    pub fn isVisible(self: *const EvaluatedObject) bool {
+        return self.opacity > stage_mod.MIN_VISIBLE_OPACITY;
+    }
 };
 
 pub const EvaluatedState = struct {
@@ -84,9 +94,30 @@ fn isHardCutObjectKeyframe(kfs: []const stage_mod.ObjectKeyframe, idx: usize) bo
     return @abs(kfs[idx].t_sec - kfs[idx - 1].t_sec) <= 1e-9;
 }
 
-/// Evaluates an object's pose keyframes (`position` & `rotation_deg` with the same deterministic
-/// easing curves as camera keyframes) and its active UI state at continuous `time_sec`.
+/// Interpolates two valid crops. Overshooting curves (`spring`, custom beziers) are clamped back
+/// to a non-empty rectangle inside the texture.
+fn lerpUvRect(a: [4]f32, b: [4]f32, t: f32) [4]f32 {
+    if (std.mem.eql(f32, &a, &b)) return a;
+    const min_span: f32 = 1e-4;
+    var out: [4]f32 = undefined;
+    for (0..2) |i| {
+        const lo = std.math.clamp(lerpF32(a[i], b[i], t), 0.0, 1.0 - min_span);
+        out[i] = lo;
+        out[i + 2] = std.math.clamp(lerpF32(a[i + 2], b[i + 2], t), lo + min_span, 1.0);
+    }
+    return out;
+}
+
+/// Evaluates an object's pose keyframes (`position`, `rotation_deg`, `uv_rect`, `opacity` and
+/// `exposure_ev` with the same deterministic easing curves as camera keyframes) and its active UI
+/// state at `time_sec`. The last three fall back from the keyframe to `pose`, then to the object.
 pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) EvaluatedObject {
+    const base_uv = obj.pose.uv_rect orelse obj.uv_rect orelse stage_mod.FULL_UV_RECT;
+    const base_opacity = obj.pose.opacity orelse obj.opacity orelse 1.0;
+    const base_ev = obj.pose.exposure_ev orelse obj.exposure_ev orelse 0.0;
+    var uv_rect = base_uv;
+    var opacity = base_opacity;
+    var exposure_ev = base_ev;
     const pose: stage_mod.ObjectPose = blk: {
         const kfs = obj.keyframes;
         if (kfs.len == 0) break :blk obj.pose;
@@ -138,6 +169,10 @@ pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) Evaluate
             (if (time_sec >= kf1.t_sec and k1_idx != k0_idx) @as(f32, 1.0) else @as(f32, 0.0))
         else
             @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
+        uv_rect = lerpUvRect(kf0.pose.uv_rect orelse base_uv, kf1.pose.uv_rect orelse base_uv, w);
+        opacity = std.math.clamp(lerpF32(kf0.pose.opacity orelse base_opacity, kf1.pose.opacity orelse base_opacity, w), 0.0, 1.0);
+        const max_ev = stage_mod.MAX_OBJECT_EXPOSURE_EV;
+        exposure_ev = std.math.clamp(lerpF32(kf0.pose.exposure_ev orelse base_ev, kf1.pose.exposure_ev orelse base_ev, w), -max_ev, max_ev);
         break :blk .{
             .position = lerpVec3(kf0.pose.position, kf1.pose.position, w),
             .rotation_deg = lerpVec3(kf0.pose.rotation_deg, kf1.pose.rotation_deg, w),
@@ -154,6 +189,9 @@ pub fn evaluateObject(obj: *const stage_mod.StageObject, time_sec: f64) Evaluate
         .curr_state_idx = st.curr_state_idx,
         .next_state_idx = st.next_state_idx,
         .transition_mix = st.transition_mix,
+        .uv_rect = uv_rect,
+        .opacity = opacity,
+        .exposure_ev = exposure_ev,
     };
 }
 
@@ -345,6 +383,7 @@ pub fn shutterSubframeTimeInShot(
     if (s.objects) |objs| {
         const t = std.math.clamp(base_time_sec, 0.0, s.meta.duration_sec);
         for (objs) |obj| {
+            if (obj.keyframes.len < 2) continue; // `1..0` would underflow
             for (1..obj.keyframes.len) |i| {
                 if (!isHardCutObjectKeyframe(obj.keyframes, i)) continue;
                 bounds.has_cuts = true;
@@ -432,6 +471,56 @@ fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
     };
 }
 
+/// Camera position for an `arc` move at weight `w`: orbits the interpolated `target`, blending
+/// distance, azimuth (shortest way round) and elevation. Endpoints are returned bit-exactly.
+/// A half-turn is ambiguous, so it always goes towards increasing azimuth (from `+Z` to `+X`).
+fn arcPosition(a: *const stage_mod.CameraPose, b: *const stage_mod.CameraPose, target: [3]f32, w: f32) [3]f32 {
+    if (w == 0.0) return a.position;
+    if (w == 1.0) return b.position;
+    const Polar = struct {
+        r: f64,
+        az: f64,
+        el: f64,
+        /// Straight above or below the target, where azimuth means nothing.
+        pole: bool,
+
+        fn of(cam: *const stage_mod.CameraPose) @This() {
+            const dx = @as(f64, cam.position[0]) - cam.target[0];
+            const dy = @as(f64, cam.position[1]) - cam.target[1];
+            const dz = @as(f64, cam.position[2]) - cam.target[2];
+            const flat = @sqrt(dx * dx + dz * dz);
+            const r = @sqrt(flat * flat + dy * dy);
+            return .{
+                .r = r,
+                .az = std.math.atan2(dx, dz),
+                .el = if (r > 0.0) std.math.asin(std.math.clamp(dy / r, -1.0, 1.0)) else 0.0,
+                .pole = flat <= 1e-6 * r,
+            };
+        }
+    };
+    var p0 = Polar.of(a);
+    var p1 = Polar.of(b);
+    // A camera sitting on its target has no direction to orbit from.
+    if (p0.r < 1e-6 or p1.r < 1e-6) return lerpVec3(a.position, b.position, w);
+    if (p0.pole) p0.az = p1.az;
+    if (p1.pole) p1.az = p0.az;
+
+    var d_az = p1.az - p0.az;
+    if (d_az > std.math.pi + 1e-6) d_az -= 2.0 * std.math.pi;
+    if (d_az < -std.math.pi + 1e-6) d_az += 2.0 * std.math.pi;
+
+    const u: f64 = w;
+    // Overshooting curves must not push the camera through its target.
+    const r = @max(1e-3 * @min(p0.r, p1.r), p0.r + (p1.r - p0.r) * u);
+    const az = p0.az + d_az * u;
+    const el = p0.el + (p1.el - p0.el) * u;
+    return .{
+        @floatCast(@as(f64, target[0]) + r * @cos(el) * @sin(az)),
+        @floatCast(@as(f64, target[1]) + r * @sin(el)),
+        @floatCast(@as(f64, target[2]) + r * @cos(el) * @cos(az)),
+    };
+}
+
 fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, plane_h: f32, model_opt: ?cam_mod.Mat4) f32 {
     const local_pt = cam_mod.planePointFromUv(uv, plane_w, plane_h);
     const pt = if (model_opt) |m| cam_mod.transformPoint(m, local_pt) else local_pt;
@@ -440,25 +529,109 @@ fn viewDepthToPlaneUv(pos: [3]f32, target: [3]f32, uv: [2]f32, plane_w: f32, pla
     return @max(0.05, view_z);
 }
 
-const ResolvedFocus = union(enum) {
-    uv: [2]f32,
+const ResolvedFocus = struct {
+    /// Object that `uv` is measured on (`null` = the legacy plane at the origin).
+    obj_idx: ?usize,
+    /// True once a `focus_object` has been named, so the target tracks moving objects.
+    named: bool = false,
+    /// Focus point; `null` means `dist` is an explicit distance.
+    uv: ?[2]f32,
     dist: f32,
+
+    fn setObject(self: *ResolvedFocus, idx: usize) void {
+        // A point on another object means nothing here, so start from the new object's centre.
+        if (self.obj_idx != idx or self.uv == null) self.uv = .{ 0.5, 0.5 };
+        self.obj_idx = idx;
+        self.named = true;
+    }
 };
 
+/// Object that un-named focus points and the screen bounce refer to: the first one in the 3D scene.
+pub fn primaryFocusObject(s: *const stage_mod.Stage) ?usize {
+    const objs = s.objects orelse return null;
+    for (objs, 0..) |*obj, i| {
+        if (obj.effectiveSpace() == .world) return i;
+    }
+    return null;
+}
+
 /// Resolve the carried-forward focus spec at keyframe `idx` so segment boundaries never pop
-/// when keyframes mix `focus_point_uv`, `focus_distance_m`, and omitted overrides.
-fn resolveKeyframeFocus(s: *const stage_mod.Stage, idx: usize) ResolvedFocus {
-    var cur: ResolvedFocus = if (s.lens.focus_point_uv) |uv| .{ .uv = uv } else .{ .dist = s.lens.focus_distance_m };
-    for (0..idx + 1) |k| {
-        if (s.keyframes[k].overrides) |ov| {
-            if (ov.focus_distance_m) |d| {
-                cur = .{ .dist = d };
-            } else if (ov.focus_point_uv) |uv| {
-                cur = .{ .uv = uv };
-            }
+/// when keyframes mix `focus_object`, `focus_point_uv`, `focus_distance_m`, and omitted overrides.
+/// Within one keyframe an explicit distance wins, but the named object stays current for later
+/// `focus_point_uv` overrides.
+fn resolveKeyframeFocus(s: *const stage_mod.Stage, idx: usize, primary_idx: ?usize) ResolvedFocus {
+    var cur = ResolvedFocus{
+        .obj_idx = primary_idx,
+        .uv = s.lens.focus_point_uv,
+        .dist = s.lens.focus_distance_m,
+    };
+    if (s.lens.focus_object) |id| {
+        if (s.findObjectIndex(id)) |oi| {
+            cur.setObject(oi);
+            if (s.lens.focus_point_uv) |uv| cur.uv = uv;
+        }
+    }
+    for (s.keyframes[0 .. idx + 1]) |*kf| {
+        const ov = kf.overrides orelse continue;
+        if (ov.focus_object) |id| {
+            if (s.findObjectIndex(id)) |oi| cur.setObject(oi);
+        }
+        if (ov.focus_distance_m) |d| {
+            cur.uv = null;
+            cur.dist = d;
+        } else if (ov.focus_point_uv) |uv| {
+            cur.uv = uv;
         }
     }
     return cur;
+}
+
+/// Source texture aspect of object `idx`. `object_aspects` is exact (loaded media); without it only
+/// the primary aspect is known, so other objects use it when they show the same source, then their
+/// own `surface.virtual_resolution`, then the primary aspect.
+fn objectTextureAspect(
+    s: *const stage_mod.Stage,
+    idx: usize,
+    uv_rect: [4]f32,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+) f32 {
+    if (idx == 0) return plane_aspect;
+    if (idx < object_aspects.len) return object_aspects[idx];
+    const objs = s.objects.?;
+    const same_source = objs[0].states.len > 0 and objs[idx].states.len > 0 and
+        std.mem.eql(u8, objs[0].states[0].source, objs[idx].states[0].source);
+    if (!same_source and stage_mod.isFullUvRect(uv_rect)) {
+        if (objs[idx].surface) |ov| {
+            if (ov.virtual_resolution) |vr| {
+                return @as(f32, @floatFromInt(vr[0])) / @max(1.0, @as(f32, @floatFromInt(vr[1])));
+            }
+        }
+    }
+    return plane_aspect;
+}
+
+/// View depth of point `uv` on object `obj_idx` as posed and cropped at `obj_time_sec`.
+fn focusDepthAt(
+    s: *const stage_mod.Stage,
+    obj_idx: ?usize,
+    uv: [2]f32,
+    cam_pos: [3]f32,
+    cam_target: [3]f32,
+    obj_time_sec: f64,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+) f32 {
+    const idx = obj_idx orelse {
+        const plane_w = s.stage.plane_width_m;
+        return viewDepthToPlaneUv(cam_pos, cam_target, uv, plane_w, plane_w / @max(0.1, plane_aspect), null);
+    };
+    const obj = &s.objects.?[idx];
+    const oe = evaluateObject(obj, obj_time_sec);
+    const tex_aspect = objectTextureAspect(s, idx, oe.uv_rect, plane_aspect, object_aspects);
+    const plane_w = obj.effectivePlaneWidth(s.stage);
+    const plane_h = plane_w / stage_mod.croppedAspect(@max(0.1, tex_aspect), oe.uv_rect);
+    return viewDepthToPlaneUv(cam_pos, cam_target, uv, plane_w, plane_h, oe.model);
 }
 
 fn focalLengthForKeyframe(s: *const stage_mod.Stage, kf: stage_mod.Keyframe) f32 {
@@ -470,17 +643,26 @@ fn focalLengthForKeyframe(s: *const stage_mod.Stage, kf: stage_mod.Keyframe) f32
     return s.lens.focal_length_mm;
 }
 
+/// `evaluateWithAspects` for callers that only know the primary source aspect. Exact unless
+/// `focus_object` names an object whose source aspect differs (see `objectTextureAspect`).
 pub fn evaluate(
     s: *const stage_mod.Stage,
     time_sec: f64,
     frame_index: u64,
     plane_aspect: f32,
 ) EvaluatedFrame {
-    const primary_obj: ?*const stage_mod.StageObject = if (s.objects) |objs| (if (objs.len > 0) &objs[0] else null) else null;
-    const plane_w = if (primary_obj) |po| po.effectivePlaneWidth(s.stage) else s.stage.plane_width_m;
-    const plane_h = plane_w / @max(0.1, plane_aspect);
-    const primary_model_now: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, time_sec).model else null;
+    return evaluateWithAspects(s, time_sec, frame_index, plane_aspect, &.{});
+}
 
+/// Evaluates camera, lens, look and state at `time_sec`. `plane_aspect` is the primary source's
+/// width/height; `object_aspects[i]` is the same for `s.objects[i]` (`SceneMediaSet.object_aspects`).
+pub fn evaluateWithAspects(
+    s: *const stage_mod.Stage,
+    time_sec: f64,
+    frame_index: u64,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+) EvaluatedFrame {
     // 1. Keyframe camera & overrides interpolation
     const kfs = s.keyframes;
     var has_any_cut = false;
@@ -534,13 +716,17 @@ pub fn evaluate(
     else
         @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
 
-    const pos = lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);
+    const pos = if ((kf1.camera.arc orelse false) and ease_kind != .hold)
+        arcPosition(&kf0.camera, &kf1.camera, target, w)
+    else
+        lerpVec3(kf0.camera.position, kf1.camera.position, w);
     const roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
     const focal_mm = lerpF32(focalLengthForKeyframe(s, kf0), focalLengthForKeyframe(s, kf1), w);
 
-    const ov0 = kf0.overrides orelse stage_mod.KeyframeOverrides{};
-    const ov1 = kf1.overrides orelse stage_mod.KeyframeOverrides{};
+    // Base stage -> named look -> keyframe overrides
+    const ov0 = s.effectiveOverrides(&kf0);
+    const ov1 = s.effectiveOverrides(&kf1);
 
     const ap0 = ov0.aperture_fstop orelse s.lens.aperture_fstop;
     const ap1 = ov1.aperture_fstop orelse s.lens.aperture_fstop;
@@ -600,19 +786,35 @@ pub fn evaluate(
     );
 
     // Continuous carried-forward focus resolution (zero pops across mixed uv/dist/default keyframes)
-    const rf0 = resolveKeyframeFocus(s, k0_idx);
-    const rf1 = resolveKeyframeFocus(s, k1_idx);
-    const primary_model_k0: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, kf0.t_sec).model else null;
-    const primary_model_k1: ?cam_mod.Mat4 = if (primary_obj) |po| evaluateObject(po, kf1.t_sec).model else null;
-    const focus_dist: f32 = switch (rf0) {
-        .uv => |uv0| switch (rf1) {
-            .uv => |uv1| viewDepthToPlaneUv(pos, target, .{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) }, plane_w, plane_h, primary_model_now),
-            .dist => |d1| lerpF32(viewDepthToPlaneUv(kf0.camera.position, kf0.camera.target, uv0, plane_w, plane_h, primary_model_k0), d1, w),
-        },
-        .dist => |d0| switch (rf1) {
-            .uv => |uv1| lerpF32(d0, viewDepthToPlaneUv(kf1.camera.position, kf1.camera.target, uv1, plane_w, plane_h, primary_model_k1), w),
-            .dist => |d1| lerpF32(d0, d1, w),
-        },
+    const primary_idx = primaryFocusObject(s);
+    const rf0 = resolveKeyframeFocus(s, k0_idx, primary_idx);
+    const rf1 = resolveKeyframeFocus(s, k1_idx, primary_idx);
+    const focus_dist: f32 = blk: {
+        if (rf0.uv) |uv0| {
+            if (rf1.uv) |uv1| {
+                if (rf0.obj_idx == rf1.obj_idx) {
+                    const uv = [2]f32{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) };
+                    break :blk focusDepthAt(s, rf0.obj_idx, uv, pos, target, time_sec, plane_aspect, object_aspects);
+                }
+            }
+        }
+        // Rack between two different targets. A named object is tracked where it is now; an
+        // un-named point keeps its depth at the keyframe (unchanged since v0.3).
+        const d0 = if (rf0.uv) |uv0|
+            (if (rf0.named or rf1.uv != null)
+                focusDepthAt(s, rf0.obj_idx, uv0, pos, target, time_sec, plane_aspect, object_aspects)
+            else
+                focusDepthAt(s, rf0.obj_idx, uv0, kf0.camera.position, kf0.camera.target, kf0.t_sec, plane_aspect, object_aspects))
+        else
+            rf0.dist;
+        const d1 = if (rf1.uv) |uv1|
+            (if (rf1.named or rf0.uv != null)
+                focusDepthAt(s, rf1.obj_idx, uv1, pos, target, time_sec, plane_aspect, object_aspects)
+            else
+                focusDepthAt(s, rf1.obj_idx, uv1, kf1.camera.position, kf1.camera.target, kf1.t_sec, plane_aspect, object_aspects))
+        else
+            rf1.dist;
+        break :blk lerpF32(d0, d1, w);
     };
 
     // 2. Active UI state & crossfade transition (primary object states if root `states` is empty)

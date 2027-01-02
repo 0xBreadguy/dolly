@@ -1,0 +1,668 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0xBreadguy/dolly/schemas/stage.v0.4.schema.json",
+  "title": "Dolly Stage Project (v0.4 — Looks, Live Layers & Screen Plates)",
+  "description": "Git-native 3D UI cinema stage supporting single-plane and multi-object 3D stages (`objects[]`), per-object pose/crop/opacity keyframes, screen-space plates, named `looks[]`, object-aware focus, clip in-points and speed, capture provenance, deterministic 48 kHz multi-stem sound, and verification cues. Every v0.4 field is optional; v0.1-v0.3 stages stay valid and are never rewritten.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "meta", "keyframes"],
+  "anyOf": [
+    { "required": ["objects"] },
+    { "required": ["states"] }
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": ["0.1", "0.2", "0.3", "0.4"]
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "fps", "duration_sec", "resolution"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "fps": { "type": "integer", "enum": [24, 30, 60], "default": 60 },
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0, "maximum": 600 },
+        "resolution": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 320, "maximum": 7680 },
+            { "type": "integer", "minimum": 240, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [3840, 2160]
+        },
+        "seed": { "type": "integer", "minimum": 0, "default": 1337 }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "background_mode": {
+          "type": "string",
+          "enum": ["void", "cyclorama", "transparent"],
+          "default": "cyclorama"
+        },
+        "background_color": { "$ref": "#/$defs/rgb_linear" },
+        "cyclorama_inner": { "$ref": "#/$defs/rgb_linear" },
+        "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
+        "plane_width_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 100.0 },
+        "corner_radius_px": { "type": "number", "minimum": 0, "maximum": 256 },
+        "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50 },
+        "cast_shadows": {
+          "type": "boolean",
+          "default": false,
+          "description": "World-space objects cast soft shadows on the cyclorama and on the objects behind them, away from the primary light (lights[0], else surface.light_pool_pos). Shadows are tight near contact and soften with distance. The first 8 visible objects cast, each as its rounded panel outline (masks and texture alpha are not traced). Needs objects[]."
+        },
+        "lights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "description": "Softbox rig that replaces the surface.light_pool_* key light, including its per-object and keyframed intensity and position. The first light is the primary one: it casts the shadows and lights the bezel.",
+          "items": { "$ref": "#/$defs/studio_light" }
+        },
+        "screen_bounce": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0,
+          "description": "Strength of the glow that the primary panel's current picture throws on the cyclorama behind it."
+        },
+        "thickness_mm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 50,
+          "default": 0,
+          "description": "Depth of the metal edge behind the panel's face, so raking shots show a physical slab. Shaped panels (texture_alpha or mask) stay flat, and so does a panel seen from behind."
+        },
+        "glass_depth_mm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 15,
+          "default": 0,
+          "description": "Cover glass (IOR 1.5) between the panel's face and its pixels: the picture sits below the reflections and shifts against the edge as the camera moves. Off on shaped panels."
+        }
+      }
+    },
+    "lens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "focal_length_mm": { "type": "number", "minimum": 18, "maximum": 200 },
+        "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+        "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
+        "focus_point_uv": { "$ref": "#/$defs/vec2" },
+        "focus_object": {
+          "type": "string",
+          "minLength": 1,
+          "description": "objects[].id that focus_point_uv is measured on (default: the first world-space object). Without focus_point_uv, focus tracks the object's centre. Must name a world-space object."
+        },
+        "max_coc_px": { "type": "number", "minimum": 0, "maximum": 96 },
+        "overscan_px": {
+          "description": "Opt-in render overscan margin in 1080p height-scaled pixels (0..96) or \"auto\" (matches max_coc_px * (1 + |axial_ca|)) so near-field DoF halos and bloom don't pop at frame edges.",
+          "oneOf": [
+            { "type": "number", "minimum": 0, "maximum": 96 },
+            { "type": "string", "enum": ["auto"] }
+          ]
+        }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "virtual_resolution": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 1, "maximum": 7680 },
+            { "type": "integer", "minimum": 1, "maximum": 4320 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "subpixel_layout": { "type": "string", "enum": ["rgb_stripe", "bgr_stripe", "oled_stripe", "none"] },
+        "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "subpixel_peak": { "type": "number", "minimum": 1.05, "maximum": 6.0 },
+        "subpixel_gain": { "type": "number", "minimum": 1.0, "maximum": 6.0 },
+        "pixel_gap": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "glass_roughness": { "type": "number", "minimum": 0.02, "maximum": 1 },
+        "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+        "light_pool_pos": { "$ref": "#/$defs/vec3" },
+        "light_pool_spread": { "$ref": "#/$defs/vec2" },
+        "light_pool_color": { "$ref": "#/$defs/rgb_linear" },
+        "light_pool_roll_deg": {
+          "type": "number",
+          "default": 0,
+          "description": "Counter-clockwise turn of the key softbox in degrees. With a narrow light_pool_spread it reads as a diagonal strip light. Ignored when stage.lights is set."
+        },
+        "alpha_mode": { "type": "string", "enum": ["opaque", "texture_alpha"], "default": "opaque" },
+        "mask": { "type": "string", "minLength": 1 }
+      }
+    },
+    "film": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+        "bloom_threshold": { "type": "number", "minimum": 0, "maximum": 4 },
+        "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4 },
+        "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+        "highlight_shoulder": { "type": "number", "minimum": 0.5, "maximum": 1.0 },
+        "vignette": { "type": "number", "minimum": 0, "maximum": 1 },
+        "grain_amount": { "type": "number", "minimum": 0, "maximum": 0.25 },
+        "grain_size": { "type": "number", "minimum": 0.5, "maximum": 3.0 },
+        "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
+        "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 },
+        "shutter_angle_deg": { "type": "number", "minimum": 0, "maximum": 360, "default": 0 },
+        "shutter_samples": { "type": "integer", "minimum": 1, "maximum": 16, "default": 8 },
+        "bloom_scale_mode": {
+          "type": "string",
+          "enum": ["texel", "physical"],
+          "default": "texel",
+          "description": "\"physical\" keeps the bloom the same share of the frame height at every render size, matching the 1080p look of bloom_radius. \"texel\" measures it in pixels, so it shrinks at larger sizes."
+        },
+        "lut_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Project-relative Adobe .cube 3D LUT (LUT_3D_SIZE 2 to 65) for sRGB display input. Applied after the grade and before grain; screen-space plates are not graded."
+        },
+        "lut_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1,
+          "description": "Blend between the picture without (0) and with (1) the LUT."
+        }
+      }
+    },
+    "states": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ui_state" }
+    },
+    "objects": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "description": "Multi-object 3D stage planes rendered through one camera, shared hardware depth test, and one DoF/Bloom/Composite pipeline. When omitted, Dolly renders the legacy single plane at the origin.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "states"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "pose": { "$ref": "#/$defs/object_pose" },
+          "plane_width_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 100.0 },
+          "corner_radius_px": { "type": "number", "minimum": 0, "maximum": 256 },
+          "bezel_mm": { "type": "number", "minimum": 0, "maximum": 50 },
+          "alpha_mode": { "type": "string", "enum": ["opaque", "texture_alpha"] },
+          "mask": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Static coverage PNG stretched over the panel. It is not cropped by uv_rect."
+          },
+          "uv_rect": { "$ref": "#/$defs/uv_rect" },
+          "opacity": { "$ref": "#/$defs/opacity" },
+          "exposure_ev": { "$ref": "#/$defs/object_exposure_ev" },
+          "thickness_mm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 50,
+            "description": "Overrides stage.thickness_mm for this object. World-space, unshaped objects only."
+          },
+          "glass_depth_mm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 15,
+            "description": "Overrides stage.glass_depth_mm for this object. World-space, unshaped objects only."
+          },
+          "space": {
+            "type": "string",
+            "enum": ["world", "screen"],
+            "default": "world",
+            "description": "\"screen\" composites the object flat over the graded film (no camera, DoF, bloom, grade, grain or motion blur). Then pose.position is [cx, cy, z_order] (0,0 = viewport centre, +x right, +y up, 1.0 = half the viewport; higher z_order on top), plane_width_m is a fraction of the viewport width (default 1.0), pose.rotation_deg[2] is a 2D roll, alpha_mode defaults to \"texture_alpha\", and corner radius and bezel default to none."
+          },
+          "states": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/ui_state" }
+          },
+          "keyframes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "t_sec", "pose"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1 },
+                "t_sec": { "type": "number", "minimum": 0 },
+                "easing": { "type": "string", "enum": ["linear", "ease_in_out", "cubic_out", "expo_out", "spring", "hold"] },
+                "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                "pose": { "$ref": "#/$defs/object_pose" }
+              }
+            }
+          },
+          "surface": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "virtual_resolution": {
+                "type": "array",
+                "prefixItems": [
+                  { "type": "integer", "minimum": 1, "maximum": 7680 },
+                  { "type": "integer", "minimum": 1, "maximum": 4320 }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "subpixel_layout": { "type": "string", "enum": ["rgb_stripe", "bgr_stripe", "oled_stripe", "none"] },
+              "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+              "subpixel_peak": { "type": "number", "minimum": 1.05, "maximum": 6.0 },
+              "pixel_gap": { "type": "number", "minimum": 0, "maximum": 0.45 },
+              "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+              "glass_roughness": { "type": "number", "minimum": 0.02, "maximum": 1 },
+              "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+              "alpha_mode": { "type": "string", "enum": ["opaque", "texture_alpha"] },
+              "mask": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "keyframes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "camera"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "easing": { "type": "string", "enum": ["linear", "ease_in_out", "cubic_out", "expo_out", "spring", "hold"] },
+          "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "camera": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["position", "target"],
+            "properties": {
+              "position": { "$ref": "#/$defs/vec3" },
+              "target": { "$ref": "#/$defs/vec3" },
+              "roll_deg": { "type": "number", "minimum": -180, "maximum": 180 },
+              "fov_deg": { "type": "number", "minimum": 8, "maximum": 110 },
+              "arc": {
+                "type": "boolean",
+                "default": false,
+                "description": "Orbit into this keyframe: the camera swings around the interpolated target by the shortest angle, blending distance, azimuth and elevation, instead of moving in a straight line. Ignored with \"hold\" easing."
+              }
+            }
+          },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "focus_distance_m": { "type": "number", "minimum": 0.05, "maximum": 50 },
+              "focus_point_uv": { "$ref": "#/$defs/vec2" },
+              "focus_object": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Racks focus to this world-space object and stays current for later keyframes. Without focus_point_uv, a newly named object is focused at its centre."
+              },
+              "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+              "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+              "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+              "light_pool_pos": { "$ref": "#/$defs/vec3" },
+              "background_color": { "$ref": "#/$defs/rgb_linear" },
+              "cyclorama_inner": { "$ref": "#/$defs/rgb_linear" },
+              "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
+              "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+              "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+              "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+              "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
+              "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 }
+            }
+          },
+          "look": {
+            "type": "string",
+            "minLength": 1,
+            "description": "looks[].id applied between the base stage settings and this keyframe's overrides."
+          }
+        }
+      }
+    },
+    "looks": {
+      "type": "array",
+      "description": "Named grade/lighting presets referenced by keyframes[].look. Unset fields fall through to the base stage.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "aperture_fstop": { "type": "number", "minimum": 0.95, "maximum": 22 },
+          "exposure_ev": { "type": "number", "minimum": -4, "maximum": 4 },
+          "light_pool_intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+          "light_pool_pos": { "$ref": "#/$defs/vec3" },
+          "background_color": { "$ref": "#/$defs/rgb_linear" },
+          "cyclorama_inner": { "$ref": "#/$defs/rgb_linear" },
+          "cyclorama_outer": { "$ref": "#/$defs/rgb_linear" },
+          "bloom_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+          "subpixel_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+          "glass_reflectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+          "chromatic_aberration": { "type": "number", "minimum": 0, "maximum": 1.0 },
+          "axial_ca": { "type": "number", "minimum": 0, "maximum": 0.3 }
+        }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "description": "How the media was captured, so `dolly retake` can repeat it. Never holds cookies, tokens, headers or storage state; URLs with embedded credentials are rejected.",
+      "properties": {
+        "url": { "type": "string", "minLength": 1 },
+        "script": { "type": "string" },
+        "clip_id": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1, "default": 1280 },
+        "height": { "type": "integer", "minimum": 1, "default": 720 },
+        "scale": { "type": "integer", "minimum": 0, "default": 3 },
+        "wait_ms": { "type": "integer", "minimum": 0 },
+        "fps": { "type": "integer", "enum": [24, 30, 60] },
+        "cursor": { "type": "boolean", "default": false },
+        "foley": { "type": "boolean", "default": false },
+        "clock": { "type": "string", "enum": ["virtual", "realtime"], "default": "virtual" },
+        "clip_codec": { "type": "string", "enum": ["png", "libx264rgb"], "default": "png" },
+        "use_gpu": { "type": "boolean", "default": false },
+        "color_scheme": { "type": "string" },
+        "locale": { "type": "string" },
+        "timezone": { "type": "string" },
+        "transparent": { "type": "boolean", "default": false },
+        "layers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "selector"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "selector": { "type": "string", "minLength": 1 },
+              "z_lift_m": { "type": "number", "default": 0.06 },
+              "mode": { "type": "string", "enum": ["crop", "rgba"] }
+            }
+          }
+        }
+      }
+    },
+    "anchors": {
+      "type": "array",
+      "description": "Named regions of captured UI in source texture UVs.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "uv_bounds"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "object_id": { "type": "string", "minLength": 1 },
+          "selector": { "type": "string" },
+          "uv_bounds": { "$ref": "#/$defs/uv_rect" },
+          "t_sec": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "offset_sec": { "type": "number" },
+        "gain_db": { "type": "number", "minimum": -60, "maximum": 12 },
+        "beats_sec": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "master": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "normalize": { "type": "boolean", "default": true },
+            "target_lufs": { "type": "number", "minimum": -36, "maximum": -6, "default": -16.0 },
+            "gain_db": { "type": "number", "minimum": -24, "maximum": 24, "default": 0.0 },
+            "ceiling_dbtp": { "type": "number", "minimum": -6, "maximum": 0, "default": -1.5 },
+            "highpass_hz": { "type": "number", "minimum": 0, "maximum": 120, "default": 22.0 },
+            "fade_out_sec": { "type": "number", "minimum": 0, "maximum": 10, "default": 0.0 }
+          }
+        },
+        "reverb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ir": {
+              "type": "object",
+              "oneOf": [
+                {
+                  "required": ["noise"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "noise": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "rt60_sec": { "type": "number", "minimum": 0.1, "maximum": 12.0 },
+                        "predelay_ms": { "type": "number", "minimum": 0.0, "maximum": 200.0 },
+                        "damping_hz": { "type": "number", "minimum": 400, "maximum": 20000 }
+                      }
+                    }
+                  }
+                },
+                {
+                  "required": ["wav"],
+                  "additionalProperties": false,
+                  "properties": { "wav": { "type": "string", "minLength": 1 } }
+                }
+              ]
+            },
+            "return_db": { "type": "number", "minimum": -60, "maximum": 12, "default": -3.0 }
+          }
+        },
+        "stems": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "source"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string" },
+              "color": { "type": "string" },
+              "source": {
+                "type": "object",
+                "properties": {
+                  "hit": {
+                    "type": "object",
+                    "properties": {
+                      "sync_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1500,
+                        "default": 0,
+                        "description": "Starts each hit this much before its trigger so risers and reverse swells peak on it. A hit never starts before the film does. Reported hit times stay on the trigger."
+                      }
+                    }
+                  },
+                  "tone": {
+                    "type": "object",
+                    "properties": {
+                      "end_notes": {
+                        "type": "array",
+                        "items": { "type": "string", "pattern": "^[A-Ga-g][#b]?(-1|[0-9])$" },
+                        "description": "One target per entry of notes. Each voice glides to it from start_sec to end_sec, evenly in pitch."
+                      }
+                    }
+                  }
+                }
+              },
+              "highpass_hz": { "type": "number", "minimum": 15, "maximum": 12000 },
+              "lowpass_hz": { "type": "number", "minimum": 20, "maximum": 20000 },
+              "lowpass_q": { "type": "number", "minimum": 0.25, "maximum": 18 },
+              "eq": { "type": "array", "maxItems": 3 },
+              "gain_db": { "type": "number", "minimum": -60, "maximum": 12 },
+              "pan": { "type": "number", "minimum": -1, "maximum": 1 },
+              "send": { "type": "number", "minimum": 0, "maximum": 2 },
+              "mute": { "type": "boolean" },
+              "rides": { "type": "array" }
+            }
+          }
+        }
+      }
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "t_sec", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "t_sec": { "type": "number", "minimum": 0 },
+          "kind": {
+            "type": "string",
+            "enum": ["state_cut", "focus_lock", "camera_hit", "audio_beat", "marker", "custom"]
+          },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "state_id": { "type": "string" },
+              "stem_id": { "type": "string" },
+              "focus_uv": { "$ref": "#/$defs/vec2" },
+              "luma_delta_min": { "type": "number", "minimum": 0, "maximum": 1 },
+              "tol_ms": { "type": "number", "minimum": 1, "maximum": 500 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec2": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vec3": {
+      "type": "array",
+      "prefixItems": [{ "type": "number" }, { "type": "number" }, { "type": "number" }],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "rgb_linear": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 },
+        { "type": "number", "minimum": 0 }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "studio_light": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3", "default": [0.12, 0.45, 0.85] },
+        "spread": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "number", "exclusiveMinimum": 0 }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "default": [0.8, 0.5],
+          "description": "Softbox width and height in metres."
+        },
+        "roll_deg": {
+          "type": "number",
+          "default": 0,
+          "description": "Counter-clockwise turn of the softbox in its XY plane, in degrees."
+        },
+        "color": { "$ref": "#/$defs/rgb_linear", "default": [1.0, 0.97, 0.93] },
+        "intensity": { "type": "number", "minimum": 0, "default": 0.5 }
+      }
+    },
+    "object_pose": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3", "default": [0, 0, 0] },
+        "rotation_deg": {
+          "$ref": "#/$defs/vec3",
+          "default": [0, 0, 0],
+          "description": "Right-handed Euler angles [rx, ry, rz] in degrees (pitch X, yaw Y, roll Z), applied as M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)."
+        },
+        "uv_rect": { "$ref": "#/$defs/uv_rect" },
+        "opacity": { "$ref": "#/$defs/opacity" },
+        "exposure_ev": { "$ref": "#/$defs/object_exposure_ev" }
+      }
+    },
+    "uv_rect": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 }
+      ],
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "Source crop [u0, v0, u1, v1] with v = 0 at the top, u1 > u0 and v1 > v0. The panel takes the crop's aspect; set surface.virtual_resolution to the crop's logical size so its subpixel grid stays square. Keyframes fall back to pose, then to the object, then to the whole texture."
+    },
+    "opacity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Coverage multiplier. Objects at 0 are not drawn and write no depth. Keyframes fall back to pose, then to the object, then to 1."
+    },
+    "object_exposure_ev": {
+      "type": "number",
+      "minimum": -8,
+      "maximum": 8,
+      "description": "Brightness of this panel's own light in stops, applied before bloom. Glass reflections and the bezel keep their level. Keyframes fall back to pose, then to the object, then to 0. World-space objects only."
+    },
+    "ui_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "t_sec", "source"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "t_sec": { "type": "number", "minimum": 0 },
+        "source": { "type": "string" },
+        "transition": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string", "enum": ["cut", "crossfade"] },
+            "duration_sec": { "type": "number", "minimum": 0, "maximum": 5 }
+          }
+        },
+        "in_sec": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Clip time shown when the state starts. Clip time = in_sec + (t - t_sec) * rate."
+        },
+        "rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 16,
+          "default": 1,
+          "description": "Clip playback speed multiplier."
+        }
+      }
+    }
+  }
+}

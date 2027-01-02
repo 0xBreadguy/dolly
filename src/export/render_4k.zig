@@ -1,4 +1,7 @@
 const std = @import("std");
+const verify = @import("verify_cues.zig");
+const build_options = @import("build_options");
+const paths = std.Io.Dir.path;
 const kiln = @import("kiln");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
@@ -283,6 +286,17 @@ pub const RenderOptions = struct {
     /// Stage file to render instead of `<project_dir>/stage.json`. The studio passes a snapshot
     /// here so an export keeps rendering the project as it was when Export was pressed.
     stage_path: ?[]const u8 = null,
+    /// null follows the CLI default (explicit cues or audio).
+    verify_cues: ?bool = null,
+    verify_report_path: ?[]const u8 = null,
+    /// Keep the film at `out_path` even when it misses a cue. The render still returns
+    /// `error.CueVerificationFailed`; by default the previous file is left in place instead.
+    publish_on_verify_fail: bool = false,
+    /// Receives the same JSON saved to disk, even on error.CueVerificationFailed.
+    verification_writer: ?*std.Io.Writer = null,
+    manifest_path: ?[]const u8 = null,
+    audio_out_dir: ?[]const u8 = null,
+    hash_output: bool = false,
     /// Optional progress callback, called from the render loop.
     progress: ?ProgressSink = null,
 };
@@ -318,6 +332,9 @@ pub const RenderSummary = struct {
     held_full_reused: u64 = 0,
     segments_rendered: u64 = 0,
     segments_cached: u64 = 0,
+    audio_master_sha256: ?[64]u8 = null,
+    output_sha256: ?[64]u8 = null,
+    verified: bool = false,
     gpu_renderer_buf: [160]u8 = @splat(0),
     gpu_renderer_len: usize = 0,
 
@@ -424,8 +441,15 @@ const SceneFileHashes = struct {
     legacy_states: [][32]u8 = &.{},
     legacy_mask: ?[32]u8 = null,
     objects: []ObjectFileHashes = &.{},
+    lut: ?[32]u8 = null,
 
     fn compute(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, s: *const stage_mod.Stage) !SceneFileHashes {
+        var lut_h: ?[32]u8 = null;
+        if (s.film.lut_path) |rel| {
+            const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, rel });
+            defer allocator.free(full);
+            lut_h = try hashFileSha256(io, full);
+        }
         if (s.objects) |objs| {
             var arr = try allocator.alloc(ObjectFileHashes, objs.len);
             var built: usize = 0;
@@ -450,7 +474,7 @@ const SceneFileHashes = struct {
                 arr[oi] = .{ .states = st_hashes, .mask = mask_h };
                 built += 1;
             }
-            return .{ .objects = arr };
+            return .{ .objects = arr, .lut = lut_h };
         }
 
         const st_hashes = try allocator.alloc([32]u8, s.states.len);
@@ -466,10 +490,11 @@ const SceneFileHashes = struct {
             defer allocator.free(full_m);
             mask_h = try hashFileSha256(io, full_m);
         }
-        return .{ .legacy_states = st_hashes, .legacy_mask = mask_h };
+        return .{ .legacy_states = st_hashes, .legacy_mask = mask_h, .lut = lut_h };
     }
 
     fn eql(self: *const SceneFileHashes, other: *const SceneFileHashes) bool {
+        if (!std.meta.eql(self.lut, other.lut)) return false;
         if (self.legacy_states.len != other.legacy_states.len) return false;
         for (self.legacy_states, other.legacy_states) |a, b| {
             if (!std.mem.eql(u8, &a, &b)) return false;
@@ -527,15 +552,28 @@ fn ensureSafeProjectDir(allocator: std.mem.Allocator, io: std.Io, project_dir: [
 }
 
 pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
-    const io = safe_fs.defaultIo();
     const default_stage_path = try std.Io.Dir.path.join(allocator, &.{ opts.project_dir, "stage.json" });
     defer allocator.free(default_stage_path);
     const stage_path = opts.stage_path orelse default_stage_path;
 
     var loaded = try stage_mod.loadFromFile(allocator, stage_path);
     defer loaded.deinit();
-    const s = loaded.stage();
+    return renderFrozen(allocator, loaded.stage(), opts, null);
+}
 
+/// Batch and MCP callers can keep a single immutable stage alive across exports.
+pub fn renderVideo(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions) !RenderSummary {
+    if (opts.still_sec != null or opts.still_frame != null or opts.codec == .png_seq) return error.ExpectedVideo;
+    return renderFrozen(allocator, s, opts, null);
+}
+
+pub fn renderStill(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions) !RenderSummary {
+    if (opts.still_sec == null and opts.still_frame == null) return error.ExpectedStill;
+    return renderFrozen(allocator, s, opts, null);
+}
+
+fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions) !RenderSummary {
+    const io = safe_fs.defaultIo();
     const width = opts.width orelse s.meta.resolution[0];
     const height = opts.height orelse s.meta.resolution[1];
     if (width < 64 or height < 64 or width > 7680 or height > 4320) {
@@ -610,7 +648,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
             @intFromFloat(@round(@max(0.0, opts.still_sec.?) * @as(f64, @floatFromInt(s.meta.fps))));
         const time_sec: f64 = opts.still_sec orelse timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
 
-        const eval = timeline_mod.evaluate(s, time_sec, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, time_sec, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
         const out = pipeline.renderScene(
             s,
@@ -646,6 +684,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     // Deterministic audio bounce (48 kHz f32) shared across single-pass, cached-segment, and png-seq exports.
     // For sub-range video renders, bounce the full timeline from t=0 (preserving reverb tails, camera-ride
     // follower state, and master loudness) and mux the exact sample slice matching [start_frame, end_frame).
+    var master_hash: ?[64]u8 = null;
     var audio_master_wav: ?[]u8 = null;
     defer if (audio_master_wav) |p| allocator.free(p);
     var temp_audio_slice_wav: ?[]u8 = null;
@@ -656,7 +695,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     if (s.audio != null) {
         if (opts.progress) |p| p.emit(.audio, 0, frame_count);
         const out_dir = std.Io.Dir.path.dirname(opts.out_path) orelse ".";
-        const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
+        const audio_out_dir = if (opts.audio_out_dir) |dir| try allocator.dupe(u8, dir) else try paths.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
         const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
         defer allocator.free(prev_rep);
@@ -664,6 +703,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
         var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, plane_aspect, prev_rep);
         defer bounced.deinit(allocator);
 
+        master_hash = bounced.report.master_sha256;
         audio_master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
         if (is_subrange and opts.codec != .png_seq) {
             const s0: usize = @min(
@@ -802,6 +842,7 @@ pub fn run(allocator: std.mem.Allocator, opts: RenderOptions) !RenderSummary {
     );
     summary.held_passes_skipped = held_passes_skipped;
     summary.held_full_reused = held_full_reused;
+    summary.audio_master_sha256 = master_hash;
     summary.segments_rendered = segments_rendered;
     summary.segments_cached = segments_cached;
     return summary;
@@ -928,7 +969,7 @@ fn renderFrameRangeToPipe(
     while (frame_idx < end_frame) : (frame_idx += 1) {
         if (progress) |p| p.emit(.frames, frame_idx - start_frame, total_frames);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
@@ -1036,7 +1077,7 @@ fn renderPngSequence(
         const out_idx = frame_idx - start_frame;
         if (opts.progress) |p| p.emit(.frames, out_idx, frame_count);
         const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-        const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+        const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
         try media.updateForEval(s, &eval);
 
         const vkeys = videoFrameKeysForEval(media, &eval);
@@ -1375,17 +1416,8 @@ fn runCachedSegments(
 
     if (opts.progress) |p| p.emit(.encode, total_frames, total_frames);
 
-    // Stitch into an atomic temp sibling beside `opts.out_path`, verify frame count, then rename into place.
-    const tmp_out_path = try std.fmt.allocPrint(allocator, "{s}.concat-{s}.{s}", .{
-        opts.out_path,
-        safe_fs.randomHex16(),
-        seg_ext,
-    });
-    defer allocator.free(tmp_out_path);
-    try safe_fs.rejectSymlinkPath(tmp_out_path);
-    var published = false;
-    errdefer if (!published) std.Io.Dir.cwd().deleteFile(io, tmp_out_path) catch {};
-
+    // The caller owns the staged destination and publishes only after all checks.
+    const tmp_out_path = opts.out_path;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
@@ -1440,11 +1472,6 @@ fn runCachedSegments(
         });
         return error.FfmpegConcatTruncated;
     }
-
-    try ensureSafeProjectOutputPath(allocator, io, opts.project_dir, opts.out_path);
-    try safe_fs.rejectSymlinkPath(opts.out_path);
-    try std.Io.Dir.cwd().rename(tmp_out_path, std.Io.Dir.cwd(), opts.out_path, io);
-    published = true;
 }
 
 const ProbeStreamJson = struct {
@@ -1452,11 +1479,57 @@ const ProbeStreamJson = struct {
     width: ?u32 = null,
     height: ?u32 = null,
     nb_frames: ?[]const u8 = null,
+    avg_frame_rate: ?[]const u8 = null,
+    r_frame_rate: ?[]const u8 = null,
 };
 
 const ProbeOutputJson = struct {
     streams: []const ProbeStreamJson = &.{},
 };
+
+/// The video stream a remux delivered. It was copied from someone else's file, so neither the stage
+/// nor the render flags describe it.
+const DeliveredVideo = struct {
+    codec_name: []const u8,
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: u64,
+};
+
+fn probeDeliveredVideo(a: std.mem.Allocator, path: []const u8) !DeliveredVideo {
+    const res = try std.process.run(a, safe_fs.defaultIo(), .{
+        .argv = &.{
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate",
+            "-of",
+            "json",
+            path,
+        },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    if (res.term != .exited or res.term.exited != 0) return error.VideoProbeFailed;
+    const probe = try std.json.parseFromSliceLeaky(ProbeOutputJson, a, res.stdout, .{ .ignore_unknown_fields = true });
+    if (probe.streams.len == 0) return error.VideoProbeFailed;
+    const v = probe.streams[0];
+    var fps = video_source.parseFraction(v.avg_frame_rate orelse "0");
+    if (fps <= 0) fps = video_source.parseFraction(v.r_frame_rate orelse "0");
+    if (!std.math.isFinite(fps) or fps <= 0) return error.VideoProbeFailed;
+    return .{
+        .codec_name = v.codec_name orelse return error.VideoProbeFailed,
+        .width = v.width orelse return error.VideoProbeFailed,
+        .height = v.height orelse return error.VideoProbeFailed,
+        .fps = fps,
+        // Remuxes are always staged as MP4 or MOV, which store the frame count.
+        .frames = std.fmt.parseInt(u64, v.nb_frames orelse return error.VideoProbeFailed, 10) catch return error.VideoProbeFailed,
+    };
+}
 
 fn expectedCodecName(codec: VideoCodec) []const u8 {
     return switch (codec) {
@@ -1515,6 +1588,10 @@ fn probeSegmentValid(
 }
 
 fn hashFileSha256(io: std.Io, path: []const u8) ![32]u8 {
+    return (try fileDigest(io, path)).digest;
+}
+
+fn fileDigest(io: std.Io, path: []const u8) !struct { digest: [32]u8, bytes: u64 } {
     var f = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1526,7 +1603,7 @@ fn hashFileSha256(io: std.Io, path: []const u8) ![32]u8 {
         h.update(buf[0..n]);
         offset += n;
     }
-    return h.finalResult();
+    return .{ .digest = h.finalResult(), .bytes = offset };
 }
 
 const CacheHasher = struct {
@@ -1607,7 +1684,12 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v8"); // v8: render overscan margin (#29)
+    h.putStr("dolly-seg-cache-v12"); // v12: physical bloom, slab edges, cover glass, film LUT
+    h.putBytes(&pipe_mod.stageLightingDigest(s));
+    h.putBytes(&pipe_mod.stageOpticsDigest(s));
+    h.putF32(s.film.effectiveLutStrength());
+    h.putBool(scene_file_hashes.lut != null);
+    if (scene_file_hashes.lut) |*lh| h.putBytes(lh);
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -1695,6 +1777,7 @@ fn computeSegmentCacheKey(
 
             const eff_surf = obj.effectiveSurface(s.surface);
             h.putStr(obj.id);
+            h.putStr(obj.effectiveSpace().toString());
             h.putF32(obj.effectivePlaneWidth(s.stage));
             h.putF32(obj.effectiveCornerRadiusPx(s.stage, s.surface));
             h.putF32(obj.effectiveBezelMm(s.stage, s.surface));
@@ -1727,7 +1810,7 @@ fn computeSegmentCacheKey(
         var frame_idx = seg_start;
         while (frame_idx < seg_end) : (frame_idx += 1) {
             const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
             hashEvaluatedFrameBase(&h, &eval);
             hashEvaluatedObjects(&h, objs, t, obj_used);
 
@@ -1741,7 +1824,7 @@ fn computeSegmentCacheKey(
                         @intCast(k),
                         shutter_samples,
                     );
-                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    const sub_eval = timeline_mod.evaluateWithAspects(s, tk, frame_idx, plane_aspect, media.object_aspects);
                     hashEvaluatedFrameBase(&h, &sub_eval);
                     hashEvaluatedObjects(&h, objs, tk, obj_used);
                 }
@@ -1755,6 +1838,8 @@ fn computeSegmentCacheKey(
                 h.putU64(si);
                 h.putBool(video_source.isVideoPath(obj.states[si].source));
                 h.putF64(obj.states[si].t_sec);
+                h.putF64(obj.states[si].effectiveInSec());
+                h.putF64(obj.states[si].effectiveRate());
                 h.putBytes(&scene_file_hashes.objects[oi].states[si]);
             }
         }
@@ -1769,7 +1854,7 @@ fn computeSegmentCacheKey(
         var frame_idx = seg_start;
         while (frame_idx < seg_end) : (frame_idx += 1) {
             const t = timeline_mod.timeSecForFrame(frame_idx, s.meta.fps);
-            const eval = timeline_mod.evaluate(s, t, frame_idx, plane_aspect);
+            const eval = timeline_mod.evaluateWithAspects(s, t, frame_idx, plane_aspect, media.object_aspects);
             hashEvaluatedFrame(&h, &eval, used_states);
 
             if (shutter_samples > 1) {
@@ -1782,18 +1867,20 @@ fn computeSegmentCacheKey(
                         @intCast(k),
                         shutter_samples,
                     );
-                    const sub_eval = timeline_mod.evaluate(s, tk, frame_idx, plane_aspect);
+                    const sub_eval = timeline_mod.evaluateWithAspects(s, tk, frame_idx, plane_aspect, media.object_aspects);
                     hashEvaluatedFrame(&h, &sub_eval, used_states);
                 }
             }
         }
 
-        // Hash active state media content hashes + video start times (`t_sec`) in deterministic order.
+        // Hash active state media content hashes + video timing (`t_sec`, `in_sec`, `rate`) in deterministic order.
         for (used_states, 0..) |used, idx| {
             if (!used) continue;
             h.putU64(idx);
             h.putBool(video_source.isVideoPath(s.states[idx].source));
             h.putF64(s.states[idx].t_sec);
+            h.putF64(s.states[idx].effectiveInSec());
+            h.putF64(s.states[idx].effectiveRate());
             h.putBytes(&scene_file_hashes.legacy_states[idx]);
         }
     }
@@ -1829,8 +1916,9 @@ fn computeSegmentCacheKey(
         } else {
             h.putBool(false);
         }
+        h.putStr(s.lens.focus_object orelse "");
         h.putU64(s.keyframes.len);
-        for (s.keyframes) |kf| {
+        for (s.keyframes) |*kf| {
             h.putF64(kf.t_sec);
             h.putStr(kf.easing);
             if (kf.bezier) |b| {
@@ -1842,14 +1930,18 @@ fn computeSegmentCacheKey(
             h.putVec3(kf.camera.position);
             h.putVec3(kf.camera.target);
             h.putF32(kf.camera.roll_deg);
+            h.putBool(kf.camera.arc orelse false);
             if (kf.camera.fov_deg) |fov| {
                 h.putBool(true);
                 h.putF32(fov);
             } else {
                 h.putBool(false);
             }
-            if (kf.overrides) |ov| {
+            // Named looks are hashed by the values they resolve to, not by id.
+            if (kf.overrides != null or kf.look != null) {
+                const ov = s.effectiveOverrides(kf);
                 h.putBool(true);
+                h.putStr(ov.focus_object orelse "");
                 h.putBool(ov.focus_distance_m != null);
                 if (ov.focus_distance_m) |v| h.putF32(v);
                 h.putBool(ov.focus_point_uv != null);
@@ -1914,6 +2006,9 @@ fn hashEvaluatedObjects(h: *CacheHasher, objs: []const stage_mod.StageObject, t:
         const oe = timeline_mod.evaluateObject(obj, t);
         h.putVec3(oe.pose.position);
         h.putVec3(oe.pose.rotation_deg);
+        for (oe.uv_rect) |v| h.putF32(v);
+        h.putF32(oe.opacity);
+        h.putF32(oe.exposure_ev);
         h.putU64(oe.curr_state_idx);
         h.putU64(oe.next_state_idx);
         h.putF32(oe.transition_mix);
@@ -1946,38 +2041,40 @@ pub fn remuxAudio(
     codec: VideoCodec,
     write_stems: bool,
 ) !f64 {
-    if (codec == .png_seq) return error.RemuxUnsupportedForPngSequence;
+    return remuxAudioWithOptions(allocator, video_path, .{
+        .project_dir = project_dir,
+        .out_path = out_path,
+        .codec = codec,
+        .write_stems = write_stems,
+    });
+}
 
-    const io = safe_fs.defaultIo();
-    var timer = safe_fs.Timer.start();
-
-    const stage_path = try std.Io.Dir.path.join(allocator, &.{ project_dir, "stage.json" });
+pub fn remuxAudioWithOptions(allocator: std.mem.Allocator, video_path: []const u8, opts: RenderOptions) !f64 {
+    if (opts.codec == .png_seq) return error.RemuxUnsupportedForPngSequence;
+    if (opts.frame_range != null or opts.still_frame != null or opts.still_sec != null) return error.InvalidFrameRange;
+    const stage_path = try paths.join(allocator, &.{ opts.project_dir, "stage.json" });
     defer allocator.free(stage_path);
-    var loaded = try stage_mod.loadFromFile(allocator, stage_path);
+    var loaded = try stage_mod.loadFromFile(allocator, opts.stage_path orelse stage_path);
     defer loaded.deinit();
-    const s = loaded.stage();
-    if (s.audio == null) return error.NoAudioConfigured;
+    if (loaded.stage().audio == null) return error.NoAudioConfigured;
+    const result = try renderFrozen(allocator, loaded.stage(), opts, video_path);
+    return result.elapsed_ms;
+}
 
-    try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, out_path);
+fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, video_path: []const u8) !RenderSummary {
+    const io = safe_fs.defaultIo();
+    const codec = opts.codec;
+    const out_path = opts.out_path;
     const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
-    const audio_out_dir = try std.Io.Dir.path.join(allocator, &.{ out_dir, "audio" });
+    const audio_out_dir = if (opts.audio_out_dir) |dir| try allocator.dupe(u8, dir) else try paths.join(allocator, &.{ out_dir, "audio" });
     defer allocator.free(audio_out_dir);
     const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
     defer allocator.free(prev_rep);
 
-    var bounced = try audio_mixer.bounce(allocator, s, project_dir, null, prev_rep);
+    var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, null, prev_rep);
     defer bounced.deinit(allocator);
-    const master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, write_stems);
+    const master_wav = try audio_mixer.writeBounceOutputs(allocator, &bounced, audio_out_dir, null, opts.write_stems);
     defer allocator.free(master_wav);
-
-    // If remuxing in-place, write to an unpredictable temp sibling then atomically rename
-    const same_path = std.mem.eql(u8, video_path, out_path);
-    const target_path = if (same_path)
-        try std.fmt.allocPrint(allocator, "{s}.remux-{s}.{s}", .{ out_path, safe_fs.randomHex16(), if (codec == .prores4444) "mov" else "mp4" })
-    else
-        try allocator.dupe(u8, out_path);
-    defer allocator.free(target_path);
-    try safe_fs.rejectSymlinkPath(target_path);
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
@@ -1995,7 +2092,7 @@ pub fn remuxAudio(
     if (codec == .hevc10) {
         try argv.appendSlice(allocator, &.{ "-tag:v", "hvc1" });
     }
-    try argv.append(allocator, target_path);
+    try argv.append(allocator, out_path);
 
     const res = try std.process.run(allocator, io, .{
         .argv = argv.items,
@@ -2006,9 +2103,300 @@ pub fn remuxAudio(
     defer allocator.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) return error.FfmpegRemuxFailed;
 
-    if (same_path) {
-        try std.Io.Dir.cwd().rename(target_path, std.Io.Dir.cwd(), out_path, io);
+    return .{
+        .width = s.meta.resolution[0],
+        .height = s.meta.resolution[1],
+        .frames_rendered = s.totalFrames(),
+        .elapsed_ms = 0,
+        .audio_master_sha256 = bounced.report.master_sha256,
+    };
+}
+
+/// One publication boundary for direct encoding, cached concatenation and stream-copy remux.
+fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, remux_source: ?[]const u8) !RenderSummary {
+    const still = opts.still_frame != null or opts.still_sec != null;
+    const sequence = !still and opts.codec == .png_seq;
+    if (sequence) {
+        if (opts.manifest_path != null) return error.ManifestRequiresSingleFile;
+        if (opts.verify_cues == true) return error.ExpectedVideo;
     }
 
-    return timer.readMs();
+    var timer = safe_fs.Timer.start();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const io = safe_fs.defaultIo();
+    const cwd = std.Io.Dir.cwd();
+    const dir = paths.dirname(opts.out_path) orelse ".";
+    const should_verify = !still and !sequence and (opts.verify_cues orelse (s.cues.len > 0 or s.audio != null));
+    const report_path: ?[]const u8 = if (should_verify)
+        opts.verify_report_path orelse try paths.join(a, &.{ dir, "verify-cues.json" })
+    else
+        null;
+    try rejectInputCollisions(a, io, s, opts, sequence, report_path, remux_source);
+    if (sequence or (still and opts.manifest_path == null)) return encode(allocator, s, opts);
+
+    const range = if (still) blk: {
+        const frame = opts.still_frame orelse @as(u64, @intFromFloat(@round(@max(0.0, opts.still_sec.?) * @as(f64, @floatFromInt(s.meta.fps)))));
+        break :blk ResolvedFrameRange{ .start = frame, .end = std.math.add(u64, frame, 1) catch return error.InvalidFrameRange };
+    } else try resolveFrameRange(opts.frame_range, s.totalFrames());
+
+    // A report must never be able to overwrite the previous film, even through a path alias.
+    const destinations = [_]?[]const u8{ opts.out_path, report_path, opts.manifest_path };
+    var resolved: [destinations.len]?[]const u8 = @splat(null);
+    for (destinations, 0..) |item, i| {
+        const dest = item orelse continue;
+        if (!safe_fs.isSafePathSegment(paths.basename(dest))) return error.UnsafePathSegment;
+        try ensureSafeProjectOutputPath(a, io, opts.project_dir, dest);
+        const parent = try cwd.realPathFileAlloc(io, paths.dirname(dest) orelse ".", a);
+        const abs = try paths.join(a, &.{ parent, paths.basename(dest) });
+        for (resolved[0..i]) |prev| if (prev) |other| {
+            if (pathsOverlap(abs, other)) return error.OutputPathCollision;
+        };
+        resolved[i] = abs;
+        if (cwd.statFile(io, dest, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .file) return error.InvalidOutputPath;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
+
+    const assets = if (opts.manifest_path != null) try collectAssets(a, opts.project_dir, s) else &.{};
+    const ext: []const u8 = if (still) ".png" else if (opts.codec == .prores4444 or std.ascii.eqlIgnoreCase(paths.extension(opts.out_path), ".mov")) ".mov" else ".mp4";
+    const name = try std.fmt.allocPrint(a, ".{s}.dolly-tmp-{s}{s}", .{ paths.basename(opts.out_path), safe_fs.randomHex16(), ext });
+    const tmp = try paths.join(a, &.{ dir, name });
+    const reserved = try cwd.createFile(io, tmp, .{ .exclusive = true });
+    reserved.close(io);
+    errdefer cwd.deleteFile(io, tmp) catch {};
+    var staged = opts;
+    staged.out_path = tmp;
+    var summary = if (remux_source) |source| try remux(allocator, s, staged, source) else try encode(allocator, s, staged);
+
+    if (report_path) |rp| {
+        if (opts.progress) |p| p.emit(.verify, range.count(), range.count());
+        if (verifyCandidate(allocator, s, opts, tmp, range, rp)) {
+            summary.verified = true;
+        } else |err| {
+            if (err != error.CueVerificationFailed or !opts.publish_on_verify_fail) return err;
+        }
+    }
+    try ensureSafeProjectOutputPath(a, io, opts.project_dir, opts.out_path);
+    if (opts.manifest_path != null or opts.hash_output) {
+        const output = try fileDigest(io, tmp);
+        summary.output_sha256 = std.fmt.bytesToHex(output.digest, .lower);
+        if (opts.manifest_path) |manifest| {
+            const delivered = if (remux_source != null) try probeDeliveredVideo(a, tmp) else null;
+            try writeManifest(a, manifest, s, opts, &summary, assets, range, output.bytes, report_path, delivered);
+        }
+    }
+    try cwd.rename(tmp, cwd, opts.out_path, io);
+    if (report_path != null and !summary.verified) return error.CueVerificationFailed;
+    summary.elapsed_ms = timer.readMs();
+    return summary;
+}
+
+/// Public guard for sibling exporters (such as `cut_sheet`) so outputs never overwrite the stage
+/// or any referenced source asset.
+pub fn checkProtectedOutputs(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    s: *const stage_mod.Stage,
+    stage_path: ?[]const u8,
+    outputs: []const []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = safe_fs.defaultIo();
+    var inputs: std.ArrayList([]const u8) = .empty;
+    try appendInput(a, io, &inputs, try paths.join(a, &.{ project_dir, "stage.json" }));
+    if (stage_path) |p| try appendInput(a, io, &inputs, p);
+    for (try assetReferences(a, s)) |ref| try appendInput(a, io, &inputs, try paths.join(a, &.{ project_dir, ref }));
+    for (outputs) |out_p| {
+        const dest = try entryPath(a, io, out_p);
+        for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
+    }
+}
+
+/// Refuses an export that would write over what it reads: the stage, its media, or a remux source.
+/// Only the film itself may replace the remux source (an in-place remux).
+fn rejectInputCollisions(
+    a: std.mem.Allocator,
+    io: std.Io,
+    s: *const stage_mod.Stage,
+    opts: RenderOptions,
+    sequence: bool,
+    report_path: ?[]const u8,
+    remux_source: ?[]const u8,
+) !void {
+    var inputs: std.ArrayList([]const u8) = .empty;
+    try appendInput(a, io, &inputs, try paths.join(a, &.{ opts.project_dir, "stage.json" }));
+    if (opts.stage_path) |p| try appendInput(a, io, &inputs, p);
+    for (try assetReferences(a, s)) |ref| try appendInput(a, io, &inputs, try paths.join(a, &.{ opts.project_dir, ref }));
+
+    const film = try entryPath(a, io, opts.out_path);
+    for (inputs.items) |input| {
+        if (pathsOverlap(film, input)) {
+            // A sequence goes into a folder and replaces only its own frame files there.
+            const inside = sequence and input.len > film.len;
+            const replaced = input.len == film.len or (std.mem.findScalarPos(u8, input, film.len + 1, '/') == null and
+                parseSequenceFrameIndex(paths.basename(input)) != null);
+            if (!inside or replaced) return error.OutputPathCollision;
+        }
+    }
+    if (remux_source) |p| try appendInput(a, io, &inputs, p);
+    const has_audio_bounce = s.audio != null and (remux_source != null or (opts.still_sec == null and opts.still_frame == null));
+    const out_dir = paths.dirname(opts.out_path) orelse ".";
+    const audio_dir = if (has_audio_bounce) (opts.audio_out_dir orelse try paths.join(a, &.{ out_dir, "audio" })) else null;
+    const audio_master = if (audio_dir) |ad| try paths.join(a, &.{ ad, "master.wav" }) else null;
+    const audio_report = if (audio_dir) |ad| try paths.join(a, &.{ ad, "report.json" }) else null;
+    const audio_stems = if (audio_dir != null and opts.write_stems) try paths.join(a, &.{ audio_dir.?, "stems" }) else null;
+    for ([_]?[]const u8{ opts.manifest_path, report_path, audio_master, audio_report, audio_stems }) |item| {
+        const dest = try entryPath(a, io, item orelse continue);
+        for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
+    }
+}
+
+/// Adds both the directory entry and the file it links to, since a write to either loses the input.
+fn appendInput(a: std.mem.Allocator, io: std.Io, inputs: *std.ArrayList([]const u8), path: []const u8) !void {
+    try inputs.append(a, try entryPath(a, io, path));
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, a)) |real| {
+        try inputs.append(a, real);
+    } else |err| if (err == error.OutOfMemory) return err;
+}
+
+/// Absolute path of the directory entry `path` names, with links in its parent resolved.
+fn entryPath(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    const lexical = try resolveTargetForSymlinkCheck(a, io, path);
+    const parent = std.Io.Dir.cwd().realPathFileAlloc(io, paths.dirname(path) orelse ".", a) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // No such folder yet, so nothing in it can be overwritten.
+        else => return lexical,
+    };
+    return paths.resolve(a, &.{ parent, paths.basename(path) });
+}
+
+/// Compare normalized absolute destinations, including file-versus-directory conflicts.
+pub fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    const n = @min(a.len, b.len);
+    if (a.len != b.len and (if (a.len > n) a[n] else b[n]) != '/') return false;
+    return if (@import("builtin").os.tag == .macos)
+        std.ascii.eqlIgnoreCase(a[0..n], b[0..n])
+    else
+        std.mem.eql(u8, a[0..n], b[0..n]);
+}
+
+fn verifyCandidate(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, tmp: []const u8, range: ResolvedFrameRange, report_path: []const u8) !void {
+    var json: std.Io.Writer.Allocating = .init(allocator);
+    defer json.deinit();
+    var passed = false;
+    if (verify.verifyMediaRange(allocator, s, tmp, range.start, range.end)) |value| {
+        var report = value;
+        defer report.deinit(allocator);
+        // The random sibling is ephemeral. Keep the requested destination in diagnostics.
+        report.media_path = opts.out_path;
+        passed = report.ok;
+        try report.writeJson(&json.writer);
+    } else |err| {
+        try std.json.Stringify.value(.{ .ok = false, .media_path = opts.out_path, .@"error" = @errorName(err) }, .{}, &json.writer);
+    }
+    try json.writer.writeByte('\n');
+    try stage_mod.writeBytesAtomic(report_path, json.written());
+    if (opts.verification_writer) |w| try w.writeAll(json.written());
+    if (!passed) return error.CueVerificationFailed;
+}
+
+const Asset = struct {
+    rel_path: []const u8,
+    sha256: []const u8,
+    bytes: u64,
+
+    fn less(_: void, lhs: Asset, rhs: Asset) bool {
+        return std.mem.lessThan(u8, lhs.rel_path, rhs.rel_path);
+    }
+};
+
+/// Only explicit media references enter the public inventory. Never serialize stage
+/// metadata, audio provenance, ffmpeg arguments, or resolved host paths into it.
+pub fn assetReferences(a: std.mem.Allocator, s: *const stage_mod.Stage) ![]const []const u8 {
+    var refs: std.ArrayList([]const u8) = .empty;
+    for (s.states) |st| try refs.append(a, st.source);
+    if (s.surface.mask) |m| try refs.append(a, m);
+    if (s.film.lut_path) |p| try refs.append(a, p);
+    if (s.objects) |objects| for (objects) |obj| {
+        for (obj.states) |st| try refs.append(a, st.source);
+        if (obj.mask) |m| try refs.append(a, m);
+        if (obj.surface) |surface| if (surface.mask) |m| try refs.append(a, m);
+    };
+    if (s.audio) |audio| {
+        if (audio.path) |p| try refs.append(a, p);
+        if (audio.reverb) |r| if (r.ir == .wav) try refs.append(a, r.ir.wav);
+        if (audio.stems) |stems| for (stems) |stem| switch (stem.source) {
+            .wav => |wav| {
+                try refs.append(a, wav.path);
+                for (wav.takes) |take| try refs.append(a, take.path);
+            },
+            .hit => |hit| if (hit.wav_path) |p| try refs.append(a, p),
+            .noise, .tone => {},
+        };
+    }
+
+    return refs.toOwnedSlice(a);
+}
+
+fn collectAssets(a: std.mem.Allocator, project_dir: []const u8, s: *const stage_mod.Stage) ![]const Asset {
+    const io = safe_fs.defaultIo();
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, project_dir, a);
+    var known: std.StringHashMapUnmanaged(void) = .empty;
+    var assets: std.ArrayList(Asset) = .empty;
+    for (try assetReferences(a, s)) |ref| {
+        if (paths.isAbsolute(ref) or std.mem.findAny(u8, ref, ":\\?\x00") != null) return error.UnsafeAssetPath;
+        var parts = std.mem.splitScalar(u8, ref, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.UnsafeAssetPath;
+        const rel = try paths.resolve(a, &.{ref});
+        if ((try known.getOrPut(a, rel)).found_existing) continue;
+        const full = try paths.join(a, &.{ root, rel });
+        try safe_fs.assertNoSymlinkUnderProject(a, root, full);
+        const hash = try fileDigest(io, full);
+        try assets.append(a, .{ .rel_path = rel, .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(hash.digest, .lower)), .bytes = hash.bytes });
+    }
+    std.mem.sort(Asset, assets.items, {}, Asset.less);
+    return assets.items;
+}
+
+fn writeManifest(a: std.mem.Allocator, manifest: []const u8, s: *const stage_mod.Stage, opts: RenderOptions, summary: *const RenderSummary, assets: []const Asset, range: ResolvedFrameRange, bytes: u64, report_path: ?[]const u8, delivered: ?DeliveredVideo) !void {
+    // Fail closed if an asset changed while a video decoder or mixer was using it.
+    for (assets) |asset| {
+        const full = try paths.join(a, &.{ opts.project_dir, asset.rel_path });
+        const hash = try hashFileSha256(safe_fs.defaultIo(), full);
+        if (!std.mem.eql(u8, asset.sha256, &std.fmt.bytesToHex(hash, .lower))) return error.MediaModifiedDuringExport;
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try stage_mod.serializeAlloc(a, s), &digest, .{});
+    const still = opts.still_frame != null or opts.still_sec != null;
+    const fps = if (delivered) |d| d.fps else @as(f64, @floatFromInt(s.meta.fps));
+    var json: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(.{
+        .schema_version = "1",
+        .dolly_version = build_options.version,
+        .stage_sha256 = &std.fmt.bytesToHex(digest, .lower),
+        .assets = assets,
+        .settings = .{
+            .remux = delivered != null,
+            .width = if (delivered) |d| d.width else summary.width,
+            .height = if (delivered) |d| d.height else summary.height,
+            // Whole rates stay JSON integers; a remuxed clip can be 29.97.
+            .fps = if (@trunc(fps) == fps) std.json.Value{ .integer = @intFromFloat(fps) } else std.json.Value{ .float = fps },
+            .codec = if (delivered) |d| d.codec_name else if (still) "png" else @tagName(opts.codec),
+            // A remux copies frames rendered earlier, so these are unknown.
+            .transparent = if (delivered == null) opts.transparent else null,
+            .dof_taps = if (delivered == null) opts.dof_taps else null,
+            .frame_start = range.start,
+            .frame_end = if (delivered) |d| d.frames else range.end,
+            .seed = s.meta.seed,
+        },
+        .output = .{ .path_basename = paths.basename(opts.out_path), .sha256 = summary.output_sha256.?[0..], .bytes = bytes },
+        .audio_master_sha256 = if (summary.audio_master_sha256) |*hash| hash[0..] else null,
+        .verification = .{ .ran = report_path != null, .passed = summary.verified, .report_basename = if (report_path) |rp| paths.basename(rp) else null },
+    }, .{ .whitespace = .indent_2 }, &json.writer);
+    try json.writer.writeByte('\n');
+    try stage_mod.writeBytesAtomic(manifest, json.written());
 }

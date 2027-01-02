@@ -8,6 +8,7 @@ const stage_mod = @import("stage.zig");
 const timeline_mod = @import("timeline.zig");
 const watcher_mod = @import("watcher.zig");
 const cam_mod = @import("../renderer/camera.zig");
+const audio_mod = @import("../audio/modulation.zig");
 
 const Keyframe = stage_mod.Keyframe;
 const Session = watcher_mod.StageSession;
@@ -26,13 +27,14 @@ pub const SetResult = struct {
     inserted: bool,
 };
 
-/// True when at least one keyframe overrides `field`, so the setting varies along the timeline.
+/// True when at least one keyframe sets `field`, directly or through its named look, so the
+/// setting varies along the timeline and editing the base value would not show.
 pub fn isAnimated(s: *const stage_mod.Stage, field: AnimField) bool {
-    for (s.keyframes) |kf| {
-        const ov = kf.overrides orelse continue;
+    for (s.keyframes) |*kf| {
+        const ov = s.effectiveOverrides(kf);
         switch (field) {
             .aperture => if (ov.aperture_fstop != null) return true,
-            .focus => if (ov.focus_distance_m != null or ov.focus_point_uv != null) return true,
+            .focus => if (ov.focus_distance_m != null or ov.focus_point_uv != null or ov.focus_object != null) return true,
             .exposure => if (ov.exposure_ev != null) return true,
             .light_pool => if (ov.light_pool_intensity != null) return true,
         }
@@ -46,7 +48,7 @@ pub fn keyHasValue(s: *const stage_mod.Stage, idx: usize, field: AnimField) bool
     const ov = s.keyframes[idx].overrides orelse return false;
     return switch (field) {
         .aperture => ov.aperture_fstop != null,
-        .focus => ov.focus_distance_m != null or ov.focus_point_uv != null,
+        .focus => ov.focus_distance_m != null or ov.focus_point_uv != null or ov.focus_object != null,
         .exposure => ov.exposure_ev != null,
         .light_pool => ov.light_pool_intensity != null,
     };
@@ -116,10 +118,61 @@ fn uniqueKeyId(allocator: std.mem.Allocator, kfs: []const Keyframe) ![]u8 {
     }
 }
 
+/// Focus target carried forward to a keyframe: the last named object, and the point on it
+/// (`null` when a plain distance is in force). Mirrors `timeline.resolveKeyframeFocus`.
+const CarriedFocus = struct {
+    object: ?[]const u8,
+    uv: ?[2]f32,
+
+    fn at(s: *const stage_mod.Stage, idx: usize) CarriedFocus {
+        var cur = CarriedFocus{ .object = null, .uv = s.lens.focus_point_uv };
+        cur.object = primaryId(s);
+        if (s.lens.focus_object) |id| cur.name(s, id, s.lens.focus_point_uv);
+        for (s.keyframes[0 .. idx + 1]) |*kf| {
+            const ov = kf.overrides orelse continue;
+            if (ov.focus_object) |id| cur.name(s, id, null);
+            if (ov.focus_distance_m != null) {
+                cur.uv = null;
+            } else if (ov.focus_point_uv) |uv| {
+                cur.uv = uv;
+            }
+        }
+        return cur;
+    }
+
+    fn name(self: *CarriedFocus, s: *const stage_mod.Stage, id: []const u8, uv: ?[2]f32) void {
+        if (s.findObjectIndex(id) == null) return;
+        if (!sameId(self.object, id) or self.uv == null) self.uv = .{ 0.5, 0.5 };
+        self.object = id;
+        if (uv) |v| self.uv = v;
+    }
+};
+
+fn sameId(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+pub const primaryFocusObject = timeline_mod.primaryFocusObject;
+
+/// The stage-wide value of a look field, used when neither a look nor an override sets it.
+fn baseLookValue(s: *const stage_mod.Stage, comptime name: []const u8) @FieldType(timeline_mod.EvaluatedFrame, name) {
+    inline for (.{ &s.lens, &s.film, &s.surface, &s.stage }) |section| {
+        if (@hasField(@TypeOf(section.*), name)) return @field(section, name);
+    }
+    unreachable;
+}
+
 /// Builds a keyframe that reproduces exactly what the film shows at `t_sec`, so adding it
 /// changes nothing at that instant.
-fn captureKeyframe(s: *const stage_mod.Stage, t_sec: f64, plane_aspect: f32, id: []const u8) Keyframe {
-    const ev = timeline_mod.evaluate(s, t_sec, 0, plane_aspect);
+fn captureKeyframe(
+    s: *const stage_mod.Stage,
+    t_sec: f64,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+    id: []const u8,
+) Keyframe {
+    const ev = timeline_mod.evaluateWithAspects(s, t_sec, 0, plane_aspect, object_aspects);
     const next_idx = neighbourKey(s, t_sec, 1);
     const prev_idx = neighbourKey(s, t_sec, -1);
 
@@ -134,73 +187,52 @@ fn captureKeyframe(s: *const stage_mod.Stage, t_sec: f64, plane_aspect: f32, id:
 
     var ov = stage_mod.KeyframeOverrides{};
     var has_ov = false;
-    if (isAnimated(s, .aperture)) {
-        ov.aperture_fstop = ev.aperture_fstop;
-        has_ov = true;
-    }
     if (isAnimated(s, .focus)) {
-        ov.focus_distance_m = ev.focus_distance_m;
         has_ov = true;
+        // Between two points on one object, keep a point so focus still tracks the object when
+        // it moves. Otherwise (mid-rack between objects) only the distance is exact.
+        const k0 = prev_idx orelse next_idx orelse 0;
+        const k1 = next_idx orelse k0;
+        const f0 = CarriedFocus.at(s, k0);
+        const f1 = CarriedFocus.at(s, k1);
+        if (f0.uv != null and f1.uv != null and sameId(f0.object, f1.object)) {
+            const a = s.keyframes[k0];
+            const b = s.keyframes[k1];
+            const span = b.t_sec - a.t_sec;
+            const w: f32 = if (span > 1e-9)
+                @floatCast(timeline_mod.evalEasing(
+                    stage_mod.EasingKind.fromString(b.easing) catch .ease_in_out,
+                    b.bezier,
+                    (t_sec - a.t_sec) / span,
+                ))
+            else
+                0.0;
+            ov.focus_point_uv = .{
+                f0.uv.?[0] + (f1.uv.?[0] - f0.uv.?[0]) * w,
+                f0.uv.?[1] + (f1.uv.?[1] - f0.uv.?[1]) * w,
+            };
+        } else {
+            ov.focus_distance_m = ev.focus_distance_m;
+        }
     }
-    if (isAnimated(s, .exposure)) {
-        ov.exposure_ev = ev.exposure_ev;
-        has_ov = true;
-    }
-    if (isAnimated(s, .light_pool)) {
-        ov.light_pool_intensity = ev.light_pool_intensity;
-        ov.light_pool_pos = ev.light_pool_pos;
-        has_ov = true;
-    }
-    var any_bg = false;
-    var any_cyc_in = false;
-    var any_cyc_out = false;
-    var any_bloom = false;
-    var any_subpx = false;
-    var any_glass = false;
-    var any_ca = false;
-    var any_axial = false;
-    for (s.keyframes) |kf| {
-        const kov = kf.overrides orelse continue;
-        if (kov.background_color != null) any_bg = true;
-        if (kov.cyclorama_inner != null) any_cyc_in = true;
-        if (kov.cyclorama_outer != null) any_cyc_out = true;
-        if (kov.bloom_intensity != null) any_bloom = true;
-        if (kov.subpixel_strength != null) any_subpx = true;
-        if (kov.glass_reflectivity != null) any_glass = true;
-        if (kov.chromatic_aberration != null) any_ca = true;
-        if (kov.axial_ca != null) any_axial = true;
-    }
-    if (any_bg) {
-        ov.background_color = ev.background_color;
-        has_ov = true;
-    }
-    if (any_cyc_in) {
-        ov.cyclorama_inner = ev.cyclorama_inner;
-        has_ov = true;
-    }
-    if (any_cyc_out) {
-        ov.cyclorama_outer = ev.cyclorama_outer;
-        has_ov = true;
-    }
-    if (any_bloom) {
-        ov.bloom_intensity = ev.bloom_intensity;
-        has_ov = true;
-    }
-    if (any_subpx) {
-        ov.subpixel_strength = ev.subpixel_strength;
-        has_ov = true;
-    }
-    if (any_glass) {
-        ov.glass_reflectivity = ev.glass_reflectivity;
-        has_ov = true;
-    }
-    if (any_ca) {
-        ov.chromatic_aberration = ev.chromatic_aberration;
-        has_ov = true;
-    }
-    if (any_axial) {
-        ov.axial_ca = ev.axial_ca;
-        has_ov = true;
+
+    // Keep the look that is active at the playhead, then override only what it doesn't already
+    // give: fields some keyframe animates, and fields caught halfway between two looks.
+    const look_id = s.keyframes[prev_idx orelse next_idx orelse 0].look;
+    const look: ?*const stage_mod.NamedLook = if (look_id) |lid| s.findLook(lid) else null;
+    inline for (@typeInfo(stage_mod.NamedLook).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "id")) continue;
+        const shown = @field(ev, name);
+        const from_look = (if (look) |lk| @field(lk, name) else null) orelse baseLookValue(s, name);
+        var needed = !std.meta.eql(shown, from_look);
+        for (s.keyframes) |kf| {
+            const kov = kf.overrides orelse continue;
+            if (@field(kov, name) != null) needed = true;
+        }
+        if (needed) {
+            @field(ov, name) = shown;
+            has_ov = true;
+        }
     }
 
     // The easing on a keyframe shapes the move that arrives at it. Borrow the next keyframe's
@@ -219,8 +251,10 @@ fn captureKeyframe(s: *const stage_mod.Stage, t_sec: f64, plane_aspect: f32, id:
             .target = ev.camera_target,
             .roll_deg = ev.roll_deg,
             .fov_deg = fov,
+            .arc = if (next_idx) |i| s.keyframes[i].camera.arc else null,
         },
         .overrides = if (has_ov) ov else null,
+        .look = look_id,
     };
 }
 
@@ -243,10 +277,16 @@ pub fn insertKeyAt(session: *Session, t_sec_in: f64) !usize {
         }
     }
 
+    const object_aspects: []const f32 = if (audio_mod.focusNeedsObjectAspects(s))
+        try audio_mod.resolveObjectAspects(a, session.project_dir, s, session.plane_aspect)
+    else
+        &.{};
+    defer a.free(object_aspects);
+
     const next = try a.alloc(Keyframe, s.keyframes.len + 1);
     defer a.free(next);
     @memcpy(next[0..pos], s.keyframes[0..pos]);
-    next[pos] = captureKeyframe(s, t_sec, session.plane_aspect, id);
+    next[pos] = captureKeyframe(s, t_sec, session.plane_aspect, object_aspects, id);
     @memcpy(next[pos + 1 ..], s.keyframes[pos..]);
 
     try commitKeyframes(session, next);
@@ -325,6 +365,11 @@ pub fn moveKey(session: *Session, idx: usize, t_sec_in: f64) !void {
     try commitKeyframes(session, next);
 }
 
+pub const FocusPoint = struct {
+    object: ?[]const u8 = null,
+    uv: [2]f32,
+};
+
 pub const KeyPatch = union(enum) {
     easing: []const u8,
     position: struct { axis: usize, value: f32 },
@@ -333,10 +378,16 @@ pub const KeyPatch = union(enum) {
     focus_uv: struct { axis: usize, value: f32 },
     aperture: f32,
     focus_distance: f32,
-    focus_point: [2]f32,
+    /// A point on `object`, or on the primary plane when `object` is null.
+    focus_point: FocusPoint,
     exposure: f32,
     light_pool: f32,
 };
+
+fn primaryId(s: *const stage_mod.Stage) ?[]const u8 {
+    const idx = primaryFocusObject(s) orelse return null;
+    return s.objects.?[idx].id;
+}
 
 /// Changes one property of an existing keyframe.
 pub fn patchKey(session: *Session, idx: usize, patch: KeyPatch) !void {
@@ -375,10 +426,31 @@ pub fn patchKey(session: *Session, idx: usize, patch: KeyPatch) !void {
             ov.focus_point_uv = null;
             kf.overrides = ov;
         },
-        .focus_point => |uv| {
-            ov.focus_point_uv = uv;
+        .focus_point => |fp| {
+            const prev_object = CarriedFocus.at(s, idx).object;
+            ov.focus_point_uv = fp.uv;
             ov.focus_distance_m = null;
+            ov.focus_object = fp.object;
+            const carried = if (idx > 0) CarriedFocus.at(s, idx - 1).object else s.lens.focus_object orelse primaryId(s);
+            if (!sameId(fp.object orelse primaryId(s), carried)) {
+                // An earlier keyframe (or the lens) put focus on another object, so leaving this
+                // unnamed would measure the point on that one.
+                ov.focus_object = fp.object orelse primaryId(s);
+            }
             kf.overrides = ov;
+            // The next un-named focus point was measured on the object that was current before.
+            if (prev_object) |prev_id| {
+                if (!sameId(prev_id, fp.object orelse primaryId(s))) {
+                    for (next[idx + 1 ..]) |*later| {
+                        if (later.overrides == null) continue;
+                        const lov = &later.overrides.?;
+                        if (lov.focus_object != null) break;
+                        if (lov.focus_point_uv == null) continue;
+                        lov.focus_object = prev_id;
+                        break;
+                    }
+                }
+            }
         },
         .exposure => |v| {
             ov.exposure_ev = v;
@@ -388,6 +460,9 @@ pub fn patchKey(session: *Session, idx: usize, patch: KeyPatch) !void {
             ov.light_pool_intensity = v;
             kf.overrides = ov;
         },
+    }
+    if (kf.overrides != null and kf.overrides.?.focus_object != null) {
+        session.current.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     }
     try commitKeyframes(session, next);
 }
@@ -408,14 +483,19 @@ pub fn setAnimatedValue(session: *Session, field: AnimField, t_sec: f64, value: 
     return .{ .key_index = idx, .inserted = inserted };
 }
 
-/// Click-to-focus on an animated focus: stores the clicked point on the keyframe at `t_sec`
-/// (adding one if needed). Points off the screen plane are stored as a plain distance.
-pub fn setAnimatedFocusPoint(session: *Session, t_sec: f64, uv: ?[2]f32, distance_m: f32) !SetResult {
+/// Click-to-focus on an animated focus: stores the clicked point (and the object it is on) on the
+/// keyframe at `t_sec`, adding one if needed. Clicks that miss every panel store a plain distance.
+pub fn setAnimatedFocusPoint(session: *Session, t_sec: f64, point: ?FocusPoint, distance_m: f32) !SetResult {
+    // Inserting a keyframe re-homes the stage, which frees the strings `point.object` may borrow.
+    const a = session.allocator;
+    const object: ?[]u8 = if (point) |p| (if (p.object) |id| try a.dupe(u8, id) else null) else null;
+    defer if (object) |id| a.free(id);
+
     const before = session.current.keyframes.len;
     const idx = try insertKeyAt(session, t_sec);
     const inserted = session.current.keyframes.len != before;
-    if (uv) |point| {
-        try patchKey(session, idx, .{ .focus_point = point });
+    if (point) |p| {
+        try patchKey(session, idx, .{ .focus_point = .{ .object = object, .uv = p.uv } });
     } else {
         try patchKey(session, idx, .{ .focus_distance = distance_m });
     }

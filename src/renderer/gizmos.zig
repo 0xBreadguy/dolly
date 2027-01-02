@@ -194,6 +194,8 @@ pub const GizmoBatch = struct {
             const obj_frame_col = [4]f32{ 0.45, 0.56, 0.72, 0.65 };
             const obj_path_col = [4]f32{ 0.52, 0.84, 0.96, 0.72 };
             for (objs, 0..) |*obj, oi| {
+                // Screen plates have no place in the 3D scene.
+                if (obj.effectiveSpace() == .screen) continue;
                 const oe = timeline_mod.evaluateObject(obj, eval.time_sec);
                 const ow = obj.effectivePlaneWidth(s.stage);
                 const asp = if (oi < object_aspects.len) object_aspects[oi] else (plane_w / @max(0.05, plane_h));

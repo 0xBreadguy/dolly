@@ -1,6 +1,8 @@
 const std = @import("std");
 const stage_mod = @import("../project/stage.zig");
 const timeline_mod = @import("../project/timeline.zig");
+const camera = @import("../renderer/camera.zig");
+const video_source = @import("../renderer/video_source.zig");
 const wav_mod = @import("wav.zig");
 
 /// Control-rate block size: 64 samples @ 48 kHz = 750 Hz exact control rate,
@@ -26,19 +28,34 @@ pub const RideParam = enum {
     }
 };
 
-pub const RideSource = enum {
+const ObjectSignal = enum { screen_x, distance_m, coc };
+
+pub const RideSource = union(enum) {
     camera_speed,
+    camera_velocity_z,
     camera_distance_m,
     lens_focus_distance_m,
     lens_aperture_fstop,
     state_transition_mix,
+    object: struct { id: []const u8, signal: ObjectSignal },
 
     pub fn fromString(s: []const u8) !RideSource {
         if (std.mem.eql(u8, s, "camera.speed")) return .camera_speed;
+        if (std.mem.eql(u8, s, "camera.velocity_z")) return .camera_velocity_z;
         if (std.mem.eql(u8, s, "camera.distance_m")) return .camera_distance_m;
         if (std.mem.eql(u8, s, "lens.focus_distance_m")) return .lens_focus_distance_m;
         if (std.mem.eql(u8, s, "lens.aperture_fstop")) return .lens_aperture_fstop;
         if (std.mem.eql(u8, s, "state.transition_mix")) return .state_transition_mix;
+        const prefix = "object:";
+        if (std.mem.startsWith(u8, s, prefix)) {
+            // Split at the last dot so IDs like "card.front" remain addressable.
+            const dot = std.mem.findScalarLast(u8, s, '.') orelse return error.InvalidRideSource;
+            if (dot <= prefix.len) return error.InvalidRideSource;
+            return .{ .object = .{
+                .id = s[prefix.len..dot],
+                .signal = std.meta.stringToEnum(ObjectSignal, s[dot + 1 ..]) orelse return error.InvalidRideSource,
+            } };
+        }
         return error.InvalidRideSource;
     }
 };
@@ -76,17 +93,167 @@ pub const SignalPercentiles = struct {
 
 pub const TelemetryPercentiles = struct {
     camera_speed: SignalPercentiles = .{},
+    camera_velocity_z: SignalPercentiles = .{},
     camera_distance_m: SignalPercentiles = .{},
     focus_distance_m: SignalPercentiles = .{},
     aperture_fstop: SignalPercentiles = .{},
     transition_mix: SignalPercentiles = .{},
 };
 
-/// Precomputed 750 Hz camera/lens telemetry track over `[0, duration]` baked from `t = 0`.
+/// True when some focus target sits on an object other than `objects[0]`. Only then does camera
+/// evaluation depend on the other objects' source aspects.
+pub fn focusNeedsObjectAspects(s: *const stage_mod.Stage) bool {
+    const objs = s.objects orelse return false;
+    // Unnamed focus points use the first world-space object.
+    if (objs.len > 0 and objs[0].effectiveSpace() == .screen) return true;
+    if (s.lens.focus_object) |id| {
+        if ((s.findObjectIndex(id) orelse 0) != 0) return true;
+    }
+    for (s.keyframes) |kf| {
+        const ov = kf.overrides orelse continue;
+        const id = ov.focus_object orelse continue;
+        if ((s.findObjectIndex(id) orelse 0) != 0) return true;
+    }
+    return false;
+}
+
+/// Source width/height of every `s.objects[i]`, read from the files on disk without a GL context.
+/// Equals `SceneMediaSet.object_aspects`, so headless audio and CPU-only hosts evaluate focus
+/// exactly like export. Each distinct source is probed once. Caller frees the slice.
+pub fn resolveObjectAspects(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    s: *const stage_mod.Stage,
+    plane_aspect: f32,
+) ![]f32 {
+    const objs = s.objects orelse return allocator.alloc(f32, 0);
+    const out = try allocator.alloc(f32, objs.len);
+    errdefer allocator.free(out);
+    next: for (objs, 0..) |*obj, i| {
+        out[i] = plane_aspect;
+        if (i == 0 or obj.states.len == 0) continue;
+        const src = obj.states[0].source;
+        for (objs[0..i], 0..) |*prev, j| {
+            if (prev.states.len > 0 and std.mem.eql(u8, prev.states[0].source, src)) {
+                out[i] = out[j];
+                continue :next;
+            }
+        }
+        const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, src });
+        defer allocator.free(full);
+        const probed = if (video_source.isVideoPath(src))
+            video_source.probeVideoAspect(allocator, full)
+        else
+            timeline_mod.readPngAspect(full);
+        if (probed) |asp| {
+            out[i] = asp;
+        } else if (obj.surface) |ov| {
+            if (ov.virtual_resolution) |vr| {
+                out[i] = @as(f32, @floatFromInt(vr[0])) / @max(1.0, @as(f32, @floatFromInt(vr[1])));
+            }
+        }
+    }
+    return out;
+}
+
+fn controlTime(i: usize, duration: f64) f64 {
+    return @min(duration, @as(f64, @floatFromInt(i * CONTROL_BLOCK)) / wav_mod.SAMPLE_RATE_F64);
+}
+
+/// d(camera.distance_m)/dt in m/s: negative pushes in, positive pulls out.
+/// Difference adjacent 750 Hz samples, going one-sided at either edge of a shot.
+fn velocityZ(s: *const stage_mod.Stage, distances: []const f32, i: usize) f32 {
+    const duration = s.meta.duration_sec;
+    const t = controlTime(i, duration);
+    const shot = timeline_mod.shotBoundsAt(s, t);
+    const lo = if (i > 0 and controlTime(i - 1, duration) >= shot.start_sec) i - 1 else i;
+    const hi = if (i + 1 < distances.len and controlTime(i + 1, duration) < shot.end_sec) i + 1 else i;
+    const span = controlTime(hi, duration) - controlTime(lo, duration);
+    if (span <= 1e-7) return 0;
+    return @floatCast((@as(f64, distances[hi]) - distances[lo]) / span);
+}
+
+/// One pose evaluation per referenced object and control tick, shared by all stems.
+const ObjectTrack = struct {
+    id: []const u8 = "",
+    screen_x: []f32 = &.{},
+    distance_m: []f32 = &.{},
+    coc: []f32 = &.{},
+
+    fn channel(self: *ObjectTrack, signal: ObjectSignal) *[]f32 {
+        return switch (signal) {
+            .screen_x => &self.screen_x,
+            .distance_m => &self.distance_m,
+            .coc => &self.coc,
+        };
+    }
+
+    fn freeAll(allocator: std.mem.Allocator, tracks: []ObjectTrack) void {
+        for (tracks) |track| {
+            allocator.free(track.screen_x);
+            allocator.free(track.distance_m);
+            allocator.free(track.coc);
+        }
+        allocator.free(tracks);
+    }
+
+    fn initAll(allocator: std.mem.Allocator, s: *const stage_mod.Stage, n: usize) ![]ObjectTrack {
+        const aud = s.audio orelse return &.{};
+        const stems = aud.stems orelse return &.{};
+        var tracks: []ObjectTrack = &.{};
+        errdefer freeAll(allocator, tracks);
+        for (stems) |stem| {
+            for (stem.rides) |ride| {
+                const src = try RideSource.fromString(ride.from);
+                if (src != .object) continue;
+                const idx = s.findObjectIndex(src.object.id) orelse return error.UnknownRideObject;
+                if (tracks.len == 0) {
+                    tracks = try allocator.alloc(ObjectTrack, s.objects.?.len);
+                    @memset(tracks, .{});
+                }
+                tracks[idx].id = src.object.id;
+                const samples = tracks[idx].channel(src.object.signal);
+                if (samples.len == 0) samples.* = try allocator.alloc(f32, n);
+            }
+        }
+        return tracks;
+    }
+
+    fn sampleAll(tracks: []ObjectTrack, s: *const stage_mod.Stage, frame: timeline_mod.EvaluatedFrame, i: usize) void {
+        const view = camera.lookAtWithRoll(frame.camera_pos, frame.camera_target, frame.roll_deg);
+        const aspect = @as(f64, @floatFromInt(s.meta.resolution[0])) / @as(f64, @floatFromInt(s.meta.resolution[1]));
+        const half_width = aspect * @tan(camera.verticalFovRad(frame.focal_length_mm) * 0.5);
+        for (tracks, s.objects.?) |track, *obj| {
+            if (track.id.len == 0) continue;
+            const center = timeline_mod.evaluateObject(obj, frame.time_sec).pose.position;
+            const delta = camera.sub(center, frame.camera_pos);
+            const depth: f64 = @max(0.05, camera.dot(delta, .{ -view[2], -view[6], -view[10] }));
+            const screen = obj.effectiveSpace() == .screen;
+            if (track.distance_m.len != 0) track.distance_m[i] = @floatCast(depth);
+            if (track.screen_x.len != 0) {
+                // Screen plates are already in NDC and bypass the lens.
+                const x = if (screen) center[0] else camera.dot(delta, .{ view[0], view[4], view[8] }) / (depth * half_width);
+                track.screen_x[i] = @floatCast(std.math.clamp(x, -1.5, 1.5));
+            }
+            if (track.coc.len != 0) {
+                // Match the renderer's thin-lens radius at a fixed 1080p reference height.
+                const f = @as(f64, frame.focal_length_mm) * 0.001;
+                const focus: f64 = frame.focus_distance_m;
+                const denom = @max(0.01, frame.aperture_fstop * @max(0.02, focus - f));
+                const radius = 0.5 * f * f / denom * @abs(depth - focus) / depth * (1080.0 / 0.024);
+                track.coc[i] = if (screen) 0 else @floatCast(@min(radius, s.lens.max_coc_px));
+            }
+        }
+    }
+};
+
+/// Precomputed 750 Hz camera/lens and requested object signals over `[0, duration]`.
 pub const TelemetryTrack = struct {
     n_points: usize,
     camera_speed: []f32,
+    camera_velocity_z: []f32,
     camera_distance_m: []f32,
+    objects: []ObjectTrack,
     focus_distance_m: []f32,
     aperture_fstop: []f32,
     transition_mix: []f32,
@@ -98,11 +265,27 @@ pub const TelemetryTrack = struct {
         total_audio_samples: usize,
         plane_aspect: f32,
     ) !TelemetryTrack {
+        return bakeWithAspects(allocator, s, total_audio_samples, plane_aspect, &.{});
+    }
+
+    /// `object_aspects` makes `lens.focus_distance_m` rides follow the focus plane export draws
+    /// when focus sits on a secondary object (see `timeline.evaluateWithAspects`).
+    pub fn bakeWithAspects(
+        allocator: std.mem.Allocator,
+        s: *const stage_mod.Stage,
+        total_audio_samples: usize,
+        plane_aspect: f32,
+        object_aspects: []const f32,
+    ) !TelemetryTrack {
         const n_blocks = (total_audio_samples + CONTROL_BLOCK - 1) / CONTROL_BLOCK;
         const n_points = n_blocks + 1;
 
         const speed = try allocator.alloc(f32, n_points);
         errdefer allocator.free(speed);
+        const velocity = try allocator.alloc(f32, n_points);
+        errdefer allocator.free(velocity);
+        const objects = try ObjectTrack.initAll(allocator, s, n_points);
+        errdefer ObjectTrack.freeAll(allocator, objects);
         const dist = try allocator.alloc(f32, n_points);
         errdefer allocator.free(dist);
         const focus = try allocator.alloc(f32, n_points);
@@ -113,17 +296,24 @@ pub const TelemetryTrack = struct {
         errdefer allocator.free(mix);
 
         for (0..n_points) |i| {
-            const t = @as(f64, @floatFromInt(i * CONTROL_BLOCK)) / wav_mod.SAMPLE_RATE_F64;
+            const t = controlTime(i, s.meta.duration_sec);
             const tel = timeline_mod.telemetry(s, t, plane_aspect);
             speed[i] = tel.camera_speed;
             dist[i] = tel.camera_distance_m;
             focus[i] = tel.focus_distance_m;
+            if (objects.len > 0 or object_aspects.len > 0) {
+                const frame = timeline_mod.evaluateWithAspects(s, t, 0, plane_aspect, object_aspects);
+                focus[i] = frame.focus_distance_m;
+                if (objects.len > 0) ObjectTrack.sampleAll(objects, s, frame, i);
+            }
             ap[i] = tel.aperture_fstop;
             mix[i] = tel.transition_mix;
         }
+        for (velocity, 0..) |*v, i| v.* = velocityZ(s, dist, i);
 
         const pct = TelemetryPercentiles{
             .camera_speed = try computePercentiles(allocator, speed),
+            .camera_velocity_z = try computePercentiles(allocator, velocity),
             .camera_distance_m = try computePercentiles(allocator, dist),
             .focus_distance_m = try computePercentiles(allocator, focus),
             .aperture_fstop = try computePercentiles(allocator, ap),
@@ -133,6 +323,8 @@ pub const TelemetryTrack = struct {
         return .{
             .n_points = n_points,
             .camera_speed = speed,
+            .camera_velocity_z = velocity,
+            .objects = objects,
             .camera_distance_m = dist,
             .focus_distance_m = focus,
             .aperture_fstop = ap,
@@ -143,6 +335,8 @@ pub const TelemetryTrack = struct {
 
     pub fn deinit(self: *TelemetryTrack, allocator: std.mem.Allocator) void {
         allocator.free(self.camera_speed);
+        allocator.free(self.camera_velocity_z);
+        ObjectTrack.freeAll(allocator, self.objects);
         allocator.free(self.camera_distance_m);
         allocator.free(self.focus_distance_m);
         allocator.free(self.aperture_fstop);
@@ -150,13 +344,21 @@ pub const TelemetryTrack = struct {
         self.n_points = 0;
     }
 
-    pub fn series(self: *const TelemetryTrack, src: RideSource) []const f32 {
+    pub fn series(self: *const TelemetryTrack, src: RideSource) ![]const f32 {
         return switch (src) {
             .camera_speed => self.camera_speed,
+            .camera_velocity_z => self.camera_velocity_z,
             .camera_distance_m => self.camera_distance_m,
             .lens_focus_distance_m => self.focus_distance_m,
             .lens_aperture_fstop => self.aperture_fstop,
             .state_transition_mix => self.transition_mix,
+            .object => |ref| for (self.objects) |*track| {
+                if (std.mem.eql(u8, ref.id, track.id)) {
+                    const values = track.channel(ref.signal).*;
+                    if (values.len == 0) return error.InvalidRideSource;
+                    break values;
+                }
+            } else error.UnknownRideObject,
         };
     }
 };
@@ -222,7 +424,7 @@ pub fn bakeRideForStem(
     const mode_name = spec.effectiveMode();
     const mode = try RideMode.fromString(mode_name);
     const curve = try RideCurve.fromString(spec.curve);
-    const raw = track.series(src);
+    const raw = try track.series(src);
     const values = try allocator.alloc(f32, raw.len);
     errdefer allocator.free(values);
 

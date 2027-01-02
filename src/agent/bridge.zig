@@ -19,7 +19,9 @@ const viewport_mod = kiln.gfx.viewport;
 
 const safe_fs = @import("../project/safe_fs.zig");
 const stage_mod = @import("../project/stage.zig");
+const dolly_gl = @import("../renderer/gl.zig");
 const pipe_mod = @import("../renderer/pipeline.zig");
+const video_source = @import("../renderer/video_source.zig");
 const studio_app = @import("../studio/app.zig");
 const domain = @import("domain.zig");
 
@@ -1350,6 +1352,34 @@ pub const LiveStudioHost = struct {
         };
     }
 
+    // A second RPC can arrive before the first viewport repaint after an object edit.
+    fn currentMedia(self: *LiveStudioHost) ?*const video_source.SceneMediaSet {
+        const vp = &self.app.vp;
+        if (vp.loaded_sources_hash != self.app.session.sources_hash) return null;
+        return if (vp.media) |*m| m else null;
+    }
+
+    /// The window loop reloads media when it repaints, which an occluded or minimized Studio never
+    /// does. Load what the current stage shows so an offscreen still doesn't have to wait for it.
+    fn syncMedia(self: *LiveStudioHost) !void {
+        if (self.currentMedia() != null) return;
+        const vp = &self.app.vp;
+        const session = &self.app.session;
+        // Load first: if a source is missing, the viewport keeps what it had.
+        const next = try video_source.SceneMediaSet.init(
+            vp.allocator,
+            session.project_dir,
+            &session.current,
+            dolly_gl.GlCaps.queryLive(),
+            false,
+        );
+        if (vp.media) |*m| m.deinit(true);
+        vp.media = next;
+        vp.plane_aspect = next.planeAspect();
+        vp.loaded_revision = session.revision;
+        vp.loaded_sources_hash = session.sources_hash;
+    }
+
     fn handleDollyOp(self: *LiveStudioHost, op: []const u8, args: ?std.json.ObjectMap, writer: *std.Io.Writer) !void {
         if (std.mem.eql(u8, op, "dolly_get_stage")) {
             try domain.writeGetStageJson(&self.app.session, writer);
@@ -1411,7 +1441,7 @@ pub const LiveStudioHost = struct {
             }
 
             const loupe_state = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 req_mode,
@@ -1419,6 +1449,7 @@ pub const LiveStudioHost = struct {
                 rendered_png,
                 render_ms,
                 null,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1440,7 +1471,7 @@ pub const LiveStudioHost = struct {
             self.app.vp.playing = false;
             self.app.seek(target_t);
             const loupe_state = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
@@ -1448,6 +1479,7 @@ pub const LiveStudioHost = struct {
                 null,
                 0.0,
                 null,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1503,7 +1535,7 @@ pub const LiveStudioHost = struct {
             }
             self.app.ui_dirty = true;
             const final_loupe = self.liveLoupeState();
-            try domain.writeTelemetryJsonFull(
+            try domain.writeTelemetryWithMedia(
                 &self.app.session,
                 self.app.vp.playhead_sec,
                 self.app.vp.mode,
@@ -1511,6 +1543,7 @@ pub const LiveStudioHost = struct {
                 null,
                 0.0,
                 res.warning,
+                self.currentMedia(),
                 writer,
             );
             return;
@@ -1585,7 +1618,8 @@ pub const LiveStudioHost = struct {
         dof_taps: u32,
         png_path: []const u8,
     ) !void {
-        if (!self.app.vp.pipeline_ready or self.app.vp.media == null) return error.LiveGpuNotReady;
+        if (!self.app.vp.pipeline_ready) return error.LiveGpuNotReady;
+        try self.syncMedia();
         const prev_w = self.app.vp.pipeline.width;
         const prev_h = self.app.vp.pipeline.height;
         const resized = prev_w != w or prev_h != h;
@@ -1601,7 +1635,7 @@ pub const LiveStudioHost = struct {
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
         }
 
-        const eval = self.app.vp.currentEval();
+        const eval = domain.evalWithMedia(&self.app.session, self.app.vp.playhead_sec, self.currentMedia());
         if (self.app.vp.media) |*m| {
             try m.updateForEval(&self.app.session.current, &eval);
         }

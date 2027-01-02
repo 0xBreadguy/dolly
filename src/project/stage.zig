@@ -4,7 +4,49 @@ const safe_fs = @import("safe_fs.zig");
 pub const SCHEMA_VERSION = "0.1";
 pub const SCHEMA_VERSION_V2 = "0.2";
 pub const SCHEMA_VERSION_V3 = "0.3";
+pub const SCHEMA_VERSION_V4 = "0.4";
 pub const MAX_OBJECTS: usize = 256;
+
+/// Upper bound for `UiState.rate` (clip playback speed multiplier).
+pub const MAX_STATE_RATE: f64 = 16.0;
+/// Objects at or below this opacity are not drawn at all (no color, coverage or depth).
+pub const MIN_VISIBLE_OPACITY: f32 = 0.0005;
+/// Per-object `exposure_ev` is limited to +/- this many stops.
+pub const MAX_OBJECT_EXPOSURE_EV: f32 = 8.0;
+/// Upper bound for `HitSource.sync_ms`.
+pub const MAX_HIT_SYNC_MS: f32 = 1500.0;
+/// Whole-texture `uv_rect` (`[u0, v0, u1, v1]`, `v = 0` at the top).
+pub const FULL_UV_RECT: [4]f32 = .{ 0.0, 0.0, 1.0, 1.0 };
+
+pub fn isFullUvRect(r: [4]f32) bool {
+    return r[0] == 0.0 and r[1] == 0.0 and r[2] == 1.0 and r[3] == 1.0;
+}
+
+/// Width/height of a panel showing `uv_rect` of a texture with aspect `tex_aspect`.
+/// Returns `tex_aspect` bit-exactly for the full rectangle.
+pub fn croppedAspect(tex_aspect: f32, uv_rect: [4]f32) f32 {
+    if (isFullUvRect(uv_rect)) return tex_aspect;
+    return tex_aspect * ((uv_rect[2] - uv_rect[0]) / (uv_rect[3] - uv_rect[1]));
+}
+
+/// Where an object lives: in the 3D scene, or as a flat plate composited over the graded film.
+pub const ObjectSpace = enum {
+    world,
+    screen,
+
+    pub fn fromString(s: []const u8) !ObjectSpace {
+        if (std.mem.eql(u8, s, "world")) return .world;
+        if (std.mem.eql(u8, s, "screen")) return .screen;
+        return error.InvalidObjectSpace;
+    }
+
+    pub fn toString(self: ObjectSpace) []const u8 {
+        return switch (self) {
+            .world => "world",
+            .screen => "screen",
+        };
+    }
+};
 
 pub const AlphaMode = enum {
     opaque_mode,
@@ -66,6 +108,20 @@ pub const SubpixelLayout = enum(u32) {
             .bgr_stripe => "bgr_stripe",
             .oled_stripe => "oled_stripe",
         };
+    }
+};
+
+/// v0.4: what `FilmSettings.bloom_radius` is measured in.
+pub const BloomScaleMode = enum {
+    /// Bloom texels, so the glow covers a smaller share of a taller frame.
+    texel,
+    /// 1080p-equivalent texels, so the glow covers the same share of the frame at every size.
+    physical,
+
+    pub fn fromString(s: []const u8) !BloomScaleMode {
+        if (std.mem.eql(u8, s, "texel")) return .texel;
+        if (std.mem.eql(u8, s, "physical")) return .physical;
+        return error.InvalidBloomScaleMode;
     }
 };
 
@@ -249,6 +305,51 @@ pub const Meta = struct {
     seed: u32 = 1337,
 };
 
+/// v0.4: most softboxes in `StageSettings.lights`.
+pub const MAX_STUDIO_LIGHTS: usize = 4;
+/// v0.4: most panels that cast analytic shadows when `StageSettings.cast_shadows` is on.
+pub const MAX_SHADOW_CASTERS: usize = 8;
+/// v0.4: panels at or below this opacity cast no shadow.
+pub const MIN_CASTER_OPACITY: f32 = 0.01;
+/// v0.4: upper bound of `StageSettings.screen_bounce`.
+pub const MAX_SCREEN_BOUNCE: f32 = 2.0;
+
+/// v0.4: upper bound of `thickness_mm`.
+pub const MAX_THICKNESS_MM: f32 = 50.0;
+/// v0.4: upper bound of `glass_depth_mm`.
+pub const MAX_GLASS_DEPTH_MM: f32 = 15.0;
+
+fn validateSlab(thickness_mm: ?f32, glass_depth_mm: ?f32) !void {
+    if (thickness_mm) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (v < 0.0 or v > MAX_THICKNESS_MM) return error.InvalidThickness;
+    }
+    if (glass_depth_mm) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (v < 0.0 or v > MAX_GLASS_DEPTH_MM) return error.InvalidGlassDepth;
+    }
+}
+
+/// True for a relative path that names something below the project directory: no root, drive,
+/// backslash, query or `..` segment.
+pub fn isProjectRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.findAny(u8, path, ":\\?\x00") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
+/// v0.4: one rectangular softbox of the studio light rig. Defaults match the `light_pool_*` key.
+pub const StudioLight = struct {
+    position: [3]f32 = .{ 0.12, 0.45, 0.85 },
+    spread: [2]f32 = .{ 0.80, 0.50 },
+    /// Counter-clockwise turn of the softbox in its own XY plane, so a narrow `spread` becomes a
+    /// diagonal strip light.
+    roll_deg: f32 = 0.0,
+    color: [3]f32 = .{ 1.0, 0.97, 0.93 },
+    intensity: f32 = 0.50,
+};
+
 pub const StageSettings = struct {
     background_mode: []const u8 = "cyclorama",
     background_color: [3]f32 = .{ 0.01, 0.01, 0.012 },
@@ -257,6 +358,53 @@ pub const StageSettings = struct {
     plane_width_m: f32 = 1.6,
     corner_radius_px: f32 = 24.0,
     bezel_mm: f32 = 6.0,
+    /// v0.4: world-space objects shadow the cyclorama and each other (multi-object stages only).
+    cast_shadows: ?bool = null,
+    /// v0.4: 1 to `MAX_STUDIO_LIGHTS` softboxes that replace the `surface.light_pool_*` key light.
+    /// The first one is the primary light, which casts the shadows.
+    lights: ?[]const StudioLight = null,
+    /// v0.4: how strongly the primary panel's picture glows on the cyclorama, `0` (off) to `2`.
+    screen_bounce: ?f32 = null,
+    /// v0.4: how deep the panel's metal edge goes behind its face, `0` (flat, the default) to `50`.
+    /// Shaped panels (`alpha_mode` or `mask`) stay flat, and so does any panel seen from behind.
+    thickness_mm: ?f32 = null,
+    /// v0.4: cover glass between the panel's face and its pixels, `0` (none, the default) to `15`.
+    /// Off on shaped panels.
+    glass_depth_mm: ?f32 = null,
+
+    /// `thickness_mm` of the single root panel.
+    pub fn effectiveThicknessMm(self: StageSettings, surface: SurfaceSettings) f32 {
+        return if (surface.isShaped()) 0.0 else self.thickness_mm orelse 0.0;
+    }
+
+    /// `glass_depth_mm` of the single root panel.
+    pub fn effectiveGlassDepthMm(self: StageSettings, surface: SurfaceSettings) f32 {
+        return if (surface.isShaped()) 0.0 else self.glass_depth_mm orelse 0.0;
+    }
+
+    pub fn effectiveScreenBounce(self: StageSettings) f32 {
+        const v = self.screen_bounce orelse return 0.0;
+        return if (v > 0.0001) v else 0.0;
+    }
+
+    fn validateLighting(self: *const StageSettings) !void {
+        if (self.screen_bounce) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (v < 0.0 or v > MAX_SCREEN_BOUNCE) return error.InvalidScreenBounce;
+        }
+        const lights = self.lights orelse return;
+        if (lights.len == 0) return error.EmptyLights;
+        if (lights.len > MAX_STUDIO_LIGHTS) return error.TooManyLights;
+        for (lights) |*l| {
+            if (!Stage.isFiniteVec3(l.position) or !Stage.isFiniteVec2(l.spread) or
+                !std.math.isFinite(l.roll_deg) or !Stage.isFiniteVec3(l.color) or !std.math.isFinite(l.intensity))
+            {
+                return error.NonFiniteParameter;
+            }
+            if (l.spread[0] <= 0.0 or l.spread[1] <= 0.0) return error.InvalidLightSpread;
+            if (l.intensity < 0.0) return error.InvalidLightIntensity;
+        }
+    }
 };
 
 pub const OverscanSpec = union(enum) {
@@ -328,6 +476,9 @@ pub const LensSettings = struct {
     aperture_fstop: f32 = 1.8,
     focus_distance_m: f32 = 0.72,
     focus_point_uv: ?[2]f32 = null,
+    /// v0.4: `StageObject.id` that `focus_point_uv` is measured on (default: the primary plane).
+    /// Without a `focus_point_uv`, focus tracks the object's centre.
+    focus_object: ?[]const u8 = null,
     max_coc_px: f32 = 46.0,
     /// Optional render overscan margin in 1080p height-scaled pixels (`0..96`) or `"auto"`
     /// (matches `max_coc_px * (1 + |axial_ca|)`). Omitted when unset/0 so default stages
@@ -363,6 +514,8 @@ pub const SurfaceSettings = struct {
     light_pool_pos: [3]f32 = .{ 0.12, 0.45, 0.85 },
     light_pool_spread: [2]f32 = .{ 0.80, 0.50 },
     light_pool_color: [3]f32 = .{ 1.0, 0.97, 0.93 },
+    /// v0.4: counter-clockwise turn of the key softbox (see `StudioLight.roll_deg`).
+    light_pool_roll_deg: ?f32 = null,
     /// Optional shaped-object coverage mode (`"opaque"` when omitted, or `"texture_alpha"`).
     /// Kept optional so untouched v0.1/v0.2 stages stay byte-identical when re-serialized.
     alpha_mode: ?[]const u8 = null,
@@ -394,6 +547,34 @@ pub const FilmSettings = struct {
     axial_ca: f32 = 0.06,
     shutter_angle_deg: ?f32 = null,
     shutter_samples: ?u32 = null,
+    /// v0.4: `"texel"` (default) or `"physical"`; see `BloomScaleMode`.
+    bloom_scale_mode: ?[]const u8 = null,
+    /// v0.4: project-relative Adobe `.cube` 3D LUT applied to the graded sRGB picture, before grain
+    /// and screen plates.
+    lut_path: ?[]const u8 = null,
+    /// v0.4: blend between the ungraded (`0`) and the LUT-graded picture (`1`, the default).
+    lut_strength: ?f32 = null,
+
+    pub fn effectiveBloomScaleMode(self: FilmSettings) BloomScaleMode {
+        return BloomScaleMode.fromString(self.bloom_scale_mode orelse return .texel) catch .texel;
+    }
+
+    /// `0` without a `lut_path`.
+    pub fn effectiveLutStrength(self: FilmSettings) f32 {
+        if (self.lut_path == null) return 0.0;
+        return std.math.clamp(self.lut_strength orelse 1.0, 0.0, 1.0);
+    }
+
+    fn validateV4(self: *const FilmSettings) !void {
+        if (self.bloom_scale_mode) |m| _ = try BloomScaleMode.fromString(m);
+        if (self.lut_path) |p| {
+            if (!isProjectRelativePath(p)) return error.InvalidLutPath;
+        }
+        if (self.lut_strength) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (v < 0.0 or v > 1.0) return error.InvalidLutStrength;
+        }
+    }
 
     pub const DEFAULT_SHUTTER_SAMPLES: u32 = 8;
     pub const MAX_SHUTTER_SAMPLES: u32 = 16;
@@ -420,6 +601,18 @@ pub const UiState = struct {
     t_sec: f64,
     source: []const u8,
     transition: Transition = .{},
+    /// v0.4: clip time (seconds) shown when the state starts. Ignored for still images.
+    in_sec: ?f64 = null,
+    /// v0.4: clip playback speed multiplier. Ignored for still images.
+    rate: ?f64 = null,
+
+    pub fn effectiveInSec(self: UiState) f64 {
+        return self.in_sec orelse 0.0;
+    }
+
+    pub fn effectiveRate(self: UiState) f64 {
+        return self.rate orelse 1.0;
+    }
 };
 
 pub const CameraPose = struct {
@@ -427,11 +620,41 @@ pub const CameraPose = struct {
     target: [3]f32,
     roll_deg: f32 = 0.0,
     fov_deg: ?f32 = null,
+    /// v0.4: `true` orbits into this keyframe: the camera swings around the moving target by the
+    /// shortest angle instead of cutting straight across. Ignored on `hold` cuts.
+    arc: ?bool = null,
 };
 
 pub const KeyframeOverrides = struct {
     focus_distance_m: ?f32 = null,
     focus_point_uv: ?[2]f32 = null,
+    aperture_fstop: ?f32 = null,
+    exposure_ev: ?f32 = null,
+    light_pool_intensity: ?f32 = null,
+    light_pool_pos: ?[3]f32 = null,
+    background_color: ?[3]f32 = null,
+    cyclorama_inner: ?[3]f32 = null,
+    cyclorama_outer: ?[3]f32 = null,
+    bloom_intensity: ?f32 = null,
+    subpixel_strength: ?f32 = null,
+    glass_reflectivity: ?f32 = null,
+    chromatic_aberration: ?f32 = null,
+    axial_ca: ?f32 = null,
+    /// v0.4: racks focus onto this `StageObject.id`; carried forward like `focus_point_uv`.
+    focus_object: ?[]const u8 = null,
+};
+
+/// Fields a `NamedLook` shares with `KeyframeOverrides` (same names and types in both).
+const LOOK_FIELDS = .{
+    "aperture_fstop",    "exposure_ev",        "light_pool_intensity", "light_pool_pos",
+    "background_color",  "cyclorama_inner",    "cyclorama_outer",      "bloom_intensity",
+    "subpixel_strength", "glass_reflectivity", "chromatic_aberration", "axial_ca",
+};
+
+/// v0.4: a reusable grade/lighting preset that keyframes reference by id (`Keyframe.look`).
+/// Layering: base stage settings, then the named look, then the keyframe's own `overrides`.
+pub const NamedLook = struct {
+    id: []const u8,
     aperture_fstop: ?f32 = null,
     exposure_ev: ?f32 = null,
     light_pool_intensity: ?f32 = null,
@@ -453,6 +676,8 @@ pub const Keyframe = struct {
     bezier: ?[4]f32 = null,
     camera: CameraPose,
     overrides: ?KeyframeOverrides = null,
+    /// v0.4: id of a `Stage.looks` entry applied underneath `overrides`.
+    look: ?[]const u8 = null,
 };
 
 pub const ObjectPose = struct {
@@ -460,6 +685,13 @@ pub const ObjectPose = struct {
     /// Right-handed Euler angles in degrees `[rx, ry, rz]` (pitch X, yaw Y, roll Z),
     /// composed as `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)`.
     rotation_deg: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    /// v0.4: sub-rectangle `[u0, v0, u1, v1]` of the source shown on the panel.
+    uv_rect: ?[4]f32 = null,
+    /// v0.4: surface coverage multiplier in `[0, 1]`.
+    opacity: ?f32 = null,
+    /// v0.4: brightness of the panel's own light in stops, `[-8, 8]`. Glass reflections and the
+    /// bezel keep their level. World-space objects only.
+    exposure_ev: ?f32 = null,
 };
 
 pub const ObjectKeyframe = struct {
@@ -495,12 +727,34 @@ pub const StageObject = struct {
     states: []const UiState = &.{},
     keyframes: []const ObjectKeyframe = &.{},
     surface: ?ObjectSurfaceOverrides = null,
+    /// v0.4: default crop `[u0, v0, u1, v1]` when neither a keyframe nor `pose` sets one.
+    uv_rect: ?[4]f32 = null,
+    /// v0.4: default opacity when neither a keyframe nor `pose` sets one.
+    opacity: ?f32 = null,
+    /// v0.4: default panel exposure when neither a keyframe nor `pose` sets one.
+    exposure_ev: ?f32 = null,
+    /// v0.4: overrides `stage.thickness_mm`. World-space, unshaped objects only.
+    thickness_mm: ?f32 = null,
+    /// v0.4: overrides `stage.glass_depth_mm`. World-space, unshaped objects only.
+    glass_depth_mm: ?f32 = null,
+    /// v0.4: `"world"` (default) or `"screen"`. Screen plates skip the 3D passes, DoF, bloom and
+    /// grade: `pose.position` is `[cx, cy, z_order]` in viewport units (`0,0` centre, `+x` right,
+    /// `+y` up, `1.0` = half the viewport), `plane_width_m` is a fraction of the viewport width
+    /// (default `1.0`), and `pose.rotation_deg[2]` is a 2D roll.
+    space: ?[]const u8 = null,
 
+    pub fn effectiveSpace(self: *const StageObject) ObjectSpace {
+        const sp = self.space orelse return .world;
+        return ObjectSpace.fromString(sp) catch .world;
+    }
+
+    /// Screen plates default to `texture_alpha` so an RGBA overlay works without extra settings.
     pub fn effectiveAlphaMode(self: *const StageObject, base_surface: SurfaceSettings) AlphaMode {
         if (self.alpha_mode) |m| return AlphaMode.fromString(m) catch .opaque_mode;
         if (self.surface) |ov| {
             if (ov.alpha_mode) |m| return AlphaMode.fromString(m) catch .opaque_mode;
         }
+        if (self.effectiveSpace() == .screen) return .texture_alpha;
         return base_surface.effectiveAlphaMode();
     }
 
@@ -509,6 +763,8 @@ pub const StageObject = struct {
         if (self.surface) |ov| {
             if (ov.mask) |m| return m;
         }
+        // `surface.mask` cuts out the 3D panel; it never applies to screen plates.
+        if (self.effectiveSpace() == .screen) return null;
         return base_surface.mask;
     }
 
@@ -517,14 +773,17 @@ pub const StageObject = struct {
     }
 
     pub fn effectivePlaneWidth(self: *const StageObject, base_stage: StageSettings) f32 {
-        return self.plane_width_m orelse base_stage.plane_width_m;
+        return self.plane_width_m orelse switch (self.effectiveSpace()) {
+            .world => base_stage.plane_width_m,
+            .screen => 1.0,
+        };
     }
 
-    /// Shaped objects default to `0` corner radius unless explicitly specified on the object,
-    /// so logos/glyphs aren't forced into a rounded rectangle.
+    /// Shaped objects and screen plates default to `0` corner radius unless explicitly specified
+    /// on the object, so logos/glyphs aren't forced into a rounded rectangle.
     pub fn effectiveCornerRadiusPx(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
         if (self.corner_radius_px) |cr| return cr;
-        if (self.isShaped(base_surface)) return 0.0;
+        if (self.isShaped(base_surface) or self.effectiveSpace() == .screen) return 0.0;
         return base_stage.corner_radius_px;
     }
 
@@ -533,6 +792,20 @@ pub const StageObject = struct {
         if (self.bezel_mm) |bz| return bz;
         if (self.isShaped(base_surface)) return 0.0;
         return base_stage.bezel_mm;
+    }
+
+    fn canBeSlab(self: *const StageObject, base_surface: SurfaceSettings) bool {
+        return self.effectiveSpace() == .world and !self.isShaped(base_surface);
+    }
+
+    pub fn effectiveThicknessMm(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (!self.canBeSlab(base_surface)) return 0.0;
+        return self.thickness_mm orelse base_stage.thickness_mm orelse 0.0;
+    }
+
+    pub fn effectiveGlassDepthMm(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (!self.canBeSlab(base_surface)) return 0.0;
+        return self.glass_depth_mm orelse base_stage.glass_depth_mm orelse 0.0;
     }
 
     pub fn effectiveSurface(self: *const StageObject, base: SurfaceSettings) SurfaceSettings {
@@ -597,11 +870,18 @@ pub const HitSource = struct {
     pitch_end_hz: f32 = 180.0,
     /// Optional deterministic seeded per-hit variation; omitted when null so existing stages stay byte-identical.
     variation: ?HitVariation = null,
+    /// v0.4: starts each hit this many milliseconds early (`[0, 1500]`) so a riser or reverse swell
+    /// peaks on its trigger. A hit that would start before the film starts at sample 0 instead.
+    /// Reported hit times stay on the trigger.
+    sync_ms: ?f32 = null,
 };
 
 pub const ToneSource = struct {
     wave: []const u8 = "saw",
     notes: []const []const u8 = &.{"A1"},
+    /// v0.4: one target per entry of `notes`. Each voice glides from `notes[i]` to `end_notes[i]`
+    /// over the tone's length, evenly in pitch.
+    end_notes: ?[]const []const u8 = null,
     detune_cents: f32 = 6.0,
     start_sec: f64 = 0.0,
     end_sec: ?f64 = null,
@@ -735,6 +1015,49 @@ pub const Cue = struct {
     expect: ?CueExpect = null,
 };
 
+/// One element captured as its own layer by `dolly capture` / `dolly retake`.
+pub const CaptureLayerSpec = struct {
+    id: []const u8,
+    selector: []const u8,
+    z_lift_m: f32 = 0.06,
+    /// `"crop"` (sub-rectangle of the page) or `"rgba"` (isolated transparent capture).
+    mode: ?[]const u8 = null,
+};
+
+/// v0.4: how the stage's media was captured, so `dolly retake` can repeat it.
+/// Holds recipe settings only. Never add cookies, tokens, headers or storage-state contents here:
+/// `stage.json` is committed to git. Validation rejects URLs with embedded credentials.
+pub const CaptureSpec = struct {
+    url: []const u8,
+    script: ?[]const u8 = null,
+    clip_id: ?[]const u8 = null,
+    width: u32 = 1280,
+    height: u32 = 720,
+    scale: u32 = 3,
+    wait_ms: ?u32 = null,
+    fps: ?u32 = null,
+    cursor: bool = false,
+    foley: bool = false,
+    clock: []const u8 = "virtual",
+    clip_codec: []const u8 = "png",
+    use_gpu: bool = false,
+    color_scheme: ?[]const u8 = null,
+    locale: ?[]const u8 = null,
+    timezone: ?[]const u8 = null,
+    transparent: bool = false,
+    layers: ?[]const CaptureLayerSpec = null,
+};
+
+/// v0.4: a named region of captured UI (usually a DOM element's box) in source texture UVs.
+pub const StageAnchor = struct {
+    id: []const u8,
+    object_id: ?[]const u8 = null,
+    selector: ?[]const u8 = null,
+    /// `[u0, v0, u1, v1]` in `[0, 1]`, `v = 0` at the top.
+    uv_bounds: [4]f32,
+    t_sec: ?f64 = null,
+};
+
 pub const Stage = struct {
     schema_version: []const u8 = SCHEMA_VERSION,
     meta: Meta = .{},
@@ -749,6 +1072,37 @@ pub const Stage = struct {
     keyframes: []const Keyframe = &.{},
     audio: ?AudioSpec = null,
     cues: []const Cue = &.{},
+    /// Optional v0.4 sections. Like `objects`, omitted from older stages on re-serialization.
+    looks: ?[]const NamedLook = null,
+    capture: ?CaptureSpec = null,
+    anchors: ?[]const StageAnchor = null,
+
+    pub fn findObjectIndex(self: *const Stage, id: []const u8) ?usize {
+        const objs = self.objects orelse return null;
+        for (objs, 0..) |*obj, i| {
+            if (std.mem.eql(u8, obj.id, id)) return i;
+        }
+        return null;
+    }
+
+    pub fn findLook(self: *const Stage, id: []const u8) ?*const NamedLook {
+        const looks = self.looks orelse return null;
+        for (looks) |*lk| {
+            if (std.mem.eql(u8, lk.id, id)) return lk;
+        }
+        return null;
+    }
+
+    /// The keyframe's `overrides` with every unset look field filled from its named look.
+    /// Returns plain `overrides` when the keyframe references no look.
+    pub fn effectiveOverrides(self: *const Stage, kf: *const Keyframe) KeyframeOverrides {
+        var ov = kf.overrides orelse KeyframeOverrides{};
+        const look = self.findLook(kf.look orelse return ov) orelse return ov;
+        inline for (LOOK_FIELDS) |name| {
+            if (@field(ov, name) == null) @field(ov, name) = @field(look, name);
+        }
+        return ov;
+    }
 
     pub fn hasObjects(self: *const Stage) bool {
         return if (self.objects) |objs| objs.len > 0 else false;
@@ -765,6 +1119,7 @@ pub const Stage = struct {
     }
 
     fn schemaVersionRank(v: []const u8) u8 {
+        if (std.mem.eql(u8, v, SCHEMA_VERSION_V4)) return 4;
         if (std.mem.eql(u8, v, SCHEMA_VERSION_V3)) return 3;
         if (std.mem.eql(u8, v, SCHEMA_VERSION_V2)) return 2;
         return 1;
@@ -794,10 +1149,135 @@ pub const Stage = struct {
         return if (v) |x| std.math.isFinite(x) else true;
     }
 
+    fn validateUvRect(r: [4]f32) !void {
+        for (r) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (v < 0.0 or v > 1.0) return error.InvalidUvRect;
+        }
+        if (r[2] <= r[0] or r[3] <= r[1]) return error.InvalidUvRect;
+    }
+
+    fn validateCropAndOpacity(uv_rect: ?[4]f32, opacity: ?f32) !void {
+        if (uv_rect) |r| try validateUvRect(r);
+        if (opacity) |o| {
+            if (!std.math.isFinite(o)) return error.NonFiniteParameter;
+            if (o < 0.0 or o > 1.0) return error.InvalidOpacity;
+        }
+    }
+
+    fn validateObjectExposure(ev: ?f32) !void {
+        const v = ev orelse return;
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (@abs(v) > MAX_OBJECT_EXPOSURE_EV) return error.InvalidObjectExposure;
+    }
+
+    /// Strict scientific pitch notation: `A`-`G`, optional `#`/`b`, octave `-1`..`9`, MIDI 0..127.
+    /// (`audio/sources.parseNoteHz` maps anything it can't read to 55 Hz.)
+    pub fn isValidNote(note: []const u8) bool {
+        if (note.len < 2) return false;
+        const semi: i32 = switch (std.ascii.toUpper(note[0])) {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            'B' => 11,
+            else => return false,
+        };
+        const acc: i32 = switch (note[1]) {
+            '#' => 1,
+            'b' => -1,
+            else => 0,
+        };
+        const oct = note[if (acc == 0) 1 else 2..];
+        const octave: i32 = if (std.mem.eql(u8, oct, "-1"))
+            -1
+        else if (oct.len == 1 and std.ascii.isDigit(oct[0]))
+            oct[0] - '0'
+        else
+            return false;
+        const midi = (octave + 1) * 12 + semi + acc;
+        return midi >= 0 and midi <= 127;
+    }
+
+    fn validateStates(states: []const UiState) !void {
+        for (states, 0..) |st, i| {
+            _ = try TransitionKind.fromString(st.transition.type);
+            if (!std.math.isFinite(st.transition.duration_sec) or st.transition.duration_sec < 0.0) return error.NonFiniteParameter;
+            if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
+            if (i > 0 and st.t_sec < states[i - 1].t_sec) return error.UnsortedStates;
+            if (!isFiniteOptF64(st.in_sec) or !isFiniteOptF64(st.rate)) return error.NonFiniteParameter;
+            if (st.in_sec) |v| if (v < 0.0) return error.InvalidStateInSec;
+            if (st.rate) |v| if (v <= 0.0 or v > MAX_STATE_RATE) return error.InvalidStateRate;
+        }
+    }
+
+    /// Focus needs a depth, so it can only target an object in the 3D scene.
+    fn validateFocusObject(self: *const Stage, focus_object: ?[]const u8) !void {
+        const id = focus_object orelse return;
+        const idx = self.findObjectIndex(id) orelse return error.UnknownFocusObject;
+        if (self.objects.?[idx].effectiveSpace() == .screen) return error.FocusObjectIsScreenSpace;
+    }
+
+    /// Shared finite check for `NamedLook` and the same fields of `KeyframeOverrides`.
+    fn validateLookFields(v: anytype) !void {
+        inline for (LOOK_FIELDS) |name| {
+            if (@field(v, name)) |val| {
+                const ok = if (@TypeOf(val) == [3]f32) isFiniteVec3(val) else std.math.isFinite(val);
+                if (!ok) return error.NonFiniteParameter;
+            }
+        }
+    }
+
+    fn validateCapture(cap: *const CaptureSpec) !void {
+        if (cap.url.len == 0) return error.InvalidCaptureUrl;
+        // `scheme://user:pass@host` would commit a credential to git.
+        if (std.mem.find(u8, cap.url, "://")) |sep| {
+            const rest = cap.url[sep + 3 ..];
+            const end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+            if (std.mem.findScalar(u8, rest[0..end], '@') != null) return error.CaptureUrlHasCredentials;
+        }
+        if (cap.width == 0 or cap.height == 0) return error.InvalidCaptureSize;
+        if (cap.fps) |f| _ = try validateFps(f);
+        if (!std.mem.eql(u8, cap.clock, "virtual") and !std.mem.eql(u8, cap.clock, "realtime")) return error.InvalidClock;
+        if (!std.mem.eql(u8, cap.clip_codec, "png") and !std.mem.eql(u8, cap.clip_codec, "libx264rgb")) return error.InvalidClipCodec;
+        if (cap.layers) |layers| {
+            for (layers, 0..) |*ly, i| {
+                if (ly.id.len == 0) return error.EmptyCaptureLayerId;
+                if (ly.selector.len == 0) return error.EmptyCaptureLayerSelector;
+                for (layers[0..i]) |*prev| {
+                    if (std.mem.eql(u8, prev.id, ly.id)) return error.DuplicateCaptureLayerId;
+                }
+                if (!std.math.isFinite(ly.z_lift_m)) return error.NonFiniteParameter;
+                if (ly.mode) |m| {
+                    if (!std.mem.eql(u8, m, "crop") and !std.mem.eql(u8, m, "rgba")) return error.InvalidCaptureLayerMode;
+                }
+            }
+        }
+    }
+
+    fn validateAnchors(self: *const Stage, anchors: []const StageAnchor) !void {
+        for (anchors, 0..) |*an, i| {
+            if (an.id.len == 0) return error.EmptyAnchorId;
+            for (anchors[0..i]) |*prev| {
+                if (std.mem.eql(u8, prev.id, an.id)) return error.DuplicateAnchorId;
+            }
+            if (an.object_id) |oid| {
+                if (self.findObjectIndex(oid) == null) return error.UnknownAnchorObject;
+            }
+            try validateUvRect(an.uv_bounds);
+            if (an.t_sec) |t| {
+                if (!std.math.isFinite(t) or t < 0.0) return error.NegativeTimestamp;
+            }
+        }
+    }
+
     pub fn validate(self: *const Stage) !void {
         if (!std.mem.eql(u8, self.schema_version, SCHEMA_VERSION) and
             !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V2) and
-            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V3))
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V3) and
+            !std.mem.eql(u8, self.schema_version, SCHEMA_VERSION_V4))
         {
             return error.UnsupportedSchemaVersion;
         }
@@ -825,9 +1305,12 @@ pub const Stage = struct {
         {
             return error.NonFiniteParameter;
         }
-        if (!isFiniteOptF32(self.film.shutter_angle_deg)) {
+        if (!isFiniteOptF32(self.film.shutter_angle_deg) or !isFiniteOptF32(self.surface.light_pool_roll_deg)) {
             return error.NonFiniteParameter;
         }
+        try self.stage.validateLighting();
+        try validateSlab(self.stage.thickness_mm, self.stage.glass_depth_mm);
+        try self.film.validateV4();
         if (self.film.shutter_angle_deg) |angle| {
             if (angle < 0.0 or angle > 360.0) return error.InvalidShutterAngle;
         }
@@ -869,6 +1352,12 @@ pub const Stage = struct {
                 if (obj.bezel_mm) |bz| {
                     if (!std.math.isFinite(bz) or bz < 0.0) return error.NonFiniteParameter;
                 }
+                try validateSlab(obj.thickness_mm, obj.glass_depth_mm);
+                if (obj.space) |sp| _ = try ObjectSpace.fromString(sp);
+                try validateCropAndOpacity(obj.uv_rect, obj.opacity);
+                try validateCropAndOpacity(obj.pose.uv_rect, obj.pose.opacity);
+                try validateObjectExposure(obj.exposure_ev);
+                try validateObjectExposure(obj.pose.exposure_ev);
                 if (obj.alpha_mode) |am| _ = try AlphaMode.fromString(am);
                 if (obj.mask) |m| {
                     if (m.len == 0) return error.InvalidMaskPath;
@@ -890,12 +1379,7 @@ pub const Stage = struct {
                     }
                 }
                 if (obj.states.len == 0) return error.NoStates;
-                for (obj.states, 0..) |st, si| {
-                    _ = try TransitionKind.fromString(st.transition.type);
-                    if (!std.math.isFinite(st.transition.duration_sec) or st.transition.duration_sec < 0.0) return error.NonFiniteParameter;
-                    if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
-                    if (si > 0 and st.t_sec < obj.states[si - 1].t_sec) return error.UnsortedStates;
-                }
+                try validateStates(obj.states);
                 for (obj.keyframes, 0..) |okf, ki| {
                     if (okf.id.len == 0) return error.EmptyKeyframeId;
                     for (obj.keyframes[0..ki]) |prev_kf| {
@@ -907,6 +1391,8 @@ pub const Stage = struct {
                     if (!isFiniteVec3(okf.pose.position) or !isFiniteVec3(okf.pose.rotation_deg)) {
                         return error.NonFiniteParameter;
                     }
+                    try validateCropAndOpacity(okf.pose.uv_rect, okf.pose.opacity);
+                    try validateObjectExposure(okf.pose.exposure_ev);
                     if (okf.bezier) |bz| {
                         for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
                     }
@@ -916,12 +1402,19 @@ pub const Stage = struct {
             return error.NoStates;
         }
         if (self.keyframes.len == 0) return error.NoKeyframes;
-        for (self.states, 0..) |st, i| {
-            _ = try TransitionKind.fromString(st.transition.type);
-            if (!std.math.isFinite(st.transition.duration_sec) or st.transition.duration_sec < 0.0) return error.NonFiniteParameter;
-            if (!std.math.isFinite(st.t_sec) or st.t_sec < 0.0) return error.NegativeTimestamp;
-            if (i > 0 and st.t_sec < self.states[i - 1].t_sec) return error.UnsortedStates;
+        try validateStates(self.states);
+        try self.validateFocusObject(self.lens.focus_object);
+        if (self.looks) |looks| {
+            for (looks, 0..) |*lk, i| {
+                if (lk.id.len == 0) return error.EmptyLookId;
+                for (looks[0..i]) |*prev| {
+                    if (std.mem.eql(u8, prev.id, lk.id)) return error.DuplicateLookId;
+                }
+                try validateLookFields(lk);
+            }
         }
+        if (self.capture) |*cap| try validateCapture(cap);
+        if (self.anchors) |anchors| try self.validateAnchors(anchors);
         for (self.keyframes, 0..) |kf, i| {
             const ease_kind = try EasingKind.fromString(kf.easing);
             if (!std.math.isFinite(kf.t_sec) or kf.t_sec < 0.0) return error.NegativeTimestamp;
@@ -935,20 +1428,14 @@ pub const Stage = struct {
                 if (ease_kind == .hold) return error.BezierOnHold;
                 for (bz) |v| if (!std.math.isFinite(v)) return error.NonFiniteParameter;
             }
+            if (kf.look) |id| {
+                if (self.findLook(id) == null) return error.UnknownLookId;
+            }
             if (kf.overrides) |ov| {
-                if (!isFiniteOptF32(ov.focus_distance_m) or !isFiniteOptF32(ov.aperture_fstop) or
-                    !isFiniteOptF32(ov.exposure_ev) or !isFiniteOptF32(ov.light_pool_intensity) or
-                    !isFiniteOptF32(ov.bloom_intensity) or !isFiniteOptF32(ov.subpixel_strength) or
-                    !isFiniteOptF32(ov.glass_reflectivity) or !isFiniteOptF32(ov.chromatic_aberration) or
-                    !isFiniteOptF32(ov.axial_ca))
-                {
-                    return error.NonFiniteParameter;
-                }
+                if (!isFiniteOptF32(ov.focus_distance_m)) return error.NonFiniteParameter;
                 if (ov.focus_point_uv) |uv| if (!isFiniteVec2(uv)) return error.NonFiniteParameter;
-                if (ov.light_pool_pos) |lp| if (!isFiniteVec3(lp)) return error.NonFiniteParameter;
-                if (ov.background_color) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
-                if (ov.cyclorama_inner) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
-                if (ov.cyclorama_outer) |c| if (!isFiniteVec3(c)) return error.NonFiniteParameter;
+                try validateLookFields(ov);
+                try self.validateFocusObject(ov.focus_object);
             }
         }
         for (self.cues) |cue| {
@@ -962,6 +1449,12 @@ pub const Stage = struct {
         }
         if (self.audio) |aud| {
             try validateAudio(&aud);
+            for (aud.stems orelse &.{}) |stem| {
+                for (stem.rides) |ride| {
+                    const src = try @import("../audio/modulation.zig").RideSource.fromString(ride.from);
+                    if (src == .object and self.findObjectIndex(src.object.id) == null) return error.UnknownRideObject;
+                }
+            }
         }
     }
 
@@ -1016,6 +1509,10 @@ pub const Stage = struct {
                         {
                             return error.NonFiniteParameter;
                         }
+                        if (h.sync_ms) |ms| {
+                            if (!std.math.isFinite(ms)) return error.NonFiniteParameter;
+                            if (ms < 0.0 or ms > MAX_HIT_SYNC_MS) return error.InvalidHitSync;
+                        }
                         if (h.variation) |v| {
                             if (!std.math.isFinite(v.pitch_cents) or v.pitch_cents < 0.0 or v.pitch_cents > 300.0 or
                                 !std.math.isFinite(v.gain_db) or v.gain_db < 0.0 or v.gain_db > 6.0 or
@@ -1032,6 +1529,12 @@ pub const Stage = struct {
                             !std.math.isFinite(t.release_sec) or t.attack_sec < 0.0 or t.release_sec < 0.0)
                         {
                             return error.NonFiniteParameter;
+                        }
+                        if (t.end_notes) |ends| {
+                            if (ends.len != t.notes.len) return error.EndNotesLengthMismatch;
+                            for (t.notes, ends) |from, to| {
+                                if (!isValidNote(from) or !isValidNote(to)) return error.InvalidNote;
+                            }
                         }
                     },
                     .noise => |n| {
@@ -1085,11 +1588,8 @@ pub const Stage = struct {
     }
 
     pub fn isValidRideSource(src: []const u8) bool {
-        return std.mem.eql(u8, src, "camera.speed") or
-            std.mem.eql(u8, src, "camera.distance_m") or
-            std.mem.eql(u8, src, "lens.focus_distance_m") or
-            std.mem.eql(u8, src, "lens.aperture_fstop") or
-            std.mem.eql(u8, src, "state.transition_mix");
+        _ = @import("../audio/modulation.zig").RideSource.fromString(src) catch return false;
+        return true;
     }
 
     pub fn isValidRideCurve(c: []const u8) bool {
@@ -1102,15 +1602,13 @@ pub const Stage = struct {
         return totalFramesFor(self.meta.duration_sec, self.meta.fps);
     }
 
-    /// Peak `|axial_ca|` across base `film.axial_ca` and keyframe overrides so `"auto"` overscan
-    /// covers the full timeline without mid-render FBO reallocation.
+    /// Peak `|axial_ca|` across base `film.axial_ca`, keyframe overrides and the looks keyframes
+    /// reference, so `"auto"` overscan covers the full timeline without mid-render FBO reallocation.
     pub fn maxAxialCa(self: *const Stage) f32 {
         var peak: f32 = if (std.math.isFinite(self.film.axial_ca)) @abs(self.film.axial_ca) else 0.0;
-        for (self.keyframes) |kf| {
-            if (kf.overrides) |ov| {
-                if (ov.axial_ca) |a| {
-                    if (std.math.isFinite(a)) peak = @max(peak, @abs(a));
-                }
+        for (self.keyframes) |*kf| {
+            if (self.effectiveOverrides(kf).axial_ca) |a| {
+                if (std.math.isFinite(a)) peak = @max(peak, @abs(a));
             }
         }
         return peak;
@@ -1275,9 +1773,13 @@ pub const LoadedStage = struct {
     }
 };
 
+/// Every reader of `stage.json` stops here. `std.Io.Dir.readFileAlloc` refuses a file that reaches
+/// its limit, so the largest stage Dolly can open is one byte smaller.
+pub const MAX_STAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !LoadedStage {
     const io = safe_fs.defaultIo();
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(MAX_STAGE_JSON_BYTES));
     defer allocator.free(data);
     return loadFromSlice(allocator, data);
 }
@@ -1314,6 +1816,8 @@ pub fn serializeAlloc(allocator: std.mem.Allocator, s: *const Stage) ![]u8 {
     return try out.toOwnedSlice();
 }
 
+/// Never replaces `path` with a stage `loadFromFile` would refuse: an invalid one, or one that is
+/// too big (`error.StageTooLarge`).
 pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stage) !void {
     try s.validate();
     if (std.Io.Dir.path.dirname(path)) |dir| {
@@ -1321,6 +1825,7 @@ pub fn saveAtomic(allocator: std.mem.Allocator, path: []const u8, s: *const Stag
     }
     const bytes = try serializeAlloc(allocator, s);
     defer allocator.free(bytes);
+    if (bytes.len >= MAX_STAGE_JSON_BYTES) return error.StageTooLarge;
     try writeBytesAtomic(path, bytes);
 }
 

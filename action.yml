@@ -10,9 +10,9 @@ inputs:
     required: true
     default: '.'
   version:
-    description: 'Pinned Dolly release tag to download (e.g. v0.6.0 or v0.7.0). Ignored when dolly-bin is set. Floating "latest" is rejected.'
+    description: 'Pinned Dolly release tag to download (e.g. v0.7.0). Ignored when dolly-bin is set. Floating "latest" is rejected.'
     required: false
-    default: 'v0.6.0'
+    default: 'v0.7.0'
   repository:
     description: 'GitHub repository (owner/repo) to download Dolly releases from.'
     required: false

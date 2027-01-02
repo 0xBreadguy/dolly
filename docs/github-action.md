@@ -94,7 +94,7 @@ Automatic release download supports `linux-x86_64` and `linux-aarch64` runners. 
 | Input | Default | Description |
 | :--- | :--- | :--- |
 | `project` | `.` | Path to the Dolly project directory containing `stage.json`. |
-| `version` | `v0.6.0` | Pinned Dolly release tag to download (`vX.Y.Z`). Ignored when `dolly-bin` is set. Floating `latest` is rejected. |
+| `version` | `v0.7.0` | Pinned Dolly release tag to download (`vX.Y.Z`). Ignored when `dolly-bin` is set. Floating `latest` is rejected. |
 | `repository` | `0xBreadguy/dolly` | GitHub `owner/repo` hosting the release archives and `SHA256SUMS.txt`. |
 | `dolly-bin` | `""` | Path to a pre-installed `dolly` executable (skips release download). |
 | `out` | `<project>/out/film.mp4` | Output video path (`film.mov` by default when `codec` is `prores4444`). |
@@ -123,7 +123,7 @@ Automatic release download supports `linux-x86_64` and `linux-aarch64` runners. 
 | `doctor-json-path` | `doctor.json` path from `dolly doctor --json`. |
 | `validate-json-path` | `validate.json` path from `dolly validate --json`. |
 | `deliver-json-path` | `deliver.json` path from `dolly deliver --json` (empty when `deliver-spec` is unset). |
-| `dolly-version` | Semantic version string reported by `dolly --version` (for example `0.6.0`). |
+| `dolly-version` | Semantic version string reported by `dolly --version` (for example `0.7.0`). |
 
 If validation or cue verification fails, the action still uploads any diagnostic JSON files written up to that point (`doctor.json`, `validate.json`, `verify-cues.json`) when `upload-artifact` is `true`, while still failing the step.
 

@@ -157,6 +157,9 @@ jobs:
       - name: Smoke — scripted Studio recording (release binary)
         run: bash .github/scripts/record-smoke.sh ./zig-out/bin/dolly "$RUNNER_TEMP/ci-stage"
 
+      - name: Smoke — GitHub Action runner end-to-end
+        run: bash packaging/scripts/test-action.sh ./zig-out/bin/dolly
+
       - name: Upload smoke output
         if: always()
         continue-on-error: true
@@ -207,6 +210,9 @@ jobs:
 
       - name: Smoke — scripted Studio recording (release binary)
         run: bash .github/scripts/record-smoke.sh ./zig-out/bin/dolly "$RUNNER_TEMP/ci-stage"
+
+      - name: Smoke — GitHub Action runner end-to-end
+        run: bash packaging/scripts/test-action.sh ./zig-out/bin/dolly
 
       - name: Upload macOS smoke output
         if: always()

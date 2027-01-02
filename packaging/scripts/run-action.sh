@@ -69,10 +69,10 @@ validate_inputs() {
 
   if [[ -z "$INPUT_DOLLY_BIN" ]]; then
     if [[ -z "$INPUT_VERSION" || "$INPUT_VERSION" == "latest" ]]; then
-      die "input 'version' must be a pinned release tag (e.g. v0.6.0); floating 'latest' is forbidden."
+      die "input 'version' must be a pinned release tag (e.g. v0.7.0); floating 'latest' is forbidden."
     fi
     if [[ ! "$INPUT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-      die "input 'version' must be a SemVer tag starting with 'v' (e.g. v0.6.0), got '${INPUT_VERSION}'."
+      die "input 'version' must be a SemVer tag starting with 'v' (e.g. v0.7.0), got '${INPUT_VERSION}'."
     fi
     if [[ ! "$INPUT_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || [[ "$INPUT_REPOSITORY" == *".."* ]]; then
       die "input 'repository' must be 'owner/repo', got '${INPUT_REPOSITORY}'."
@@ -472,7 +472,7 @@ main() {
   fi
 
   INPUT_PROJECT="${INPUT_PROJECT:-.}"
-  INPUT_VERSION="${INPUT_VERSION:-v0.6.0}"
+  INPUT_VERSION="${INPUT_VERSION:-v0.7.0}"
   INPUT_REPOSITORY="${INPUT_REPOSITORY:-0xBreadguy/dolly}"
   INPUT_DOLLY_BIN="${INPUT_DOLLY_BIN:-}"
   INPUT_OUT="${INPUT_OUT:-}"

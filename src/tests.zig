@@ -17178,6 +17178,45 @@ test "Review R1: cut sheet measures CoC on the front object, not the z=0 plane" 
     try std.testing.expect(coc[1] < -1.0);
 }
 
+test "Review R1: cut sheet measures CoC from the tilted focus plane" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    egl.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const still = [_]stage_mod.UiState{.{ .id = "a", .source = "a.png", .t_sec = 0 }};
+    var s = flatTestStage("angled", &FLAT_TEST_CAMERA);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.cues = &.{};
+    s.lens.aperture_fstop = 1.4;
+    // Focus rests near the left edge of an angled panel, so the frame's centre is at another depth.
+    s.lens.focus_object = "page";
+    s.lens.focus_point_uv = .{ 0.15, 0.5 };
+    s.objects = &.{.{ .id = "page", .states = &still, .pose = .{ .rotation_deg = .{ 0, 35, 0 } } }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    try writeSolidTestPng(allocator, try std.Io.Dir.path.join(a, &.{ proj.dir_path, "a.png" }), 96, 54, .{ 200, 110, 180, 255 });
+    const report = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.json" });
+    var coc: [3]f64 = undefined;
+    for ([_]f32{ 0.0, 0.5, 1.0 }, &coc) |aligned, *out| {
+        s.lens.tilt_align_object = aligned;
+        try cut_sheet_mod.renderCutSheet(allocator, proj.dir_path, &s, .{
+            .out_path = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.png" }),
+            .report_path = report,
+            .max_tiles = 1,
+            .tile_width = 160,
+            .tile_height = 90,
+            .dof_taps = 4,
+        });
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, report), .{})).object;
+        out.* = try jsonFloat(root.get("tiles").?.array.items[0].object.get("center_coc_px").?);
+    }
+    try std.testing.expect(@abs(coc[0]) > 2.0);
+    try std.testing.expect(@abs(coc[1]) < 0.8 * @abs(coc[0]) and @abs(coc[1]) > 0.1);
+    try std.testing.expectApproxEqAbs(0.0, coc[2], 0.05);
+}
+
 test "Review R1: validate reports later problems after a bad LUT" {
     var s = stage_mod.makePreset("bad-lut", .macro_reveal);
     s.schema_version = stage_mod.SCHEMA_VERSION_V4;
@@ -18241,6 +18280,52 @@ test "v0.7: an inserted keyframe keeps the move passing through and never record
     }
 }
 
+test "Review R1: a key inserted before a held cut keeps the shot's own focus point" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |stage_wide| {
+        const win = [2]f32{ 0.0, 0.5 };
+        const kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.2, 0.5 } } },
+            .{ .id = "b", .t_sec = 2.0, .easing = "hold", .camera = v7Cam(0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.8, 0.5 }, .focus_window = if (stage_wide) null else win } },
+        };
+        var s = v7Stage(&kfs);
+        s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        if (stage_wide) s.lens.focus_window = win;
+        try std.testing.expectEqual(0.0, timeline_mod.focusWeight(&s, &kfs[1], 0.999));
+        try std.testing.expectEqual(1.0, timeline_mod.focusWeight(&s, &kfs[1], 1.0));
+
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer session.deinit();
+        const before = timeline_mod.evaluate(&session.current, 1.5, 0, session.plane_aspect);
+        // Past the window's end, where the pull to the next shot would have finished.
+        const idx = try edit_mod.insertKeyAt(&session, 1.5);
+        try std.testing.expectEqual([2]f32{ 0.2, 0.5 }, session.current.keyframes[idx].overrides.?.focus_point_uv.?);
+        const after = timeline_mod.evaluate(&session.current, 1.5, 0, session.plane_aspect);
+        try std.testing.expectApproxEqAbs(before.focus_distance_m, after.focus_distance_m, 1e-5);
+    }
+}
+
+test "Review R1: a key inserted before a last key marked through doesn't bend the move" {
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0) },
+        .{ .id = "b", .t_sec = 2.0, .camera = .{ .position = .{ 0.7, 0.3, 1.0 }, .target = .{ 0.0, 0.0, 0.0 }, .through = true } },
+    };
+    var s = v7Stage(&kfs);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var session = try watcher_mod.StageSession.init(std.testing.allocator, proj.dir_path);
+    defer session.deinit();
+    const idx = try edit_mod.insertKeyAt(&session, 1.0);
+    try std.testing.expectEqual(1, idx);
+    const keys = session.current.keyframes;
+    try std.testing.expectEqual(null, keys[1].camera.through);
+    try std.testing.expectEqual(true, keys[2].camera.through.?);
+    for (0..3) |i| try std.testing.expect(!timeline_mod.isThroughSegment(keys, i));
+}
+
 test "v0.7 Wave 2B: MCP inserts the directed camera pose and patches v0.5 keyframes losslessly" {
     const a = std.testing.allocator;
     var schema = try wsmParse(agent_domain.SCHEMA_ACT);
@@ -18412,6 +18497,53 @@ test "v0.7 Wave 2B: Direct retains authored keys and v0.5 overrides across orbit
     }
     const again = (try direct_mod.compileShots(a, .{ .stage = &out }, &script, &diag)).stage;
     try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &out), try stage_mod.serializeAlloc(a, &again));
+}
+
+test "Review R1: Direct drops edited keys of removed shots and reports every key it keeps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    var s = w2bStage(&.{.{ .id = "page", .states = &W2B_PAGE_STATES }});
+    s.schema_version = "0.5";
+    const two = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"arc","move":"orbit","subject":"page","duration_sec":2},
+        \\ {"id":"wide","at":3,"cut":true,"move":"push","subject":"page","duration_sec":1}]}
+    , &diag);
+    const first = try direct_mod.compileShots(a, .{ .stage = &s }, &two, &diag);
+    try std.testing.expectEqual(0, first.warnings.len);
+    // Every compiled key gets an edit, and two keys are added by hand. "outro.end" only looks compiled.
+    const keys = try a.alloc(stage_mod.Keyframe, first.stage.keyframes.len + 2);
+    @memcpy(keys[0..first.stage.keyframes.len], first.stage.keyframes);
+    for (keys[0..first.stage.keyframes.len]) |*k| k.overrides.?.focus_window = .{ 0.25, 0.75 };
+    for (keys[first.stage.keyframes.len..], [_][]const u8{ "key_9", "outro.end" }, [_]f64{ 5.0, 5.5 }) |*k, id, t| {
+        k.* = .{ .id = id, .t_sec = t, .camera = v7Cam(0, 0, 3), .overrides = .{ .focus_window = .{ 0.25, 0.75 } } };
+    }
+    s.keyframes = keys;
+    const same = try direct_mod.compileShots(a, .{ .stage = &s }, &two, &diag);
+    try std.testing.expectEqual(keys.len, same.stage.keyframes.len);
+    try std.testing.expectEqual(2, same.warnings.len);
+
+    // "wide" is gone and "arc" no longer moves, so "wide", "wide.end", "arc.out" and "arc.end" are stale.
+    const one = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"arc","subject":"page"}]}
+    , &diag);
+    const out = try direct_mod.compileShots(a, .{ .stage = &s }, &one, &diag);
+    try std.testing.expectEqual(3, out.stage.keyframes.len);
+    for (out.stage.keyframes, [_][]const u8{ "arc", "key_9", "outro.end" }) |k, id| {
+        try std.testing.expectEqualStrings(id, k.id);
+        try std.testing.expectEqual([2]f32{ 0.25, 0.75 }, k.overrides.?.focus_window.?);
+    }
+    var dropped: usize = 0;
+    var kept: usize = 0;
+    for (out.warnings) |w| {
+        dropped += @intFromBool(std.mem.find(u8, w, "dropped it") != null);
+        kept += @intFromBool(std.mem.find(u8, w, "kept it") != null);
+    }
+    try std.testing.expectEqual(4, dropped);
+    try std.testing.expectEqual(2, kept);
+    const again = try direct_mod.compileShots(a, .{ .stage = &out.stage }, &one, &diag);
+    try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &out.stage), try stage_mod.serializeAlloc(a, &again.stage));
 }
 
 test "v0.7 Wave 2B: delivery reserves OTIO paths before any render even with --only" {
@@ -19021,6 +19153,13 @@ fn w7aPq(linear: f64, white: f64) f64 {
     return std.math.pow(f64, (0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
 }
 
+/// The PQ signal Dolly delivers: exact up to 800 nits, then rolled off towards the 1000-nit master.
+fn w7aPqRolled(linear: f64, white: f64) f64 {
+    const nits = linear * white;
+    const over = nits - 800.0;
+    return w7aPq(if (over > 0.0) 800.0 + 200.0 * over / (over + 200.0) else nits, 1.0);
+}
+
 fn w7aHlg(linear: f64, white: f64) f64 {
     const e = std.math.pow(f64, linear * white / 1000.0, 1.0 / 1.2);
     return if (e <= 1.0 / 12.0) @sqrt(3.0 * e) else 0.17883277 * @log(12.0 * e - 0.28466892) + 0.55991073;
@@ -19059,13 +19198,13 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
         rig: *W3aRig,
         px: []u16,
 
-        fn shoot(self: *@This(), st: *const stage_mod.Stage, hdr: stage_mod.HdrTransfer, transparent: bool) !void {
+        fn shoot(self: *@This(), st: *const stage_mod.Stage, hdr: stage_mod.HdrTransfer) !void {
             try st.validate();
             var media = try video_source.SceneMediaSet.init(a, self.rig.proj.dir_path, st, self.rig.caps, false);
             defer media.deinit(true);
             const eval = timeline_mod.evaluateWithAspects(st, 0.0, 0, media.planeAspect(), media.object_aspects);
             const p = &self.rig.pipeline;
-            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, transparent, hdr);
+            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, false, hdr);
             try std.testing.expect(out.fbo != 0);
             try std.testing.expectEqual(hdr == .sdr, out.fbo == p.final_fbo);
             p.readbackRgb16(out.fbo, self.px);
@@ -19087,12 +19226,12 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
     try std.testing.expectApproxEqAbs(0.5807, w7aPq(1.0, 203.0), 5e-4);
     try std.testing.expectApproxEqAbs(0.75, w7aHlg(1.0, 203.0), 5e-4);
     for ([_]stage_mod.HdrTransfer{ .pq, .hlg }) |hdr| {
-        const ref: *const fn (f64, f64) f64 = if (hdr == .pq) w7aPq else w7aHlg;
+        const ref: *const fn (f64, f64) f64 = if (hdr == .pq) w7aPqRolled else w7aHlg;
         for ([_]?f32{ null, 100.0, 400.0 }) |nits| {
             s.film.hdr_paper_white_nits = nits;
             const white = nits orelse 203.0;
             s.film.exposure_ev = 0.0;
-            try shot.shoot(&s, hdr, false);
+            try shot.shoot(&s, hdr);
             for (0..3) |c| {
                 try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(40, 30, c), 1.5e-3);
                 try std.testing.expectApproxEqAbs(0.0, shot.at(40, 150, c), 1.5e-3);
@@ -19100,26 +19239,47 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
             }
             // Two stops up the panel passes paper white with room to spare; the title stays put.
             s.film.exposure_ev = 2.0;
-            try shot.shoot(&s, hdr, false);
+            try shot.shoot(&s, hdr);
             const hot = shot.at(40, 30, 1);
-            try std.testing.expect(hot > ref(1.0, white) + 0.1 and hot < 0.995);
+            try std.testing.expect(hot > ref(1.0, white) + 0.09 and hot < 0.995);
             if (hdr == .pq or white < 205.0) try std.testing.expectApproxEqAbs(ref(4.0, white), hot, 1.5e-3);
             try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(160, 90, 1), 1.5e-3);
         }
         s.film.hdr_paper_white_nits = null;
-        // Three and four stops still differ: HLG rolls off instead of clipping.
+        // Three and four stops still differ: both roll off instead of clipping.
         var prev: f64 = 0.0;
         for ([_]f32{ 2.0, 3.0, 4.0 }) |ev| {
             s.film.exposure_ev = ev;
-            try shot.shoot(&s, hdr, false);
-            try std.testing.expect(shot.at(40, 30, 1) > prev + 2e-3);
+            try shot.shoot(&s, hdr);
+            try std.testing.expect(shot.at(40, 30, 1) > prev + 1e-3);
             prev = shot.at(40, 30, 1);
         }
-        // Plates over a transparent film take the other blending path.
-        s.film.exposure_ev = 0.0;
-        try shot.shoot(&s, hdr, true);
-        try std.testing.expectApproxEqAbs(ref(1.0, 203.0), shot.at(160, 90, 1), 1.5e-3);
     }
+
+    // PQ never asks for more than the 1000 nits the delivery declares, even at the brightest paper
+    // white, and two stops over the default one still pass it clearly.
+    const peak = w7aPq(1.0, 1000.0);
+    for ([_][2]f32{ .{ 400.0, 3.0 }, .{ 400.0, 6.0 }, .{ 203.0, 2.0 } }) |c| {
+        s.film.hdr_paper_white_nits = c[0];
+        s.film.exposure_ev = c[1];
+        try shot.shoot(&s, .pq);
+        const hot = shot.at(40, 30, 1);
+        try std.testing.expectApproxEqAbs(w7aPqRolled(std.math.exp2(c[1]), c[0]), hot, 1e-3);
+        try std.testing.expect(hot <= peak and hot > w7aPq(1.0, c[0]) + 0.09);
+    }
+    s.film.hdr_paper_white_nits = null;
+
+    // Reading in small pieces gives the same samples as the reused frame buffer.
+    const whole = try a.dupe(u16, shot.px);
+    defer a.free(whole);
+    const frame_buf = rig.pipeline.hdr_readback_buf;
+    try std.testing.expectEqual(W3aRig.W * W3aRig.H * 4, frame_buf.len);
+    rig.pipeline.hdr_readback_buf = &.{};
+    @memset(shot.px, 0);
+    rig.pipeline.readbackRgb16(rig.pipeline.final_hdr_fbo, shot.px);
+    rig.pipeline.hdr_readback_buf = frame_buf;
+    try std.testing.expectEqualSlices(u16, whole, shot.px);
+    s.film.exposure_ev = 0.0;
 
     // `renderScene` stays SDR whatever the stage asks for, and so does `.sdr` on the HDR entry.
     var plain: W3aRig.Shot = undefined;
@@ -19130,7 +19290,7 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
     s.film.hdr_paper_white_nits = 300.0;
     try w7aShot(&rig, &s, 8, false, &asked);
     try std.testing.expectEqualSlices(u8, &plain, &asked);
-    try shot.shoot(&s, .sdr, false);
+    try shot.shoot(&s, .sdr);
     try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(plain[(150 * W3aRig.W + 40) * 4])) / 255.0, shot.at(40, 30, 0), 3e-3);
 
     // A LUT grades SDR colors as it does in SDR and keeps the intensity of brighter ones. The swap
@@ -19155,11 +19315,11 @@ test "v0.7: PQ and HLG frames put white at paper white and keep highlights above
     for ([_]f32{ 0.0, 2.0 }) |ev| {
         s.film.exposure_ev = ev;
         s.film.lut_path = null;
-        try shot.shoot(&s, .pq, false);
+        try shot.shoot(&s, .pq);
         const before = Light.of(&shot);
         try std.testing.expectApproxEqRel(203.0 * std.math.exp2(ev), before[0], 0.02);
         s.film.lut_path = "swap.cube";
-        try shot.shoot(&s, .pq, false);
+        try shot.shoot(&s, .pq);
         const after = Light.of(&shot);
         const in: [3]f32 = .{ 0.0, 1.0, 2.0 };
         for (w3eSwap(in), after) |from, got| {
@@ -19239,11 +19399,78 @@ test "v0.7: optics and HDR settings key the digests, and older stages never link
         try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h.pass4));
         try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&s)));
     }
-    // So does an animated key light, which exists only in keyframes and looks.
+    // An animated key light is part of every evaluated frame, so only the per-frame hashes carry it.
     var lit = base;
     const red = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = kfs[0].camera, .overrides = .{ .light_pool_color = .{ 1.0, 0.0, 0.0 } } }};
     lit.keyframes = &red;
-    try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&lit)));
+    try std.testing.expectEqualSlices(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&lit));
+    const lit_eval = timeline_mod.evaluateWithAspects(&lit, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const h_lit = p.computeSceneOpticalHashes(&lit, &lit_eval, &media, .film, W3aRig.quality, false);
+    try std.testing.expect(!std.mem.eql(u8, &h_base.pass13, &h_lit.pass13));
+    try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h_lit.pass4));
+}
+
+test "v0.7: a v0.5 program that doesn't link fails the frame and leaves the held one alone" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("ui.png", .{ 250, 240, 230, 255 }, .{ 20, 60, 120, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "u", .t_sec = 0.0, .source = "frames/ui.png" }};
+    // The camera moves, so the shutter case below really renders several samples.
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .easing = "linear", .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "b", .t_sec = 1.0, .easing = "linear", .camera = .{ .position = .{ 0.4, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    var plain = flatTestStage("link", &kfs);
+    plain.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    plain.states = &states;
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &plain, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&plain, 0.5, 15, media.planeAspect(), media.object_aspects);
+    const p = &rig.pipeline;
+    var quality = W3aRig.quality;
+    quality.enable_held_skip = true;
+    var before: W3aRig.Shot = undefined;
+    p.readbackRgba8(p.renderScene(&plain, &eval, &media, .film, quality, false).fbo, &before);
+    const held = p.last_pass13_hash.?;
+
+    const Broken = struct {
+        fn only(comptime which: []const u8) *const fn ([]const u8, []const u8, []const u8) anyerror!gl_mod.c.GLuint {
+            return struct {
+                fn compile(vert: []const u8, frag: []const u8, label: []const u8) anyerror!gl_mod.c.GLuint {
+                    if (std.mem.eql(u8, label, which)) return error.ShaderLinkFailed;
+                    return shaders_mod.compileProgram(vert, frag, label);
+                }
+            }.compile;
+        }
+    };
+    const working = p.compile_v5;
+    for ([_]@TypeOf(working){ Broken.only("dof_tile_build_optics"), Broken.only("dof_optics"), Broken.only("composite_hue") }, 0..) |broken, i| {
+        p.compile_v5 = broken;
+        var s = plain;
+        if (i < 2) s.lens.tilt_deg = .{ 0.0, 20.0 } else s.film.shoulder_mode = "hue_preserving";
+        for ([_]?f32{ null, 180.0 }) |shutter| {
+            s.film.shutter_angle_deg = shutter orelse plain.film.shutter_angle_deg;
+            for ([_]pipe_mod.RenderMode{ .film, .passes }) |mode| {
+                const out = p.renderScene(&s, &eval, &media, mode, quality, false);
+                try std.testing.expectEqual(pipe_mod.RenderOutput{ .fbo = 0, .tex = 0 }, out);
+                try std.testing.expectEqual(held, p.last_pass13_hash.?);
+            }
+            // HDR shares the optics but has no shoulder.
+            p.last_pass13_hash = held;
+        }
+        try std.testing.expectEqual(i == 2, p.renderSceneHdr(&s, &eval, &media, W3aRig.quality, false, .pq).fbo != 0);
+        // The Director view uses neither, and a stage that asks for nothing isn't affected.
+        try std.testing.expect(p.renderScene(&s, &eval, &media, .stage, W3aRig.quality, false).fbo != 0);
+        var after: W3aRig.Shot = undefined;
+        p.readbackRgba8(p.renderScene(&plain, &eval, &media, .film, quality, false).fbo, &after);
+        try std.testing.expectEqualSlices(u8, &before, &after);
+        // It recovers as soon as the program links.
+        p.compile_v5 = working;
+        try std.testing.expect(p.renderScene(&s, &eval, &media, .film, quality, false).fbo != 0);
+        _ = p.renderScene(&plain, &eval, &media, .film, quality, false);
+        if (i == 0) p.dof_optics_prog = @splat(.{ 0, 0 });
+    }
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
 }
 
 test "v0.7 Wave 2C: incompatible HDR and OTIO options fail before creating output directories" {

@@ -147,8 +147,10 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "surface.glass_reflectivity", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "surface.glass_roughness", .kind = "number", .min = 0.02, .max = 1.0 },
     .{ .name = "surface.light_pool_intensity", .kind = "number", .min = 0.0, .max = 4.0 },
+    .{ .name = "surface.light_pool_roll_deg", .kind = "number", .min = -180.0, .max = 180.0 },
     .{ .name = "film.bloom_intensity", .kind = "number", .min = 0.0, .max = 2.0 },
     .{ .name = "film.bloom_threshold", .kind = "number", .min = 0.0, .max = 4.0 },
+    .{ .name = "film.bloom_scale_mode", .kind = "enum(texel|physical)" },
     .{ .name = "film.exposure_ev", .kind = "number", .min = -4.0, .max = 4.0 },
     .{ .name = "film.highlight_shoulder", .kind = "number", .min = 0.5, .max = 1.0 },
     .{ .name = "film.vignette", .kind = "number", .min = 0.0, .max = 1.0 },
@@ -157,9 +159,14 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "film.axial_ca", .kind = "number", .min = 0.0, .max = 0.3 },
     .{ .name = "film.shutter_angle_deg", .kind = "number", .min = 0.0, .max = 360.0 },
     .{ .name = "film.shutter_samples", .kind = "number", .min = 1.0, .max = 16.0 },
+    .{ .name = "film.lut_strength", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "stage.background_mode", .kind = "enum(void|cyclorama|transparent)" },
     .{ .name = "stage.bezel_mm", .kind = "number", .min = 0.0, .max = 50.0 },
     .{ .name = "stage.corner_radius_px", .kind = "number", .min = 0.0, .max = 256.0 },
+    .{ .name = "stage.cast_shadows", .kind = "boolean" },
+    .{ .name = "stage.screen_bounce", .kind = "number", .min = 0.0, .max = 2.0 },
+    .{ .name = "stage.thickness_mm", .kind = "number", .min = 0.0, .max = 50.0 },
+    .{ .name = "stage.glass_depth_mm", .kind = "number", .min = 0.0, .max = 15.0 },
 };
 
 pub const LoupeState = struct {
@@ -1194,6 +1201,19 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
             else => return error.InvalidOverscan,
         }
     }
+    if (std.mem.eql(u8, param, "stage.cast_shadows")) {
+        if (val != .bool) return error.ExpectedBool;
+        s.stage.cast_shadows = val.bool;
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        return;
+    }
+    if (std.mem.eql(u8, param, "film.bloom_scale_mode")) {
+        if (val != .string) return error.InvalidBloomScaleMode;
+        const m = try stage_mod.BloomScaleMode.fromString(val.string);
+        s.film.bloom_scale_mode = @tagName(m);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        return;
+    }
 
     const num_f64: f64 = switch (val) {
         .float => |f| f,
@@ -1225,6 +1245,9 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.surface.glass_roughness = std.math.clamp(num, 0.02, 1.0);
     } else if (std.mem.eql(u8, param, "surface.light_pool_intensity")) {
         s.surface.light_pool_intensity = std.math.clamp(num, 0.0, 4.0);
+    } else if (std.mem.eql(u8, param, "surface.light_pool_roll_deg")) {
+        s.surface.light_pool_roll_deg = std.math.clamp(num, -180.0, 180.0);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     } else if (std.mem.eql(u8, param, "film.bloom_intensity")) {
         s.film.bloom_intensity = std.math.clamp(num, 0.0, 2.0);
     } else if (std.mem.eql(u8, param, "film.bloom_threshold")) {
@@ -1245,10 +1268,22 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.film.shutter_angle_deg = std.math.clamp(num, 0.0, 360.0);
     } else if (std.mem.eql(u8, param, "film.shutter_samples")) {
         s.film.shutter_samples = @intFromFloat(std.math.clamp(@round(num), 1.0, @as(f32, @floatFromInt(stage_mod.FilmSettings.MAX_SHUTTER_SAMPLES))));
+    } else if (std.mem.eql(u8, param, "film.lut_strength")) {
+        s.film.lut_strength = std.math.clamp(num, 0.0, 1.0);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     } else if (std.mem.eql(u8, param, "stage.bezel_mm")) {
         s.stage.bezel_mm = std.math.clamp(num, 0.0, 50.0);
     } else if (std.mem.eql(u8, param, "stage.corner_radius_px")) {
         s.stage.corner_radius_px = std.math.clamp(num, 0.0, 256.0);
+    } else if (std.mem.eql(u8, param, "stage.screen_bounce")) {
+        s.stage.screen_bounce = std.math.clamp(num, 0.0, 2.0);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+    } else if (std.mem.eql(u8, param, "stage.thickness_mm")) {
+        s.stage.thickness_mm = std.math.clamp(num, 0.0, 50.0);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+    } else if (std.mem.eql(u8, param, "stage.glass_depth_mm")) {
+        s.stage.glass_depth_mm = std.math.clamp(num, 0.0, 15.0);
+        s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
     } else {
         return error.UnknownParameter;
     }

@@ -9,6 +9,7 @@ const kiln = @import("kiln");
 const stage_mod = @import("stage.zig");
 const safe_fs = @import("safe_fs.zig");
 const gl_mod = @import("../renderer/gl.zig");
+const lut_mod = @import("../renderer/lut.zig");
 const png_io = @import("../renderer/png_io.zig");
 const video_source = @import("../renderer/video_source.zig");
 const wav_mod = @import("../audio/wav.zig");
@@ -278,6 +279,21 @@ const Validator = struct {
         }
         if (s.surface.mask) |m| {
             if (base_mask_used) try self.checkMask(m, "surface.mask");
+        }
+        if (s.film.lut_path) |lp| {
+            if (try self.fileProblem(lp)) |p| {
+                try self.add(p.severity, p.code, "film.lut_path", "{s}", .{p.message});
+            } else {
+                const raw = lut_mod.readProjectFile(self.arena, self.project_dir, lp) catch |err| {
+                    try self.add(.@"error", "invalid_lut", "film.lut_path", "can't read LUT {s} ({s})", .{ lp, @errorName(err) });
+                    return;
+                };
+                var cube = lut_mod.parse(self.arena, raw) catch |err| {
+                    try self.add(.@"error", "invalid_lut", "film.lut_path", "invalid .cube LUT {s} ({s})", .{ lp, @errorName(err) });
+                    return;
+                };
+                cube.deinit(self.arena);
+            }
         }
         if (s.audio) |*aud| try self.checkAudio(aud);
         try self.checkCues(s);

@@ -43,6 +43,12 @@ The project is a plain folder you can commit to Git: `stage.json`, your frames, 
 
 ## Why Dolly?
 
+<p align="center">
+  <img src="docs/images/render-layers.webp" alt="Dolly Live 3D Layer lifted off a clean page with contact shadow, metallic slab edge, softbox sheen, and tilted Scheimpflug focus" width="840" />
+  <br />
+  <sub>Captured with <code>dolly capture --layer</code> and rendered at 4K: a lifted UI panel with metallic slab thickness, cover glass, contact shadow on the clean page behind it, a three-softbox rig, tilted focus, and 7-blade anamorphic bokeh.</sub>
+</p>
+
 ### Real panels, lifted off a live app
 
 - **Live 3D layers.** `--layer` records a dialog or sidebar as its own 3D object. For each frame, Dolly briefly hides the element through the browser's Web Animations API and photographs the clean page behind it, so a lifted panel doesn't leave a copy of itself behind.

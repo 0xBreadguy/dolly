@@ -2,6 +2,7 @@
 //! the same planning and collision checks without creating directories or a GPU.
 const std = @import("std");
 const render = @import("render_4k.zig");
+const otio = @import("otio.zig");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
 const paths = std.Io.Dir.path;
@@ -26,6 +27,7 @@ pub const DeliverTarget = struct {
     width: ?u32 = null,
     height: ?u32 = null,
     codec: []const u8 = "h264",
+    hdr_transfer: ?[]const u8 = null,
     dof_taps: u32 = 256,
     transparent: bool = false,
     frames: ?[]const u8 = null,
@@ -33,6 +35,7 @@ pub const DeliverTarget = struct {
     manifest: ?[]const u8 = null,
     poster_frame: ?u64 = null,
     poster_out: ?[]const u8 = null,
+    otio: ?bool = null,
 };
 
 pub const TargetResult = struct {
@@ -45,6 +48,7 @@ pub const TargetResult = struct {
     manifest_path: ?[]const u8,
     poster_out: ?[]const u8,
     report_path: ?[]const u8,
+    otio_path: ?[]const u8 = null,
     verification_passed: ?bool = null,
     @"error": ?[]const u8 = null,
 };
@@ -69,6 +73,7 @@ pub const DeliverSummary = struct {
             const status: []const u8 = if (self.dry_run) "PLAN" else if (t.ok) "PASS" else "FAIL";
             try writer.print("{s} {s} {d}x{d} -> {s}", .{ status, t.id, t.width, t.height, t.out_path });
             if (t.sha256) |sha| try writer.print(" sha256={s}", .{sha});
+            if (t.otio_path) |path| try writer.print(" otio={s}", .{path});
             if (t.verification_passed) |ok| try writer.print(" cues={s}", .{if (ok) "PASS" else "FAIL"});
             if (t.@"error") |err| try writer.print(" ({s})", .{err});
             try writer.writeByte('\n');
@@ -164,6 +169,8 @@ const Plan = struct {
         } else if (target.width == null and target.height == null) s.meta.resolution else [2]u32{ target.width orelse return error.MissingWidth, target.height orelse return error.MissingHeight };
         if (size[0] < 64 or size[1] < 64 or size[0] > 7680 or size[1] > 4320) return error.InvalidOutputResolution;
         const codec = std.meta.stringToEnum(render.VideoCodec, target.codec) orelse return error.InvalidCodec;
+        const transfer = if (target.hdr_transfer) |name| try stage_mod.HdrTransfer.fromString(name) else null;
+        try render.validateHdr(s, transfer orelse s.film.effectiveHdrTransfer(), codec, target.transparent);
         if (codec == .png_seq) return error.InvalidCodec;
         if (codec == .h264 and (size[0] % 2 != 0 or size[1] % 2 != 0)) return error.OddVideoDimensions;
         if (target.transparent and codec != .prores4444) return error.InvalidTransparency;
@@ -177,6 +184,15 @@ const Plan = struct {
         const poster = if (target.poster_out) |p| try dest.reserve(p) else null;
         const manifest = if (target.manifest) |m| try dest.reserve(m) else null;
         const stem = out[0 .. out.len - paths.extension(out).len];
+        const sidecar = if (target.otio orelse false) blk: {
+            try otio.validateStemIds(dest.arena, s);
+            const path = try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.otio", .{stem}));
+            if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+                if (st.kind != .file) return error.InvalidOutputPath;
+            } else |err| if (err != error.FileNotFound) return err;
+            break :blk path;
+        } else null;
         const verify = target.verify_cues orelse (s.cues.len > 0 or s.audio != null);
         const report = if (verify) try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.verify-cues.json", .{stem})) else null;
         const audio = if (s.audio != null) try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.audio", .{stem})) else null;
@@ -190,6 +206,8 @@ const Plan = struct {
                 .width = size[0],
                 .height = size[1],
                 .codec = codec,
+                .hdr_transfer_override = transfer,
+                .otio_path = sidecar,
                 .dof_taps = target.dof_taps,
                 .transparent = target.transparent,
                 .frame_range = frames,
@@ -208,6 +226,7 @@ const Plan = struct {
                 .manifest_path = manifest,
                 .poster_out = poster,
                 .report_path = report,
+                .otio_path = sidecar,
             },
         };
     }
@@ -221,6 +240,7 @@ const Plan = struct {
                 .project_dir = self.opts.project_dir,
                 .out_path = poster,
                 .still_frame = self.poster_frame,
+                .hdr_transfer_override = .sdr, // Posters are always SDR PNGs.
                 .width = self.opts.width,
                 .height = self.opts.height,
                 .dof_taps = self.opts.dof_taps,
@@ -269,7 +289,15 @@ pub fn runDeliver(allocator: Allocator, opts: DeliverOptions) !DeliverSummary {
         if (opts.only == null or selected.remove(target.id)) try plans.append(a, plan);
     }
     if (selected.count() != 0) return error.UnknownTarget;
+    // Check stage and media aliases before rendering any target, including in dry runs.
+    try render.checkProtectedOutputs(a, root, s, null, dest.reserved.items[first_output..]);
     for (dest.reserved.items[first_output..]) |p| try safe_fs.assertNoSymlinkUnderProject(a, root, p);
+
+    for (plans.items) |plan| {
+        if (plan.opts.otio_path != null) {
+            if (plan.opts.audio_out_dir) |ad| try render.checkBounceDirectory(a, io, ad);
+        }
+    }
 
     const results = try a.alloc(TargetResult, plans.items.len);
     var ok = true;

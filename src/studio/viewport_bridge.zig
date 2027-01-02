@@ -577,6 +577,7 @@ pub const DollyViewport = struct {
             false,
             self.stage_cam,
         );
+        if (out.fbo == 0 or out.tex == 0) return .skip;
 
         return .{ .texture = .{
             .tex_id = out.tex,

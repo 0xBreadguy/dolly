@@ -39,6 +39,8 @@ pub const RenderQuality = struct {
 };
 
 pub const RenderOutput = struct {
+    /// 0 when the GPU couldn't link a program or make a target that the stage asks for (logged).
+    /// There is no frame then; exports must fail instead of reading it.
     fbo: gl.GLuint,
     tex: gl.GLuint,
     passes13_skipped: bool = false,
@@ -405,7 +407,10 @@ pub fn resolveOverscanPx(
     height: u32,
     max_texture_size: u32,
 ) u32 {
-    const raw_1080p = s.lens.effectiveOverscan1080p(s.maxAxialCa());
+    var raw_1080p = s.lens.effectiveOverscan1080p(s.maxAxialCa());
+    // "auto" has to cover the whole blur reach, which stretched and bladed bokeh extend.
+    const reach = BokehOptics.of(s).reach();
+    if (raw_1080p > 0.0 and reach > 1.0 and s.lens.overscan_px.? == .auto) raw_1080p = @min(raw_1080p * reach, 128.0);
     if (!std.math.isFinite(raw_1080p) or raw_1080p <= 0.0) return 0;
     const scaled = raw_1080p * (@as(f32, @floatFromInt(height)) / 1080.0);
     if (!std.math.isFinite(scaled) or scaled <= 0.0) return 0;
@@ -660,6 +665,7 @@ pub fn buildSlabFacets(
 /// Pass 2c:  Tile-accelerated Golden-angle spiral DoF (IGN jitter + axial CA -> RGBA16F)
 /// Pass 3:   Dual-tier Bloom (1/4-res Karis prefilter + 1/4 & 1/8 tight separable Gaussian)
 /// Pass 4:   Filmic Composite & Grade (straight-alpha un-premultiply for transparent -> RGBA8)
+///           `renderSceneHdr` encodes PQ/HLG into its own RGBA16F target instead
 /// Pass 4b:  Screen-space plates (`space == "screen"`) over the graded film, in Film and Passes modes
 /// Pass 5:   Viewport Mode Router (Film | Stage 3D Director View + Gizmos | 3x2 Passes Grid)
 pub const Pipeline = struct {
@@ -704,6 +710,10 @@ pub const Pipeline = struct {
     dof_prog_transparent: gl.GLuint = 0,
     dof_prog_multi: gl.GLuint = 0,
     dof_prog_multi_transparent: gl.GLuint = 0,
+    /// Linked on first use by stages with a tilted focus plane or shaped bokeh. Indexed by
+    /// [multi-object][transparent] like `shaders.DOF_FRAG_OPTICS`.
+    tile_build_optics_prog: gl.GLuint = 0,
+    dof_optics_prog: [2][2]gl.GLuint = @splat(.{ 0, 0 }),
     shutter_accum_prog: gl.GLuint = 0,
     bloom_pre_prog: gl.GLuint = 0,
     bloom_down_prog: gl.GLuint = 0,
@@ -711,10 +721,17 @@ pub const Pipeline = struct {
     comp_prog: gl.GLuint = 0,
     /// Linked on first use by films with a `lut_path`.
     comp_lut_prog: gl.GLuint = 0,
+    /// Linked on first use by `shoulder_mode == "hue_preserving"`, and by `renderSceneHdr`. Both are
+    /// indexed by [has LUT].
+    comp_hue_prog: [2]gl.GLuint = .{ 0, 0 },
+    comp_hdr_prog: [2]gl.GLuint = .{ 0, 0 },
     passes_prog: gl.GLuint = 0,
     /// Linked on first use by stages with `space == "screen"` objects.
     screen_plate_prog: gl.GLuint = 0,
+    screen_plate_hdr_prog: gl.GLuint = 0,
     line_prog: gl.GLuint = 0,
+    /// Links the v0.5 optics and shoulder programs. Tests replace it to simulate a driver that can't.
+    compile_v5: *const fn ([]const u8, []const u8, []const u8) anyerror!gl.GLuint = shaders.compileProgram,
 
     // FBOs & attachments
     scene_fbo: gl.GLuint = 0,
@@ -763,6 +780,12 @@ pub const Pipeline = struct {
     final_tex: gl.GLuint = 0,
     final_depth_rb: gl.GLuint = 0,
     final_hdr: bool = false,
+    /// PQ/HLG frame, made by the first `renderSceneHdr`.
+    final_hdr_fbo: gl.GLuint = 0,
+    final_hdr_tex: gl.GLuint = 0,
+    /// Reused by `readbackRgb16`: one RGBA float frame, made with the target above. Empty when memory
+    /// is short.
+    hdr_readback_buf: []f32 = &.{},
 
     passes_fbo: gl.GLuint = 0,
     passes_tex: gl.GLuint = 0,
@@ -857,6 +880,7 @@ pub const Pipeline = struct {
         self.gizmos.teardown(gl_valid);
         self.facets.deinit(std.heap.page_allocator);
         self.facet_verts.deinit(std.heap.page_allocator);
+        self.freeHdrReadback();
         if (gl_valid) {
             self.destroyTargets();
             if (self.plane_vbo != 0) gl.glDeleteBuffers(1, &self.plane_vbo);
@@ -877,14 +901,18 @@ pub const Pipeline = struct {
             if (self.dof_prog_transparent != 0) gl.glDeleteProgram(self.dof_prog_transparent);
             if (self.dof_prog_multi != 0) gl.glDeleteProgram(self.dof_prog_multi);
             if (self.dof_prog_multi_transparent != 0) gl.glDeleteProgram(self.dof_prog_multi_transparent);
+            if (self.tile_build_optics_prog != 0) gl.glDeleteProgram(self.tile_build_optics_prog);
+            for (self.dof_optics_prog) |row| for (row) |prog| if (prog != 0) gl.glDeleteProgram(prog);
             if (self.shutter_accum_prog != 0) gl.glDeleteProgram(self.shutter_accum_prog);
             if (self.bloom_pre_prog != 0) gl.glDeleteProgram(self.bloom_pre_prog);
             if (self.bloom_down_prog != 0) gl.glDeleteProgram(self.bloom_down_prog);
             if (self.bloom_blur_prog != 0) gl.glDeleteProgram(self.bloom_blur_prog);
             if (self.comp_prog != 0) gl.glDeleteProgram(self.comp_prog);
             if (self.comp_lut_prog != 0) gl.glDeleteProgram(self.comp_lut_prog);
+            for (self.comp_hue_prog ++ self.comp_hdr_prog) |prog| if (prog != 0) gl.glDeleteProgram(prog);
             if (self.passes_prog != 0) gl.glDeleteProgram(self.passes_prog);
             if (self.screen_plate_prog != 0) gl.glDeleteProgram(self.screen_plate_prog);
+            if (self.screen_plate_hdr_prog != 0) gl.glDeleteProgram(self.screen_plate_hdr_prog);
             if (self.line_prog != 0) gl.glDeleteProgram(self.line_prog);
         }
         self.* = .{};
@@ -968,6 +996,37 @@ pub const Pipeline = struct {
         self.final_depth_rb = 0;
         self.passes_fbo = 0;
         self.passes_tex = 0;
+        self.destroyHdrTargets();
+    }
+
+    fn destroyHdrTargets(self: *Pipeline) void {
+        if (self.final_hdr_fbo != 0) gl.glDeleteFramebuffers(1, &self.final_hdr_fbo);
+        if (self.final_hdr_tex != 0) gl.glDeleteTextures(1, &self.final_hdr_tex);
+        self.final_hdr_fbo = 0;
+        self.final_hdr_tex = 0;
+        self.freeHdrReadback();
+    }
+
+    fn freeHdrReadback(self: *Pipeline) void {
+        std.heap.page_allocator.free(self.hdr_readback_buf);
+        self.hdr_readback_buf = &.{};
+    }
+
+    /// Makes the output-sized RGBA16F target and its readback buffer if they don't exist yet.
+    fn ensureHdrTargets(self: *Pipeline) bool {
+        if (self.final_hdr_fbo != 0) return true;
+        self.final_hdr_tex = createRenderTex(self.width, self.height, gl_mod.GL_RGBA16F, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, gl.GL_LINEAR);
+        gl.glGenFramebuffers(1, &self.final_hdr_fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_hdr_fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.final_hdr_tex, 0);
+        checkFbo("final_hdr") catch {
+            self.destroyHdrTargets();
+            return false;
+        };
+        // `readbackRgb16` still works without it, in small pieces.
+        const len = @as(usize, self.width) * self.height * 4;
+        self.hdr_readback_buf = std.heap.page_allocator.alloc(f32, len) catch &.{};
+        return true;
     }
 
     fn destroyTargets(self: *Pipeline) void {
@@ -1091,11 +1150,17 @@ pub const Pipeline = struct {
         h13.putVec3(cam_up);
         h13.putVec3(cam_fwd);
         h13.putVec3(eval.light_pool_pos);
+        h13.putVec2(eval.light_pool_spread);
+        h13.putVec3(eval.light_pool_color);
 
         // Lens & DoF (Pass 2a/2b/2c)
         h13.putF32(eval.aperture_fstop);
         h13.putF32(eval.focus_distance_m);
         h13.putF32(eval.axial_ca);
+        // Follows the focused panel's pose and racks between panels, which the distance alone misses.
+        if (BokehOptics.of(s).tilted) {
+            for (resolveFocusPlane(s, eval, media, &view)) |v| h13.putF32(v);
+        }
     }
 
     /// What an object shows: its crop, opacity, active textures and exact video frames.
@@ -1174,6 +1239,9 @@ pub const Pipeline = struct {
             f32EqBits(a.focus_distance_m, b.focus_distance_m) and
             f32EqBits(a.light_pool_intensity, b.light_pool_intensity) and
             vec3EqBits(a.light_pool_pos, b.light_pool_pos) and
+            vec3EqBits(a.light_pool_color, b.light_pool_color) and
+            f32EqBits(a.light_pool_spread[0], b.light_pool_spread[0]) and
+            f32EqBits(a.light_pool_spread[1], b.light_pool_spread[1]) and
             vec3EqBits(a.background_color, b.background_color) and
             vec3EqBits(a.cyclorama_inner, b.cyclorama_inner) and
             vec3EqBits(a.cyclorama_outer, b.cyclorama_outer) and
@@ -1184,6 +1252,8 @@ pub const Pipeline = struct {
             a.next_state_idx == b.next_state_idx and
             f32EqBits(a.transition_mix, b.transition_mix);
         if (!base_eq) return false;
+        if (s.lens.effectiveTiltAlignObject() > 0.0 and
+            !std.meta.eql(FocusAim.at(s, a.time_sec), FocusAim.at(s, b.time_sec))) return false;
         if (s.objects) |objs| {
             for (objs) |*obj| {
                 // Screen plates are composited after the shutter accumulation.
@@ -1304,8 +1374,6 @@ pub const Pipeline = struct {
                 h13.putF32(eff_surf.pixel_gap);
                 h13.putF32(eff_surf.glass_roughness);
             }
-            h13.putVec2(s.surface.light_pool_spread);
-            h13.putVec3(s.surface.light_pool_color);
         } else {
             h13.putBool(false);
             const leg = media.legacy.?;
@@ -1332,12 +1400,11 @@ pub const Pipeline = struct {
             h13.putF32(s.surface.subpixel_peak);
             h13.putF32(s.surface.pixel_gap);
             h13.putF32(s.surface.glass_roughness);
-            h13.putVec2(s.surface.light_pool_spread);
-            h13.putVec3(s.surface.light_pool_color);
         }
 
         h13.putBytes(&stageLightingDigest(s));
         h13.putBytes(&stageOpticsDigest(s));
+        hashLensV5(&h13, s);
 
         h13.putF32(s.lens.max_coc_px);
         h13.putU32(resolveOverscanPx(s, self.width, self.height, self.max_texture_size));
@@ -1406,6 +1473,10 @@ pub const Pipeline = struct {
             h4.putBytes(&l.sha256);
             h4.putF32(s.film.effectiveLutStrength());
         }
+        // The other v0.5 settings shape Passes 1-3 and reached `pass13` in resolved form.
+        h4.putU32(@backingInt(s.film.effectiveShoulderMode()));
+        h4.putU32(@backingInt(s.film.effectiveHdrTransfer()));
+        h4.putF32(s.film.effectiveHdrPaperWhiteNits());
         hashScreenPlates(&h4, s, media, eval.time_sec);
 
         return .{
@@ -1885,7 +1956,7 @@ pub const Pipeline = struct {
             setVec3(active_win_prog, "uCamFwd", cam_fwd);
             setFloat(active_win_prog, "uHalfTanY", os_half_tan_y);
             setVec3(active_win_prog, "uLightPoolPos", fx.key_pos);
-            setVec2(active_win_prog, "uLightPoolSpread", s.surface.light_pool_spread);
+            setVec2(active_win_prog, "uLightPoolSpread", sample_eval.light_pool_spread);
             setVec3(active_win_prog, "uLightPoolColor", fx.key_color);
             setInt(active_win_prog, "uBgMode", bg_mode_i);
             setVec3(active_win_prog, "uBgColor", if (is_stage) .{ 0.015, 0.017, 0.023 } else sample_eval.background_color);
@@ -2020,6 +2091,14 @@ pub const Pipeline = struct {
         }
 
         const max_coc_px = s.lens.max_coc_px * coc_scale;
+        const bokeh = BokehOptics.of(s);
+        // `renderSceneTo` linked both programs, or gave up on the frame.
+        const optics_prog: ?gl.GLuint = if (bokeh.active) self.dof_optics_prog[@intFromBool(is_multi_stage)][@intFromBool(is_transparent != 0)] else null;
+        const optics_uniforms: OpticsUniforms = if (optics_prog != null) .{
+            .focus_plane = resolveFocusPlane(s, sample_eval, media, &view),
+            .tan_half = .{ os_half_tan_y * os_aspect, os_half_tan_y },
+            .lens = .{ sample_eval.focal_length_mm * 0.001, sample_eval.aperture_fstop, h_f / (cam_mod.SENSOR_HEIGHT_MM * 0.001), max_coc_px },
+        } else undefined;
 
         // -------------------------------------------------------------------
         // PASS 2a: 16x16 Tile CoC Classification
@@ -2039,22 +2118,28 @@ pub const Pipeline = struct {
 
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[0]);
         gl.glViewport(0, 0, @intCast(self.tile_w), @intCast(self.tile_h));
-        gl.glUseProgram(self.tile_build_prog);
+        const tile_build_prog = if (optics_prog != null) self.tile_build_optics_prog else self.tile_build_prog;
+        gl.glUseProgram(tile_build_prog);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_q_tex);
-        setInt(self.tile_build_prog, "uReduceTex", 0);
-        setIvec2(self.tile_build_prog, "uReduceSize", .{ @intCast(self.tile_q_w), @intCast(self.tile_q_h) });
-        setFloat(self.tile_build_prog, "uViewportHeight", h_f);
-        setFloat(self.tile_build_prog, "uFocalLengthM", sample_eval.focal_length_mm * 0.001);
-        setFloat(self.tile_build_prog, "uApertureFstop", sample_eval.aperture_fstop);
-        setFloat(self.tile_build_prog, "uFocusDistanceM", sample_eval.focus_distance_m);
-        setFloat(self.tile_build_prog, "uMaxCocPx", max_coc_px);
+        setInt(tile_build_prog, "uReduceTex", 0);
+        setIvec2(tile_build_prog, "uReduceSize", .{ @intCast(self.tile_q_w), @intCast(self.tile_q_h) });
+        setFloat(tile_build_prog, "uViewportHeight", h_f);
+        setFloat(tile_build_prog, "uFocalLengthM", sample_eval.focal_length_mm * 0.001);
+        setFloat(tile_build_prog, "uApertureFstop", sample_eval.aperture_fstop);
+        setFloat(tile_build_prog, "uFocusDistanceM", sample_eval.focus_distance_m);
+        setFloat(tile_build_prog, "uMaxCocPx", max_coc_px);
+        if (optics_prog != null) {
+            optics_uniforms.upload(tile_build_prog);
+            setVec2(tile_build_prog, "uSceneSize", .{ sw_f, sh_f });
+        }
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
         // -------------------------------------------------------------------
         // PASS 2b: Dilate Tile CoC Bounds (separable: horizontal -> tile[2], vertical -> tile[1])
         // -------------------------------------------------------------------
-        const max_tap_reach = max_coc_px * (1.0 + @abs(sample_eval.axial_ca));
+        const round_reach = max_coc_px * (1.0 + @abs(sample_eval.axial_ca));
+        const max_tap_reach = if (optics_prog != null) round_reach * bokeh.reach() else round_reach;
         const tile_rad: i32 = @intFromFloat(@ceil(max_tap_reach / 16.0));
         const use_gather_mip1 = max_tap_reach > 23.5;
         gl.glUseProgram(self.tile_dilate_prog);
@@ -2074,13 +2159,25 @@ pub const Pipeline = struct {
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[2]);
         setIvec2(self.tile_dilate_prog, "uDir", .{ 0, 1 });
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+        // One pass reaches 16 tiles. Stretched bokeh can go further at high resolutions.
+        var tiles_left: i32 = if (optics_prog != null) tile_rad - 16 else 0;
+        while (tiles_left > 0) : (tiles_left -= 16) {
+            setInt(self.tile_dilate_prog, "uTileRadius", @min(tiles_left, 16));
+            for ([_][2]usize{ .{ 1, 2 }, .{ 2, 1 } }, [_][2]i32{ .{ 1, 0 }, .{ 0, 1 } }) |step, dir| {
+                gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.tile_fbo[step[1]]);
+                gl.glBindTexture(gl.GL_TEXTURE_2D, self.tile_tex[step[0]]);
+                setIvec2(self.tile_dilate_prog, "uDir", dir);
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+            }
+        }
 
         // -------------------------------------------------------------------
         // PASS 2c: Tile-Accelerated Golden-Angle Spiral DoF
         // -------------------------------------------------------------------
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.dof_fbo);
         gl.glViewport(0, 0, @intCast(self.scene_width), @intCast(self.scene_height));
-        const dof_prog: gl.GLuint = if (is_multi_stage) blk_m: {
+        const dof_prog: gl.GLuint = if (optics_prog) |prog| prog else if (is_multi_stage) blk_m: {
             const slot = if (is_transparent != 0) &self.dof_prog_multi_transparent else &self.dof_prog_multi;
             if (slot.* == 0) {
                 const src = if (is_transparent != 0) shaders.DOF_FRAG_MULTI_TRANSPARENT else shaders.DOF_FRAG_MULTI;
@@ -2101,7 +2198,8 @@ pub const Pipeline = struct {
         const pz: f64 = active_pos[2];
         const inv_z_ok = allow_analytic_inv_z and @abs(pz) > 1e-4;
         // A slab's side is fully covered too, but it isn't on that plane.
-        const fast_ok = !is_multi_stage and !legacy_shaped and !slab.thick and flag_rad <= 16 and inv_z_ok;
+        // The optics shaders only have the exact gather.
+        const fast_ok = optics_prog == null and !is_multi_stage and !legacy_shaped and !slab.thick and flag_rad <= 16 and inv_z_ok;
 
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.scene_tex);
@@ -2151,8 +2249,51 @@ pub const Pipeline = struct {
         setInt(dof_prog, "uTapCount", @intCast(@min(quality.dof_taps, 256)));
         setFloat(dof_prog, "uAxialCA", sample_eval.axial_ca);
         setFloat(dof_prog, "uOverscanPx", m_f);
+        if (optics_prog != null) {
+            optics_uniforms.upload(dof_prog);
+            // Measured on the output frame, so overscan doesn't move the cat's eyes.
+            setVec2(dof_prog, "uFrameNdc", .{ 2.0 * sw_f / @max(1.0, h_f), 2.0 * sh_f / @max(1.0, h_f) });
+            setVec2(dof_prog, "uBokehStretch", bokeh.stretch);
+            setVec3(dof_prog, "uIris", .{ @floatFromInt(bokeh.blades), bokeh.iris_rot_rad, bokeh.irisScale() });
+            setFloat(dof_prog, "uCatsEye", bokeh.cats_eye);
+        }
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
         return null;
+    }
+
+    /// The gather program for stages with `BokehOptics`, or null (logged) when it doesn't link.
+    fn ensureOpticsPrograms(self: *Pipeline, multi: bool, transparent: bool) ?gl.GLuint {
+        const mi = @intFromBool(multi);
+        const ti = @intFromBool(transparent);
+        if (self.tile_build_optics_prog == 0) {
+            self.tile_build_optics_prog = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.DOF_TILE_BUILD_OPTICS_FRAG, "dof_tile_build_optics") catch return null;
+        }
+        const slot = &self.dof_optics_prog[mi][ti];
+        if (slot.* == 0) {
+            slot.* = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.DOF_FRAG_OPTICS[mi][ti], "dof_optics") catch return null;
+        }
+        return slot.*;
+    }
+
+    /// False (logged) when the stage asks for v0.5 optics or the hue-preserving shoulder and the GPU
+    /// can't link the program.
+    fn ensureV5Programs(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        multi: bool,
+        transparent: bool,
+        has_lut: bool,
+        hdr: stage_mod.HdrTransfer,
+    ) bool {
+        if (BokehOptics.of(s).active and self.ensureOpticsPrograms(multi, transparent) == null) return false;
+        // HDR has no shoulder.
+        if (hdr == .sdr and s.film.effectiveShoulderMode() == .hue_preserving) {
+            const slot = &self.comp_hue_prog[@intFromBool(has_lut)];
+            if (slot.* == 0) {
+                slot.* = self.compile_v5(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_HUE[@intFromBool(has_lut)], "composite_hue") catch return false;
+            }
+        }
+        return true;
     }
 
     pub fn renderFrameWithStageCam(
@@ -2190,6 +2331,32 @@ pub const Pipeline = struct {
         transparent_override: bool,
     ) RenderOutput {
         return self.renderSceneWithStageCam(s, eval, media, mode, quality, transparent_override, null);
+    }
+
+    /// Renders a film frame encoded for HDR delivery: Rec.2020 primaries with a PQ or HLG signal in
+    /// `[0, 1]`, in an RGBA16F target. Read it with `readbackRgb16`.
+    ///
+    /// Passes 1-3 are the ones `renderScene` runs, and share its held-frame cache. Pass 4 differs:
+    /// - Linear 1.0 (SDR white, and the white of screen plates) shows at `film.hdr_paper_white_nits`.
+    /// - `film.highlight_shoulder` and `shoulder_mode` don't apply. Highlights keep their real
+    ///   intensity up to 800 nits (PQ) or about 820 (HLG), then roll off towards 1000.
+    /// - A film LUT grades colors up to SDR white exactly as in SDR. Brighter ones are graded at the
+    ///   brightest SDR version of their hue, then get their intensity back.
+    ///
+    /// The frame is always opaque.
+    ///
+    /// `hdr_transfer` comes from the caller, so a delivery can override the stage. `.sdr` is the same
+    /// as `renderScene` in film mode. When the GPU can't make the HDR target or program, the error is
+    /// logged and `fbo` is 0; treat that as a failed export.
+    pub fn renderSceneHdr(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        quality: RenderQuality,
+        hdr_transfer: stage_mod.HdrTransfer,
+    ) RenderOutput {
+        return self.renderSceneTo(s, eval, media, .film, quality, false, null, hdr_transfer);
     }
 
     const DrawObject = struct {
@@ -2377,17 +2544,19 @@ pub const Pipeline = struct {
         eval: timeline_mod.EvaluatedObject,
     };
 
-    /// Pass 4b: draws visible `space == "screen"` objects into `final_fbo` after the grade, ordered
-    /// by `pose.position[2]` (higher on top, ties by object order). Plates bypass DoF, bloom, grade,
-    /// grain and shutter blur.
+    /// Pass 4b: draws visible `space == "screen"` objects into the finished frame (`final_fbo`, or
+    /// `final_hdr_fbo` for HDR), ordered by `pose.position[2]` (higher on top, ties by object order).
+    /// Plates bypass DoF, bloom, grade, grain and shutter blur. `transparent` is for SDR only. False when
+    /// they couldn't be drawn.
     fn drawScreenPlates(
         self: *Pipeline,
         s: *const stage_mod.Stage,
         media: *const video_source.SceneMediaSet,
         time_sec: f64,
         transparent: bool,
-    ) void {
-        const objs = s.objects orelse return;
+        hdr: stage_mod.HdrTransfer,
+    ) bool {
+        const objs = s.objects orelse return true;
         var plates: [stage_mod.MAX_OBJECTS]ScreenPlate = undefined;
         var count: usize = 0;
         for (objs, 0..) |*obj, oi| {
@@ -2397,7 +2566,7 @@ pub const Pipeline = struct {
             plates[count] = .{ .obj_idx = oi, .eval = oe };
             count += 1;
         }
-        if (count == 0) return;
+        if (count == 0) return true;
         // Insertion sort is stable, so equal z keeps object order.
         std.sort.insertion(ScreenPlate, plates[0..count], {}, struct {
             fn lessThan(_: void, a: ScreenPlate, b: ScreenPlate) bool {
@@ -2405,13 +2574,17 @@ pub const Pipeline = struct {
             }
         }.lessThan);
 
-        if (self.screen_plate_prog == 0) {
-            self.screen_plate_prog = shaders.compileProgram(shaders.SCREEN_PLATE_VERT, shaders.SCREEN_PLATE_FRAG, "screen_plate") catch |err| {
+        const is_hdr = hdr != .sdr;
+        const slot = if (is_hdr) &self.screen_plate_hdr_prog else &self.screen_plate_prog;
+        if (slot.* == 0) {
+            const frag = if (is_hdr) shaders.SCREEN_PLATE_FRAG_HDR else shaders.SCREEN_PLATE_FRAG;
+            slot.* = shaders.compileProgram(shaders.SCREEN_PLATE_VERT, frag, "screen_plate") catch |err| {
                 std.log.err("Failed to compile screen plate shader: {}", .{err});
-                return;
+                return false;
             };
         }
-        const prog = self.screen_plate_prog;
+        const prog = slot.*;
+        const dst_fbo = if (is_hdr) self.final_hdr_fbo else self.final_fbo;
         const w_f: f32 = @floatFromInt(self.width);
         const h_f: f32 = @floatFromInt(self.height);
 
@@ -2419,6 +2592,7 @@ pub const Pipeline = struct {
         gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
         gl.glDisable(gl.GL_DEPTH_TEST);
         gl.glUseProgram(prog);
+        if (is_hdr) uploadHdr(s, prog, hdr);
         setInt(prog, "uFrameCurr", 0);
         setInt(prog, "uFrameNext", 1);
         setInt(prog, "uMaskTex", 2);
@@ -2448,12 +2622,12 @@ pub const Pipeline = struct {
             const sin_r: f32 = if (roll == 0.0) 0.0 else @sin(roll);
             const vres_h: f32 = @floatFromInt(@max(@as(u32, 1), obj.effectiveSurface(s.surface).virtual_resolution[1]));
 
+            // Straight-alpha OVER has to read the frame it writes, so it samples a copy. `passes_tex`
+            // has the same size and format, and Pass 5 repaints it afterwards.
             if (transparent) {
-                // Straight-alpha OVER has to read the frame it writes, so sample a copy. `passes_tex`
-                // has the same size and format, and Pass 5 repaints it afterwards.
                 gl.glActiveTexture(gl.GL_TEXTURE3);
                 gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
-                gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, self.final_fbo);
+                gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, dst_fbo);
                 gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.passes_fbo);
                 gl.glBlitFramebuffer(
                     0,
@@ -2469,7 +2643,7 @@ pub const Pipeline = struct {
                 );
                 gl.glBindTexture(gl.GL_TEXTURE_2D, self.passes_tex);
             }
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dst_fbo);
 
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glBindTexture(gl.GL_TEXTURE_2D, curr_tex.id);
@@ -2499,6 +2673,7 @@ pub const Pipeline = struct {
             gl.glBindTexture(gl.GL_TEXTURE_2D, 0);
         }
         gl.glActiveTexture(gl.GL_TEXTURE0);
+        return true;
     }
 
     const BloomLevel = struct { fbo: [2]gl.GLuint, tex: [2]gl.GLuint, w: u32, h: u32 };
@@ -2566,6 +2741,7 @@ pub const Pipeline = struct {
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
     }
 
+    /// Always SDR, whatever `film.hdr_transfer` says; see `renderSceneHdr`.
     pub fn renderSceneWithStageCam(
         self: *Pipeline,
         s: *const stage_mod.Stage,
@@ -2576,6 +2752,34 @@ pub const Pipeline = struct {
         transparent_override: bool,
         stage_cam_opt: ?gizmos_mod.StageCamera,
     ) RenderOutput {
+        return self.renderSceneTo(s, eval, media, mode, quality, transparent_override, stage_cam_opt, .sdr);
+    }
+
+    /// Sets the inputs of `shaders.HDR_GLSL`.
+    fn uploadHdr(s: *const stage_mod.Stage, prog: gl.GLuint, hdr: stage_mod.HdrTransfer) void {
+        setInt(prog, "uHdrTransfer", if (hdr == .hlg) 2 else 1);
+        setFloat(prog, "uPaperWhiteNits", s.film.effectiveHdrPaperWhiteNits());
+    }
+
+    fn renderSceneTo(
+        self: *Pipeline,
+        s: *const stage_mod.Stage,
+        eval: *const timeline_mod.EvaluatedFrame,
+        media: *const video_source.SceneMediaSet,
+        mode: RenderMode,
+        quality: RenderQuality,
+        transparent_override: bool,
+        stage_cam_opt: ?gizmos_mod.StageCamera,
+        hdr: stage_mod.HdrTransfer,
+    ) RenderOutput {
+        const has_lut = activeLut(s, media) != null;
+        if (hdr != .sdr) {
+            const slot = &self.comp_hdr_prog[@intFromBool(has_lut)];
+            if (slot.* == 0) {
+                slot.* = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_HDR[@intFromBool(has_lut)], "composite_hdr") catch return .{ .fbo = 0, .tex = 0 };
+            }
+            if (!self.ensureHdrTargets()) return .{ .fbo = 0, .tex = 0 };
+        }
         const desired_overscan = resolveOverscanPx(s, self.width, self.height, self.max_texture_size);
         self.ensureOverscan(desired_overscan);
         const w_f: f32 = @floatFromInt(self.width);
@@ -2616,6 +2820,11 @@ pub const Pipeline = struct {
             .transparent => 2,
         };
         const is_transparent: i32 = if (bg_mode_enum == .transparent) 1 else 0;
+        // Link the v0.5 programs this frame needs before drawing anything. Without one the frame would
+        // silently miss an effect the stage asks for, so there is no frame.
+        if (!is_stage and !self.ensureV5Programs(s, is_multi_stage, is_transparent != 0, has_lut, hdr)) {
+            return .{ .fbo = 0, .tex = 0 };
+        }
         const legacy_shaped = !is_multi_stage and s.surface.isShaped();
         const show_shadow: i32 = if (!is_multi_stage and !legacy_shaped) 1 else 0;
 
@@ -2828,17 +3037,26 @@ pub const Pipeline = struct {
         // PASS 4: Filmic Composite & Grade
         // -------------------------------------------------------------------
         gl.glBindVertexArray(self.empty_vao);
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.final_fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, if (hdr == .sdr) self.final_fbo else self.final_hdr_fbo);
         gl.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+        // HDR has no shoulder, so only SDR frames pick a hue-preserving program.
+        var special_prog: gl.GLuint = 0;
+        if (hdr != .sdr) {
+            special_prog = self.comp_hdr_prog[@intFromBool(has_lut)];
+        } else if (s.film.effectiveShoulderMode() == .hue_preserving) {
+            special_prog = self.comp_hue_prog[@intFromBool(has_lut)];
+        }
         const lut: ?*const lut_mod.LutTexture = blk_lut: {
             const l = activeLut(s, media) orelse break :blk_lut null;
+            if (special_prog != 0) break :blk_lut l;
             if (self.comp_lut_prog == 0) {
                 self.comp_lut_prog = shaders.compileProgram(shaders.FULLSCREEN_VERT, shaders.COMPOSITE_FRAG_LUT, "composite_lut") catch 0;
             }
             break :blk_lut if (self.comp_lut_prog != 0) l else null;
         };
-        const comp_prog = if (lut != null) self.comp_lut_prog else self.comp_prog;
+        const comp_prog = if (special_prog != 0) special_prog else if (lut != null) self.comp_lut_prog else self.comp_prog;
         gl.glUseProgram(comp_prog);
+        if (hdr != .sdr) uploadHdr(s, comp_prog, hdr);
         if (lut) |l| {
             l.bind(LUT_UNIT);
             setInt(comp_prog, "uLutTex", LUT_UNIT);
@@ -2873,20 +3091,23 @@ pub const Pipeline = struct {
         // keep spatial +/-0.5 LSB anti-banding dither static (`0`) so held frames are bit-identical.
         setUint(comp_prog, "uFrameIndex", if (has_grain) @truncate(eval.frame_index) else 0);
         setUint(comp_prog, "uSeed", s.meta.seed);
-        setInt(comp_prog, "uTransparentBg", is_transparent);
+        // HDR frames are always opaque: no HDR delivery format carries alpha.
+        const transparent_out = hdr == .sdr and is_transparent != 0;
+        setInt(comp_prog, "uTransparentBg", @intFromBool(transparent_out));
         setFloat(comp_prog, "uAspect", aspect);
         setVec2(comp_prog, "uCropScale", crop_scale);
         setVec2(comp_prog, "uCropOffset", crop_offset);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
         if (lut != null) lut_mod.LutTexture.unbind(LUT_UNIT);
 
-        self.drawScreenPlates(s, media, eval.time_sec, is_transparent != 0);
+        const plates_ok = self.drawScreenPlates(s, media, eval.time_sec, transparent_out, hdr);
 
         if (mode == .film) {
             gl.glBindVertexArray(0);
+            if (hdr != .sdr and !plates_ok) return .{ .fbo = 0, .tex = 0 };
             return .{
-                .fbo = self.final_fbo,
-                .tex = self.final_tex,
+                .fbo = if (hdr == .sdr) self.final_fbo else self.final_hdr_fbo,
+                .tex = if (hdr == .sdr) self.final_tex else self.final_hdr_tex,
                 .passes13_skipped = skip_passes_1_to_3,
             };
         }
@@ -2928,6 +3149,67 @@ pub const Pipeline = struct {
         gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
         gl.glReadPixels(0, 0, @intCast(self.width), @intCast(self.height), gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, out_rgba.ptr);
     }
+
+    /// Reads a render target (float HDR or SDR RGBA8) as tightly packed 16-bit RGB, top row first and
+    /// little-endian: FFmpeg's `-f rawvideo -pix_fmt rgb48le`. `[0, 1]` maps to `[0, 65535]`.
+    /// `out_rgb16` holds `width * height * 3` samples. Blocks until the GPU is done.
+    pub fn readbackRgb16(self: *const Pipeline, fbo: gl.GLuint, out_rgb16: []u16) void {
+        const w: usize = self.width;
+        const h: usize = self.height;
+        std.debug.assert(out_rgb16.len == w * h * 3);
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
+        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+
+        // GLES 3.0 rejects GL_FLOAT readback on RGBA8 targets with GL_INVALID_OPERATION.
+        if (!self.final_hdr and (fbo == self.final_fbo or fbo == self.passes_fbo)) {
+            var chunk_u8: [256 * 4]u8 = undefined;
+            var y0: usize = 0;
+            while (y0 < h) : (y0 += 1) {
+                var x0: usize = 0;
+                while (x0 < w) : (x0 += 256) {
+                    const n: usize = @min(@as(usize, 256), w - x0);
+                    gl.glReadPixels(@intCast(x0), @intCast(y0), @intCast(n), 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &chunk_u8);
+                    const dst = out_rgb16[((h - 1 - y0) * w + x0) * 3 ..][0 .. n * 3];
+                    for (0..n) |x| {
+                        for (0..3) |c| {
+                            dst[x * 3 + c] = std.mem.nativeToLittle(u16, @as(u16, chunk_u8[x * 4 + c]) * 257);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // The whole frame at once, or part of a row at a time without the buffer.
+        var chunk: [256 * 4]f32 = undefined;
+        const whole = self.hdr_readback_buf.len >= w * h * 4;
+        const buf: []f32 = if (whole) self.hdr_readback_buf else &chunk;
+        const cols = if (whole) w else 256;
+        const rows = if (whole) h else 1;
+
+        var y0: usize = 0;
+        while (y0 < h) : (y0 += rows) {
+            var x0: usize = 0;
+            while (x0 < w) : (x0 += cols) {
+                const n = @min(cols, w - x0);
+                // RGBA + FLOAT is the one pair both GLES 3.0 and desktop GL accept for float targets.
+                gl.glReadPixels(@intCast(x0), @intCast(y0), @intCast(n), @intCast(rows), gl.GL_RGBA, gl.GL_FLOAT, buf.ptr);
+                for (0..rows) |r| {
+                    const src = buf[r * n * 4 ..][0 .. n * 4];
+                    const dst = out_rgb16[((h - 1 - (y0 + r)) * w + x0) * 3 ..][0 .. n * 3];
+                    for (0..n) |x| {
+                        const px: @Vector(4, f32) = src[x * 4 ..][0..4].*;
+                        // `@max` and `@min` drop NaN, so a bad pixel can't trap the conversion.
+                        const unit = @min(@max(px, @as(@Vector(4, f32), @splat(0.0))), @as(@Vector(4, f32), @splat(1.0)));
+                        const q: [4]u16 = @as(@Vector(4, u16), @intFromFloat(unit * @as(@Vector(4, f32), @splat(65535.0)) + @as(@Vector(4, f32), @splat(0.5))));
+                        for (0..3) |c| dst[x * 3 + c] = std.mem.nativeToLittle(u16, q[c]);
+                    }
+                }
+            }
+        }
+    }
 };
 
 /// Digest of the v0.4 lighting settings that no evaluated frame carries: `cast_shadows`,
@@ -2965,6 +3247,266 @@ pub fn stageOpticsDigest(s: *const stage_mod.Stage) [32]u8 {
         h.putF32(s.stage.effectiveGlassDepthMm(s.surface));
     }
     return h.final();
+}
+
+/// The v0.5 lens settings that shape Passes 1-3.
+fn hashLensV5(h: *OpticalHasher, s: *const stage_mod.Stage) void {
+    const lens = &s.lens;
+    h.putVec2(lens.effectiveTiltDeg());
+    h.putF32(lens.effectiveTiltAlignObject());
+    h.putF32(lens.effectiveBokehAnamorphic());
+    h.putU32(lens.effectiveIrisBlades());
+    h.putF32(lens.effectiveIrisRotationDeg());
+    h.putF32(lens.effectiveCatsEye());
+}
+
+/// Digest of every v0.5 setting that changes pixels and isn't a field of `EvaluatedFrame`: lens tilt
+/// and bokeh, highlight shoulder, HDR output, and which panel a tilted focus plane follows. For caches
+/// of whole segments, which also hash each evaluated frame and `stageLightingDigest`. Too slow to run
+/// per frame; `computeSceneOpticalHashes` hashes the resolved values instead. A delivery that
+/// overrides the stage's HDR transfer has to add its own choice to the key.
+pub fn stageV5OpticsDigest(s: *const stage_mod.Stage) [32]u8 {
+    var h = OpticalHasher.init();
+    hashLensV5(&h, s);
+    h.putU32(@backingInt(s.film.effectiveShoulderMode()));
+    h.putU32(@backingInt(s.film.effectiveHdrTransfer()));
+    h.putF32(s.film.effectiveHdrPaperWhiteNits());
+    // Already in the evaluated camera and focus distance, but cheap and harmless to repeat.
+    h.putU32(@backingInt(s.lens.effectiveFocusInterp()));
+    h.putF32(s.lens.effectiveHandheldAmount());
+    h.putF32(s.lens.effectiveHandheldFreqHz());
+    putOptional(&h, s.lens.focus_window);
+
+    const aims = s.lens.effectiveTiltAlignObject() > 0.0;
+    h.putBool(aims);
+    if (!aims) return h.final();
+
+    for (s.keyframes, 0..) |*kf, i| {
+        const ov = s.effectiveOverrides(kf);
+        h.putF64(kf.t_sec);
+        h.putU64(kf.easing.len);
+        h.putBytes(kf.easing);
+        putOptional(&h, kf.bezier);
+        putOptional(&h, ov.focus_window);
+        const target = FocusTarget.ofKeyframe(s, i);
+        h.putU64(target.obj orelse std.math.maxInt(u64));
+        putOptional(&h, target.uv);
+    }
+    return h.final();
+}
+
+fn putOptional(h: *OpticalHasher, v: anytype) void {
+    h.putBool(v != null);
+    if (v) |xs| for (xs) |x| h.putF32(x);
+}
+
+/// Resolved v0.5 lens character. `active` is false for every older stage and for settings that spell
+/// out the defaults, which keep the plain DoF programs.
+const BokehOptics = struct {
+    active: bool,
+    /// The focus plane isn't parallel to the sensor.
+    tilted: bool,
+    /// Widens (`> 1`) or heightens (`< 1`) the blur disc; the other axis keeps its size.
+    stretch: [2]f32,
+    /// 0 for a round aperture.
+    blades: u32,
+    iris_rot_rad: f32,
+    cats_eye: f32,
+
+    fn of(s: *const stage_mod.Stage) BokehOptics {
+        const tilt = s.lens.effectiveTiltDeg();
+        const squeeze = std.math.clamp(s.lens.effectiveBokehAnamorphic(), 0.5, 2.0);
+        const blades = s.lens.effectiveIrisBlades();
+        var o = BokehOptics{
+            .active = false,
+            .tilted = tilt[0] != 0.0 or tilt[1] != 0.0 or s.lens.effectiveTiltAlignObject() > 0.0,
+            .stretch = .{ @max(1.0, squeeze), @max(1.0, 1.0 / squeeze) },
+            .blades = if (blades >= 5) blades else 0,
+            .iris_rot_rad = s.lens.effectiveIrisRotationDeg() * (std.math.pi / 180.0),
+            .cats_eye = std.math.clamp(s.lens.effectiveCatsEye(), 0.0, 1.0),
+        };
+        o.active = o.tilted or squeeze != 1.0 or o.blades != 0 or o.cats_eye > 0.0;
+        return o;
+    }
+
+    /// Distance from the centre to the middle of a blade, where a polygon covers as much area as the
+    /// round aperture of radius 1. Blur strength then doesn't change with the blade count.
+    fn irisScale(self: BokehOptics) f32 {
+        if (self.blades == 0) return 1.0;
+        const n: f32 = @floatFromInt(self.blades);
+        return @sqrt(std.math.pi / (n * @tan(std.math.pi / n)));
+    }
+
+    /// Farthest point of the aperture's outline, in units of a round aperture's radius.
+    fn reach(self: BokehOptics) f32 {
+        const corner = if (self.blades == 0) 1.0 else self.irisScale() / @cos(std.math.pi / @as(f32, @floatFromInt(self.blades)));
+        return corner * @max(self.stretch[0], self.stretch[1]);
+    }
+};
+
+/// Inputs of `shaders.DOF_OPTICS_GLSL`.
+const OpticsUniforms = struct {
+    focus_plane: [4]f32,
+    tan_half: [2]f32,
+    lens: [4]f32,
+
+    fn upload(self: *const OpticsUniforms, prog: gl.GLuint) void {
+        setVec4(prog, "uFocusPlane", self.focus_plane);
+        setVec2(prog, "uTanHalf", self.tan_half);
+        setVec4(prog, "uOpticsLens", self.lens);
+    }
+};
+
+/// The panel and point that focus rests on at a keyframe. Carries overrides forward like
+/// `timeline.resolveKeyframeFocus`, which decides the focus distance; keep the two in step.
+const FocusTarget = struct {
+    /// Null = the legacy plane at the origin.
+    obj: ?usize,
+    /// Null = an explicit distance, measured on the optical axis.
+    uv: ?[2]f32,
+
+    fn ofKeyframe(s: *const stage_mod.Stage, idx: usize) FocusTarget {
+        var cur = FocusTarget{ .obj = timeline_mod.primaryFocusObject(s), .uv = s.lens.focus_point_uv };
+        if (s.lens.focus_object) |id| {
+            cur.setObject(s, id);
+            if (s.findObjectIndex(id) != null and s.lens.focus_point_uv != null) cur.uv = s.lens.focus_point_uv;
+        }
+        for (s.keyframes[0..@min(idx + 1, s.keyframes.len)]) |*kf| {
+            const ov = kf.overrides orelse continue;
+            if (ov.focus_object) |id| cur.setObject(s, id);
+            if (ov.focus_distance_m != null) cur.uv = null else if (ov.focus_point_uv) |uv| cur.uv = uv;
+        }
+        return cur;
+    }
+
+    fn setObject(self: *FocusTarget, s: *const stage_mod.Stage, id: []const u8) void {
+        const idx = s.findObjectIndex(id) orelse return;
+        if (self.obj != idx or self.uv == null) self.uv = .{ 0.5, 0.5 };
+        self.obj = idx;
+    }
+};
+
+/// What focus rests on at one moment: `mix` of the way from one target to the other.
+const FocusAim = struct {
+    from: FocusTarget,
+    to: FocusTarget,
+    mix: f32,
+
+    fn at(s: *const stage_mod.Stage, time_sec: f64) FocusAim {
+        const kfs = s.keyframes;
+        var i: usize = 0;
+        for (kfs, 0..) |*kf, k| {
+            if (kf.t_sec <= time_sec) i = k else break;
+        }
+        const from = FocusTarget.ofKeyframe(s, i);
+        const rest = FocusAim{ .from = from, .to = from, .mix = 0.0 };
+        if (i + 1 >= kfs.len or time_sec < kfs[i].t_sec) return rest;
+        const next = &kfs[i + 1];
+        const span = next.t_sec - kfs[i].t_sec;
+        const easing = stage_mod.EasingKind.fromString(next.easing) catch .ease_in_out;
+        const to = FocusTarget.ofKeyframe(s, i + 1);
+        if (span <= 1e-9 or easing == .hold or std.meta.eql(from, to)) return rest;
+        const mix = timeline_mod.focusWeight(s, next, (time_sec - kfs[i].t_sec) / span);
+        // A pull along one panel moves the point; anything else blends the two view rays, which also
+        // matches what a dioptre pull does to the distance.
+        if (from.obj == to.obj and s.lens.effectiveFocusInterp() == .meters) {
+            if (from.uv) |a| if (to.uv) |b| {
+                const point = FocusTarget{ .obj = from.obj, .uv = .{ a[0] + (b[0] - a[0]) * mix, a[1] + (b[1] - a[1]) * mix } };
+                return .{ .from = point, .to = point, .mix = 0.0 };
+            };
+        }
+        return .{ .from = from, .to = to, .mix = mix };
+    }
+};
+
+/// Least `z` of the focus plane's normal: about 75 degrees of tilt.
+const MIN_FOCUS_NORMAL_Z: f64 = 0.25;
+
+fn unitFacingCamera(v: [3]f64) [3]f64 {
+    const len = @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!(len > 1e-9)) return .{ 0.0, 0.0, 1.0 };
+    const k = (if (v[2] < 0.0) @as(f64, -1.0) else 1.0) / len;
+    return .{ v[0] * k, v[1] * k, v[2] * k };
+}
+
+/// Limits how far a normal leans away from the optical axis.
+fn limitFocusTilt(v: [3]f64) [3]f64 {
+    const len = @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (v[2] >= MIN_FOCUS_NORMAL_Z * len) return .{ v[0] / len, v[1] / len, v[2] / len };
+    const side = @sqrt(v[0] * v[0] + v[1] * v[1]);
+    if (!(side > 1e-9)) return .{ 0.0, 0.0, 1.0 };
+    const k = @sqrt(1.0 - MIN_FOCUS_NORMAL_Z * MIN_FOCUS_NORMAL_Z) / side;
+    return .{ v[0] * k, v[1] * k, MIN_FOCUS_NORMAL_Z };
+}
+
+/// The plane of sharp focus in camera space as `{ n.x, n.y, n.z, d }` with `dot(n, P) = -d`. Untilted
+/// that is `{ 0, 0, 1, focus_distance_m }`.
+///
+/// `tilt_align_object` turns it towards the focused panel about the focus point, so at 1 a panel in
+/// focus is sharp from edge to edge wherever on it the focus point sits. `tilt_deg` then turns it
+/// about the optical axis: positive pitch brings the plane closer at the top of the frame, positive
+/// yaw pushes it away at the right.
+fn resolveFocusPlane(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    media: *const video_source.SceneMediaSet,
+    view: *const cam_mod.Mat4,
+) [4]f32 {
+    var n = [3]f64{ 0.0, 0.0, 1.0 };
+    // Where the plane crosses the optical axis.
+    var axis_m: f64 = eval.focus_distance_m;
+
+    const aligned: f64 = std.math.clamp(s.lens.effectiveTiltAlignObject(), 0.0, 1.0);
+    if (aligned > 0.0) {
+        const aim = FocusAim.at(s, eval.time_sec);
+        var normals: [2][3]f64 = undefined;
+        var rays: [2][2]f64 = undefined;
+        for ([_]FocusTarget{ aim.from, aim.to }, &normals, &rays) |target, *normal, *ray| {
+            var size = [2]f32{ s.stage.plane_width_m, s.stage.plane_width_m / @max(0.1, media.planeAspect()) };
+            var mv = view.*;
+            if (target.obj) |oi| {
+                const oe = timeline_mod.evaluateObject(&s.objects.?[oi], eval.time_sec);
+                size = SceneFx.objectSize(s, &s.objects.?[oi], &oe, &media.objects[oi]);
+                mv = cam_mod.mulMat4F64ToF32(view.*, oe.model);
+            }
+            normal.* = unitFacingCamera(.{ mv[8], mv[9], mv[10] });
+            ray.* = .{ 0.0, 0.0 };
+            const p = cam_mod.transformPoint(mv, cam_mod.planePointFromUv(target.uv orelse continue, size[0], size[1]));
+            if (p[2] < -NEAR_PLANE_M) ray.* = .{ -@as(f64, p[0]) / p[2], -@as(f64, p[1]) / p[2] };
+        }
+        const mix: f64 = aim.mix;
+        var leaning = n;
+        for (&leaning, normals[0], normals[1]) |*c, a, b| c.* += (a + (b - a) * mix - c.*) * aligned;
+        n = limitFocusTilt(leaning);
+        const rx = rays[0][0] + (rays[1][0] - rays[0][0]) * mix;
+        const ry = rays[0][1] + (rays[1][1] - rays[0][1]) * mix;
+        axis_m = @max(0.05, axis_m * (n[2] - n[0] * rx - n[1] * ry) / n[2]);
+    }
+
+    const tilt = s.lens.effectiveTiltDeg();
+    if (tilt[0] != 0.0 or tilt[1] != 0.0) {
+        const pitch = @as(f64, tilt[0]) * (std.math.pi / 180.0);
+        const yaw = @as(f64, tilt[1]) * (std.math.pi / 180.0);
+        // Through constants: assigning `n` from its own elements would read ones already overwritten.
+        const y = n[1] * @cos(pitch) - n[2] * @sin(pitch);
+        const z = n[1] * @sin(pitch) + n[2] * @cos(pitch);
+        const turned = [3]f64{ n[0] * @cos(yaw) + z * @sin(yaw), y, z * @cos(yaw) - n[0] * @sin(yaw) };
+        n = limitFocusTilt(turned);
+    }
+    return .{ @floatCast(n[0]), @floatCast(n[1]), @floatCast(n[2]), @floatCast(n[2] * axis_m) };
+}
+
+/// View depth that is sharp at the centre of the frame. `focus_distance_m`, unless `tilt_align_object`
+/// turned the focus plane about a focus point away from the centre.
+pub fn resolveFocusPlaneDistanceAtCenter(
+    s: *const stage_mod.Stage,
+    eval: *const timeline_mod.EvaluatedFrame,
+    media: *const video_source.SceneMediaSet,
+) f32 {
+    if (!BokehOptics.of(s).tilted) return eval.focus_distance_m;
+    const view = cam_mod.lookAtWithRoll(eval.camera_pos, eval.camera_target, eval.roll_deg);
+    const plane = resolveFocusPlane(s, eval, media, &view);
+    return plane[3] / plane[2];
 }
 
 /// Which slab features any 3D panel of the stage uses. Independent of visibility, so a film never
@@ -3062,9 +3604,9 @@ const SceneFx = struct {
         const pool_roll = s.surface.light_pool_roll_deg orelse 0.0;
         const pool = [1]stage_mod.StudioLight{.{
             .position = eval.light_pool_pos,
-            .spread = s.surface.light_pool_spread,
+            .spread = eval.light_pool_spread,
             .roll_deg = pool_roll,
-            .color = s.surface.light_pool_color,
+            .color = eval.light_pool_color,
             .intensity = eval.light_pool_intensity,
         }};
         const rig = s.stage.lights orelse &.{};

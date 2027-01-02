@@ -16,6 +16,8 @@ pub const EvaluatedFrame = struct {
     exposure_ev: f32,
     light_pool_intensity: f32,
     light_pool_pos: [3]f32,
+    light_pool_color: [3]f32,
+    light_pool_spread: [2]f32,
     background_color: [3]f32,
     cyclorama_inner: [3]f32,
     cyclorama_outer: [3]f32,
@@ -259,10 +261,11 @@ pub fn shotBoundsAt(s: *const stage_mod.Stage, time_sec: f64) ShotBounds {
 /// Evaluates continuous camera & lens telemetry at `time_sec` independent of `meta.fps`.
 /// Camera velocity uses a fixed-step `dt = 1/240 s` central difference (one-sided at boundaries),
 /// never reading across a hard camera cut (`easing == "hold"` or same-time keyframe pair).
+/// Describes the directed move: handheld drift is left out, so a static handheld shot reads speed 0.
 pub fn telemetry(s: *const stage_mod.Stage, time_sec: f64, plane_aspect: f32) Telemetry {
     const dt: f64 = 1.0 / 240.0;
     const t = std.math.clamp(time_sec, 0.0, s.meta.duration_sec);
-    const eval = evaluate(s, t, 0, plane_aspect);
+    const eval = evaluateForTelemetry(s, t, plane_aspect, &.{});
     const bounds = shotBoundsAt(s, t);
 
     var t_lo: f64 = undefined;
@@ -291,8 +294,8 @@ pub fn telemetry(s: *const stage_mod.Stage, time_sec: f64, plane_aspect: f32) Te
     }
     const span = t_hi - t_lo;
     const speed: f32 = if (span > 1e-7) blk: {
-        const e_lo = evaluate(s, t_lo, 0, plane_aspect);
-        const e_hi = evaluate(s, t_hi, 0, plane_aspect);
+        const e_lo = evaluateForTelemetry(s, t_lo, plane_aspect, &.{});
+        const e_hi = evaluateForTelemetry(s, t_hi, plane_aspect, &.{});
         const dx = e_hi.camera_pos[0] - e_lo.camera_pos[0];
         const dy = e_hi.camera_pos[1] - e_lo.camera_pos[1];
         const dz = e_hi.camera_pos[2] - e_lo.camera_pos[2];
@@ -471,6 +474,216 @@ fn lerpVec3(a: [3]f32, b: [3]f32, t: f32) [3]f32 {
     };
 }
 
+/// `lerpF32` for values that must not go below `floor`, which overshooting curves (`spring`, custom
+/// beziers) could otherwise reach. Equal ends are returned bit-exactly.
+fn lerpFloored(a: f32, b: f32, t: f32, floor: f32) f32 {
+    if (a == b) return a;
+    return @max(floor, lerpF32(a, b, t));
+}
+
+/// True when the segment arriving at keyframe `idx` may be part of a `through` curve: a camera move
+/// inside one shot that isn't an `arc`.
+fn isSplineSegment(kfs: []const stage_mod.Keyframe, idx: usize) bool {
+    return idx > 0 and idx < kfs.len and !isHardCutKeyframe(kfs, idx) and !(kfs[idx].camera.arc orelse false);
+}
+
+/// True when the camera passes `kfs[idx]` without stopping. Needs a spline segment on both sides:
+/// at the ends of a shot and next to an `arc` move there is no speed to carry over.
+fn isPassedThrough(kfs: []const stage_mod.Keyframe, idx: usize) bool {
+    return (kfs[idx].camera.through orelse false) and isSplineSegment(kfs, idx) and isSplineSegment(kfs, idx + 1);
+}
+
+/// True when the segment arriving at keyframe `idx` is evaluated as a `through` curve.
+pub fn isThroughSegment(kfs: []const stage_mod.Keyframe, idx: usize) bool {
+    return isSplineSegment(kfs, idx) and (isPassedThrough(kfs, idx - 1) or isPassedThrough(kfs, idx));
+}
+
+/// Steepest start or end slope a `through` curve takes from an easing. Beyond 3 a cubic overshoots.
+const MAX_END_SLOPE: f64 = 3.0;
+
+/// Slope of the line from the origin to the first handle that isn't on it.
+fn bezierEndSlope(x1: f64, y1: f64, x2: f64, y2: f64) f64 {
+    const eps = 1e-6;
+    const x, const y = if (@abs(x1) > eps or @abs(y1) > eps) .{ x1, y1 } else .{ x2, y2 };
+    if (x <= eps) return if (y > eps) MAX_END_SLOPE else 0.0;
+    return std.math.clamp(y / x, 0.0, MAX_END_SLOPE);
+}
+
+/// Speed of an easing at its start and end, relative to a linear move. A `through` curve uses it
+/// where the camera does stop, so `ease_in_out` still starts from rest and `cubic_out` still settles.
+fn easingEndSlopes(kf: *const stage_mod.Keyframe) [2]f64 {
+    if (kf.bezier) |b| {
+        const x1: f64 = std.math.clamp(b[0], 0.0, 1.0);
+        const x2: f64 = std.math.clamp(b[2], 0.0, 1.0);
+        return .{
+            bezierEndSlope(x1, b[1], x2, b[3]),
+            bezierEndSlope(1.0 - x2, 1.0 - @as(f64, b[3]), 1.0 - x1, 1.0 - @as(f64, b[1])),
+        };
+    }
+    return switch (stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out) {
+        .linear => .{ 1.0, 1.0 },
+        .ease_in_out, .hold => .{ 0.0, 0.0 },
+        .cubic_out, .expo_out, .spring => .{ MAX_END_SLOPE, 0.0 },
+    };
+}
+
+/// Shared velocity (per second) at a passed-through keyframe: the Catmull-Rom tangent on keyframe
+/// times. It is limited to 3x the slower neighbouring move, so the curve never loops or runs past a
+/// mark that the camera rests at on one side.
+fn passVelocity(p: [3][3]f32, h0: f64, h1: f64) [3]f64 {
+    var v: [3]f64 = undefined;
+    var v_sq: f64 = 0.0;
+    var s0_sq: f64 = 0.0;
+    var s1_sq: f64 = 0.0;
+    for (0..3) |i| {
+        const s0 = (@as(f64, p[1][i]) - p[0][i]) / h0;
+        const s1 = (@as(f64, p[2][i]) - p[1][i]) / h1;
+        v[i] = (s0 * h1 + s1 * h0) / (h0 + h1);
+        v_sq += v[i] * v[i];
+        s0_sq += s0 * s0;
+        s1_sq += s1 * s1;
+    }
+    const limit = MAX_END_SLOPE * @sqrt(@min(s0_sq, s1_sq));
+    const speed = @sqrt(v_sq);
+    if (speed > limit) {
+        for (&v) |*x| x.* *= limit / speed;
+    }
+    return v;
+}
+
+const CameraPoint = enum { position, target };
+
+fn cameraPoint(kf: *const stage_mod.Keyframe, comptime which: CameraPoint) [3]f32 {
+    return @field(kf.camera, @tagName(which));
+}
+
+/// Cubic Hermite position on the `through` segment arriving at `kfs[idx]`, at raw progress `u`.
+/// Runs on time rather than eased progress, so velocity is continuous across passed keyframes.
+/// Only keyframes of the same shot are read (`isPassedThrough`).
+fn throughPoint(kfs: []const stage_mod.Keyframe, idx: usize, u: f64, comptime which: CameraPoint) [3]f32 {
+    const k0 = &kfs[idx - 1];
+    const k1 = &kfs[idx];
+    const h = k1.t_sec - k0.t_sec;
+    const p0 = cameraPoint(k0, which);
+    const p1 = cameraPoint(k1, which);
+    const slopes = easingEndSlopes(k1);
+
+    var m0: [3]f64 = undefined;
+    var m1: [3]f64 = undefined;
+    for (0..3) |i| {
+        const d = @as(f64, p1[i]) - p0[i];
+        m0[i] = d * slopes[0];
+        m1[i] = d * slopes[1];
+    }
+    if (isPassedThrough(kfs, idx - 1)) {
+        const before = &kfs[idx - 2];
+        const v = passVelocity(.{ cameraPoint(before, which), p0, p1 }, k0.t_sec - before.t_sec, h);
+        for (0..3) |i| m0[i] = v[i] * h;
+    }
+    if (isPassedThrough(kfs, idx)) {
+        const after = &kfs[idx + 1];
+        const v = passVelocity(.{ p0, p1, cameraPoint(after, which) }, h, after.t_sec - k1.t_sec);
+        for (0..3) |i| m1[i] = v[i] * h;
+    }
+
+    const t = std.math.clamp(u, 0.0, 1.0);
+    const t2 = t * t;
+    const t3 = t2 * t;
+    var out: [3]f32 = undefined;
+    for (0..3) |i| {
+        out[i] = @floatCast((2.0 * t3 - 3.0 * t2 + 1.0) * p0[i] + (t3 - 2.0 * t2 + t) * m0[i] +
+            (3.0 * t2 - 2.0 * t3) * p1[i] + (t3 - t2) * m1[i]);
+    }
+    return out;
+}
+
+/// The focus window of the segment arriving at `kf`, if any.
+pub fn focusWindowFor(s: *const stage_mod.Stage, kf: *const stage_mod.Keyframe) ?[2]f32 {
+    const ov = kf.overrides orelse return s.lens.focus_window;
+    return ov.focus_window orelse s.lens.focus_window;
+}
+
+/// Eased focus weight on the segment arriving at `kf` at raw progress `raw_u`: the segment's easing,
+/// squeezed into its focus window. A `hold` still steps at the keyframe itself, whatever the window.
+pub fn focusWeight(s: *const stage_mod.Stage, kf: *const stage_mod.Keyframe, raw_u: f64) f32 {
+    const kind = stage_mod.EasingKind.fromString(kf.easing) catch .ease_in_out;
+    if (kind == .hold) return if (raw_u >= 1.0) 1.0 else 0.0;
+    const u = if (focusWindowFor(s, kf)) |win|
+        std.math.clamp((raw_u - win[0]) / (@as(f64, win[1]) - win[0]), 0.0, 1.0)
+    else
+        raw_u;
+    return @floatCast(evalEasing(kind, kf.bezier, u));
+}
+
+const MIN_FOCUS_M: f64 = 0.05;
+const MAX_FOCUS_M: f64 = 1000.0;
+
+/// Interpolates two focus distances evenly in dioptres (`1/m`). Overshooting curves stop at the
+/// nearest and farthest distance instead of passing through infinity.
+fn lerpDiopter(d0: f32, d1: f32, w: f32) f32 {
+    if (d0 == d1) return d0;
+    const inv0 = 1.0 / @max(MIN_FOCUS_M, @as(f64, d0));
+    const inv1 = 1.0 / @max(MIN_FOCUS_M, @as(f64, d1));
+    const inv = inv0 + (inv1 - inv0) * @as(f64, w);
+    return @floatCast(1.0 / std.math.clamp(inv, 1.0 / MAX_FOCUS_M, 1.0 / MIN_FOCUS_M));
+}
+
+/// Unit-scale handheld drift at `time_sec`, each channel within `[-1, 1]`.
+const HandheldDrift = struct {
+    position: [3]f64,
+    target: [3]f64,
+    roll: f64,
+};
+
+/// Pure function of its arguments. Every channel sums three sine octaves with unrelated frequency
+/// ratios and seed-derived phases, so it is smooth, never visibly repeats, and needs no state.
+fn handheldDrift(seed: u32, time_sec: f64, freq_hz: f64) HandheldDrift {
+    const octaves = [_]struct { ratio: f64, gain: f64 }{
+        .{ .ratio = 1.0, .gain = 0.62 },
+        .{ .ratio = 1.9319, .gain = 0.27 },
+        .{ .ratio = 3.7137, .gain = 0.11 },
+    };
+    var ch: [7]f64 = undefined;
+    for (&ch, 0..) |*out, c| {
+        var sum: f64 = 0.0;
+        for (octaves, 0..) |o, i| {
+            const phase = handheldPhase(seed, c * octaves.len + i);
+            // Detune channels a little so they don't drift in lockstep.
+            const ratio = o.ratio * (1.0 + 0.037 * @as(f64, @floatFromInt(c)));
+            sum += o.gain * @sin(2.0 * std.math.pi * (freq_hz * ratio * time_sec + phase));
+        }
+        out.* = sum;
+    }
+    return .{ .position = ch[0..3].*, .target = ch[3..6].*, .roll = ch[6] };
+}
+
+/// Phase in turns, `[0, 1)`, from a SplitMix64 finalizer over the seed and sine index.
+fn handheldPhase(seed: u32, index: u64) f64 {
+    var z = ((@as(u64, seed) << 32) | index) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z ^= z >> 31;
+    return @as(f64, @floatFromInt(z >> 11)) / 9007199254740992.0;
+}
+
+/// Full-scale handheld travel as a fraction of the camera-to-target distance, so the same amount
+/// looks the same in a macro shot and a wide one, and full-scale roll in degrees.
+const HANDHELD_POSITION: f64 = 0.012;
+const HANDHELD_TARGET: f64 = 0.008;
+const HANDHELD_ROLL_DEG: f64 = 0.45;
+
+fn applyHandheld(s: *const stage_mod.Stage, time_sec: f64, pos: *[3]f32, target: *[3]f32, roll: *f32) void {
+    const amount: f64 = s.lens.effectiveHandheldAmount();
+    if (amount <= 0.0) return;
+    const drift = handheldDrift(s.meta.seed, time_sec, s.lens.effectiveHandheldFreqHz());
+    const reach: f64 = amount * cam_mod.length(cam_mod.sub(pos.*, target.*));
+    for (0..3) |i| {
+        pos[i] += @floatCast(drift.position[i] * HANDHELD_POSITION * reach);
+        target[i] += @floatCast(drift.target[i] * HANDHELD_TARGET * reach);
+    }
+    roll.* += @floatCast(drift.roll * HANDHELD_ROLL_DEG * amount);
+}
+
 /// Camera position for an `arc` move at weight `w`: orbits the interpolated `target`, blending
 /// distance, azimuth (shortest way round) and elevation. Endpoints are returned bit-exactly.
 /// A half-turn is ambiguous, so it always goes towards increasing azimuth (from `+Z` to `+X`).
@@ -612,7 +825,7 @@ fn objectTextureAspect(
 }
 
 /// View depth of point `uv` on object `obj_idx` as posed and cropped at `obj_time_sec`.
-fn focusDepthAt(
+pub fn focusDepthAt(
     s: *const stage_mod.Stage,
     obj_idx: ?usize,
     uv: [2]f32,
@@ -662,6 +875,33 @@ pub fn evaluateWithAspects(
     frame_index: u64,
     plane_aspect: f32,
     object_aspects: []const f32,
+) EvaluatedFrame {
+    return evaluateWithOptions(s, time_sec, frame_index, plane_aspect, object_aspects, .{});
+}
+
+/// The directed move without handheld drift. Use it for audio rides, motion measurements and
+/// anything that writes the current view back into a keyframe.
+pub fn evaluateForTelemetry(
+    s: *const stage_mod.Stage,
+    time_sec: f64,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+) EvaluatedFrame {
+    return evaluateWithOptions(s, time_sec, 0, plane_aspect, object_aspects, .{ .apply_handheld = false });
+}
+
+pub const EvalOptions = struct {
+    /// Add `lens.handheld_amount` drift to the camera.
+    apply_handheld: bool = true,
+};
+
+pub fn evaluateWithOptions(
+    s: *const stage_mod.Stage,
+    time_sec: f64,
+    frame_index: u64,
+    plane_aspect: f32,
+    object_aspects: []const f32,
+    opts: EvalOptions,
 ) EvaluatedFrame {
     // 1. Keyframe camera & overrides interpolation
     const kfs = s.keyframes;
@@ -716,13 +956,21 @@ pub fn evaluateWithAspects(
     else
         @floatCast(evalEasing(ease_kind, kf1.bezier, raw_u));
 
-    const target = lerpVec3(kf0.camera.target, kf1.camera.target, w);
-    const pos = if ((kf1.camera.arc orelse false) and ease_kind != .hold)
+    const through = k1_idx != k0_idx and isThroughSegment(kfs, k1_idx);
+    var target = if (through)
+        throughPoint(kfs, k1_idx, raw_u, .target)
+    else
+        lerpVec3(kf0.camera.target, kf1.camera.target, w);
+    var pos = if (through)
+        throughPoint(kfs, k1_idx, raw_u, .position)
+    else if ((kf1.camera.arc orelse false) and ease_kind != .hold)
         arcPosition(&kf0.camera, &kf1.camera, target, w)
     else
         lerpVec3(kf0.camera.position, kf1.camera.position, w);
-    const roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
+    var roll = lerpF32(kf0.camera.roll_deg, kf1.camera.roll_deg, w);
     const focal_mm = lerpF32(focalLengthForKeyframe(s, kf0), focalLengthForKeyframe(s, kf1), w);
+    // Before focus, so a focus point stays sharp while the camera drifts.
+    if (opts.apply_handheld) applyHandheld(s, time_sec, &pos, &target, &roll);
 
     // Base stage -> named look -> keyframe overrides
     const ov0 = s.effectiveOverrides(&kf0);
@@ -743,6 +991,16 @@ pub fn evaluateWithAspects(
     const lp_pos0 = ov0.light_pool_pos orelse s.surface.light_pool_pos;
     const lp_pos1 = ov1.light_pool_pos orelse s.surface.light_pool_pos;
     const lp_pos = lerpVec3(lp_pos0, lp_pos1, w);
+
+    const lp_col0 = ov0.light_pool_color orelse s.surface.light_pool_color;
+    const lp_col1 = ov1.light_pool_color orelse s.surface.light_pool_color;
+    var lp_col: [3]f32 = undefined;
+    for (&lp_col, lp_col0, lp_col1) |*c, a, b| c.* = lerpFloored(a, b, w, 0.0);
+
+    const lp_spr0 = ov0.light_pool_spread orelse s.surface.light_pool_spread;
+    const lp_spr1 = ov1.light_pool_spread orelse s.surface.light_pool_spread;
+    var lp_spr: [2]f32 = undefined;
+    for (&lp_spr, lp_spr0, lp_spr1) |*c, a, b| c.* = lerpFloored(a, b, w, 1e-3);
 
     const bg_col = lerpVec3(
         ov0.background_color orelse s.stage.background_color,
@@ -789,11 +1047,14 @@ pub fn evaluateWithAspects(
     const primary_idx = primaryFocusObject(s);
     const rf0 = resolveKeyframeFocus(s, k0_idx, primary_idx);
     const rf1 = resolveKeyframeFocus(s, k1_idx, primary_idx);
+    const w_f = if (focusWindowFor(s, &kf1) == null) w else focusWeight(s, &kf1, raw_u);
+    const diopter = s.lens.effectiveFocusInterp() == .diopter;
     const focus_dist: f32 = blk: {
         if (rf0.uv) |uv0| {
             if (rf1.uv) |uv1| {
-                if (rf0.obj_idx == rf1.obj_idx) {
-                    const uv = [2]f32{ lerpF32(uv0[0], uv1[0], w), lerpF32(uv0[1], uv1[1], w) };
+                // Dioptre pulls blend the two depths below, even along one panel.
+                if (rf0.obj_idx == rf1.obj_idx and !diopter) {
+                    const uv = [2]f32{ lerpF32(uv0[0], uv1[0], w_f), lerpF32(uv0[1], uv1[1], w_f) };
                     break :blk focusDepthAt(s, rf0.obj_idx, uv, pos, target, time_sec, plane_aspect, object_aspects);
                 }
             }
@@ -814,7 +1075,7 @@ pub fn evaluateWithAspects(
                 focusDepthAt(s, rf1.obj_idx, uv1, kf1.camera.position, kf1.camera.target, kf1.t_sec, plane_aspect, object_aspects))
         else
             rf1.dist;
-        break :blk lerpF32(d0, d1, w);
+        break :blk if (diopter) lerpDiopter(d0, d1, w_f) else lerpF32(d0, d1, w_f);
     };
 
     // 2. Active UI state & crossfade transition (primary object states if root `states` is empty)
@@ -832,6 +1093,8 @@ pub fn evaluateWithAspects(
         .exposure_ev = exposure,
         .light_pool_intensity = lp_int,
         .light_pool_pos = lp_pos,
+        .light_pool_color = lp_col,
+        .light_pool_spread = lp_spr,
         .background_color = bg_col,
         .cyclorama_inner = cyc_in,
         .cyclorama_outer = cyc_out,

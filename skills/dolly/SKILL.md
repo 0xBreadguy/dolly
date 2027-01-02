@@ -1,6 +1,6 @@
 ---
 name: dolly
-description: Direct, score, capture, render, record, deliver, and verify 3D macro UI product films with Dolly v0.6 (CLI, native Studio, and MCP server). Use when turning live web pages, UI screenshots, or virtual-clock browser clips into 3D close-up product videos; lifting real DOM panels into 3D with Live Layers; directing shots by element and cue with `dolly direct`, or reshooting after a UI change with `dolly retake`; making title cards; controlling depth of field, subpixels, lighting, shadows, LUTs, looks, hard cuts, or shutter blur; scoring synced 48 kHz sound that follows the camera or an object; filming scripted Studio demos; exporting multiple aspect ratios; importing recordings as Capture Bundles; or driving Dolly over `dolly mcp` (live co-directing in `dolly open` or headless).
+description: Direct, score, capture, render, record, deliver, and verify 3D macro UI product films with Dolly v0.7 (CLI, native Studio, MCP server, and GitHub Action). Use when turning live web pages, UI screenshots, or virtual-clock browser clips into 3D close-up product videos; lifting real DOM panels into 3D with Live Layers; directing shots by element and cue with `dolly direct`, or reshooting after a UI change with `dolly retake`; making title cards; controlling depth of field, tilted focus, anamorphic or bladed bokeh, subpixels, lighting, shadows, LUTs, looks, hard cuts, pass-through camera moves, dioptre focus racks, handheld drift, or shutter blur; scoring synced 48 kHz sound that follows the camera or an object; filming scripted Studio demos; exporting multiple aspect ratios, HDR10/HLG 10-bit video, or OpenTimelineIO (`.otio`) timelines for DaVinci Resolve; rendering films in GitHub Actions CI; importing recordings as Capture Bundles; or driving Dolly over `dolly mcp` (live co-directing in `dolly open` or headless).
 ---
 
 # Dolly
@@ -14,7 +14,7 @@ Everything lives in one project folder (`stage.json`, `frames/`, `audio/`, `out/
 ## 1. Check installation
 
 ```bash
-dolly --version            # this skill covers v0.6 and schema_version "0.4"
+dolly --version            # this skill covers v0.7 and schema_version "0.5" (v0.1–v0.4 still load)
 dolly doctor --capture     # GPU, ffmpeg encoders, Node 26, Chromium; prints a fix per failure (--json)
 ```
 
@@ -52,11 +52,18 @@ After the app changes: `dolly retake film`, then the same `dolly direct` command
 | Title card | `dolly card --text S --out p.png [--subtitle S] [--font sans\|mono\|serif\|<css>] [--color #hex] [--bg transparent\|#hex] [--font-size px]` | `--into <dir> --id <obj> --at S --duration S` adds it as a screen plate with fades; the same id replaces it |
 | Direct | `dolly direct <dir> --script shots.json \| --auto` | `--bundle <dir> [--at S]`, `--events f`, `--out-stage <path>`, `--dry-run` (prints the stage) |
 | Studio | `dolly open <dir> [--verify-studio <out>] [--record s.json --out film.mp4]` | Live MCP socket; `--record` films Studio offscreen (`docs/recording.md`) |
-| Render | `dolly render <dir> --1080p\|--4k\|--size WxH [--still S \| --frame N \| --frames a..b] [--taps N] --out <path>` | `--mode film\|stage\|passes\|sound\|cut_sheet`, `--codec h264\|hevc10\|prores4444\|png-seq`, `--transparent`, `--stage-file`, `--cache`, `--remux <video>` (new audio only), `--cut-sheet`, `--manifest` |
-| Deliver | `dolly deliver <dir> --spec d.json [--only a,b] [--dry-run] [--json]` | Renders each size from 3D, with posters, manifests, and checks |
+| Render | `dolly render <dir> --1080p\|--4k\|--size WxH [--still S \| --frame N \| --frames a..b] [--taps N] --out <path>` | `--mode film\|stage\|passes\|sound\|cut_sheet`, `--codec h264\|hevc10\|prores4444\|png-seq`, `--transparent`, `--stage-file`, `--cache`, `--remux <video>` (new audio only), `--cut-sheet`, `--manifest`, `--hdr sdr\|pq\|hlg`, `--otio <path>` (+ `--otio-file-urls`) |
+| OTIO | `dolly otio <dir> <video> [--out f.otio] [--stems] [--master-audio wav] [--frames a..b] [--audio-range full\|trimmed] [--file-urls] [--stage-file f]` | Timeline for an already-rendered film; default out is `<video>.otio` |
+| Deliver | `dolly deliver <dir> --spec d.json [--only a,b] [--dry-run] [--json]` | Renders each size from 3D, with posters, manifests, checks, per-target `hdr_transfer`, and `"otio": true` sidecars |
 | Sound | `dolly bounce <dir> [--stems] --sound-sheet <png>` | `master.wav` + `out/audio/report.json` (LUFS, true peak, rides, `lint_flags`) |
 | Import audio | `dolly audio import <file> --into <dir> [--stem id] [--take id [--activate]]` | 48 kHz WAV with provenance, up to 8 takes (pairs with `bread-media`) |
 | Check | `dolly validate <dir> [--strict] [--json]` · `dolly verify-cues <dir> <media> [--frames a..b]` · `dolly inspect <dir> [--json]` | Project before render · delivered file after render · stage summary |
+
+**HDR10 / HLG.** `--hdr pq` (HDR10) or `--hdr hlg` overrides `film.hdr_transfer` and delivers BT.2020 10-bit video. It needs `--codec hevc10` or `prores4444`, `--mode film`, and an opaque background; `h264`, `png-seq`, `--transparent`, cut sheets, and `--remux` are refused. Stills and deliver posters render as SDR PNGs even when the stage sets `film.hdr_transfer`, but an explicit `--hdr pq\|hlg` on a still is refused. `film.hdr_paper_white_nits` (80–400, default 203) sets SDR white, and `verify-cues` reads the file's transfer tag before measuring.
+
+**OpenTimelineIO.** `--otio <path>` (video only) writes a flattened `.otio` beside the film: the video, the isolated bounce (master, or per-stem tracks with `--stems`) on the full timeline, and cues as markers. URLs are relative to the `.otio` unless `--otio-file-urls`. `dolly otio` does the same for an existing file.
+
+**CI.** `uses: 0xBreadguy/dolly@v0.7.0` runs `doctor`, `validate --strict`, `render` (or `deliver` with `deliver-spec`), the cut sheet, and cue checks on a Linux runner, then uploads everything. Inputs and examples: `docs/github-action.md`.
 
 **Publishing is atomic.** With cues or audio, a video is checked before it replaces `--out`. On a failed check the old file stays, `verify-cues.json` says why, and the exit code is non-zero (`--publish-on-verify-fail` writes it anyway).
 
@@ -96,7 +103,7 @@ Other clip actions: `hover`/`move`, `press` (`key`, `modifiers`), `scroll` (`dx`
 ```
 `subject` is `@frame`, an anchor, a subject, an event, or an object. `fill` is subject height over picture height. Moves: `hold`, `push`, `pull`, `orbit`, `rack_focus`. Every field is in `docs/capture-bundle.md`.
 
-### C. Stage fields by hand (`schema_version: "0.4"`)
+### C. Stage fields by hand (`schema_version: "0.5"`)
 ```json
 "stage": { "cast_shadows": true, "screen_bounce": 0.6, "thickness_mm": 8, "glass_depth_mm": 1.2,
   "lights": [{ "position": [-0.6, 0.9, 1.2], "spread": [0.9, 0.5], "roll_deg": 25, "intensity": 0.7 },
@@ -115,7 +122,20 @@ Other clip actions: `hover`/`move`, `press` (`key`, `modifiers`), `scroll` (`dx`
 - **Clips:** `in_sec` is the in-point and `rate` the speed (up to 16). `uv_rect` crops `[u0, v0, u1, v1]`, and can be keyframed in `pose` with `opacity` and `exposure_ev` (`-8..8`, dims one panel).
 - **Screen plates:** `position` is `[x, y, order]` with `±1` at the picture edges, and `plane_width_m` is a fraction of picture width. No lens, grade, LUT, or grain touches them.
 - **Cutouts:** `alpha_mode: "texture_alpha"` and/or a static `mask` PNG.
-- **Camera:** `camera.arc: true` swings into a keyframe around the target instead of cutting the corner.
+- **Camera:** `camera.arc: true` swings into a keyframe around the target instead of cutting the corner. `camera.through: true` keeps moving through a keyframe on a C1 curve (never across a `hold` cut or next to an `arc`).
+
+### C2. Camera feel and cinema optics (v0.5)
+```json
+"lens": { "focus_interp": "diopter", "focus_window": [0.0, 0.6], "handheld_amount": 0.15, "handheld_freq_hz": 0.45,
+  "tilt_deg": [0, -12], "tilt_align_object": 0, "bokeh_anamorphic": 1.4, "iris_blades": 7, "iris_rotation_deg": 10, "cats_eye": 0.4 },
+"film": { "shoulder_mode": "hue_preserving", "hdr_transfer": "sdr" },
+"keyframes": [{ "id": "mid", "t_sec": 1.2, "camera": { "position": [0.2, 0, 1.2], "target": [0, 0, 0], "through": true },
+  "overrides": { "focus_window": [0.2, 0.7], "light_pool_color": [1.0, 0.85, 0.7], "light_pool_spread": [0.6, 0.4] } }]
+```
+- **`focus_window [t0, t1]`** is the part of each segment where focus moves, so it can land before the camera. A keyframe override replaces it on the segment arriving there. **`"diopter"`** pulls in `1/d`, so blur changes evenly.
+- **Handheld** is seeded from `meta.seed`, identical at every fps, and ignored by audio rides. Keep `handheld_amount` low (≈0.1–0.2) on macro subpixel holds.
+- **`tilt_deg [pitch, yaw]`** (±30°) tilts the plane of focus; `tilt_align_object` (0–1) turns it to lie along the focused panel. **`iris_blades`** is `0` (round) or 5–9; `bokeh_anamorphic` 1 is round (0.5–2). `cats_eye` (0–1) narrows discs toward the corners.
+- **Key light** `light_pool_color` (linear RGB) and `light_pool_spread` animate on keyframes and looks, and sit on `surface` as the base.
 
 ### D. Rack focus to an object, then a hard cut
 Easing describes the move **into** a keyframe. To cut, end shot A at `t` and start shot B at the **same `t`** with `"easing": "hold"`:
@@ -151,7 +171,7 @@ Audio rides and shutter blur stop at shot boundaries, so cuts never smear or spi
   { "id": "master", "out": "out/master.mov", "size": "3840x2160", "codec": "prores4444" }
 ] }
 ```
-Target paths are relative to the project. All sizes share one vertical field of view, so vertical loses the sides; check `--size 1080x1920 --still` first.
+Targets also take `frames`, `dof_taps`, `transparent`, `verify_cues`, `hdr_transfer` (`sdr`, `pq`, `hlg`; PQ/HLG need `hevc10` or `prores4444`), and `"otio": true` (writes `<out-stem>.otio`). Target paths are relative to the project. All sizes share one vertical field of view, so vertical loses the sides; check `--size 1080x1920 --still` first.
 
 ## 5. Co-directing over MCP (`dolly mcp`)
 
@@ -164,8 +184,8 @@ Target paths are relative to the project. All sizes share one vertical field of 
 | :--- | :--- |
 | `set_param` | `param`, `value`, optional `apply_to_keyframes`; names below |
 | `click_to_focus` / `set_loupe` | viewport `uv` or framing-independent `virtual_px`. A `uv` click on another panel sets `focus_object`. The loupe is a 6× subpixel inspector and never edits the stage |
-| `upsert_keyframe` / `delete_keyframe` | `id`, `t_sec`, `easing`, `position`, `target`, `roll_deg`, `fov_deg`, `arc`, `look`, `focus_object`, `focus_point_uv`, `focus_distance_m`, and any look field |
-| `upsert_look` / `delete_look` | `id` + `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca`. Deleting a look in use needs `force: true` |
+| `upsert_keyframe` / `delete_keyframe` | `id`, `t_sec`, `easing`, `position`, `target`, `roll_deg`, `fov_deg`, `arc`, `through`, `look`, `focus_object`, `focus_point_uv`, `focus_distance_m`, `focus_window`, and any look field |
+| `upsert_look` / `delete_look` | `id` + `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `light_pool_color`, `light_pool_spread`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca`. Deleting a look in use needs `force: true` |
 | `upsert_object` / `delete_object` | `id`, `state_source` (required when new), `position`, `rotation_deg`, `plane_width_m`, `corner_radius_px`, `bezel_mm`, `thickness_mm`, `glass_depth_mm`, `alpha_mode`, `mask`, `uv_rect`, `opacity`, `exposure_ev`, `space`. The first object keeps your existing screens as object `page` |
 | `upsert_object_keyframe` / `delete_object_keyframe` | `object_id`, `id`, `t_sec`, `easing`, `position`, `rotation_deg`, `uv_rect`, `opacity`, `exposure_ev` |
 | `upsert_state` / `delete_state` | `id`, `object_id` (omit for root), `source`, `t_sec`, `in_sec`, `rate`, `transition_type`, `transition_duration_sec` |
@@ -174,7 +194,7 @@ Target paths are relative to the project. All sizes share one vertical field of 
 
    Upserts patch only the fields you pass; `null` clears optional ones.
 
-   Every `set_param` name: `lens.focal_length_mm`, `lens.aperture_fstop`, `lens.focus_distance_m`, `lens.focus_object`, `lens.max_coc_px`, `lens.overscan_px`, `surface.subpixel_layout`, `surface.subpixel_strength`, `surface.subpixel_peak`, `surface.pixel_gap`, `surface.glass_reflectivity`, `surface.glass_roughness`, `surface.light_pool_intensity`, `surface.light_pool_roll_deg`, `film.bloom_intensity`, `film.bloom_threshold`, `film.bloom_scale_mode`, `film.exposure_ev`, `film.highlight_shoulder`, `film.vignette`, `film.grain_amount`, `film.chromatic_aberration`, `film.axial_ca`, `film.shutter_angle_deg`, `film.shutter_samples`, `film.lut_path`, `film.lut_strength`, `stage.background_mode`, `stage.bezel_mm`, `stage.corner_radius_px`, `stage.cast_shadows`, `stage.screen_bounce`, `stage.thickness_mm`, `stage.glass_depth_mm`. Edit the stage file for `lights[]` and ride definitions.
+   Every `set_param` name: `lens.focal_length_mm`, `lens.aperture_fstop`, `lens.focus_distance_m`, `lens.focus_object`, `lens.focus_interp`, `lens.handheld_amount`, `lens.handheld_freq_hz`, `lens.tilt_align_object`, `lens.bokeh_anamorphic`, `lens.iris_blades`, `lens.iris_rotation_deg`, `lens.cats_eye`, `lens.max_coc_px`, `lens.overscan_px`, `surface.subpixel_layout`, `surface.subpixel_strength`, `surface.subpixel_peak`, `surface.pixel_gap`, `surface.glass_reflectivity`, `surface.glass_roughness`, `surface.light_pool_intensity`, `surface.light_pool_roll_deg`, `film.bloom_intensity`, `film.bloom_threshold`, `film.bloom_scale_mode`, `film.exposure_ev`, `film.highlight_shoulder`, `film.shoulder_mode`, `film.hdr_transfer`, `film.hdr_paper_white_nits`, `film.vignette`, `film.grain_amount`, `film.chromatic_aberration`, `film.axial_ca`, `film.shutter_angle_deg`, `film.shutter_samples`, `film.lut_path`, `film.lut_strength`, `stage.background_mode`, `stage.bezel_mm`, `stage.corner_radius_px`, `stage.cast_shadows`, `stage.screen_bounce`, `stage.thickness_mm`, `stage.glass_depth_mm`. Enums: `lens.focus_interp` `meters\|diopter`, `lens.iris_blades` `0\|5\|6\|7\|8\|9`, `film.shoulder_mode` `channel\|hue_preserving`, `film.hdr_transfer` `sdr\|pq\|hlg`. Edit the stage file for `lights[]`, the lens tilt and focus window, and ride definitions.
 
    If keyframes or their looks already set a value, the base edit returns `overridden_by_keyframes`. With `apply_to_keyframes: true`, the new value wins everywhere: direct overrides are cleared, and keyframes whose look sets that field get their own override. The named look itself doesn't change; use `upsert_look` to change every shot that shares it.
 3. **Check every pass.** Open `snapshot` PNGs in `film`, `passes` (Scene/Depth/CoC/DoF/Bloom/Final), and `stage` (3D frustum).
@@ -203,4 +223,4 @@ Five Kiln UI tools (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `ki
 - **Audio limits.** 16 stems. Hits clamp to `decay_ms <= 500` (`chime` 1500) and `pitch_hz >= 60`; use `tone` for sub-bass. `sync_ms` is at most 1500. `camera.speed` ignores pure rotation. Never write `solo` to `stage.json`.
 - **Media.** Use PNG-in-MOV (default), `libx264rgb`, or lossless PNGs, never JPEG or 4:2:0 recordings. 17 s of 4K PNG-in-MOV can reach ~2.9 GB, and crop layers add a second plate; keep clips out of git.
 - **MCP paths and budgets.** Dolly tools resolve paths from the server's working directory, so **pass absolute paths**. `kiln_*` PNGs are jailed to `<dir>/out`, so **pass relative names**. Live `snapshot` caps at `1920×1080` / 64 taps; `kiln_act`/`kiln_seek` at 16 steps.
-- **Look before you call it done.** Open the cut sheet, stills, passes, and sound sheet, and judge `dolly render` by its unpiped exit code. Full schemas: `schemas/stage.v0.4.schema.json` (v0.1–v0.3 still load), `docs/mcp.md`, `docs/recording.md`, `docs/capture-bundle.md`.
+- **Look before you call it done.** Open the cut sheet, stills, passes, and sound sheet, and judge `dolly render` by its unpiped exit code. Full schemas: `schemas/stage.v0.5.schema.json` (v0.1–v0.4 still load), `docs/mcp.md`, `docs/recording.md`, `docs/capture-bundle.md`, `docs/github-action.md`.

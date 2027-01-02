@@ -1,6 +1,6 @@
 # Dolly Film Recipes & Directing Workflow
 
-Companion craft guide to `SKILL.md` for directing multi-shot Dolly v0.6 films without wasted renders.
+Companion craft guide to `SKILL.md` for directing multi-shot Dolly v0.7 films (schema `0.5`) without wasted renders.
 
 ## 1. Workflow that prevents wasted renders
 
@@ -103,6 +103,41 @@ Dim only the page, and the modal becomes the light source. `exposure_ev` on an o
 2. Rack focus to the modal in the same beat with `"focus_object": "modal"`.
 3. `-1.5` to `-2.5` EV reads as a spotlight. Past `-3` the page is nearly gone. `cast_shadows` adds weight on light pages and the cyclorama, but hardly shows on dark UI. `screen_bounce` follows the **page's** picture, so the backdrop glow falls as the page dims.
 4. Over MCP, this is two `upsert_object_keyframe` calls with `object_id: "page"`.
+
+### Cinema glide with a dioptre rack (v0.7, schema `0.5`)
+
+One continuous move past the UI: the camera glides through a waypoint without easing to a stop, focus lands on the modal before the camera does, and the lens reads as cinema glass instead of a perfect disc.
+
+1. In `stage.json`, set `"schema_version": "0.5"`, then the lens and film. (Studio, MCP, and `dolly direct` promote the version for you when they write a v0.5 field.)
+
+```json
+"lens": { "aperture_fstop": 1.4, "focus_interp": "diopter", "handheld_amount": 0.12, "handheld_freq_hz": 0.45,
+  "tilt_deg": [0, -10], "bokeh_anamorphic": 1.35, "iris_blades": 7, "iris_rotation_deg": 12, "cats_eye": 0.35 },
+"film": { "shoulder_mode": "hue_preserving" },
+"keyframes": [
+  { "id": "start", "t_sec": 0.0, "look": "day", "camera": { "position": [-0.5, 0.1, 1.4], "target": [0, 0, 0], "fov_deg": 30 },
+    "overrides": { "focus_object": "page" } },
+  { "id": "glide", "t_sec": 1.4, "look": "day", "camera": { "position": [0, 0.05, 1.1], "target": [0.05, 0, 0], "fov_deg": 30, "through": true } },
+  { "id": "land", "t_sec": 2.8, "look": "day", "camera": { "position": [0.35, 0, 0.9], "target": [0.1, -0.05, 0], "fov_deg": 30 },
+    "overrides": { "focus_object": "modal", "focus_window": [0.0, 0.55], "light_pool_color": [1.0, 0.86, 0.72] } }
+]
+```
+
+2. `through` on `glide` carries speed across it, so `start → land` reads as one move. It needs a moving segment on both sides: no `hold`, no same-time cut, and no `arc` next to it.
+3. `focus_window: [0.0, 0.55]` finishes the rack to `modal` 55% of the way into the last segment, and `"diopter"` spreads the blur change evenly instead of snapping at the near end. The warm `light_pool_color` eases in over the same segment.
+4. `tilt_deg: [0, -10]` swings the focus plane so one edge of an angled panel stays sharp. Use `tilt_align_object: 1` instead to lay it along the focused panel. Check the bokeh at the frame corners in `--mode passes` (cat's eye) and on a bright highlight (7 blades, 1.35× oval). `hue_preserving` keeps saturated highlights from clipping to white.
+5. Handheld is seeded from `meta.seed`, so two renders match. Drop it to `0` on any macro subpixel hold, because drift erases the RGB stripes just like shutter blur does.
+
+**Deliver it as HDR10 with a Resolve timeline:**
+
+```json
+{ "targets": [
+  { "id": "hdr", "out": "out/film-hdr.mov", "size": "3840x2160", "codec": "prores4444", "hdr_transfer": "pq", "otio": true,
+    "poster_frame": 90, "poster_out": "out/poster.png" }
+] }
+```
+
+Or from the CLI: `dolly render film --4k --codec hevc10 --hdr pq --stems --otio film/out/film.otio --out film/out/film-hdr.mp4`. The poster stays an SDR PNG. `verify-cues` reads the PQ tag before measuring cuts, and the `.otio` opens in DaVinci Resolve with the stems on their own tracks and cues as markers. For a film you already rendered without `--otio`, run `dolly bounce film --stems`, then `dolly otio film film/out/film.mp4 --stems` (it finds the stems in `film/out/audio/stems` and writes `film/out/film.otio`).
 
 ## 4. Short recipes
 

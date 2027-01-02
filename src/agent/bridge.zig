@@ -1648,6 +1648,7 @@ pub const LiveStudioHost = struct {
             false,
             self.app.vp.stage_cam,
         );
+        if (out.fbo == 0) return error.RenderShaderFailed;
         try png_mod.captureFramebufferPng(self.allocator, out.fbo, @intCast(w), @intCast(h), png_path);
     }
 };

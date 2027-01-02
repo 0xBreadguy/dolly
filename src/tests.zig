@@ -12707,7 +12707,7 @@ test "v0.6: schema v0.4 rejects malformed fields and dangling references" {
     const allocator = std.testing.allocator;
     const Case = struct { find: []const u8, put: []const u8, err: anyerror };
     for ([_]Case{
-        .{ .find = "\"0.4\"", .put = "\"0.5\"", .err = error.UnsupportedSchemaVersion },
+        .{ .find = "\"0.4\"", .put = "\"0.6\"", .err = error.UnsupportedSchemaVersion },
         .{ .find = "\"in_sec\": 1.5", .put = "\"in_sec\": -0.1", .err = error.InvalidStateInSec },
         .{ .find = "\"rate\": 0.5", .put = "\"rate\": 0", .err = error.InvalidStateRate },
         .{ .find = "\"rate\": 0.5", .put = "\"rate\": 16.5", .err = error.InvalidStateRate },
@@ -17178,6 +17178,45 @@ test "Review R1: cut sheet measures CoC on the front object, not the z=0 plane" 
     try std.testing.expect(coc[1] < -1.0);
 }
 
+test "Review R1: cut sheet measures CoC from the tilted focus plane" {
+    const allocator = std.testing.allocator;
+    var egl = try initEglOrSkip();
+    egl.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const still = [_]stage_mod.UiState{.{ .id = "a", .source = "a.png", .t_sec = 0 }};
+    var s = flatTestStage("angled", &FLAT_TEST_CAMERA);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.cues = &.{};
+    s.lens.aperture_fstop = 1.4;
+    // Focus rests near the left edge of an angled panel, so the frame's centre is at another depth.
+    s.lens.focus_object = "page";
+    s.lens.focus_point_uv = .{ 0.15, 0.5 };
+    s.objects = &.{.{ .id = "page", .states = &still, .pose = .{ .rotation_deg = .{ 0, 35, 0 } } }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    try writeSolidTestPng(allocator, try std.Io.Dir.path.join(a, &.{ proj.dir_path, "a.png" }), 96, 54, .{ 200, 110, 180, 255 });
+    const report = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.json" });
+    var coc: [3]f64 = undefined;
+    for ([_]f32{ 0.0, 0.5, 1.0 }, &coc) |aligned, *out| {
+        s.lens.tilt_align_object = aligned;
+        try cut_sheet_mod.renderCutSheet(allocator, proj.dir_path, &s, .{
+            .out_path = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "sheet.png" }),
+            .report_path = report,
+            .max_tiles = 1,
+            .tile_width = 160,
+            .tile_height = 90,
+            .dof_taps = 4,
+        });
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, report), .{})).object;
+        out.* = try jsonFloat(root.get("tiles").?.array.items[0].object.get("center_coc_px").?);
+    }
+    try std.testing.expect(@abs(coc[0]) > 2.0);
+    try std.testing.expect(@abs(coc[1]) < 0.8 * @abs(coc[0]) and @abs(coc[1]) > 0.1);
+    try std.testing.expectApproxEqAbs(0.0, coc[2], 0.05);
+}
+
 test "Review R1: validate reports later problems after a bad LUT" {
     var s = stage_mod.makePreset("bad-lut", .macro_reveal);
     s.schema_version = stage_mod.SCHEMA_VERSION_V4;
@@ -17524,4 +17563,2426 @@ test "Review R2: direct bundle allows idempotent retry and hides earlier layers 
     defer loaded2.deinit();
     const panel2 = &loaded2.stage().objects.?[loaded2.stage().findObjectIndex("panel").?];
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), timeline_mod.evaluateObject(panel2, 1.5).opacity, 1e-5);
+}
+
+const otio = @import("export/otio.zig");
+
+fn otioExpectString(v: std.json.Value, key: []const u8, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, (v.object.get(key) orelse return error.MissingField).string);
+}
+
+fn otioExpectTime(v: std.json.Value, frame: i64, fps: u32) !void {
+    try otioExpectString(v, "OTIO_SCHEMA", "RationalTime.1");
+    try std.testing.expectEqual(frame, v.object.get("value").?.integer);
+    try std.testing.expectEqual(@as(i64, fps), v.object.get("rate").?.integer);
+}
+
+fn otioExpectRange(v: std.json.Value, start: i64, count: i64, fps: u32) !void {
+    try otioExpectString(v, "OTIO_SCHEMA", "TimeRange.1");
+    try otioExpectTime(v.object.get("start_time").?, start, fps);
+    try otioExpectTime(v.object.get("duration").?, count, fps);
+}
+
+fn otioClip(track: std.json.Value, kind: []const u8, name: []const u8, url: []const u8) !std.json.Value {
+    try otioExpectString(track, "OTIO_SCHEMA", "Track.1");
+    try otioExpectString(track, "kind", kind);
+    try otioExpectString(track, "name", name);
+    const children = track.object.get("children").?.array.items;
+    try std.testing.expectEqual(1, children.len);
+    const clip = children[0];
+    try otioExpectString(clip, "OTIO_SCHEMA", "Clip.1");
+    const ref = clip.object.get("media_reference").?;
+    try otioExpectString(ref, "OTIO_SCHEMA", "ExternalReference.1");
+    try otioExpectString(ref, "target_url", url);
+    return clip;
+}
+
+test "OTIO: full timeline schemas, marker colors and frame numbers are deterministic at every stage rate" {
+    const a = std.testing.allocator;
+    var s = stage_mod.Stage{
+        .meta = .{ .name = "Film \"A\"", .seed = 99 },
+        .cues = &.{
+            .{ .id = "cut", .kind = "state_cut", .t_sec = 0, .label = "First frame" },
+            .{ .id = "kick", .kind = "audio_beat", .t_sec = 0.25 },
+            .{ .id = "move", .kind = "camera_hit", .t_sec = 0.5 },
+            .{ .id = "focus", .kind = "focus_lock", .t_sec = 1 },
+            .{ .id = "note", .kind = "marker", .t_sec = 2 },
+            .{ .id = "other", .kind = "custom", .t_sec = 3.999 },
+        },
+    };
+    const opts = otio.OtioOptions{ .out_path = "film.otio", .video_path = "film.mp4" };
+    for ([_]u32{ 24, 30, 60 }) |fps| {
+        s.meta.fps = fps;
+        const bytes = try otio.renderOtioJson(a, &s, .{ .video_url = "film.mp4" }, opts);
+        defer a.free(bytes);
+        const again = try otio.renderOtioJson(a, &s, .{ .video_url = "film.mp4" }, opts);
+        defer a.free(again);
+        try std.testing.expectEqualStrings(bytes, again);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        const root = parsed.value;
+        try otioExpectString(root, "OTIO_SCHEMA", "Timeline.1");
+        try otioExpectString(root, "name", s.meta.name);
+        try otioExpectTime(root.object.get("global_start_time").?, 0, fps);
+        const meta = root.object.get("metadata").?.object.get("dolly").?;
+        try otioExpectString(meta, "schema_version", s.schema_version);
+        try otioExpectString(meta, "stage_name", s.meta.name);
+        try otioExpectString(meta, "audio_mode", "video_only");
+        try std.testing.expect(!meta.object.get("has_embedded_audio_note").?.bool);
+        try std.testing.expectEqual(99, meta.object.get("seed").?.integer);
+        try std.testing.expectEqual(@as(i64, fps), meta.object.get("fps").?.integer);
+        const stack = root.object.get("tracks").?;
+        try otioExpectString(stack, "OTIO_SCHEMA", "Stack.1");
+        const tracks = stack.object.get("children").?.array.items;
+        try std.testing.expectEqual(1, tracks.len);
+        const clip = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+        try otioExpectRange(clip.object.get("source_range").?, 0, fps * 4, fps);
+        try otioExpectRange(clip.object.get("media_reference").?.object.get("available_range").?, 0, fps * 4, fps);
+        const markers = clip.object.get("markers").?.array.items;
+        try std.testing.expectEqual(s.cues.len, markers.len);
+        const colors = [_][]const u8{ "CYAN", "RED", "GREEN", "BLUE", "YELLOW", "WHITE" };
+        const frames = [_]i64{ 0, (fps + 2) / 4, fps / 2, fps, fps * 2, fps * 4 - 1 };
+        for (markers, s.cues, colors, frames) |marker, cue, color, frame| {
+            try otioExpectString(marker, "OTIO_SCHEMA", "Marker.1");
+            try otioExpectString(marker, "name", cue.label orelse cue.id);
+            try otioExpectString(marker, "color", color);
+            try otioExpectRange(marker.object.get("marked_range").?, frame, 0, fps);
+            try otioExpectRange(marker.object.get("range").?, frame, 0, fps);
+            const data = marker.object.get("metadata").?.object.get("dolly").?;
+            try otioExpectString(data, "cue_id", cue.id);
+            try otioExpectString(data, "kind", cue.kind);
+            try std.testing.expectEqual(cue.t_sec, try jsonFloat(data.object.get("t_sec").?));
+        }
+        try otioExpectString(markers[1], "comment", "id=kick kind=audio_beat");
+    }
+}
+
+test "OTIO: subrange offsets full-length audio only and clips cue times before rounding" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .cues = &.{
+        .{ .id = "before", .kind = "marker", .t_sec = 0.999 },
+        .{ .id = "first", .kind = "marker", .t_sec = 1 },
+        .{ .id = "pulse", .kind = "audio_beat", .t_sec = 1.51 },
+        .{ .id = "last", .kind = "camera_hit", .t_sec = 2.999 },
+        .{ .id = "end", .kind = "marker", .t_sec = 3 },
+    } };
+    var opts = otio.OtioOptions{
+        .out_path = "film.otio",
+        .video_path = "film.mp4",
+        .frame_range = try render_4k.parseFrameRange("60..180"),
+        .has_embedded_audio = true,
+    };
+    var resolved = otio.ResolvedPaths{ .video_url = "film.mp4", .master_audio_url = "master.wav" };
+    try std.testing.expectError(error.MissingAudioRangeMode, otio.renderOtioJson(a, &s, resolved, opts));
+    for ([_]bool{ false, true }) |with_stem| {
+        if (with_stem) resolved.stem_urls = &.{.{ .id = "bed", .url = "bed.wav" }};
+        for ([_]otio.AudioRangeMode{ .full_timeline, .trimmed_to_range }) |mode| {
+            opts.audio_range_mode = mode;
+            const bytes = try otio.renderOtioJson(a, &s, resolved, opts);
+            defer a.free(bytes);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+            defer parsed.deinit();
+            const root = parsed.value;
+            try otioExpectTime(root.object.get("global_start_time").?, 60, 60);
+            const meta = root.object.get("metadata").?.object.get("dolly").?;
+            try otioExpectString(meta, "audio_mode", if (with_stem) "stems" else "master");
+            try std.testing.expect(meta.object.get("has_embedded_audio_note").?.bool);
+            const range = meta.object.get("frame_range").?;
+            try std.testing.expectEqual(60, range.object.get("start").?.integer);
+            try std.testing.expectEqual(180, range.object.get("end").?.integer);
+            const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+            try std.testing.expectEqual(2, tracks.len);
+            const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+            try otioExpectRange(video.object.get("source_range").?, 0, 120, 60);
+            try otioExpectRange(video.object.get("media_reference").?.object.get("available_range").?, 0, 120, 60);
+            const markers = video.object.get("markers").?.array.items;
+            try std.testing.expectEqual(3, markers.len);
+            for (markers, [_][]const u8{ "first", "pulse", "last" }, [_]i64{ 0, 31, 119 }) |marker, id, frame| {
+                try otioExpectString(marker, "name", id);
+                try otioExpectRange(marker.object.get("marked_range").?, frame, 0, 60);
+            }
+            const audio = try otioClip(tracks[1], "Audio", if (with_stem) "A1 — bed" else "A1 — Master Mix", if (with_stem) "bed.wav" else "master.wav");
+            try otioExpectRange(audio.object.get("source_range").?, if (mode == .full_timeline) 60 else 0, 120, 60);
+            try otioExpectRange(audio.object.get("media_reference").?.object.get("available_range").?, 0, if (mode == .full_timeline) 240 else 120, 60);
+            try std.testing.expectEqual(0, audio.object.get("markers").?.array.items.len);
+        }
+    }
+    opts.frame_range = .{ .start = 60, .end = 241 };
+    try std.testing.expectError(error.InvalidFrameRange, otio.renderOtioJson(a, &s, resolved, opts));
+}
+
+test "OTIO: discovery chooses complete active stems or master, never both, and repeat writes are identical" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    const s = stage_mod.Stage{
+        .audio = .{ .stems = &.{
+            .{ .id = "bed", .source = .{ .wav = .{ .path = "bed-src.wav" } } },
+            .{ .id = "muted", .mute = true, .source = .{ .wav = .{ .path = "muted-src.wav" } } },
+            .{ .id = "hit", .source = .{ .wav = .{ .path = "hit-src.wav" } } },
+        } },
+        .cues = &.{.{ .id = "cue", .kind = "marker", .t_sec = 1 }},
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const out = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "out" });
+    const sidecar = try std.Io.Dir.path.join(scratch, &.{ out, "film.otio" });
+    const stems = try std.Io.Dir.path.join(scratch, &.{ out, "audio", "stems" });
+    var opts = otio.OtioOptions{
+        .out_path = sidecar,
+        .video_path = try std.Io.Dir.path.join(scratch, &.{ out, "film.mp4" }),
+        .master_audio_path = try std.Io.Dir.path.join(scratch, &.{ out, "audio", "master.wav" }),
+        .include_stems = true,
+    };
+    var missing = opts;
+    missing.master_audio_path = null;
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &s, missing));
+    var invalid = s;
+    const bed = s.audio.?.stems.?[0];
+    invalid.audio.?.stems = &.{ bed, bed };
+    try std.testing.expectError(error.DuplicateStemId, otio.exportOtio(a, proj.dir_path, &invalid, opts));
+    invalid.audio.?.stems = &.{.{ .id = "_reverb", .source = bed.source }};
+    try std.testing.expectError(error.ReservedStemId, otio.exportOtio(a, proj.dir_path, &invalid, opts));
+    const master = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer master.deinit(a);
+    try std.testing.expectEqual(.master, master.audio_mode);
+    try std.testing.expectEqual(1, master.audio_tracks);
+    const cwd = std.Io.Dir.cwd();
+    const io = std.testing.io;
+    const first = try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536));
+    const m = try std.json.parseFromSliceLeaky(std.json.Value, scratch, first, .{});
+    const master_tracks = m.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(2, master_tracks.len);
+    _ = try otioClip(master_tracks[1], "Audio", "A1 — Master Mix", "audio/master.wav");
+
+    try safe_fs.ensureDirPath(stems);
+    try stage_mod.writeBytesAtomic(try std.Io.Dir.path.join(scratch, &.{ stems, "bed.wav" }), "bed");
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &s, opts));
+    try std.testing.expectEqualStrings(first, try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536)));
+    for ([_][]const u8{ "hit.wav", "muted.wav", "_reverb.wav" }) |name| {
+        try stage_mod.writeBytesAtomic(try std.Io.Dir.path.join(scratch, &.{ stems, name }), name);
+    }
+    const summary = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer summary.deinit(a);
+    try std.testing.expectEqualStrings(sidecar, summary.out_path);
+    try std.testing.expectEqualStrings("film.mp4", summary.video_url);
+    try std.testing.expectEqual(.stems, summary.audio_mode);
+    try std.testing.expectEqual(3, summary.audio_tracks);
+    try std.testing.expectEqual(1, summary.marker_count);
+    try std.testing.expectEqual(240, summary.frame_count);
+    try std.testing.expectEqual(60, summary.fps);
+    const bytes = try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(4, tracks.len);
+    try std.testing.expect(root.object.get("metadata").?.object.get("dolly").?.object.get("stems_pre_master").?.bool);
+    _ = try otioClip(tracks[3], "Audio", "A3 — Reverb Return", "audio/stems/_reverb.wav");
+    _ = try otioClip(tracks[1], "Audio", "A1 — bed", "audio/stems/bed.wav");
+    _ = try otioClip(tracks[2], "Audio", "A2 — hit", "audio/stems/hit.wav");
+    try std.testing.expect(std.mem.find(u8, bytes, "master.wav") == null);
+    opts.stems_dir = stems;
+    const repeat = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer repeat.deinit(a);
+    try std.testing.expectEqualStrings(bytes, try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536)));
+}
+
+test "OTIO: escaped relative and file URLs, explicit legacy bed, and protected output paths" {
+    const a = std.testing.allocator;
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const s = stage_mod.Stage{
+        .states = &.{.{ .id = "one", .source = "source.png", .t_sec = 0 }},
+        .audio = .{ .path = "source.wav" },
+    };
+    const paths = std.Io.Dir.path;
+    const sidecar = try paths.join(scratch, &.{ proj.dir_path, "out", "film.otio" });
+    const video = try paths.join(scratch, &.{ proj.dir_path, "out", "Film #1? 50%+é.mov" });
+    const bed = try paths.join(scratch, &.{ proj.dir_path, "Audio Files", "Bed.wav" });
+    const custom = try paths.join(scratch, &.{ proj.dir_path, "alt.json" });
+    var opts = otio.OtioOptions{
+        .out_path = sidecar,
+        .stage_path = custom,
+        .video_path = video,
+        .stem_paths = &.{.{ .id = "bed", .path = bed }},
+    };
+    const relative = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer relative.deinit(a);
+    const encoded = "Film%20%231%3F%2050%25%2B%C3%A9.mov";
+    try std.testing.expectEqualStrings(encoded, relative.video_url);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, sidecar, scratch, .limited(65536));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
+    _ = try otioClip(tracks[0], "Video", "V1 — Dolly Video", encoded);
+    _ = try otioClip(tracks[1], "Audio", "A1 — bed", "../Audio%20Files/Bed.wav");
+    opts.use_file_urls = true;
+    const absolute = try otio.exportOtio(a, proj.dir_path, &s, opts);
+    defer absolute.deinit(a);
+    try std.testing.expect(std.mem.startsWith(u8, absolute.video_url, "file:///"));
+    try std.testing.expect(std.mem.endsWith(u8, absolute.video_url, "/out/" ++ encoded));
+
+    const png = try paths.join(scratch, &.{ proj.dir_path, "source.png" });
+    const wav = try paths.join(scratch, &.{ proj.dir_path, "source.wav" });
+    try safe_fs.ensureDirPath(paths.dirname(bed).?);
+    for ([_][]const u8{ proj.stage_path, custom, png, wav, video, bed }) |protected| {
+        try stage_mod.writeBytesAtomic(protected, "original");
+        opts.out_path = protected;
+        try std.testing.expectError(error.OutputPathCollision, otio.exportOtio(a, proj.dir_path, &s, opts));
+        try std.testing.expectEqualStrings("original", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, protected, scratch, .limited(65536)));
+    }
+    const alias = try paths.join(scratch, &.{ proj.dir_path, "alias.mov" });
+    try std.Io.Dir.cwd().symLink(std.testing.io, video, alias, .{});
+    opts.video_path = alias;
+    opts.out_path = video;
+    try std.testing.expectError(error.OutputPathCollision, otio.exportOtio(a, proj.dir_path, &s, opts));
+    try std.testing.expectEqualStrings("original", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, video, scratch, .limited(65536)));
+}
+
+// ---------------------------------------------------------------------------
+// v0.7 Wave 1A: schema v0.5, camera and focus feel
+// ---------------------------------------------------------------------------
+
+/// Every v0.5 field once, at a value its validator accepts.
+const V5_STAGE_JSON =
+    \\{
+    \\  "schema_version": "0.5",
+    \\  "meta": { "name": "feel", "fps": 60, "duration_sec": 2, "resolution": [1280, 720], "seed": 7 },
+    \\  "lens": {
+    \\    "focus_window": [0.1, 0.6], "focus_interp": "diopter", "handheld_amount": 0.5, "handheld_freq_hz": 0.8,
+    \\    "tilt_deg": [5, -12.5], "tilt_align_object": 0.75, "bokeh_anamorphic": 1.33, "iris_blades": 7,
+    \\    "iris_rotation_deg": 15, "cats_eye": 0.4
+    \\  },
+    \\  "film": { "shoulder_mode": "hue_preserving", "hdr_transfer": "pq", "hdr_paper_white_nits": 250 },
+    \\  "states": [{ "id": "a", "t_sec": 0, "source": "frames/a.png" }],
+    \\  "looks": [{ "id": "warm", "light_pool_color": [1, 0.5, 0.25], "light_pool_spread": [0.3, 0.2] }],
+    \\  "keyframes": [
+    \\    { "id": "k0", "t_sec": 0, "camera": { "position": [0, 0, 2], "target": [0, 0, 0] }, "look": "warm" },
+    \\    { "id": "k1", "t_sec": 1, "camera": { "position": [1, 0, 2], "target": [0, 0, 0], "through": true },
+    \\      "overrides": { "light_pool_color": [0, 1, 2], "light_pool_spread": [0.9, 0.8], "focus_window": [0, 0.5] } },
+    \\    { "id": "k2", "t_sec": 2, "camera": { "position": [2, 0, 2], "target": [0, 0, 0] } }
+    \\  ]
+    \\}
+;
+
+test "v0.7: schema v0.5 round-trips, rejects bad values, and leaves older stages alone" {
+    const allocator = std.testing.allocator;
+
+    var loaded = try stage_mod.loadFromSlice(allocator, V5_STAGE_JSON);
+    defer loaded.deinit();
+    const s = loaded.stage();
+    const json1 = try stage_mod.serializeAlloc(allocator, s);
+    defer allocator.free(json1);
+    var again = try stage_mod.loadFromSlice(allocator, json1);
+    defer again.deinit();
+    const json2 = try stage_mod.serializeAlloc(allocator, again.stage());
+    defer allocator.free(json2);
+    try std.testing.expectEqualStrings(json1, json2);
+
+    const lens = again.stage().lens;
+    try std.testing.expectEqual([2]f32{ 0.1, 0.6 }, lens.focus_window.?);
+    try std.testing.expectEqual(stage_mod.FocusInterp.diopter, lens.effectiveFocusInterp());
+    try std.testing.expectEqual(@as(f32, 0.5), lens.effectiveHandheldAmount());
+    try std.testing.expectEqual(@as(f32, 0.8), lens.effectiveHandheldFreqHz());
+    try std.testing.expectEqual([2]f32{ 5.0, -12.5 }, lens.effectiveTiltDeg());
+    try std.testing.expectEqual(@as(f32, 0.75), lens.effectiveTiltAlignObject());
+    try std.testing.expectEqual(@as(f32, 1.33), lens.effectiveBokehAnamorphic());
+    try std.testing.expectEqual(@as(u32, 7), lens.effectiveIrisBlades());
+    try std.testing.expectEqual(@as(f32, 15.0), lens.effectiveIrisRotationDeg());
+    try std.testing.expectEqual(@as(f32, 0.4), lens.effectiveCatsEye());
+    const film = again.stage().film;
+    try std.testing.expectEqual(stage_mod.ShoulderMode.hue_preserving, film.effectiveShoulderMode());
+    try std.testing.expectEqual(stage_mod.HdrTransfer.pq, film.effectiveHdrTransfer());
+    try std.testing.expectEqual(@as(f32, 250.0), film.effectiveHdrPaperWhiteNits());
+    try std.testing.expectEqual(true, again.stage().keyframes[1].camera.through.?);
+    try std.testing.expectEqual([2]f32{ 0.0, 0.5 }, again.stage().keyframes[1].overrides.?.focus_window.?);
+
+    const Case = struct { find: []const u8, put: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.6, 0.1]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.6, 0.6]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0.1, 0.6]", .put = "\"focus_window\": [0.1, 1.1]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"focus_window\": [0, 0.5]", .put = "\"focus_window\": [-0.1, 0.5]", .err = error.InvalidFocusWindow },
+        .{ .find = "\"diopter\"", .put = "\"dioptre\"", .err = error.InvalidFocusInterp },
+        .{ .find = "\"handheld_amount\": 0.5", .put = "\"handheld_amount\": 1.5", .err = error.InvalidHandheldAmount },
+        .{ .find = "\"handheld_freq_hz\": 0.8", .put = "\"handheld_freq_hz\": 0.05", .err = error.InvalidHandheldFreq },
+        .{ .find = "[5, -12.5]", .put = "[5, 45]", .err = error.InvalidLensTilt },
+        .{ .find = "\"tilt_align_object\": 0.75", .put = "\"tilt_align_object\": 1.1", .err = error.InvalidTiltAlign },
+        .{ .find = "\"bokeh_anamorphic\": 1.33", .put = "\"bokeh_anamorphic\": 0.4", .err = error.InvalidBokehAnamorphic },
+        .{ .find = "\"iris_blades\": 7", .put = "\"iris_blades\": 3", .err = error.InvalidIrisBlades },
+        .{ .find = "\"iris_blades\": 7", .put = "\"iris_blades\": 10", .err = error.InvalidIrisBlades },
+        .{ .find = "\"iris_rotation_deg\": 15", .put = "\"iris_rotation_deg\": 181", .err = error.InvalidIrisRotation },
+        .{ .find = "\"cats_eye\": 0.4", .put = "\"cats_eye\": -0.1", .err = error.InvalidCatsEye },
+        .{ .find = "\"hue_preserving\"", .put = "\"filmic\"", .err = error.InvalidShoulderMode },
+        .{ .find = "\"pq\"", .put = "\"hdr10\"", .err = error.InvalidHdrTransfer },
+        .{ .find = "\"hdr_paper_white_nits\": 250", .put = "\"hdr_paper_white_nits\": 10", .err = error.InvalidHdrPaperWhite },
+        .{ .find = "[1, 0.5, 0.25]", .put = "[1, -0.5, 0.25]", .err = error.InvalidLightColor },
+        .{ .find = "[0, 1, 2]", .put = "[0, 1, -2]", .err = error.InvalidLightColor },
+        .{ .find = "[0.3, 0.2]", .put = "[0.3, 0]", .err = error.InvalidLightSpread },
+        .{ .find = "[0.9, 0.8]", .put = "[-0.9, 0.8]", .err = error.InvalidLightSpread },
+    }) |case| {
+        const at = std.mem.find(u8, V5_STAGE_JSON, case.find) orelse return error.CaseTextNotFound;
+        const json = try std.mem.concat(allocator, u8, &.{ V5_STAGE_JSON[0..at], case.put, V5_STAGE_JSON[at + case.find.len ..] });
+        defer allocator.free(json);
+        if (stage_mod.loadFromSlice(allocator, json)) |ok| {
+            var l = ok;
+            l.deinit();
+            std.debug.print("accepted: {s}\n", .{case.put});
+            return error.ExpectedRejection;
+        } else |err| {
+            std.testing.expectEqual(case.err, err) catch |e| {
+                std.debug.print("case: {s}\n", .{case.put});
+                return e;
+            };
+        }
+    }
+    var nan = s.*;
+    nan.lens.tilt_deg = .{ std.math.nan(f32), 0.0 };
+    try std.testing.expectError(error.NonFiniteParameter, nan.validate());
+
+    // Saving a stage without v0.5 fields keeps its version and its exact bytes.
+    for ([_][]const u8{ "0.1", "0.2", "0.3", "0.4" }) |version| {
+        var old = stage_mod.makePreset("old", .cinematic_orbit);
+        old.schema_version = version;
+        var proj = try TestProject.init(&old);
+        defer proj.deinit();
+        const before = try stage_mod.serializeAlloc(allocator, &old);
+        defer allocator.free(before);
+        var reloaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+        defer reloaded.deinit();
+        try stage_mod.saveAtomic(allocator, proj.stage_path, reloaded.stage());
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proj.stage_path, allocator, .limited(1 << 20));
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+
+        old.ensureV5();
+        try std.testing.expectEqualStrings(version, old.schema_version);
+        old.lens.cats_eye = 0.2;
+        old.ensureV5();
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, old.schema_version);
+        old.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, old.schema_version);
+    }
+}
+
+const V7_ASPECT: f32 = 16.0 / 9.0;
+
+fn v7Cam(x: f32, y: f32, z: f32) stage_mod.CameraPose {
+    return .{ .position = .{ x, y, z }, .target = .{ x * 0.2, 0.0, 0.0 } };
+}
+
+fn v7Stage(kfs: []const stage_mod.Keyframe) stage_mod.Stage {
+    var s = stage_mod.makePreset("v7", .macro_reveal);
+    s.meta.duration_sec = kfs[kfs.len - 1].t_sec;
+    s.keyframes = kfs;
+    return s;
+}
+
+/// Camera velocity over the `dt` after `t`.
+fn v7Velocity(s: *const stage_mod.Stage, t: f64, dt: f64, comptime field: []const u8) [3]f64 {
+    const a = @field(timeline_mod.evaluate(s, t, 0, V7_ASPECT), field);
+    const b = @field(timeline_mod.evaluate(s, t + dt, 0, V7_ASPECT), field);
+    var v: [3]f64 = undefined;
+    for (&v, a, b) |*out, x, y| out.* = (@as(f64, y) - x) / dt;
+    return v;
+}
+
+fn v7Len(v: [3]f64) f64 {
+    return @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+test "v0.7: a pass-through keyframe keeps the camera moving at a continuous speed" {
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.1, 1.2) },
+        .{ .id = "b", .t_sec = 1.5, .camera = v7Cam(0.0, -0.1, 0.9) },
+        .{ .id = "c", .t_sec = 4.0, .easing = "cubic_out", .camera = v7Cam(0.8, 0.2, 1.3) },
+    };
+    const s = v7Stage(&kfs);
+    const dt = 1.0 / 240.0;
+
+    // Without `through`, ease_in_out stops dead on the mark.
+    try std.testing.expect(v7Len(v7Velocity(&s, 1.5 - dt, dt, "camera_pos")) < 0.01);
+
+    kfs[1].camera.through = true;
+    try s.validate();
+    inline for (.{ "camera_pos", "camera_target" }) |field| {
+        const in = v7Velocity(&s, 1.5 - dt, dt, field);
+        const out = v7Velocity(&s, 1.5, dt, field);
+        const speed = v7Len(in);
+        try std.testing.expect(speed > 0.05);
+        for (in, out) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.03 * speed);
+    }
+    try std.testing.expect(timeline_mod.telemetry(&s, 1.5, V7_ASPECT).camera_speed > 0.25);
+    // Still starts from rest, hits every mark exactly, and settles at the end.
+    try std.testing.expect(v7Len(v7Velocity(&s, 0.0, dt, "camera_pos")) < 0.02);
+    try std.testing.expect(v7Len(v7Velocity(&s, 4.0 - dt, dt, "camera_pos")) < 0.02);
+    for (kfs) |kf| {
+        const ev = timeline_mod.evaluate(&s, kf.t_sec, 0, V7_ASPECT);
+        try std.testing.expectEqual(kf.camera.position, ev.camera_pos);
+        try std.testing.expectEqual(kf.camera.target, ev.camera_target);
+    }
+
+    // Next to an arc, or on the ends of a shot, there is no speed to carry: exact legacy motion.
+    for ([_]usize{ 0, 1, 2 }) |marked| {
+        var legacy = kfs;
+        legacy[1].camera.through = null;
+        if (marked == 1) legacy[2].camera.arc = true;
+        var flagged = legacy;
+        flagged[marked].camera.through = true;
+        const a = v7Stage(&legacy);
+        const b = v7Stage(&flagged);
+        for (0..97) |i| {
+            const t = @as(f64, @floatFromInt(i)) / 24.0;
+            try std.testing.expectEqual(
+                timeline_mod.evaluate(&a, t, i, V7_ASPECT),
+                timeline_mod.evaluate(&b, t, i, V7_ASPECT),
+            );
+        }
+    }
+
+    // A camera that rests on one side of the mark never runs past it.
+    var rest = kfs;
+    rest[2].camera = rest[1].camera;
+    const r = v7Stage(&rest);
+    for (0..97) |i| {
+        const ev = timeline_mod.evaluate(&r, @as(f64, @floatFromInt(i)) / 24.0, i, V7_ASPECT);
+        try std.testing.expect(ev.camera_pos[0] <= 1e-6);
+    }
+}
+
+test "v0.7: a pass-through curve never reads across a cut" {
+    // Shot 1 is a-b-c, shot 2 starts at c2 (same-time pair) or at a hold keyframe.
+    for ([_]bool{ false, true }) |use_hold| {
+        var kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.6, 0.0, 1.0) },
+            .{ .id = "b", .t_sec = 1.0, .camera = v7Cam(0.0, 0.1, 0.9) },
+            .{ .id = "c", .t_sec = 2.0, .camera = v7Cam(0.6, 0.0, 1.0) },
+            .{ .id = "c2", .t_sec = if (use_hold) 2.5 else 2.0, .easing = if (use_hold) "hold" else "linear", .camera = v7Cam(0.0, 0.0, 3.0) },
+            .{ .id = "d", .t_sec = 3.0, .camera = v7Cam(0.5, 0.0, 3.0) },
+            .{ .id = "e", .t_sec = 4.0, .camera = v7Cam(1.0, 0.3, 2.0) },
+        };
+        for (&kfs) |*kf| kf.camera.through = true;
+        const s = v7Stage(&kfs);
+        try s.validate();
+
+        // Moving everything on one side of the cut changes nothing on the other.
+        var late = kfs;
+        for (late[3..]) |*kf| kf.camera.position = .{ -50.0, 40.0, 30.0 };
+        const sl = v7Stage(&late);
+        var early = kfs;
+        for (early[0..3]) |*kf| kf.camera.position = .{ -50.0, 40.0, 30.0 };
+        const se = v7Stage(&early);
+        const cut = kfs[3].t_sec;
+        for (0..241) |i| {
+            const t = @as(f64, @floatFromInt(i)) / 60.0;
+            const other = if (t < cut) &sl else &se;
+            try std.testing.expectEqual(timeline_mod.evaluate(&s, t, i, V7_ASPECT), timeline_mod.evaluate(other, t, i, V7_ASPECT));
+        }
+        // Both shots do pass through their own middle mark.
+        try std.testing.expect(timeline_mod.telemetry(&s, 1.0, V7_ASPECT).camera_speed > 0.2);
+        try std.testing.expect(timeline_mod.telemetry(&s, 3.0, V7_ASPECT).camera_speed > 0.2);
+    }
+}
+
+test "v0.7: focus windows land early and dioptre pulls are even in 1/distance" {
+    const ov0 = stage_mod.KeyframeOverrides{ .focus_distance_m = 0.5 };
+    const ov1 = stage_mod.KeyframeOverrides{ .focus_distance_m = 1.85 };
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(0.0, 0.0, 0.6), .overrides = ov0 },
+        .{ .id = "b", .t_sec = 1.0, .easing = "ease_in_out", .camera = v7Cam(0.0, 0.0, 2.0), .overrides = ov1 },
+    };
+    var s = v7Stage(&kfs);
+    const H = struct {
+        fn focus(st: *const stage_mod.Stage, t: f64) f32 {
+            return timeline_mod.evaluate(st, t, 0, V7_ASPECT).focus_distance_m;
+        }
+    };
+
+    try std.testing.expectApproxEqAbs(@as(f32, 1.175), H.focus(&s, 0.5), 1e-5);
+    s.lens.focus_interp = "diopter";
+    try std.testing.expectApproxEqAbs(@as(f32, 0.787234), H.focus(&s, 0.5), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), H.focus(&s, 0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 1.0), 1e-6);
+
+    // Overshooting curves stay at a usable distance instead of passing through infinity.
+    kfs[1].bezier = .{ 0.3, 4.0, 0.6, 4.0 };
+    for (0..61) |i| {
+        const d = H.focus(&s, @as(f64, @floatFromInt(i)) / 60.0);
+        try std.testing.expect(std.math.isFinite(d) and d >= 0.05);
+    }
+    kfs[1].bezier = null;
+    s.lens.focus_interp = null;
+
+    // The pull waits for 0.2, lands at 0.6, and the camera keeps its own timing throughout.
+    const plain = s;
+    s.lens.focus_window = .{ 0.2, 0.6 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), H.focus(&s, 0.2), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.175), H.focus(&s, 0.4), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 0.6), 1e-5);
+    const mid = timeline_mod.evaluate(&s, 0.6, 0, V7_ASPECT);
+    try std.testing.expect(mid.camera_pos[2] < 1.9);
+    try std.testing.expectEqual(timeline_mod.evaluate(&plain, 0.6, 0, V7_ASPECT).camera_pos, mid.camera_pos);
+
+    // The keyframe's own window wins over the lens.
+    kfs[1].overrides.?.focus_window = .{ 0.0, 0.3 };
+    try std.testing.expectApproxEqAbs(@as(f32, 1.85), H.focus(&s, 0.3), 1e-5);
+
+    // A dioptre slide between two points of an oblique panel is even in 1/depth too.
+    for (&kfs) |*kf| kf.camera = .{ .position = .{ -0.5, 0.0, 0.5 }, .target = .{ 0.1, 0.0, 0.0 } };
+    kfs[0].overrides = .{ .focus_point_uv = .{ 0.2, 0.5 } };
+    kfs[1].overrides = .{ .focus_point_uv = .{ 0.9, 0.5 } };
+    s.lens.focus_window = null;
+    s.lens.focus_interp = "diopter";
+    const d0 = H.focus(&s, 0.0);
+    const d1 = H.focus(&s, 1.0);
+    try std.testing.expect(d1 > d0 * 1.5);
+    try std.testing.expectApproxEqAbs(0.5 * (1.0 / d0 + 1.0 / d1), 1.0 / H.focus(&s, 0.5), 1e-4);
+}
+
+test "v0.7: key light color and size animate through looks and overrides" {
+    const looks = [_]stage_mod.NamedLook{
+        .{ .id = "warm", .light_pool_color = .{ 1.0, 0.5, 0.0 }, .light_pool_spread = .{ 0.2, 0.4 } },
+    };
+    const cam = v7Cam(0.0, 0.0, 2.0);
+    var kfs = [_]stage_mod.Keyframe{
+        .{ .id = "base", .t_sec = 0.0, .camera = cam },
+        .{ .id = "look", .t_sec = 1.0, .easing = "linear", .camera = cam, .look = "warm" },
+        .{ .id = "both", .t_sec = 2.0, .easing = "linear", .camera = cam, .look = "warm", .overrides = .{ .light_pool_color = .{ 0.0, 0.0, 1.0 } } },
+    };
+    var s = v7Stage(&kfs);
+    s.looks = &looks;
+    s.surface.light_pool_color = .{ 0.0, 1.0, 1.0 };
+    s.surface.light_pool_spread = .{ 1.0, 0.8 };
+    try s.validate();
+
+    const Want = struct { t: f64, color: [3]f32, spread: [2]f32 };
+    for ([_]Want{
+        .{ .t = 0.0, .color = .{ 0.0, 1.0, 1.0 }, .spread = .{ 1.0, 0.8 } },
+        .{ .t = 0.5, .color = .{ 0.5, 0.75, 0.5 }, .spread = .{ 0.6, 0.6 } },
+        .{ .t = 1.0, .color = .{ 1.0, 0.5, 0.0 }, .spread = .{ 0.2, 0.4 } },
+        // The override replaces the look's color; its size still comes from the look.
+        .{ .t = 1.5, .color = .{ 0.5, 0.25, 0.5 }, .spread = .{ 0.2, 0.4 } },
+        .{ .t = 2.0, .color = .{ 0.0, 0.0, 1.0 }, .spread = .{ 0.2, 0.4 } },
+    }) |want| {
+        const ev = timeline_mod.evaluate(&s, want.t, 0, V7_ASPECT);
+        for (want.color, ev.light_pool_color) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (want.spread, ev.light_pool_spread) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+    }
+
+    // Overshoot never makes a light negative or turns its size inside out.
+    kfs[1].bezier = .{ 0.3, 4.0, 0.6, 4.0 };
+    for (0..61) |i| {
+        const ev = timeline_mod.evaluate(&s, @as(f64, @floatFromInt(i)) / 60.0, i, V7_ASPECT);
+        for (ev.light_pool_color) |c| try std.testing.expect(c >= 0.0);
+        for (ev.light_pool_spread) |c| try std.testing.expect(c > 0.0);
+    }
+}
+
+test "v0.7: handheld drift is seeded, fps-independent, and silent to audio rides" {
+    const allocator = std.testing.allocator;
+    const cam = v7Cam(0.4, 0.1, 1.5);
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = cam },
+        .{ .id = "b", .t_sec = 4.0, .camera = cam },
+    };
+    const still = v7Stage(&kfs);
+    var s = still;
+    s.lens.handheld_amount = 0.0;
+    s.lens.handheld_freq_hz = 2.0;
+    for (0..97) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 24.0;
+        try std.testing.expectEqual(timeline_mod.evaluate(&still, t, i, V7_ASPECT), timeline_mod.evaluate(&s, t, i, V7_ASPECT));
+    }
+
+    s.lens.handheld_amount = 1.0;
+    s.lens.handheld_freq_hz = null;
+    var reseeded = s;
+    reseeded.meta.seed +%= 1;
+    var half = s;
+    half.lens.handheld_amount = 0.5;
+
+    var travel: f32 = 0.0;
+    var seed_gap: f32 = 0.0;
+    for (0..97) |i| {
+        // The same instant on the 24, 30 (when it lands there) and 60 fps frame grids.
+        const t = timeline_mod.timeSecForFrame(i, 24);
+        const ev = timeline_mod.evaluate(&s, t, i, V7_ASPECT);
+        try std.testing.expectEqual(ev, timeline_mod.evaluate(&s, t, i, V7_ASPECT));
+        for ([_]u32{ 30, 60 }) |fps| {
+            if (i * fps % 24 != 0) continue;
+            var other = s;
+            other.meta.fps = fps;
+            const tf = timeline_mod.timeSecForFrame(i * fps / 24, fps);
+            const oe = timeline_mod.evaluate(&other, tf, i, V7_ASPECT);
+            for (ev.camera_pos, oe.camera_pos) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+            try std.testing.expectApproxEqAbs(ev.roll_deg, oe.roll_deg, 1e-6);
+        }
+        const re = timeline_mod.evaluate(&reseeded, t, i, V7_ASPECT);
+        const he = timeline_mod.evaluate(&half, t, i, V7_ASPECT);
+        for (0..3) |axis| {
+            const d = ev.camera_pos[axis] - cam.position[axis];
+            travel = @max(travel, @abs(d));
+            seed_gap = @max(seed_gap, @abs(re.camera_pos[axis] - ev.camera_pos[axis]));
+            try std.testing.expectApproxEqAbs(d * 0.5, he.camera_pos[axis] - cam.position[axis], 1e-6);
+        }
+        try std.testing.expect(@abs(ev.roll_deg) <= 0.45);
+    }
+    // Visible but subtle at 1.5 m.
+    try std.testing.expect(travel > 0.003 and travel < 0.03);
+    try std.testing.expect(seed_gap > 0.003);
+
+    // Every ride input of a static handheld shot equals the locked-off one, and nothing moves.
+    try std.testing.expectEqual(@as(f32, 0.0), timeline_mod.telemetry(&s, 1.3, V7_ASPECT).camera_speed);
+    const samples = 4 * 48_000;
+    var track = try audio_mod.TelemetryTrack.bake(allocator, &s, samples, V7_ASPECT);
+    defer track.deinit(allocator);
+    var locked = try audio_mod.TelemetryTrack.bake(allocator, &still, samples, V7_ASPECT);
+    defer locked.deinit(allocator);
+    for (track.camera_speed, track.camera_velocity_z) |speed, vz| {
+        try std.testing.expectEqual(@as(f32, 0.0), speed);
+        try std.testing.expectEqual(@as(f32, 0.0), vz);
+    }
+    try std.testing.expectEqualSlices(f32, locked.camera_distance_m, track.camera_distance_m);
+    try std.testing.expectEqualSlices(f32, locked.focus_distance_m, track.focus_distance_m);
+}
+
+test "v0.7: an inserted keyframe keeps the move passing through and never records handheld drift" {
+    const allocator = std.testing.allocator;
+    const looks = [_]stage_mod.NamedLook{.{ .id = "warm", .light_pool_color = .{ 1.0, 0.4, 0.1 } }};
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.2, 0.5 }, .light_pool_spread = .{ 0.2, 0.2 } } },
+        .{ .id = "b", .t_sec = 2.0, .camera = .{ .position = .{ 0.0, 0.1, 0.8 }, .target = .{ 0.0, 0.0, 0.0 }, .through = true }, .look = "warm", .overrides = .{ .focus_point_uv = .{ 0.8, 0.5 }, .focus_window = .{ 0.1, 0.7 } } },
+        .{ .id = "c", .t_sec = 4.0, .camera = v7Cam(0.7, 0.0, 1.0) },
+    };
+    var s = v7Stage(&kfs);
+    s.looks = &looks;
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.lens.focus_interp = "diopter";
+    s.lens.handheld_amount = 1.0;
+
+    for ([_]f64{ 0.75, 3.0 }) |t| {
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer session.deinit();
+        const before = timeline_mod.evaluate(&session.current, t, 0, session.plane_aspect);
+        const base = timeline_mod.evaluateForTelemetry(&session.current, t, session.plane_aspect, &.{});
+
+        const idx = try edit_mod.insertKeyAt(&session, t);
+        const key = &session.current.keyframes[idx];
+        try std.testing.expectEqualStrings(stage_mod.SCHEMA_VERSION_V5, session.current.schema_version);
+        try std.testing.expectEqual(true, key.camera.through.?);
+        try std.testing.expectEqual(base.camera_pos, key.camera.position);
+        try std.testing.expectEqual(if (t < 2.0) kfs[1].overrides.?.focus_window else null, key.overrides.?.focus_window);
+
+        const after = timeline_mod.evaluate(&session.current, t, 0, session.plane_aspect);
+        for (before.camera_pos, after.camera_pos) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (before.light_pool_color, after.light_pool_color) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        for (before.light_pool_spread, after.light_pool_spread) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
+        try std.testing.expectApproxEqAbs(before.focus_distance_m, after.focus_distance_m, 1e-3);
+        try std.testing.expect(timeline_mod.telemetry(&session.current, t, session.plane_aspect).camera_speed > 0.1);
+
+        const copy = try edit_mod.duplicateKey(&session, edit_mod.keyIndexAt(&session.current, 2.0).?);
+        try std.testing.expectEqual(true, session.current.keyframes[copy].camera.through.?);
+        try std.testing.expectEqual(kfs[1].overrides.?.focus_window, session.current.keyframes[copy].overrides.?.focus_window);
+    }
+}
+
+test "Review R1: a key inserted before a held cut keeps the shot's own focus point" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |stage_wide| {
+        const win = [2]f32{ 0.0, 0.5 };
+        const kfs = [_]stage_mod.Keyframe{
+            .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.2, 0.5 } } },
+            .{ .id = "b", .t_sec = 2.0, .easing = "hold", .camera = v7Cam(0.7, 0.0, 1.0), .overrides = .{ .focus_point_uv = .{ 0.8, 0.5 }, .focus_window = if (stage_wide) null else win } },
+        };
+        var s = v7Stage(&kfs);
+        s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        if (stage_wide) s.lens.focus_window = win;
+        try std.testing.expectEqual(0.0, timeline_mod.focusWeight(&s, &kfs[1], 0.999));
+        try std.testing.expectEqual(1.0, timeline_mod.focusWeight(&s, &kfs[1], 1.0));
+
+        var proj = try TestProject.init(&s);
+        defer proj.deinit();
+        var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+        defer session.deinit();
+        const before = timeline_mod.evaluate(&session.current, 1.5, 0, session.plane_aspect);
+        // Past the window's end, where the pull to the next shot would have finished.
+        const idx = try edit_mod.insertKeyAt(&session, 1.5);
+        try std.testing.expectEqual([2]f32{ 0.2, 0.5 }, session.current.keyframes[idx].overrides.?.focus_point_uv.?);
+        const after = timeline_mod.evaluate(&session.current, 1.5, 0, session.plane_aspect);
+        try std.testing.expectApproxEqAbs(before.focus_distance_m, after.focus_distance_m, 1e-5);
+    }
+}
+
+test "Review R1: a key inserted before a last key marked through doesn't bend the move" {
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = v7Cam(-0.7, 0.0, 1.0) },
+        .{ .id = "b", .t_sec = 2.0, .camera = .{ .position = .{ 0.7, 0.3, 1.0 }, .target = .{ 0.0, 0.0, 0.0 }, .through = true } },
+    };
+    var s = v7Stage(&kfs);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var session = try watcher_mod.StageSession.init(std.testing.allocator, proj.dir_path);
+    defer session.deinit();
+    const idx = try edit_mod.insertKeyAt(&session, 1.0);
+    try std.testing.expectEqual(1, idx);
+    const keys = session.current.keyframes;
+    try std.testing.expectEqual(null, keys[1].camera.through);
+    try std.testing.expectEqual(true, keys[2].camera.through.?);
+    for (0..3) |i| try std.testing.expect(!timeline_mod.isThroughSegment(keys, i));
+}
+
+test "v0.7 Wave 2B: MCP inserts the directed camera pose and patches v0.5 keyframes losslessly" {
+    const a = std.testing.allocator;
+    var schema = try wsmParse(agent_domain.SCHEMA_ACT);
+    defer schema.deinit();
+    for ([_][]const u8{ "through", "focus_window", "light_pool_color", "light_pool_spread" }) |name| {
+        try std.testing.expect(schema.value.object.get("properties").?.object.contains(name));
+    }
+    var s = flatTestStage("keyframe", &FLAT_TEST_CAMERA);
+    s.states = &W2B_CARD_STATES;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","through":true,"focus_window":[0.25,0.75],"light_pool_color":[1,0.5,0],"light_pool_spread":[2,1]}
+    , null);
+    try std.testing.expectEqualStrings("0.5", cur.schema_version);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","focus_window":[0.7,0.3]}
+    , "InvalidFocusWindow");
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","roll_deg":5}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.handheld_amount","value":1}
+    , null);
+    const base = timeline_mod.evaluateForTelemetry(cur, 0.5, srv.session.plane_aspect, &.{});
+    const moving = agent_domain.evalAt(&srv.session, 0.5);
+    try std.testing.expect(!std.meta.eql(base.camera_pos, moving.camera_pos));
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"sample","t_sec":0.5}
+    , null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const keys = loaded.stage().keyframes;
+    try std.testing.expectEqual(true, keys[0].camera.through.?);
+    try std.testing.expectEqual([2]f32{ 0.25, 0.75 }, keys[0].overrides.?.focus_window.?);
+    try std.testing.expectEqual([3]f32{ 1, 0.5, 0 }, keys[0].overrides.?.light_pool_color.?);
+    try std.testing.expectEqual([2]f32{ 2, 1 }, keys[0].overrides.?.light_pool_spread.?);
+    try std.testing.expectEqual(base.camera_pos, keys[1].camera.position);
+    try std.testing.expectEqual(base.camera_target, keys[1].camera.target);
+    try std.testing.expectEqual(base.roll_deg, keys[1].camera.roll_deg);
+}
+
+test "v0.7 Wave 2B: MCP advertises and persists every v0.5 scalar parameter" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .states = &W2B_CARD_STATES, .keyframes = &FLAT_TEST_CAMERA };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    var get = try wsmCallTool(&srv, "get_stage", "{}");
+    defer get.deinit();
+    var parsed = try wsmParse(get.text);
+    defer parsed.deinit();
+    const params = parsed.value.object.get("parameters").?.array.items;
+    for ([_][2][]const u8{
+        .{ "lens.focus_interp", "\"diopter\"" },
+        .{ "lens.handheld_amount", "0.75" },
+        .{ "lens.handheld_freq_hz", "1.5" },
+        .{ "lens.tilt_align_object", "0.25" },
+        .{ "lens.bokeh_anamorphic", "1.25" },
+        .{ "lens.iris_blades", "7" },
+        .{ "lens.iris_rotation_deg", "-90" },
+        .{ "lens.cats_eye", "0.5" },
+        .{ "film.shoulder_mode", "\"hue_preserving\"" },
+        .{ "film.hdr_transfer", "\"pq\"" },
+        .{ "film.hdr_paper_white_nits", "250" },
+    }) |pair| {
+        for (params) |p| {
+            if (std.mem.eql(u8, p.object.get("name").?.string, pair[0])) break;
+        } else return error.MissingParameter;
+        // Each control must also work as the first v0.5 edit on a legacy stage.
+        var probe = s;
+        var value = try wsmParse(pair[1]);
+        defer value.deinit();
+        try agent_domain.applyStageParam(&probe, pair[0], value.value);
+        try std.testing.expectEqualStrings("0.5", probe.schema_version);
+        var buf: [160]u8 = undefined;
+        try wave2Act(&srv, try std.fmt.bufPrint(&buf,
+            \\{{"action":"set_param","param":"{s}","value":{s}}}
+        , .{ pair[0], pair[1] }), null);
+        try std.testing.expectEqualStrings("0.5", srv.session.current.schema_version);
+    }
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.iris_blades","value":4}
+    , "InvalidIrisBlades");
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.iris_blades","value":6.5}
+    , "InvalidIrisBlades");
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.hdr_transfer","value":"linear"}
+    , "InvalidHdrTransfer");
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const lens = loaded.stage().lens;
+    const film = loaded.stage().film;
+    try std.testing.expectEqualStrings("0.5", loaded.stage().schema_version);
+    try std.testing.expectEqualStrings("diopter", lens.focus_interp.?);
+    try std.testing.expectEqual(0.75, lens.handheld_amount.?);
+    try std.testing.expectEqual(1.5, lens.handheld_freq_hz.?);
+    try std.testing.expectEqual(0.25, lens.tilt_align_object.?);
+    try std.testing.expectEqual(1.25, lens.bokeh_anamorphic.?);
+    try std.testing.expectEqual(7, lens.iris_blades.?);
+    try std.testing.expectEqual(-90, lens.iris_rotation_deg.?);
+    try std.testing.expectEqual(0.5, lens.cats_eye.?);
+    try std.testing.expectEqualStrings("hue_preserving", film.shoulder_mode.?);
+    try std.testing.expectEqualStrings("pq", film.hdr_transfer.?);
+    try std.testing.expectEqual(250, film.hdr_paper_white_nits.?);
+}
+
+test "v0.7 Wave 2B: MCP light pool looks independently promote the stage" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .states = &W2B_CARD_STATES, .keyframes = &FLAT_TEST_CAMERA };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    try wave2Act(&srv,
+        \\{"action":"upsert_look","id":"warm","light_pool_color":[1,0.5,0.25],"light_pool_spread":[1,2]}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_look","id":"warm","light_pool_spread":[1,0]}
+    , "InvalidLightSpread");
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("0.5", loaded.stage().schema_version);
+    const look = loaded.stage().findLook("warm").?;
+    try std.testing.expectEqual([3]f32{ 1, 0.5, 0.25 }, look.light_pool_color.?);
+    try std.testing.expectEqual([2]f32{ 1, 2 }, look.light_pool_spread.?);
+}
+
+test "v0.7 Wave 2B: Direct retains authored keys and v0.5 overrides across orbit rewrites" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    var s = w2bStage(&.{.{ .id = "page", .states = &W2B_PAGE_STATES }});
+    s.schema_version = "0.4";
+    const script = try direct_mod.parseShotScript(a,
+        \\{"looks":[{"id":"warm","light_pool_color":[1,0.5,0.25],"light_pool_spread":[1,2]}],
+        \\ "shots":[{"id":"arc","move":"orbit","subject":"page","look":"warm","duration_sec":2}]}
+    , &diag);
+    const first = (try direct_mod.compileShots(a, .{ .stage = &s }, &script, &diag)).stage;
+    try std.testing.expectEqualStrings("0.5", first.schema_version);
+    try std.testing.expectEqual([2]f32{ 1, 2 }, first.findLook("warm").?.light_pool_spread.?);
+
+    const ov = stage_mod.KeyframeOverrides{ .focus_window = .{ 0.25, 0.75 }, .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 2, 1 } };
+    var camera = v7Cam(0, 0, 3);
+    camera.through = true;
+    s.keyframes = &.{
+        .{ .id = "manual-start", .t_sec = 0, .camera = camera },
+        .{ .id = "manual", .t_sec = 1, .camera = camera, .overrides = ov },
+        .{ .id = "arc.end", .t_sec = 2, .camera = camera, .overrides = ov },
+    };
+    const out = (try direct_mod.compileShots(a, .{ .stage = &s }, &script, &diag)).stage;
+    try std.testing.expectEqual(4, out.keyframes.len);
+    try std.testing.expectEqualStrings("manual-start", out.keyframes[0].id);
+    try std.testing.expectEqual(first.keyframes[0].camera.position, timeline_mod.evaluate(&out, 0, 0, V7_ASPECT).camera_pos);
+    try std.testing.expectEqualStrings("manual", out.keyframes[2].id);
+    try std.testing.expectEqual(camera, out.keyframes[2].camera);
+    try std.testing.expectEqual(true, out.keyframes[3].camera.arc.?);
+    for (out.keyframes[2..]) |key| {
+        try std.testing.expectEqual(true, key.camera.through.?);
+        try std.testing.expectEqual(ov.focus_window, key.overrides.?.focus_window);
+        try std.testing.expectEqual(ov.light_pool_color, key.overrides.?.light_pool_color);
+        try std.testing.expectEqual(ov.light_pool_spread, key.overrides.?.light_pool_spread);
+    }
+    const again = (try direct_mod.compileShots(a, .{ .stage = &out }, &script, &diag)).stage;
+    try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &out), try stage_mod.serializeAlloc(a, &again));
+}
+
+test "Review R1: Direct drops edited keys of removed shots and reports every key it keeps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    var s = w2bStage(&.{.{ .id = "page", .states = &W2B_PAGE_STATES }});
+    s.schema_version = "0.5";
+    const two = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"arc","move":"orbit","subject":"page","duration_sec":2},
+        \\ {"id":"wide","at":3,"cut":true,"move":"push","subject":"page","duration_sec":1}]}
+    , &diag);
+    const first = try direct_mod.compileShots(a, .{ .stage = &s }, &two, &diag);
+    try std.testing.expectEqual(0, first.warnings.len);
+    // Every compiled key gets an edit, and two keys are added by hand. "outro.end" only looks compiled.
+    const keys = try a.alloc(stage_mod.Keyframe, first.stage.keyframes.len + 2);
+    @memcpy(keys[0..first.stage.keyframes.len], first.stage.keyframes);
+    for (keys[0..first.stage.keyframes.len]) |*k| k.overrides.?.focus_window = .{ 0.25, 0.75 };
+    for (keys[first.stage.keyframes.len..], [_][]const u8{ "key_9", "outro.end" }, [_]f64{ 5.0, 5.5 }) |*k, id, t| {
+        k.* = .{ .id = id, .t_sec = t, .camera = v7Cam(0, 0, 3), .overrides = .{ .focus_window = .{ 0.25, 0.75 } } };
+    }
+    s.keyframes = keys;
+    const same = try direct_mod.compileShots(a, .{ .stage = &s }, &two, &diag);
+    try std.testing.expectEqual(keys.len, same.stage.keyframes.len);
+    try std.testing.expectEqual(2, same.warnings.len);
+
+    // "wide" is gone and "arc" no longer moves, so "wide", "wide.end", "arc.out" and "arc.end" are stale.
+    const one = try direct_mod.parseShotScript(a,
+        \\{"shots":[{"id":"arc","subject":"page"}]}
+    , &diag);
+    const out = try direct_mod.compileShots(a, .{ .stage = &s }, &one, &diag);
+    try std.testing.expectEqual(3, out.stage.keyframes.len);
+    for (out.stage.keyframes, [_][]const u8{ "arc", "key_9", "outro.end" }) |k, id| {
+        try std.testing.expectEqualStrings(id, k.id);
+        try std.testing.expectEqual([2]f32{ 0.25, 0.75 }, k.overrides.?.focus_window.?);
+    }
+    var dropped: usize = 0;
+    var kept: usize = 0;
+    for (out.warnings) |w| {
+        dropped += @intFromBool(std.mem.find(u8, w, "dropped it") != null);
+        kept += @intFromBool(std.mem.find(u8, w, "kept it") != null);
+    }
+    try std.testing.expectEqual(4, dropped);
+    try std.testing.expectEqual(2, kept);
+    const again = try direct_mod.compileShots(a, .{ .stage = &out.stage }, &one, &diag);
+    try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &out.stage), try stage_mod.serializeAlloc(a, &again.stage));
+}
+
+test "v0.7 Wave 2B: delivery reserves OTIO paths before any render even with --only" {
+    const a = std.testing.allocator;
+    var s = flatTestStage("preflight", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .source = "out/asset.otio", .t_sec = 0 }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    const opts = deliver_mod.DeliverOptions{ .project_dir = proj.dir_path, .spec_path = spec, .only = "one" };
+    const prefix =
+        \\{"targets":[{"id":"one","out":"out/one.mp4","otio":true},
+    ;
+    for ([_][]const u8{
+        prefix ++
+            \\{"id":"two","out":"out/one.mov","otio":true}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/two.mp4","manifest":"out/./one.otio"}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/asset.mp4","otio":true}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/one.otio/nested.mp4"}]}
+        ,
+    }) |bytes| {
+        try stage_mod.writeBytesAtomic(spec, bytes);
+        try std.testing.expectError(error.OutputPathCollision, deliver_mod.runDeliver(a, opts));
+    }
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[{"id":"one","out":"out/one.mp4","otio":true}]}
+    );
+    try proj.tmp.dir.createDirPath(std.testing.io, "out/one.otio");
+    try std.testing.expectError(error.InvalidOutputPath, deliver_mod.runDeliver(a, opts));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out/one.mp4", .{}));
+}
+
+test "v0.7 Wave 2B: delivery emits an opt-in OTIO timeline with trimmed video and full-length master" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.audio = .{ .path = "bed.wav" };
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[
+        \\{"id":"portrait","out":"out/tall.mp4","otio":true,"size":"90x160","dof_taps":4,"frames":"1..5","verify_cues":false},
+        \\{"id":"wide","out":"out/wide.mp4","otio":false,"size":"160x90","dof_taps":4,"verify_cues":false}]}
+    );
+    var opts = deliver_mod.DeliverOptions{ .project_dir = proj.dir_path, .spec_path = spec, .dry_run = true };
+    var plan = try deliver_mod.runDeliver(a, opts);
+    defer plan.deinit();
+    try std.testing.expectEqualStrings("tall.otio", std.Io.Dir.path.basename(plan.targets[0].otio_path.?));
+    try std.testing.expect(plan.targets[1].otio_path == null);
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+    opts.dry_run = false;
+    var summary = try deliver_mod.runDeliver(a, opts);
+    defer summary.deinit();
+    try std.testing.expect(summary.ok);
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try summary.write(&json.writer, true);
+    var parsed = try wsmParse(json.written());
+    defer parsed.deinit();
+    const path = parsed.value.object.get("targets").?.array.items[0].object.get("otio_path").?.string;
+    try std.testing.expectEqualStrings(plan.targets[0].otio_path.?, path);
+    const bytes = try wave3cRead(a, path);
+    defer a.free(bytes);
+    var doc = try wsmParse(bytes);
+    defer doc.deinit();
+    try otioExpectString(doc.value, "OTIO_SCHEMA", "Timeline.1");
+    try otioExpectTime(doc.value.object.get("global_start_time").?, 1, 30);
+    const tracks = doc.value.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(2, tracks.len);
+    const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "tall.mp4");
+    try otioExpectRange(video.object.get("source_range").?, 0, 4, 30);
+    const markers = video.object.get("markers").?.array.items;
+    try std.testing.expectEqual(1, markers.len);
+    try otioExpectRange(markers[0].object.get("marked_range").?, 2, 0, 30);
+    const audio = try otioClip(tracks[1], "Audio", "A1 — Master Mix", "tall.audio/master.wav");
+    try otioExpectRange(audio.object.get("source_range").?, 1, 4, 30);
+    _ = try proj.tmp.dir.statFile(std.testing.io, "out/tall.audio/master.wav", .{});
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out/wide.otio", .{}));
+}
+
+test "v0.7 Wave 2B: inspect shows v0.5 settings and validate flags active HDR conflicts only" {
+    const a = std.testing.allocator;
+    var s = flatTestStage("HDR", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .source = "card.png", .t_sec = 0 }};
+    s.lens.focus_interp = "diopter";
+    s.lens.iris_blades = 7;
+    s.lens.handheld_amount = 0.5;
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 250;
+    s.film.shoulder_mode = "hue_preserving";
+    s.ensureV5();
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const png = try proj.path(&.{"card.png"});
+    defer a.free(png);
+    try writeSolidTestPng(a, png, 32, 18, .{ 1, 2, 3, 255 });
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try diagnostics.writeInspectJson(&s, null, &out.writer);
+    var parsed = try wsmParse(out.written());
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("0.5", root.get("schema_version").?.string);
+    const lens = root.get("lens").?.object;
+    const film = root.get("film").?.object;
+    try std.testing.expectEqualStrings("diopter", lens.get("focus_interp").?.string);
+    try std.testing.expectEqual(7, lens.get("iris_blades").?.integer);
+    try std.testing.expectEqual(0.5, try jsonFloat(lens.get("handheld_amount").?));
+    try std.testing.expectEqualStrings("pq", film.get("hdr_transfer").?.string);
+    try std.testing.expectEqualStrings("hue_preserving", film.get("shoulder_mode").?.string);
+    try std.testing.expectEqual(250, try jsonFloat(film.get("hdr_paper_white_nits").?));
+    var clean = try W2dReport.run(proj.dir_path, true);
+    defer clean.parsed.deinit();
+    try std.testing.expect(clean.ok);
+    try clean.expect(&.{});
+
+    const cube = try w3eCube(a, 2, "", w3eWarm);
+    defer a.free(cube);
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "grade.cube", .data = cube });
+    s.film.lut_path = "grade.cube";
+    s.stage.background_mode = "transparent";
+    for ([_][]const u8{ "pq", "hlg", "sdr" }) |mode| {
+        s.film.hdr_transfer = mode;
+        try stage_mod.saveAtomic(a, proj.stage_path, &s);
+        var report = try W2dReport.run(proj.dir_path, true);
+        defer report.parsed.deinit();
+        const sdr = std.mem.eql(u8, mode, "sdr");
+        try std.testing.expectEqual(sdr, report.ok);
+        try report.expect(if (sdr) &.{} else &.{
+            "warning hdr_display_lut film.lut_path",
+            "warning hdr_transparent stage.background_mode",
+        });
+    }
+    s.stage.background_mode = "void";
+    s.film.hdr_transfer = "hlg";
+    s.film.lut_strength = 0;
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    var disabled = try W2dReport.run(proj.dir_path, true);
+    defer disabled.parsed.deinit();
+    try disabled.expect(&.{});
+}
+
+// === v0.7 Wave 2A: lens optics, hue-preserving shoulder & HDR output tests ===
+
+const w7a_camera = [_]stage_mod.Keyframe{
+    .{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+};
+
+fn w7aFile(rig: *W3aRig, name: []const u8, w: u32, h: u32, ctx: anytype, comptime at: fn (@TypeOf(ctx), usize, usize) [4]u8) !void {
+    const a = std.testing.allocator;
+    const path = try rig.proj.path(&.{ "frames", name });
+    defer a.free(path);
+    const px = try a.alloc(u8, @as(usize, w) * h * 4);
+    defer a.free(px);
+    for (0..h) |y| {
+        for (0..w) |x| px[(y * w + x) * 4 ..][0..4].* = at(ctx, x, y);
+    }
+    try png_io.savePng(a, path, w, h, px, false);
+}
+
+fn w7aShot(rig: *W3aRig, s: *const stage_mod.Stage, taps: u32, transparent: bool, out: *W3aRig.Shot) !void {
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    rig.pipeline.readbackRgba8(rig.pipeline.renderScene(s, &eval, &media, .film, .{ .dof_taps = taps }, transparent).fbo, out);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "v0.7: an animated key light changes the color and width of the glass sheen" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("black.png", .{ 0, 0, 0, 255 }, .{ 0, 0, 0, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "k", .t_sec = 0.0, .source = "frames/black.png" }};
+    const pose = stage_mod.CameraPose{ .position = .{ 0.0, -1.15, 0.55 }, .target = .{ 0.0, 0.0, 0.0 } };
+    const red = [3]f32{ 1.0, 0.1, 0.05 };
+    const blue = [3]f32{ 0.05, 0.1, 1.0 };
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .camera = pose, .overrides = .{ .light_pool_color = red, .light_pool_spread = .{ 0.15, 0.5 } } },
+        .{ .id = "b", .t_sec = 0.9, .easing = "linear", .camera = pose, .overrides = .{ .light_pool_color = blue, .light_pool_spread = .{ 1.0, 0.5 } } },
+    };
+    var s = flatTestStage("key", &kfs);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.states = &states;
+    s.stage.plane_width_m = 2.4;
+    s.lens.focal_length_mm = 30.0;
+    s.lens.focus_distance_m = 1.27;
+    s.surface.light_pool_intensity = 4.0;
+    s.surface.glass_reflectivity = 0.8;
+
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .plane_width_m = 2.4, .states = &states }};
+    for ([_]bool{ false, true }) |multi| {
+        s.objects = if (multi) &objs else null;
+        var shots: [3]W3aRig.Shot = undefined;
+        var digests: [3][32]u8 = undefined;
+        for ([_]f64{ 0.0, 0.45, 0.9 }, &shots, &digests) |t, *shot, *digest| digest.* = try rig.shoot(&s, t, shot);
+        try std.testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
+        try std.testing.expect(!std.mem.eql(u8, &digests[1], &digests[2]));
+
+        // What the softbox adds on the near glass: its color, and how many pixels get at least half as
+        // much as the brightest one.
+        var dark = s;
+        dark.surface.light_pool_intensity = 0.0;
+        var unlit: W3aRig.Shot = undefined;
+        _ = try rig.shoot(&dark, 0.0, &unlit);
+        var total: [3][2]f64 = @splat(.{ 0.0, 0.0 });
+        var width: [3]usize = @splat(0);
+        for (&shots, &total, &width) |*shot, *sum, *n| {
+            var added: [W3aRig.W * 60]f64 = undefined;
+            var top: f64 = 0.0;
+            for (&added, 0..) |*v, i| {
+                const r = @as(f64, @floatFromInt(shot[i * 4])) - @as(f64, @floatFromInt(unlit[i * 4]));
+                const b = @as(f64, @floatFromInt(shot[i * 4 + 2])) - @as(f64, @floatFromInt(unlit[i * 4 + 2]));
+                sum[0] += r;
+                sum[1] += b;
+                v.* = @max(r, b);
+                top = @max(top, v.*);
+            }
+            for (added) |v| n.* += @intFromBool(v >= 0.5 * top);
+        }
+        try std.testing.expect(total[0][0] > 2.0 * total[0][1]);
+        try std.testing.expect(total[2][1] > 2.0 * total[2][0]);
+        try std.testing.expect(width[2] > 2 * width[0]);
+
+        // The last frame is exactly the stage that has those values as its surface settings.
+        var fixed = s;
+        fixed.keyframes = &.{.{ .id = "a", .t_sec = 0.0, .camera = pose }};
+        fixed.surface.light_pool_color = blue;
+        fixed.surface.light_pool_spread = .{ 1.0, 0.5 };
+        var still: W3aRig.Shot = undefined;
+        _ = try rig.shoot(&fixed, 0.0, &still);
+        try std.testing.expectEqualSlices(u8, &still, &shots[2]);
+    }
+    try std.testing.expect(rig.onlyPlainPrograms());
+
+    // Shutter subframes see the light change too, even with everything else at rest.
+    s.film.shutter_angle_deg = 360.0;
+    s.film.shutter_samples = 4;
+    var blurred: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.45, &blurred);
+    try std.testing.expect(rig.pipeline.shutter_fbo[0] != 0);
+}
+
+/// Mean squared step between neighbouring columns around `(cx, 90)`. Blur spreads an edge's step over
+/// more pixels, which lowers this at any bar width.
+fn w7aDetail(px: *const W3aRig.Shot, cx: usize) f64 {
+    var sum: f64 = 0.0;
+    for (70..110) |y| {
+        for (cx - 16..cx + 16) |x| {
+            const i = (y * W3aRig.W + x) * 4;
+            const step = @as(f64, @floatFromInt(px[i + 1])) - @as(f64, @floatFromInt(px[i + 5]));
+            sum += step * step;
+        }
+    }
+    return sum / (40.0 * 32.0);
+}
+
+test "v0.7: a tilted focus plane keeps an angled panel sharp from edge to edge" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try w7aFile(&rig, "bars.png", 640, 360, {}, struct {
+        fn at(_: void, x: usize, _: usize) [4]u8 {
+            return if ((x / 10) % 2 == 0) .{ 230, 230, 230, 255 } else .{ 10, 10, 10, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/bars.png" }};
+    var objs = [_]stage_mod.StageObject{.{ .id = "panel", .plane_width_m = 1.6, .pose = .{ .rotation_deg = .{ 0.0, 35.0, 0.0 } }, .states = &states }};
+    var s = flatTestStage("tilt", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.lens.max_coc_px = 60.0;
+
+    const cols = [3]usize{ 50, 160, 270 };
+    // Focus in the middle, then near the panel's left edge: the plane turns about the focus point.
+    for ([_]f32{ 0.5, 0.15 }) |u| {
+        s.lens.focus_point_uv = .{ u, 0.5 };
+        s.lens.tilt_align_object = null;
+        s.lens.aperture_fstop = 64.0;
+        var pinhole: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &pinhole);
+        s.lens.aperture_fstop = 1.2;
+        var flat: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &flat);
+        s.lens.tilt_align_object = 1.0;
+        var aligned: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 64, false, &aligned);
+        for (cols) |c| try std.testing.expect(w7aDetail(&aligned, c) > 0.85 * w7aDetail(&pinhole, c));
+        try std.testing.expect(w7aDetail(&flat, 270) < 0.5 * w7aDetail(&pinhole, 270));
+        if (u == 0.5) try std.testing.expect(w7aDetail(&flat, 50) < 0.5 * w7aDetail(&pinhole, 50));
+    }
+
+    // Turning the plane by hand by the panel's own pitch and yaw is the same as aligning it fully.
+    s.lens.focus_point_uv = .{ 0.5, 0.5 };
+    s.lens.max_coc_px = 200.0;
+    var auto: W3aRig.Shot = undefined;
+    var manual: W3aRig.Shot = undefined;
+    for ([_][2]f32{ .{ 25.0, 0.0 }, .{ 0.0, 25.0 } }) |turn| {
+        objs[0].pose.rotation_deg = .{ turn[0], turn[1], 0.0 };
+        s.lens.tilt_deg = null;
+        s.lens.tilt_align_object = 1.0;
+        try w7aShot(&rig, &s, 64, false, &auto);
+        s.lens.tilt_align_object = null;
+        s.lens.tilt_deg = turn;
+        try w7aShot(&rig, &s, 64, false, &manual);
+        for (auto, manual) |x, y| try std.testing.expect(@abs(@as(i32, x) - @as(i32, y)) <= 2);
+    }
+    // The other way it only gets worse.
+    s.lens.tilt_deg = .{ 0.0, -25.0 };
+    try w7aShot(&rig, &s, 64, false, &manual);
+    for ([_]usize{ 50, 270 }) |c| try std.testing.expect(w7aDetail(&manual, c) < 0.4 * w7aDetail(&auto, c));
+
+    // Racking between two panels at the same distance turns the plane, which the held-frame digest
+    // has to notice although camera and focus distance stand still.
+    const pair = [_]stage_mod.StageObject{
+        .{ .id = "left", .plane_width_m = 0.5, .pose = .{ .rotation_deg = .{ 0.0, 30.0, 0.0 } }, .states = &states },
+        .{ .id = "right", .plane_width_m = 0.5, .pose = .{ .rotation_deg = .{ 0.0, -30.0, 0.0 } }, .states = &states },
+    };
+    const rack = [_]stage_mod.Keyframe{
+        .{ .id = "l", .t_sec = 0.0, .camera = w7a_camera[0].camera, .overrides = .{ .focus_object = "left" } },
+        .{ .id = "r", .t_sec = 0.9, .camera = w7a_camera[0].camera, .overrides = .{ .focus_object = "right" } },
+    };
+    s.objects = &pair;
+    s.keyframes = &rack;
+    s.lens.tilt_deg = null;
+    for ([_]?f32{ null, 1.0 }) |aligned| {
+        s.lens.tilt_align_object = aligned;
+        var shot: W3aRig.Shot = undefined;
+        const h0 = try rig.shoot(&s, 0.0, &shot);
+        const h1 = try rig.shoot(&s, 0.9, &shot);
+        try std.testing.expectEqual(aligned == null, std.mem.eql(u8, &h0, &h1));
+    }
+}
+
+test "v0.7: the hue-preserving shoulder keeps an overexposed brand orange orange" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    const orange = [4]u8{ 0xFF, 0x7A, 0x1A, 255 };
+    try rig.png("orange.png", orange, orange);
+    const states = [_]stage_mod.UiState{.{ .id = "o", .t_sec = 0.0, .source = "frames/orange.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .plane_width_m = 3.0, .states = &states }};
+    var s = flatTestStage("hue", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+
+    const linear = struct {
+        fn f(v: f64) f64 {
+            const c = v / 255.0;
+            return if (c <= 0.04045) c / 12.92 else std.math.pow(f64, (c + 0.055) / 1.055, 2.4);
+        }
+    }.f;
+    const want = linear(0x7A) / linear(0xFF);
+
+    s.film.exposure_ev = 1.5;
+    var ratio: [2]f64 = undefined;
+    for ([_]?[]const u8{ null, "hue_preserving" }, &ratio) |mode, *r| {
+        s.film.shoulder_mode = mode;
+        var shot: W3aRig.Shot = undefined;
+        try w7aShot(&rig, &s, 8, false, &shot);
+        r.* = linear(w2dMean(&shot, 160, 90, 20, 1)) / linear(w2dMean(&shot, 160, 90, 20, 0));
+        try std.testing.expect(w2dMean(&shot, 160, 90, 20, 0) > 245.0);
+    }
+    try std.testing.expectApproxEqAbs(want, ratio[1], 0.02 * want);
+    try std.testing.expect(ratio[0] > 2.0 * want);
+
+    // Under the shoulder the modes agree, and a shoulder of 1 leaves white alone.
+    s.film.exposure_ev = -1.0;
+    var shots: [2]W3aRig.Shot = undefined;
+    for ([_]?[]const u8{ "channel", "hue_preserving" }, &shots) |mode, *shot| {
+        s.film.shoulder_mode = mode;
+        try w7aShot(&rig, &s, 8, false, shot);
+    }
+    try std.testing.expectEqualSlices(u8, &shots[0], &shots[1]);
+    try rig.png("orange.png", @splat(255), @splat(255));
+    s.film.exposure_ev = 0.0;
+    s.film.highlight_shoulder = 1.0;
+    try w7aShot(&rig, &s, 8, false, &shots[1]);
+    for (shots[1]) |v| try std.testing.expect(v >= 254);
+}
+
+/// Centre, spread along x, y and the diagonals, and bright area of the blur disc near `(cx, cy)`.
+const W7aDisc = struct {
+    xx: f64 = 0.0,
+    yy: f64 = 0.0,
+    /// Positive when the disc leans from bottom left to top right.
+    xy: f64 = 0.0,
+    area: f64 = 0.0,
+
+    fn of(px: *const W3aRig.Shot, cx: usize, cy: usize, r: usize) W7aDisc {
+        var w: f64 = 0.0;
+        var m = [2]f64{ 0.0, 0.0 };
+        var top: f64 = 0.0;
+        var d = W7aDisc{};
+        for ([_]bool{ false, true }) |second| {
+            for (cy - r..cy + r) |y| {
+                for (cx - r..cx + r) |x| {
+                    const v: f64 = @floatFromInt(px[(y * W3aRig.W + x) * 4 + 1]);
+                    const fx: f64 = @floatFromInt(x);
+                    const fy: f64 = @floatFromInt(y);
+                    if (second) {
+                        d.xx += v * (fx - m[0]) * (fx - m[0]) / w;
+                        d.yy += v * (fy - m[1]) * (fy - m[1]) / w;
+                        d.xy += v * (fx - m[0]) * (fy - m[1]) / w;
+                        d.area += @floatFromInt(@intFromBool(v > 0.5 * top));
+                    } else {
+                        w += v;
+                        m[0] += v * fx;
+                        m[1] += v * fy;
+                        top = @max(top, v);
+                    }
+                }
+            }
+            if (!second) {
+                m[0] /= w;
+                m[1] /= w;
+            }
+        }
+        return d;
+    }
+};
+
+test "v0.7: bokeh stretches, takes the iris shape and squints towards the corners" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    // Two lights on black: one in the middle of the frame, one towards the top right.
+    try w7aFile(&rig, "dots.png", 640, 360, {}, struct {
+        fn at(_: void, x: usize, y: usize) [4]u8 {
+            const mid = x >= 316 and x < 324 and y >= 176 and y < 184;
+            const corner = x >= 556 and x < 564 and y >= 41 and y < 49;
+            return if (mid or corner) .{ 255, 255, 255, 255 } else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "d", .t_sec = 0.0, .source = "frames/dots.png" }};
+    // Fills the frame exactly, so texture and frame positions match.
+    const width = 2.0 * (24.0 / 100.0) * (16.0 / 9.0);
+    const objs = [_]stage_mod.StageObject{.{ .id = "d", .plane_width_m = width, .states = &states }};
+    var s = flatTestStage("bokeh", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.keyframes = &.{.{ .id = "cam", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } }};
+    s.stage.plane_width_m = width;
+    s.lens.focal_length_mm = 50.0;
+    s.lens.focus_distance_m = 0.45;
+    s.lens.aperture_fstop = 0.95;
+    // Blur radius of 10 px at 180p.
+    s.lens.max_coc_px = 60.0;
+    s.film.exposure_ev = 5.0;
+    s.film.highlight_shoulder = 0.5;
+
+    const mid = [3]usize{ 160, 90, 32 };
+    const corner = [3]usize{ 280, 157, 22 };
+    const Rig = struct {
+        fn disc(r: *W3aRig, st: *const stage_mod.Stage, at: [3]usize) !W7aDisc {
+            var shot: W3aRig.Shot = undefined;
+            try w7aShot(r, st, 256, false, &shot);
+            return W7aDisc.of(&shot, at[0], at[1], at[2]);
+        }
+    };
+
+    // The single plane goes through other programs than objects do.
+    for ([_]bool{ true, false }) |multi| {
+        s.objects = if (multi) &objs else null;
+        s.states = if (multi) &.{} else &states;
+        s.lens.bokeh_anamorphic = null;
+        const round = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(round.area > 100.0);
+        try std.testing.expectApproxEqRel(round.xx, round.yy, 0.12);
+        s.lens.bokeh_anamorphic = 0.5;
+        const tall = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(tall.yy > 2.5 * tall.xx);
+        try std.testing.expectApproxEqRel(round.xx, tall.xx, 0.25);
+        s.lens.bokeh_anamorphic = 2.0;
+        const wide = try Rig.disc(&rig, &s, mid);
+        try std.testing.expect(wide.xx > 2.5 * wide.yy);
+        try std.testing.expectApproxEqRel(tall.yy, wide.xx, 0.12);
+    }
+    s.lens.bokeh_anamorphic = null;
+    s.objects = &objs;
+    s.states = &.{};
+
+    // A bladed iris keeps the blur's strength and changes its outline, which turns with the iris.
+    var round_px: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &round_px);
+    const round = W7aDisc.of(&round_px, mid[0], mid[1], mid[2]);
+    for ([_]u32{ 5, 6, 9 }) |blades| {
+        s.lens.iris_blades = blades;
+        const poly = try Rig.disc(&rig, &s, mid);
+        try std.testing.expectApproxEqRel(round.area, poly.area, 0.15);
+    }
+    s.lens.iris_blades = 6;
+    var hex: [2]W3aRig.Shot = undefined;
+    for ([_]f32{ 0.0, 30.0 }, &hex) |deg, *px| {
+        s.lens.iris_rotation_deg = deg;
+        try w7aShot(&rig, &s, 256, false, px);
+    }
+    // Corners of the unrotated hexagon point left and right, flats up and down.
+    const upright = W7aDisc.of(&hex[0], mid[0], mid[1], mid[2]);
+    try std.testing.expect(upright.area > 100.0);
+    for ([_][2]*const W3aRig.Shot{ .{ &round_px, &hex[0] }, .{ &hex[0], &hex[1] } }) |pair| {
+        var diff: usize = 0;
+        for (mid[1] - 20..mid[1] + 20) |y| {
+            for (mid[0] - 20..mid[0] + 20) |x| {
+                const i = (y * W3aRig.W + x) * 4;
+                diff += @intFromBool(@abs(@as(i32, pair[0][i]) - @as(i32, pair[1][i])) > 40);
+            }
+        }
+        try std.testing.expect(diff >= 10);
+    }
+    s.lens.iris_blades = null;
+    s.lens.iris_rotation_deg = null;
+
+    // Cat's eye: untouched in the middle, squeezed along the radius (here up and to the right) out at
+    // the corner.
+    const open = W7aDisc.of(&round_px, corner[0], corner[1], corner[2]);
+    s.lens.cats_eye = 0.9;
+    var eye_px: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &eye_px);
+    const centre = W7aDisc.of(&eye_px, mid[0], mid[1], mid[2]);
+    try std.testing.expectApproxEqRel(round.area, centre.area, 0.05);
+    const eye = W7aDisc.of(&eye_px, corner[0], corner[1], corner[2]);
+    try std.testing.expect(eye.area < 0.8 * open.area);
+    try std.testing.expect(eye.xx < 0.75 * open.xx);
+    try std.testing.expect(eye.xy < -0.1 * eye.yy and @abs(open.xy) < 0.1 * open.yy);
+
+    // Overscan adds hidden margins without moving the cat's eyes.
+    s.lens.overscan_px = .{ .px = 96.0 };
+    var margins: W3aRig.Shot = undefined;
+    try w7aShot(&rig, &s, 256, false, &margins);
+    const eye_over = W7aDisc.of(&margins, corner[0], corner[1], corner[2]);
+    try std.testing.expectApproxEqRel(eye.xx, eye_over.xx, 0.05);
+    try std.testing.expectApproxEqRel(eye.yy, eye_over.yy, 0.05);
+    s.lens.overscan_px = null;
+
+    // Transparent films shape their edges too, and every program links.
+    for ([_]bool{ true, false }) |multi| {
+        s.objects = if (multi) &objs else null;
+        s.states = if (multi) &.{} else &states;
+        try w7aShot(&rig, &s, 64, true, &margins);
+        try std.testing.expect(margins[(90 * W3aRig.W + 160) * 4 + 3] == 255);
+    }
+    try std.testing.expect(rig.pipeline.tile_build_optics_prog != 0);
+    for (rig.pipeline.dof_optics_prog) |row| for (row) |prog| try std.testing.expect(prog != 0);
+}
+
+test "v0.7: stretched bokeh reaches its full length across tile borders" {
+    // At a 240 px reach the blur spans more tiles than one dilation pass covers. Every pixel of the
+    // light's disc has to find it, so the stretched disc is as long as the formula says.
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.pipeline.resize(1280, 720);
+    try w7aFile(&rig, "dot.png", 1280, 720, {}, struct {
+        fn at(_: void, x: usize, y: usize) [4]u8 {
+            return if (x >= 616 and x < 664 and y >= 336 and y < 384) @splat(255) else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    const states = [_]stage_mod.UiState{.{ .id = "d", .t_sec = 0.0, .source = "frames/dot.png" }};
+    const width = 2.0 * (24.0 / 100.0) * (16.0 / 9.0);
+    const objs = [_]stage_mod.StageObject{.{ .id = "d", .plane_width_m = width, .states = &states }};
+    var s = flatTestStage("reach", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.lens.focus_distance_m = 0.2;
+    s.lens.aperture_fstop = 0.95;
+    s.lens.max_coc_px = 225.0; // 150 px here
+    s.lens.bokeh_anamorphic = 2.0;
+    s.film.exposure_ev = 6.0;
+    try s.validate();
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const px = try std.testing.allocator.alloc(u8, 1280 * 720 * 4);
+    defer std.testing.allocator.free(px);
+    rig.pipeline.readbackRgba8(rig.pipeline.renderScene(&s, &eval, &media, .film, .{ .dof_taps = 128 }, false).fbo, px);
+
+    var lit = [2]usize{ 0, 0 };
+    for (40..600) |d| {
+        for ([_]usize{ 640 - d, 640 + d - 1 }, &lit) |x, *n| {
+            var any = false;
+            for (352..368) |y| any = any or px[(y * 1280 + x) * 4] > 20;
+            n.* = if (any) d else n.*;
+        }
+    }
+    // 2 x 150 px plus half the light's width.
+    for (lit) |n| try std.testing.expectApproxEqAbs(324.0, @as(f64, @floatFromInt(n)), 16.0);
+}
+
+/// Reference PQ and HLG signals of a neutral `linear` value at `white` nits, straight from ST 2084
+/// and BT.2100.
+fn w7aPq(linear: f64, white: f64) f64 {
+    const y = std.math.pow(f64, linear * white / 10000.0, 0.1593017578125);
+    return std.math.pow(f64, (0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+/// The PQ signal Dolly delivers: exact up to 800 nits, then rolled off towards the 1000-nit master.
+fn w7aPqRolled(linear: f64, white: f64) f64 {
+    const nits = linear * white;
+    const over = nits - 800.0;
+    return w7aPq(if (over > 0.0) 800.0 + 200.0 * over / (over + 200.0) else nits, 1.0);
+}
+
+fn w7aHlg(linear: f64, white: f64) f64 {
+    const e = std.math.pow(f64, linear * white / 1000.0, 1.0 / 1.2);
+    return if (e <= 1.0 / 12.0) @sqrt(3.0 * e) else 0.17883277 * @log(12.0 * e - 0.28466892) + 0.55991073;
+}
+
+test "v0.7: PQ and HLG frames put white at paper white and keep highlights above it" {
+    const a = std.testing.allocator;
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("white.png", @splat(255), @splat(255));
+    // Top half white, bottom half black: catches a flipped readback.
+    try w7aFile(&rig, "halves.png", 64, 36, {}, struct {
+        fn at(_: void, _: usize, y: usize) [4]u8 {
+            return if (y < 18) @splat(255) else .{ 0, 0, 0, 255 };
+        }
+    }.at);
+    try rig.png("orange.png", .{ 0xFF, 0x7A, 0x1A, 255 }, .{ 0xFF, 0x7A, 0x1A, 255 });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try rig.proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "swap.cube", .data = try w3eCube(arena.allocator(), 2, "", w3eSwap) });
+
+    const st_halves = [_]stage_mod.UiState{.{ .id = "h", .t_sec = 0.0, .source = "frames/halves.png" }};
+    const st_white = [_]stage_mod.UiState{.{ .id = "w", .t_sec = 0.0, .source = "frames/white.png" }};
+    const st_orange = [_]stage_mod.UiState{.{ .id = "o", .t_sec = 0.0, .source = "frames/orange.png" }};
+    var objs = [_]stage_mod.StageObject{
+        .{ .id = "panel", .plane_width_m = 3.0, .states = &st_halves },
+        .{ .id = "title", .space = "screen", .plane_width_m = 0.2, .states = &st_white },
+    };
+    // The frame shows the middle of the big panel, so its two halves split the picture.
+    var s = flatTestStage("hdr", &w7a_camera);
+    s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    s.objects = &objs;
+    s.film.highlight_shoulder = 0.85;
+
+    const Hdr = struct {
+        rig: *W3aRig,
+        px: []u16,
+
+        fn shoot(self: *@This(), st: *const stage_mod.Stage, hdr: stage_mod.HdrTransfer) !void {
+            try st.validate();
+            var media = try video_source.SceneMediaSet.init(a, self.rig.proj.dir_path, st, self.rig.caps, false);
+            defer media.deinit(true);
+            const eval = timeline_mod.evaluateWithAspects(st, 0.0, 0, media.planeAspect(), media.object_aspects);
+            const p = &self.rig.pipeline;
+            const out = p.renderSceneHdr(st, &eval, &media, .{ .dof_taps = 8 }, hdr);
+            try std.testing.expect(out.fbo != 0);
+            try std.testing.expectEqual(hdr == .sdr, out.fbo == p.final_fbo);
+            p.readbackRgb16(out.fbo, self.px);
+            try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+        }
+
+        /// Mean signal of a 16x16 patch, `y` counted from the top.
+        fn at(self: *const @This(), x: usize, y: usize, c: usize) f64 {
+            var sum: f64 = 0.0;
+            for (y - 8..y + 8) |py| {
+                for (x - 8..x + 8) |px| sum += @floatFromInt(std.mem.littleToNative(u16, self.px[(py * W3aRig.W + px) * 3 + c]));
+            }
+            return sum / (256.0 * 65535.0);
+        }
+    };
+    var shot = Hdr{ .rig = &rig, .px = try a.alloc(u16, W3aRig.W * W3aRig.H * 3) };
+    defer a.free(shot.px);
+
+    try std.testing.expectApproxEqAbs(0.5807, w7aPq(1.0, 203.0), 5e-4);
+    try std.testing.expectApproxEqAbs(0.75, w7aHlg(1.0, 203.0), 5e-4);
+    for ([_]stage_mod.HdrTransfer{ .pq, .hlg }) |hdr| {
+        const ref: *const fn (f64, f64) f64 = if (hdr == .pq) w7aPqRolled else w7aHlg;
+        for ([_]?f32{ null, 100.0, 400.0 }) |nits| {
+            s.film.hdr_paper_white_nits = nits;
+            const white = nits orelse 203.0;
+            s.film.exposure_ev = 0.0;
+            try shot.shoot(&s, hdr);
+            for (0..3) |c| {
+                try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(40, 30, c), 1.5e-3);
+                try std.testing.expectApproxEqAbs(0.0, shot.at(40, 150, c), 1.5e-3);
+                try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(160, 90, c), 1.5e-3);
+            }
+            // Two stops up the panel passes paper white with room to spare; the title stays put.
+            s.film.exposure_ev = 2.0;
+            try shot.shoot(&s, hdr);
+            const hot = shot.at(40, 30, 1);
+            try std.testing.expect(hot > ref(1.0, white) + 0.09 and hot < 0.995);
+            if (hdr == .pq or white < 205.0) try std.testing.expectApproxEqAbs(ref(4.0, white), hot, 1.5e-3);
+            try std.testing.expectApproxEqAbs(ref(1.0, white), shot.at(160, 90, 1), 1.5e-3);
+        }
+        s.film.hdr_paper_white_nits = null;
+        // Three and four stops still differ: both roll off instead of clipping.
+        var prev: f64 = 0.0;
+        for ([_]f32{ 2.0, 3.0, 4.0 }) |ev| {
+            s.film.exposure_ev = ev;
+            try shot.shoot(&s, hdr);
+            try std.testing.expect(shot.at(40, 30, 1) > prev + 1e-3);
+            prev = shot.at(40, 30, 1);
+        }
+    }
+
+    // PQ never asks for more than the 1000 nits the delivery declares, even at the brightest paper
+    // white, and two stops over the default one still pass it clearly.
+    const peak = w7aPq(1.0, 1000.0);
+    for ([_][2]f32{ .{ 400.0, 3.0 }, .{ 400.0, 6.0 }, .{ 203.0, 2.0 } }) |c| {
+        s.film.hdr_paper_white_nits = c[0];
+        s.film.exposure_ev = c[1];
+        try shot.shoot(&s, .pq);
+        const hot = shot.at(40, 30, 1);
+        try std.testing.expectApproxEqAbs(w7aPqRolled(std.math.exp2(c[1]), c[0]), hot, 1e-3);
+        try std.testing.expect(hot <= peak and hot > w7aPq(1.0, c[0]) + 0.09);
+    }
+    s.film.hdr_paper_white_nits = null;
+
+    // Reading in small pieces gives the same samples as the reused frame buffer.
+    const whole = try a.dupe(u16, shot.px);
+    defer a.free(whole);
+    const frame_buf = rig.pipeline.hdr_readback_buf;
+    try std.testing.expectEqual(W3aRig.W * W3aRig.H * 4, frame_buf.len);
+    rig.pipeline.hdr_readback_buf = &.{};
+    @memset(shot.px, 0);
+    rig.pipeline.readbackRgb16(rig.pipeline.final_hdr_fbo, shot.px);
+    rig.pipeline.hdr_readback_buf = frame_buf;
+    try std.testing.expectEqualSlices(u16, whole, shot.px);
+    s.film.exposure_ev = 0.0;
+
+    // `renderScene` stays SDR whatever the stage asks for, and so does `.sdr` on the HDR entry.
+    var plain: W3aRig.Shot = undefined;
+    var asked: W3aRig.Shot = undefined;
+    s.film.hdr_transfer = null;
+    try w7aShot(&rig, &s, 8, false, &plain);
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 300.0;
+    try w7aShot(&rig, &s, 8, false, &asked);
+    try std.testing.expectEqualSlices(u8, &plain, &asked);
+    try shot.shoot(&s, .sdr);
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(plain[(150 * W3aRig.W + 40) * 4])) / 255.0, shot.at(40, 30, 0), 3e-3);
+
+    // A LUT grades SDR colors as it does in SDR and keeps the intensity of brighter ones. The swap
+    // turns (r, g, b) into (b, r, g), so undoing it on the plain frame's light gives the same color.
+    s.film.hdr_paper_white_nits = null;
+    objs[0].states = &st_orange;
+    const Light = struct {
+        fn of(sh: *const Hdr) [3]f64 {
+            var nits: [3]f64 = undefined;
+            for (&nits, 0..) |*n, c| {
+                const p = std.math.pow(f64, sh.at(40, 30, c), 1.0 / 78.84375);
+                n.* = 1e4 * std.math.pow(f64, @max(0.0, p - 0.8359375) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
+            }
+            // Rec.2020 -> Rec.709
+            return .{
+                1.660491 * nits[0] - 0.587641 * nits[1] - 0.072850 * nits[2],
+                -0.124550 * nits[0] + 1.132900 * nits[1] - 0.008349 * nits[2],
+                -0.018151 * nits[0] - 0.100579 * nits[1] + 1.118730 * nits[2],
+            };
+        }
+    };
+    for ([_]f32{ 0.0, 2.0 }) |ev| {
+        s.film.exposure_ev = ev;
+        s.film.lut_path = null;
+        try shot.shoot(&s, .pq);
+        const before = Light.of(&shot);
+        try std.testing.expectApproxEqRel(203.0 * std.math.exp2(ev), before[0], 0.02);
+        s.film.lut_path = "swap.cube";
+        try shot.shoot(&s, .pq);
+        const after = Light.of(&shot);
+        const in: [3]f32 = .{ 0.0, 1.0, 2.0 };
+        for (w3eSwap(in), after) |from, got| {
+            try std.testing.expectApproxEqAbs(before[@intFromFloat(from)], got, 0.03 * before[0]);
+        }
+    }
+}
+
+test "v0.7: optics and HDR settings key the digests, and older stages never link their programs" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("ui.png", .{ 250, 240, 230, 255 }, .{ 20, 60, 120, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "u", .t_sec = 0.0, .source = "frames/ui.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "o", .states = &states }};
+
+    for ([_]bool{ false, true }) |multi| {
+        var look = stage_mod.makePreset("default-optics", .hero_tilt);
+        look.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        look.states = &states;
+        look.cues = &.{};
+        if (multi) look.objects = &objs;
+        var unset: W3aRig.Shot = undefined;
+        var spelled: W3aRig.Shot = undefined;
+        const h_unset = try rig.shoot(&look, 0.5, &unset);
+        const d_unset = pipe_mod.stageV5OpticsDigest(&look);
+        look.lens.tilt_deg = .{ 0.0, 0.0 };
+        look.lens.tilt_align_object = 0.0;
+        look.lens.bokeh_anamorphic = 1.0;
+        look.lens.iris_blades = 0;
+        look.lens.iris_rotation_deg = 0.0;
+        look.lens.cats_eye = 0.0;
+        look.film.shoulder_mode = "channel";
+        look.film.hdr_transfer = "sdr";
+        look.film.hdr_paper_white_nits = 203.0;
+        const h_spelled = try rig.shoot(&look, 0.5, &spelled);
+        try std.testing.expectEqualSlices(u8, &unset, &spelled);
+        try std.testing.expectEqualSlices(u8, &h_unset, &h_spelled);
+        try std.testing.expectEqualSlices(u8, &d_unset, &pipe_mod.stageV5OpticsDigest(&look));
+    }
+    const p = &rig.pipeline;
+    try std.testing.expectEqual([2][2]gl_mod.c.GLuint{ .{ 0, 0 }, .{ 0, 0 } }, p.dof_optics_prog);
+    try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, p.comp_hue_prog);
+    try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, p.comp_hdr_prog);
+    for ([_]gl_mod.c.GLuint{ p.tile_build_optics_prog, p.screen_plate_hdr_prog, p.final_hdr_fbo, p.final_hdr_tex }) |id| {
+        try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), id);
+    }
+
+    // Each setting changes the stage digest. Lens settings also change Passes 1-3; the shoulder and
+    // HDR only change the finished frame, so held frames are reused across them.
+    var media: video_source.SceneMediaSet = undefined;
+    const kfs = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } }};
+    const base = blk: {
+        var s = flatTestStage("keys", &kfs);
+        s.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        s.states = &states;
+        break :blk s;
+    };
+    media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &base, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&base, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const h_base = p.computeSceneOpticalHashes(&base, &eval, &media, .film, W3aRig.quality, false);
+    for (0..9) |i| {
+        var s = base;
+        switch (i) {
+            0 => s.lens.tilt_deg = .{ 0.0, 5.0 },
+            1 => s.lens.tilt_align_object = 0.5,
+            2 => s.lens.bokeh_anamorphic = 1.5,
+            3 => s.lens.iris_blades = 7,
+            4 => s.lens.iris_rotation_deg = 10.0,
+            5 => s.lens.cats_eye = 0.5,
+            6 => s.film.shoulder_mode = "hue_preserving",
+            7 => s.film.hdr_transfer = "hlg",
+            else => s.film.hdr_paper_white_nits = 300.0,
+        }
+        const h = p.computeSceneOpticalHashes(&s, &eval, &media, .film, W3aRig.quality, false);
+        try std.testing.expectEqual(i >= 6, std.mem.eql(u8, &h_base.pass13, &h.pass13));
+        try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h.pass4));
+        try std.testing.expect(!std.mem.eql(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&s)));
+    }
+    // An animated key light is part of every evaluated frame, so only the per-frame hashes carry it.
+    var lit = base;
+    const red = [_]stage_mod.Keyframe{.{ .id = "k", .t_sec = 0.0, .camera = kfs[0].camera, .overrides = .{ .light_pool_color = .{ 1.0, 0.0, 0.0 } } }};
+    lit.keyframes = &red;
+    try std.testing.expectEqualSlices(u8, &pipe_mod.stageV5OpticsDigest(&base), &pipe_mod.stageV5OpticsDigest(&lit));
+    const lit_eval = timeline_mod.evaluateWithAspects(&lit, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const h_lit = p.computeSceneOpticalHashes(&lit, &lit_eval, &media, .film, W3aRig.quality, false);
+    try std.testing.expect(!std.mem.eql(u8, &h_base.pass13, &h_lit.pass13));
+    try std.testing.expect(!std.mem.eql(u8, &h_base.pass4, &h_lit.pass4));
+}
+
+test "v0.7: a v0.5 program that doesn't link fails the frame and leaves the held one alone" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("ui.png", .{ 250, 240, 230, 255 }, .{ 20, 60, 120, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "u", .t_sec = 0.0, .source = "frames/ui.png" }};
+    // The camera moves, so the shutter case below really renders several samples.
+    const kfs = [_]stage_mod.Keyframe{
+        .{ .id = "a", .t_sec = 0.0, .easing = "linear", .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        .{ .id = "b", .t_sec = 1.0, .easing = "linear", .camera = .{ .position = .{ 0.4, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+    };
+    var plain = flatTestStage("link", &kfs);
+    plain.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    plain.states = &states;
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &plain, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&plain, 0.5, 15, media.planeAspect(), media.object_aspects);
+    const p = &rig.pipeline;
+    var quality = W3aRig.quality;
+    quality.enable_held_skip = true;
+    var before: W3aRig.Shot = undefined;
+    p.readbackRgba8(p.renderScene(&plain, &eval, &media, .film, quality, false).fbo, &before);
+    const held = p.last_pass13_hash.?;
+
+    const Broken = struct {
+        fn only(comptime which: []const u8) *const fn ([]const u8, []const u8, []const u8) anyerror!gl_mod.c.GLuint {
+            return struct {
+                fn compile(vert: []const u8, frag: []const u8, label: []const u8) anyerror!gl_mod.c.GLuint {
+                    if (std.mem.eql(u8, label, which)) return error.ShaderLinkFailed;
+                    return shaders_mod.compileProgram(vert, frag, label);
+                }
+            }.compile;
+        }
+    };
+    const working = p.compile_v5;
+    for ([_]@TypeOf(working){ Broken.only("dof_tile_build_optics"), Broken.only("dof_optics"), Broken.only("composite_hue") }, 0..) |broken, i| {
+        p.compile_v5 = broken;
+        var s = plain;
+        if (i < 2) s.lens.tilt_deg = .{ 0.0, 20.0 } else s.film.shoulder_mode = "hue_preserving";
+        for ([_]?f32{ null, 180.0 }) |shutter| {
+            s.film.shutter_angle_deg = shutter orelse plain.film.shutter_angle_deg;
+            for ([_]pipe_mod.RenderMode{ .film, .passes }) |mode| {
+                const out = p.renderScene(&s, &eval, &media, mode, quality, false);
+                try std.testing.expectEqual(pipe_mod.RenderOutput{ .fbo = 0, .tex = 0 }, out);
+                try std.testing.expectEqual(held, p.last_pass13_hash.?);
+            }
+            // HDR shares the optics but has no shoulder.
+            p.last_pass13_hash = held;
+        }
+        try std.testing.expectEqual(i == 2, p.renderSceneHdr(&s, &eval, &media, W3aRig.quality, .pq).fbo != 0);
+        // The Director view uses neither, and a stage that asks for nothing isn't affected.
+        try std.testing.expect(p.renderScene(&s, &eval, &media, .stage, W3aRig.quality, false).fbo != 0);
+        var after: W3aRig.Shot = undefined;
+        p.readbackRgba8(p.renderScene(&plain, &eval, &media, .film, quality, false).fbo, &after);
+        try std.testing.expectEqualSlices(u8, &before, &after);
+        // It recovers as soon as the program links.
+        p.compile_v5 = working;
+        try std.testing.expect(p.renderScene(&s, &eval, &media, .film, quality, false).fbo != 0);
+        _ = p.renderScene(&plain, &eval, &media, .film, quality, false);
+        if (i == 0) p.dof_optics_prog = @splat(.{ 0, 0 });
+    }
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+}
+
+test "v0.7 Wave 2C: incompatible HDR and OTIO options fail before creating output directories" {
+    const a = std.testing.allocator;
+    var s = stage_mod.makePreset("HDR", .macro_reveal);
+    s.film.hdr_transfer = "pq";
+    s.ensureV5();
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const film = try proj.path(&.{ "out", "film.mp4" });
+    defer a.free(film);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film };
+    try std.testing.expectError(error.HdrRequires10BitCodec, render_4k.run(a, opts));
+    opts.codec = .png_seq;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.run(a, opts));
+    opts.codec = .prores4444;
+    opts.transparent = true;
+    try std.testing.expectError(error.HdrTransparentUnsupported, render_4k.run(a, opts));
+    opts.transparent = false;
+    opts.still_frame = 0;
+    opts.hdr_transfer_override = .pq;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.run(a, opts));
+    opts.hdr_transfer_override = .sdr;
+    opts.otio_path = film;
+    try std.testing.expectError(error.OtioRequiresVideo, render_4k.run(a, opts));
+    opts.still_frame = null;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    opts.otio_path = proj.stage_path;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    const sidecar = try proj.path(&.{ "out", "film.otio" });
+    defer a.free(sidecar);
+    opts.otio_path = sidecar;
+    opts.manifest_path = sidecar;
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+}
+
+fn wave2cProbe(path: []const u8, trc: []const u8, prores: bool) !void {
+    const a = std.testing.allocator;
+    const result = try std.process.run(a, std.testing.io, .{ .argv = &.{
+        "ffprobe",                                                                                    "-v",  "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,pix_fmt,color_space,color_primaries,color_transfer,color_range,nb_frames", "-of", "json",  path,
+    } });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expect(result.term == .exited and result.term.exited == 0);
+    var json = try wsmParse(result.stdout);
+    defer json.deinit();
+    const stream = json.value.object.get("streams").?.array.items[0];
+    try otioExpectString(stream, "codec_name", if (prores) "prores" else "hevc");
+    try otioExpectString(stream, "color_space", "bt2020nc");
+    try otioExpectString(stream, "color_primaries", "bt2020");
+    try otioExpectString(stream, "color_transfer", trc);
+    if (prores) {
+        if (stream.object.get("color_range")) |cr| {
+            try std.testing.expect(cr == .string and (std.mem.eql(u8, cr.string, "tv") or std.mem.eql(u8, cr.string, "unknown")));
+        }
+    } else {
+        try otioExpectString(stream, "color_range", "tv");
+    }
+    try otioExpectString(stream, "nb_frames", "6");
+    if (prores) {
+        const fmt = stream.object.get("pix_fmt").?.string;
+        try std.testing.expect(std.mem.eql(u8, fmt, "yuv444p10le") or std.mem.eql(u8, fmt, "yuv444p12le"));
+    } else try otioExpectString(stream, "pix_fmt", "yuv420p10le");
+}
+
+test "v0.7 Wave 2C: HDR defaults to SDR for stills and PQ omits unmeasured MaxCLL" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.film.hdr_transfer = "hlg";
+    s.ensureV5();
+    const path = try proj.path(&.{"still.png"});
+    defer a.free(path);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = path, .still_sec = 0, .dof_taps = 4 };
+    const summary = try render_4k.renderStill(a, &s, opts);
+    try std.testing.expectEqual(.sdr, summary.hdr_transfer);
+    const png = try wave3cRead(a, path);
+    defer a.free(png);
+    opts.still_sec = null;
+    opts.still_frame = 0;
+    opts.hdr_transfer_override = .sdr;
+    _ = try render_4k.renderStill(a, &s, opts);
+    const explicit = try wave3cRead(a, path);
+    defer a.free(explicit);
+    try std.testing.expectEqualSlices(u8, png, explicit);
+    opts.hdr_transfer_override = .hlg;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.renderStill(a, &s, opts));
+
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(a);
+    try render_4k.appendFfmpegArgs(a, &args, .{
+        .codec = .hevc10,
+        .hdr_transfer = .pq,
+        .readback_path = .rgba16_cpu,
+        .transparent = false,
+        .size_str = "160x90",
+        .fps_str = "30",
+        .out_path = "film.mp4",
+    });
+    for (args.items) |arg| {
+        try std.testing.expect(std.mem.find(u8, arg, "max-cll") == null);
+        if (std.mem.find(u8, arg, "master-display=") != null) {
+            try std.testing.expect(std.mem.find(u8, arg, "L(10000000,1)") != null);
+            break;
+        }
+    } else return error.MissingMasterDisplay;
+}
+
+test "v0.7 Wave 2C: verify-cues measures a light UI cut and crossfade in SDR, PQ and HLG" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    if (!try hasFfmpegEncoder(a, "libx265")) {
+        if (strictIntegration()) return error.MissingLibx265Encoder;
+        return error.SkipZigTest;
+    }
+    var s = flatTestStage("cues", &FLAT_TEST_CAMERA);
+    s.ensureV5();
+    s.meta.duration_sec = 2;
+    s.film.highlight_shoulder = 1;
+    s.states = &.{
+        .{ .id = "white", .t_sec = 0, .source = "white.png" },
+        .{ .id = "light", .t_sec = 0.5, .source = "light.png" },
+        .{ .id = "dark", .t_sec = 1.2, .source = "dark.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    s.cues = &.{
+        .{ .id = "cut", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "light", .luma_delta_min = 0.03 } },
+        .{ .id = "fade", .t_sec = 1.2, .kind = "state_cut", .expect = .{ .state_id = "dark", .tol_ms = 25 } },
+    };
+    for (s.states, [_]u8{ 255, 247, 24 }) |st, value| {
+        const path = try proj.path(&.{st.source});
+        defer a.free(path);
+        try writeSolidTestPng(a, path, 160, 90, .{ value, value, value, 255 });
+    }
+    const film = try proj.path(&.{"cues.mp4"});
+    defer a.free(film);
+    for ([_]stage_mod.HdrTransfer{ .sdr, .pq, .hlg }, [_][]const u8{ "bt709", "smpte2084", "arib-std-b67" }) |transfer, tag| {
+        _ = try render_4k.renderVideo(a, &s, .{
+            .project_dir = proj.dir_path,
+            .out_path = film,
+            .width = 160,
+            .height = 90,
+            .dof_taps = 4,
+            .codec = if (transfer == .sdr) .h264 else .hevc10,
+            .hdr_transfer_override = transfer,
+            .verify_cues = false,
+        });
+        var report = try verify_cues.verifyMedia(a, &s, film);
+        defer report.deinit(a);
+        try std.testing.expectEqualStrings(tag, report.stream.color_transfer);
+        if (!report.ok) std.debug.print("{s}: {any}\n", .{ tag, report.cues });
+        try std.testing.expect(report.ok);
+        try std.testing.expectEqual(2, report.cues.len);
+        try std.testing.expect(report.cues[0].peak_signal >= 0.03);
+    }
+}
+
+test "v0.7 Wave 2C: PQ and HLG exports preserve BT.2020 tags across v13 cache hits and optics edits" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    if (!try hasFfmpegEncoder(a, "libx265")) {
+        if (strictIntegration()) return error.MissingLibx265Encoder;
+        return error.SkipZigTest;
+    }
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 240;
+    s.ensureV5();
+    const film = try proj.path(&.{"film.mp4"});
+    defer a.free(film);
+    const manifest = try proj.path(&.{"film.json"});
+    defer a.free(manifest);
+    var opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = film,
+        .manifest_path = manifest,
+        .codec = .hevc10,
+        .width = 160,
+        .height = 90,
+        .dof_taps = 4,
+        .verify_cues = false,
+    };
+    for ([_]stage_mod.HdrTransfer{ .pq, .hlg }, [_][]const u8{ "smpte2084", "arib-std-b67" }) |transfer, trc| {
+        opts.hdr_transfer_override = if (transfer == .pq) null else transfer;
+        opts.use_cache = false;
+        _ = try render_4k.renderVideo(a, &s, opts);
+        try wave2cProbe(film, trc, false);
+        const bytes = try wave3cRead(a, manifest);
+        defer a.free(bytes);
+        var doc = try wsmParse(bytes);
+        defer doc.deinit();
+        const settings = doc.value.object.get("settings").?;
+        try otioExpectString(settings, "hdr_transfer", @tagName(transfer));
+        try std.testing.expectEqual(240, settings.object.get("hdr_paper_white_nits").?.integer);
+        opts.use_cache = true;
+        const first = try render_4k.renderVideo(a, &s, opts);
+        try std.testing.expectEqual(1, first.segments_rendered);
+        const hit = try render_4k.renderVideo(a, &s, opts);
+        try std.testing.expectEqual(1, hit.segments_cached);
+        try wave2cProbe(film, trc, false);
+    }
+    s.lens.tilt_deg = .{ 0, 5 };
+    const tilted = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, tilted.segments_rendered);
+    // Neither property can change the evaluated pose of a single held key.
+    var keyframes = FLAT_TEST_CAMERA;
+    s.keyframes = &keyframes;
+    keyframes[0].camera.through = true;
+    keyframes[0].overrides = .{ .focus_window = .{ 0.1, 0.6 } };
+    const held = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, held.segments_cached);
+    keyframes[0].overrides = .{ .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 0.4, 0.5 } };
+    const lit = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, lit.segments_rendered);
+    opts.codec = .prores4444;
+    opts.out_path = try proj.path(&.{"film.mov"});
+    defer a.free(opts.out_path);
+    _ = try render_4k.renderVideo(a, &s, opts);
+    try wave2cProbe(opts.out_path, "arib-std-b67", true);
+}
+
+test "v0.7 Wave 2C: OTIO follows published subrange and full stems, standalone CLI can relink a trimmed master" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.audio = .{ .path = "bed.wav" };
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const join = std.Io.Dir.path.join;
+    const film = try join(scratch, &.{ proj.dir_path, "out", "film.mp4" });
+    const sidecar = try join(scratch, &.{ proj.dir_path, "out", "film.otio" });
+    const manifest = try join(scratch, &.{ proj.dir_path, "out", "film.json" });
+    var opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = film,
+        .otio_path = sidecar,
+        .manifest_path = manifest,
+        .frame_range = try render_4k.parseFrameRange("1..5"),
+        .width = 160,
+        .height = 90,
+        .write_stems = true,
+        .verify_cues = false,
+        .dof_taps = 4,
+    };
+    opts.manifest_path = try join(scratch, &.{ proj.dir_path, "out", "film.audio", "stems", "bed.wav" });
+    try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
+    opts.manifest_path = manifest;
+    var protected = s;
+    protected.audio = .{ .path = "out/film.audio/other.wav" };
+    try std.testing.expectError(error.OutputPathCollision, render_4k.renderVideo(a, &protected, opts));
+    _ = try render_4k.run(a, opts);
+    const bytes = try wave3cRead(scratch, sidecar);
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
+    try otioExpectString(doc, "OTIO_SCHEMA", "Timeline.1");
+    const tracks = doc.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(3, tracks.len);
+    _ = try otioClip(tracks[2], "Audio", "A2 — Reverb Return", "film.audio/stems/_reverb.wav");
+    const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
+    try otioExpectRange(video.object.get("source_range").?, 0, 4, 30);
+    const audio = try otioClip(tracks[1], "Audio", "A1 — bed", "film.audio/stems/bed.wav");
+    try otioExpectRange(audio.object.get("source_range").?, 1, 4, 30);
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, manifest), .{});
+    try otioExpectString(report.object.get("output").?, "otio_path", "film.otio");
+    try otioExpectString(report.object.get("settings").?, "hdr_transfer", "sdr");
+
+    const cli = @import("main.zig");
+    const regenerated = try cli.runOtioCli(a, &.{ proj.dir_path, film, "--stems", "--frames", "1..5", "--audio-range", "full" });
+    defer regenerated.deinit(a);
+    try std.testing.expectEqualStrings(bytes, try wave3cRead(scratch, sidecar));
+    const other = try join(scratch, &.{ proj.dir_path, "out", "other.otio" });
+    const master = try cli.runOtioCli(a, &.{ proj.dir_path, film, "--out", other, "--stage-file", proj.stage_path, "--frames", "1..5", "--audio-range", "trimmed", "--master-audio", wav, "--file-urls" });
+    defer master.deinit(a);
+    try std.testing.expectEqual(otio.AudioMode.master, master.audio_mode);
+    try std.testing.expect(std.mem.startsWith(u8, master.video_url, "file:///"));
+    const relinked = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, other), .{});
+    const clip = relinked.object.get("tracks").?.object.get("children").?.array.items[1].object.get("children").?.array.items[0];
+    try otioExpectRange(clip.object.get("source_range").?, 0, 4, 30);
+}
+
+test "v0.7 Wave 2C: OTIO publication follows the cue verification decision" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(true);
+    defer proj.deinit();
+    const film = try proj.path(&.{"film.mp4"});
+    defer a.free(film);
+    const sidecar = try proj.path(&.{"film.otio"});
+    defer a.free(sidecar);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.audio = .{ .path = "bed.wav" };
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    bed.samples[42] = 0.2;
+    try audio_wav.writeWavF32(a, wav, &bed);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film, .otio_path = sidecar, .dof_taps = 4, .verify_cues = false };
+    _ = try render_4k.renderVideo(a, &s, opts);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const previous = try wave3cRead(scratch, sidecar);
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch, previous, .{});
+    const tracks = doc.object.get("tracks").?.object.get("children").?.array.items;
+    const audio = try otioClip(tracks[1], "Audio", "A1 — Master Mix", "film.audio/master.wav");
+    const master = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, audio.object.get("media_reference").?.object.get("target_url").?.string });
+    const old_movie = try wave3cRead(scratch, film);
+    const old_audio = try wave3cRead(scratch, master);
+
+    // A different score and timeline must stay private when the beat is absent.
+    bed.samples[42] = 0;
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.meta.name = "new timeline";
+    opts.verify_cues = true;
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.renderVideo(a, &s, opts));
+    try std.testing.expectEqualSlices(u8, old_movie, try wave3cRead(scratch, film));
+    try std.testing.expectEqualSlices(u8, previous, try wave3cRead(scratch, sidecar));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try proj.tmp.dir.readFileAlloc(std.testing.io, "verify-cues.json", scratch, .limited(65536)), .{});
+    try std.testing.expect(!report.object.get("ok").?.bool);
+
+    var other = opts;
+    other.out_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "second.mp4" });
+    other.otio_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "second.otio" });
+    other.verify_cues = false;
+    _ = try render_4k.renderVideo(a, &s, other);
+    const new_audio = try proj.tmp.dir.readFileAlloc(std.testing.io, "second.audio/master.wav", scratch, .limited(1024 * 1024));
+    try std.testing.expect(!std.mem.eql(u8, old_audio, new_audio));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+
+    // Force the last rename to fail after both sidecars have swapped.
+    // The old timeline and its soundtrack must come back together.
+    const BlockMovie = struct {
+        fn onProgress(ctx: ?*anyopaque, stage: render_4k.ProgressStage, _: u64, _: u64) void {
+            if (stage != .verify) return;
+            const project: *TestProject = @ptrCast(@alignCast(ctx.?));
+            project.tmp.dir.createDir(std.testing.io, "blocked.mp4", .default_dir) catch unreachable;
+        }
+    };
+    opts.publish_on_verify_fail = true;
+    var blocked = opts;
+    blocked.out_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "blocked.mp4" });
+    blocked.progress = .{ .ctx = &proj, .report = BlockMovie.onProgress };
+    try std.testing.expectError(error.IsDir, render_4k.renderVideo(a, &s, blocked));
+    try std.testing.expectEqualSlices(u8, previous, try wave3cRead(scratch, sidecar));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.renderVideo(a, &s, opts));
+    const published = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, sidecar), .{});
+    try otioExpectString(published, "name", s.meta.name);
+    try std.testing.expectEqualSlices(u8, new_audio, try wave3cRead(scratch, master));
+}
+
+test "v0.7 Wave 2C: OTIO remux requires both the stage rate and frame count before publication" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var s = flatTestStage("remux", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .t_sec = 0, .source = "card.png" }};
+    s.audio = .{ .path = "bed.wav" };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const join = std.Io.Dir.path.join;
+    const bed = try audio_wav.StereoBuffer.initZero(scratch, 48000);
+    try audio_wav.writeWavF32(a, try join(scratch, &.{ proj.dir_path, "bed.wav" }), &bed);
+    const source = try join(scratch, &.{ proj.dir_path, "source.mp4" });
+    const opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = try join(scratch, &.{ proj.dir_path, "film.mp4" }),
+        .otio_path = try join(scratch, &.{ proj.dir_path, "film.otio" }),
+        .verify_cues = false,
+    };
+    try stage_mod.writeBytesAtomic(opts.out_path, wave3c_previous);
+    for ([_][]const u8{ "testsrc2=s=160x90:r=30000/1001", "testsrc2=s=160x90:r=30" }, [_][]const u8{ "30", "29" }) |video, count| {
+        try r1Run(scratch, &.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", video, "-frames:v", count, "-c:v", "mpeg4", source });
+        try std.testing.expectError(error.OtioRemuxTimingMismatch, render_4k.remuxAudioWithOptions(a, source, opts));
+        try std.testing.expectEqualStrings(wave3c_previous, try wave3cRead(scratch, opts.out_path));
+        try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "film.audio", .{}));
+        try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "film.otio", .{}));
+    }
+}
+
+test "v0.7 R2: bounce directory protects unrecorded WAVs, OTIO rejects reverb-only and case collisions, Stage cache tracks through" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const io = std.testing.io;
+    const join = std.Io.Dir.path.join;
+
+    var base_s = stage_mod.makePreset("r2-checks", .macro_reveal);
+    var proj = try TestProject.init(&base_s);
+    defer proj.deinit();
+    const bounce_dir = try join(scratch, &.{ proj.dir_path, "film.audio" });
+    const stems_dir = try join(scratch, &.{ bounce_dir, "stems" });
+    try std.Io.Dir.cwd().createDirPath(io, stems_dir);
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, "master.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, "report.json" }), "{\"stems\":[{\"id\":\"bed\"}]}");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ bounce_dir, ".DS_Store" }), "ds");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, "bed.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, "_reverb.wav" }), "wav");
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ stems_dir, ".DS_Store" }), "ds");
+    try render_4k.checkBounceDirectory(a, io, bounce_dir);
+
+    // An unrelated WAV inside stems/ must be rejected instead of recursively deleted.
+    const stray = try join(scratch, &.{ stems_dir, "voice-take.wav" });
+    try stage_mod.writeBytesAtomic(stray, "keep-me");
+    try std.testing.expectError(error.OutputPathCollision, render_4k.checkBounceDirectory(a, io, bounce_dir));
+    try std.Io.Dir.cwd().deleteFile(io, stray);
+    try render_4k.checkBounceDirectory(a, io, bounce_dir);
+
+    // OTIO: leftover _reverb.wav with zero active stems must fail rather than emit a reverb-only timeline.
+    const rev_only = try join(scratch, &.{ proj.dir_path, "reverb-only" });
+    try std.Io.Dir.cwd().createDirPath(io, rev_only);
+    try stage_mod.writeBytesAtomic(try join(scratch, &.{ rev_only, "_reverb.wav" }), "wav");
+    var empty_stage = stage_mod.makePreset("rev-only", .macro_reveal);
+    empty_stage.schema_version = stage_mod.SCHEMA_VERSION_V5;
+    empty_stage.audio = .{ .stems = &.{} };
+    const vid = try join(scratch, &.{ proj.dir_path, "video.mp4" });
+    try stage_mod.writeBytesAtomic(vid, "mp4");
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &empty_stage, .{
+        .out_path = try join(scratch, &.{ proj.dir_path, "rev.otio" }),
+        .video_path = vid,
+        .stems_dir = rev_only,
+        .include_stems = true,
+    }));
+
+    // macOS case-insensitive stem ID collisions & _REVERB reservation.
+    if (comptime @import("builtin").os.tag == .macos) {
+        var dup = empty_stage;
+        const case_stems = [_]stage_mod.AudioStem{
+            .{ .id = "Bed", .source = .{ .wav = .{ .path = "a.wav" } } },
+            .{ .id = "bed", .source = .{ .wav = .{ .path = "b.wav" } } },
+        };
+        dup.audio = .{ .stems = &case_stems };
+        try std.testing.expectError(error.DuplicateStemId, otio.validateStemIds(a, &dup));
+        const res_stems = [_]stage_mod.AudioStem{
+            .{ .id = "_REVERB", .source = .{ .wav = .{ .path = "a.wav" } } },
+        };
+        dup.audio = .{ .stems = &res_stems };
+        try std.testing.expectError(error.ReservedStemId, otio.validateStemIds(a, &dup));
+    }
+
+    // Stage-mode segment cache key must invalidate earlier segments when a later keyframe's `through` toggles.
+    {
+        var kfs = [_]stage_mod.Keyframe{
+            .{ .id = "k0", .t_sec = 0.0, .camera = .{ .position = .{ 0.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+            .{ .id = "k1", .t_sec = 1.0, .camera = .{ .position = .{ 0.5, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+            .{ .id = "k2", .t_sec = 2.0, .camera = .{ .position = .{ 1.0, 0.0, 1.0 }, .target = .{ 0.0, 0.0, 0.0 } } },
+        };
+        var st = stage_mod.makePreset("stage-through-cache", .macro_reveal);
+        st.schema_version = stage_mod.SCHEMA_VERSION_V5;
+        st.meta.fps = 24;
+        st.meta.duration_sec = 2.0;
+        st.keyframes = &kfs;
+        st.audio = null;
+        st.cues = &.{};
+        const states_one = [_]stage_mod.UiState{.{ .id = "s0", .t_sec = 0.0, .source = "frames/01.png" }};
+        st.states = &states_one;
+        var st_proj = try TestProject.init(&st);
+        defer st_proj.deinit();
+        try std.Io.Dir.cwd().createDirPath(io, try join(scratch, &.{ st_proj.dir_path, "frames" }));
+        try writeSolidTestPng(a, try join(scratch, &.{ st_proj.dir_path, "frames/01.png" }), 64, 36, .{ 80, 120, 200, 255 });
+        try stage_mod.saveAtomic(a, st_proj.stage_path, &st);
+        const cache_dir = try join(scratch, &.{ st_proj.dir_path, "cache" });
+        const opts_stage = render_4k.RenderOptions{
+            .project_dir = st_proj.dir_path,
+            .out_path = try join(scratch, &.{ st_proj.dir_path, "stage.mp4" }),
+            .mode = .stage,
+            .width = 160,
+            .height = 90,
+            .dof_taps = 4,
+            .use_cache = true,
+            .cache_dir = cache_dir,
+            .verify_cues = false,
+        };
+        const sum1 = try render_4k.run(a, opts_stage);
+        try std.testing.expectEqual(@as(u64, 2), sum1.segments_rendered);
+        kfs[1].camera.through = true;
+        try stage_mod.saveAtomic(a, st_proj.stage_path, &st);
+        const sum2 = try render_4k.run(a, opts_stage);
+        try std.testing.expectEqual(@as(u64, 0), sum2.segments_cached);
+        try std.testing.expectEqual(@as(u64, 2), sum2.segments_rendered);
+    }
 }

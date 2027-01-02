@@ -247,7 +247,8 @@ const ObjectTrack = struct {
     }
 };
 
-/// Precomputed 750 Hz camera/lens and requested object signals over `[0, duration]`.
+/// Precomputed 750 Hz camera/lens and requested object signals over `[0, duration]`, measured on the
+/// directed move: `lens.handheld_amount` drift never reaches a ride.
 pub const TelemetryTrack = struct {
     n_points: usize,
     camera_speed: []f32,
@@ -302,7 +303,7 @@ pub const TelemetryTrack = struct {
             dist[i] = tel.camera_distance_m;
             focus[i] = tel.focus_distance_m;
             if (objects.len > 0 or object_aspects.len > 0) {
-                const frame = timeline_mod.evaluateWithAspects(s, t, 0, plane_aspect, object_aspects);
+                const frame = timeline_mod.evaluateForTelemetry(s, t, plane_aspect, object_aspects);
                 focus[i] = frame.focus_distance_m;
                 if (objects.len > 0) ObjectTrack.sampleAll(objects, s, frame, i);
             }

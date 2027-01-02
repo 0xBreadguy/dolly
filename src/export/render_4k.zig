@@ -2193,6 +2193,29 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     return summary;
 }
 
+/// Public guard for sibling exporters (such as `cut_sheet`) so outputs never overwrite the stage
+/// or any referenced source asset.
+pub fn checkProtectedOutputs(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    s: *const stage_mod.Stage,
+    stage_path: ?[]const u8,
+    outputs: []const []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = safe_fs.defaultIo();
+    var inputs: std.ArrayList([]const u8) = .empty;
+    try appendInput(a, io, &inputs, try paths.join(a, &.{ project_dir, "stage.json" }));
+    if (stage_path) |p| try appendInput(a, io, &inputs, p);
+    for (try assetReferences(a, s)) |ref| try appendInput(a, io, &inputs, try paths.join(a, &.{ project_dir, ref }));
+    for (outputs) |out_p| {
+        const dest = try entryPath(a, io, out_p);
+        for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
+    }
+}
+
 /// Refuses an export that would write over what it reads: the stage, its media, or a remux source.
 /// Only the film itself may replace the remux source (an in-place remux).
 fn rejectInputCollisions(

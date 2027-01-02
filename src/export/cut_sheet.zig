@@ -8,6 +8,7 @@ const gl = @import("../renderer/gl.zig");
 const pipeline = @import("../renderer/pipeline.zig");
 const video = @import("../renderer/video_source.zig");
 const png = @import("../renderer/png_io.zig");
+const render_4k = @import("render_4k.zig");
 const viewport = @import("../studio/viewport_bridge.zig");
 
 pub const CutSheetOptions = struct {
@@ -210,6 +211,8 @@ pub fn renderCutSheet(allocator: std.mem.Allocator, project_dir: []const u8, s: 
         if (std.mem.eql(u8, path, rp)) return error.ConflictingOutputPaths;
         try safe_fs.ensureParentUnderProjectNoSymlink(allocator, project_dir, rp);
     }
+    const protected_outs: []const []const u8 = if (report) |rp| &.{ path, rp } else &.{path};
+    try render_4k.checkProtectedOutputs(allocator, project_dir, s, null, protected_outs);
 
     gl.preferSyncSoftwareJit();
     var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16, .format = .rgba8 });

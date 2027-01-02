@@ -1641,15 +1641,17 @@ pub const SCREEN_PLATE_FRAG = GLSL_HEADER ++
     \\    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     \\    float cov = clamp(0.5 - d, 0.0, 1.0);
     \\    float mask = (uHasMask != 0) ? textureGrad(uMaskTex, clamp(vUv, 0.0, 1.0), dUdx, dUdy).r : 1.0;
+    \\    // Discard sub-LSB edge coverage (e.g. ~1e-6 interpolation dust at d == 0.5 on Mesa llvmpipe)
+    \\    // so transparent pixels outside the plate are never overwritten with nonzero RGB and 0 alpha.
     \\    float a = clamp(cov * texAlpha * mask * uOpacity, 0.0, 1.0);
-    \\    if (a <= 0.0) discard;
+    \\    if (a <= 1e-4) discard;
     \\    vec3 srgb = linearToSrgb(lin);
     \\
     \\    if (uStraightDst != 0) {
     \\        vec4 dst = texelFetch(uDstTex, ivec2(gl_FragCoord.xy), 0);
     \\        float dstA = dst.a * (1.0 - a);
     \\        float outA = a + dstA;
-    \\        outColor = vec4((srgb * a + dst.rgb * dstA) / max(outA, 1e-5), outA);
+    \\        outColor = (outA > 1e-4) ? vec4((srgb * a + dst.rgb * dstA) / outA, outA) : vec4(0.0);
     \\        return;
     \\    }
     \\    outColor = vec4(srgb, a);

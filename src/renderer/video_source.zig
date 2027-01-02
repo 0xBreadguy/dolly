@@ -1,5 +1,6 @@
 const std = @import("std");
 const gl_mod = @import("gl.zig");
+const lut_mod = @import("lut.zig");
 const tex_mod = @import("textures.zig");
 const png_io = @import("png_io.zig");
 const safe_fs = @import("../project/safe_fs.zig");
@@ -1117,6 +1118,8 @@ pub const SceneMediaSet = struct {
     /// Source width/height per object, for `timeline.evaluateWithAspects`.
     object_aspects: []f32 = &.{},
     pool: ?*MediaPool = null,
+    /// `film.lut_path`, loaded whatever `film.lut_strength` is so the strength can change live.
+    lut: ?lut_mod.LutTexture = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1127,6 +1130,8 @@ pub const SceneMediaSet = struct {
     ) !SceneMediaSet {
         const pool = try MediaPool.create(allocator);
         errdefer pool.destroy(true);
+        var lut: ?lut_mod.LutTexture = if (s.film.lut_path) |p| try .load(allocator, project_dir, p) else null;
+        errdefer if (lut) |*l| l.deinit();
 
         if (s.objects) |objs| {
             const aspects = try allocator.alloc(f32, objs.len);
@@ -1156,6 +1161,7 @@ pub const SceneMediaSet = struct {
                 .objects = arr,
                 .object_aspects = aspects,
                 .pool = pool,
+                .lut = lut,
             };
         }
 
@@ -1173,10 +1179,15 @@ pub const SceneMediaSet = struct {
             .allocator = allocator,
             .legacy = leg,
             .pool = pool,
+            .lut = lut,
         };
     }
 
     pub fn deinit(self: *SceneMediaSet, gl_valid: bool) void {
+        if (self.lut) |*l| {
+            if (gl_valid) l.deinit();
+            self.lut = null;
+        }
         if (self.legacy) |*leg| {
             leg.deinit(gl_valid);
             self.legacy = null;

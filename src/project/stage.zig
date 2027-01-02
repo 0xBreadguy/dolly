@@ -111,6 +111,20 @@ pub const SubpixelLayout = enum(u32) {
     }
 };
 
+/// v0.4: what `FilmSettings.bloom_radius` is measured in.
+pub const BloomScaleMode = enum {
+    /// Bloom texels, so the glow covers a smaller share of a taller frame.
+    texel,
+    /// 1080p-equivalent texels, so the glow covers the same share of the frame at every size.
+    physical,
+
+    pub fn fromString(s: []const u8) !BloomScaleMode {
+        if (std.mem.eql(u8, s, "texel")) return .texel;
+        if (std.mem.eql(u8, s, "physical")) return .physical;
+        return error.InvalidBloomScaleMode;
+    }
+};
+
 pub const TransitionKind = enum {
     cut,
     crossfade,
@@ -300,6 +314,31 @@ pub const MIN_CASTER_OPACITY: f32 = 0.01;
 /// v0.4: upper bound of `StageSettings.screen_bounce`.
 pub const MAX_SCREEN_BOUNCE: f32 = 2.0;
 
+/// v0.4: upper bound of `thickness_mm`.
+pub const MAX_THICKNESS_MM: f32 = 50.0;
+/// v0.4: upper bound of `glass_depth_mm`.
+pub const MAX_GLASS_DEPTH_MM: f32 = 15.0;
+
+fn validateSlab(thickness_mm: ?f32, glass_depth_mm: ?f32) !void {
+    if (thickness_mm) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (v < 0.0 or v > MAX_THICKNESS_MM) return error.InvalidThickness;
+    }
+    if (glass_depth_mm) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+        if (v < 0.0 or v > MAX_GLASS_DEPTH_MM) return error.InvalidGlassDepth;
+    }
+}
+
+/// True for a relative path that names something below the project directory: no root, drive,
+/// backslash, query or `..` segment.
+pub fn isProjectRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.findAny(u8, path, ":\\?\x00") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
 /// v0.4: one rectangular softbox of the studio light rig. Defaults match the `light_pool_*` key.
 pub const StudioLight = struct {
     position: [3]f32 = .{ 0.12, 0.45, 0.85 },
@@ -326,6 +365,22 @@ pub const StageSettings = struct {
     lights: ?[]const StudioLight = null,
     /// v0.4: how strongly the primary panel's picture glows on the cyclorama, `0` (off) to `2`.
     screen_bounce: ?f32 = null,
+    /// v0.4: how deep the panel's metal edge goes behind its face, `0` (flat, the default) to `50`.
+    /// Shaped panels (`alpha_mode` or `mask`) stay flat, and so does any panel seen from behind.
+    thickness_mm: ?f32 = null,
+    /// v0.4: cover glass between the panel's face and its pixels, `0` (none, the default) to `15`.
+    /// Off on shaped panels.
+    glass_depth_mm: ?f32 = null,
+
+    /// `thickness_mm` of the single root panel.
+    pub fn effectiveThicknessMm(self: StageSettings, surface: SurfaceSettings) f32 {
+        return if (surface.isShaped()) 0.0 else self.thickness_mm orelse 0.0;
+    }
+
+    /// `glass_depth_mm` of the single root panel.
+    pub fn effectiveGlassDepthMm(self: StageSettings, surface: SurfaceSettings) f32 {
+        return if (surface.isShaped()) 0.0 else self.glass_depth_mm orelse 0.0;
+    }
 
     pub fn effectiveScreenBounce(self: StageSettings) f32 {
         const v = self.screen_bounce orelse return 0.0;
@@ -492,6 +547,34 @@ pub const FilmSettings = struct {
     axial_ca: f32 = 0.06,
     shutter_angle_deg: ?f32 = null,
     shutter_samples: ?u32 = null,
+    /// v0.4: `"texel"` (default) or `"physical"`; see `BloomScaleMode`.
+    bloom_scale_mode: ?[]const u8 = null,
+    /// v0.4: project-relative Adobe `.cube` 3D LUT applied to the graded sRGB picture, before grain
+    /// and screen plates.
+    lut_path: ?[]const u8 = null,
+    /// v0.4: blend between the ungraded (`0`) and the LUT-graded picture (`1`, the default).
+    lut_strength: ?f32 = null,
+
+    pub fn effectiveBloomScaleMode(self: FilmSettings) BloomScaleMode {
+        return BloomScaleMode.fromString(self.bloom_scale_mode orelse return .texel) catch .texel;
+    }
+
+    /// `0` without a `lut_path`.
+    pub fn effectiveLutStrength(self: FilmSettings) f32 {
+        if (self.lut_path == null) return 0.0;
+        return std.math.clamp(self.lut_strength orelse 1.0, 0.0, 1.0);
+    }
+
+    fn validateV4(self: *const FilmSettings) !void {
+        if (self.bloom_scale_mode) |m| _ = try BloomScaleMode.fromString(m);
+        if (self.lut_path) |p| {
+            if (!isProjectRelativePath(p)) return error.InvalidLutPath;
+        }
+        if (self.lut_strength) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteParameter;
+            if (v < 0.0 or v > 1.0) return error.InvalidLutStrength;
+        }
+    }
 
     pub const DEFAULT_SHUTTER_SAMPLES: u32 = 8;
     pub const MAX_SHUTTER_SAMPLES: u32 = 16;
@@ -650,6 +733,10 @@ pub const StageObject = struct {
     opacity: ?f32 = null,
     /// v0.4: default panel exposure when neither a keyframe nor `pose` sets one.
     exposure_ev: ?f32 = null,
+    /// v0.4: overrides `stage.thickness_mm`. World-space, unshaped objects only.
+    thickness_mm: ?f32 = null,
+    /// v0.4: overrides `stage.glass_depth_mm`. World-space, unshaped objects only.
+    glass_depth_mm: ?f32 = null,
     /// v0.4: `"world"` (default) or `"screen"`. Screen plates skip the 3D passes, DoF, bloom and
     /// grade: `pose.position` is `[cx, cy, z_order]` in viewport units (`0,0` centre, `+x` right,
     /// `+y` up, `1.0` = half the viewport), `plane_width_m` is a fraction of the viewport width
@@ -705,6 +792,20 @@ pub const StageObject = struct {
         if (self.bezel_mm) |bz| return bz;
         if (self.isShaped(base_surface)) return 0.0;
         return base_stage.bezel_mm;
+    }
+
+    fn canBeSlab(self: *const StageObject, base_surface: SurfaceSettings) bool {
+        return self.effectiveSpace() == .world and !self.isShaped(base_surface);
+    }
+
+    pub fn effectiveThicknessMm(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (!self.canBeSlab(base_surface)) return 0.0;
+        return self.thickness_mm orelse base_stage.thickness_mm orelse 0.0;
+    }
+
+    pub fn effectiveGlassDepthMm(self: *const StageObject, base_stage: StageSettings, base_surface: SurfaceSettings) f32 {
+        if (!self.canBeSlab(base_surface)) return 0.0;
+        return self.glass_depth_mm orelse base_stage.glass_depth_mm orelse 0.0;
     }
 
     pub fn effectiveSurface(self: *const StageObject, base: SurfaceSettings) SurfaceSettings {
@@ -1208,6 +1309,8 @@ pub const Stage = struct {
             return error.NonFiniteParameter;
         }
         try self.stage.validateLighting();
+        try validateSlab(self.stage.thickness_mm, self.stage.glass_depth_mm);
+        try self.film.validateV4();
         if (self.film.shutter_angle_deg) |angle| {
             if (angle < 0.0 or angle > 360.0) return error.InvalidShutterAngle;
         }
@@ -1249,6 +1352,7 @@ pub const Stage = struct {
                 if (obj.bezel_mm) |bz| {
                     if (!std.math.isFinite(bz) or bz < 0.0) return error.NonFiniteParameter;
                 }
+                try validateSlab(obj.thickness_mm, obj.glass_depth_mm);
                 if (obj.space) |sp| _ = try ObjectSpace.fromString(sp);
                 try validateCropAndOpacity(obj.uv_rect, obj.opacity);
                 try validateCropAndOpacity(obj.pose.uv_rect, obj.pose.opacity);

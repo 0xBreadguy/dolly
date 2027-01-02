@@ -1,6 +1,6 @@
 # Driving Dolly from an agent (MCP)
 
-In Dolly v0.6.0, `dolly mcp <dir> [--attach | --headless] [--gpu]` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can edit the shot in an open Studio window or work headlessly, render the film and check the delivered file.
+In Dolly v0.7.0, `dolly mcp <dir> [--attach | --headless] [--gpu]` starts a stdio [MCP](https://modelcontextprotocol.io) server for one project. An agent can work in an open Studio window or headlessly. Both modes support editing and verifying the delivered film.
 
 - **Auto-attach (default).** On each request Dolly checks for a running `dolly open <dir>` through its per-user project socket (`dolly-<8hex>`). When Studio is open, `act`, `seek`, `get_stage`, `snapshot` and the `kiln_*` UI tools use its in-memory `StageSession`.
 - **`--attach`:** requires an already-running `dolly open <dir>` Studio window and exits with an error if none is found.
@@ -62,7 +62,11 @@ Dolly exposes its 6 domain tools alongside Kiln's 5 built-in semantic UI tools (
 | `kiln_resize` | Resize headless viewport dimensions (safely refused in live windowed Studio) | `width`, `height`, `dpr` |
 | `kiln_export_frame` | Capture an offscreen-FBO PNG of live Studio or `--headless --gpu` Studio relative to `<dir>/out` (returns `capture_unsupported` in pure-CPU `--headless` mode) | `png` |
 
+For visual PNG snapshots, live Studio and both headless rendering paths check the framebuffer before readback. If the renderer returns `fbo == 0`, the call fails with `RenderShaderFailed` before writing a PNG. A file already at `png_path` could be from an earlier call.
+
 ### Render and verify
+
+Video inherits `film.hdr_transfer`. For PQ or HLG, use opaque `film` mode and choose `hevc10` or `prores4444`. Stills and Studio previews stay SDR. The CLI offers per-render `--hdr` and `--otio` flags. Neither is an MCP `render` argument.
 
 For `film`, `stage` and `passes`, pass `still_sec` or `frame` for one PNG. Omit both to render video. Use `frame_start` (inclusive, default 0) and `frame_end` (exclusive, default total frames) for an excerpt. The automatic verifier uses that range. The standalone `verify_cues` tool expects the full timeline.
 
@@ -89,7 +93,7 @@ Pass arguments beside `action` in the tool call. Object, state, look and keyfram
 
 | `action` | Arguments | Notes |
 | :--- | :--- | :--- |
-| `set_param` | `param`, `value`, `apply_to_keyframes` | Use a dotted name from `get_stage`. See the parameter table below for v0.6 additions and how to override a named look. |
+| `set_param` | `param`, `value`, `apply_to_keyframes` | Use a dotted name from `get_stage`. See the parameter table below for all 45 names and how to override a named look. |
 | `click_to_focus` | `uv` (`[u, v]` in 0..1) **or** `virtual_px` (`[x, y]` in UI-plane virtual pixels), `apply_to_keyframes` | Viewport `uv` picks a world panel in the film frame (`meta.resolution` aspect). `virtual_px` targets the primary panel in UI coordinates. Live Studio puts the Ghost Reticle and loupe on the focused point in its own picture. A `virtual_px` that is on the UI plane but outside the current frame still sets focus; live Studio just shows no Ghost Reticle for it |
 | `set_loupe` | `enabled` (bool), `uv` (`[u, v]`) **or** `virtual_px` (`[x, y]`) | Enables/disables and aims the 6× Glass Witness loupe deterministically without modifying `stage.json`; returns `loupe` optical telemetry. With no arguments it toggles. Enabling switches to `film` mode. Ranges are strict: `uv` outside 0..1 fails with `UvOutOfBounds`, `virtual_px` outside `surface.virtual_resolution` with `VirtualPxOutOfBounds`, and an on-plane point outside the frame with `TargetOutOfFrame`. A failed call changes nothing |
 | `apply_preset` | `preset` | `macro_reveal`, `cinematic_orbit`, `focus_rack`, `hero_tilt` |
@@ -99,9 +103,9 @@ Pass arguments beside `action` in the tool call. Object, state, look and keyfram
 | `delete_object_keyframe` | `object_id`, `id` | Removes the pose key from this object only. |
 | `upsert_state` | `id`, `object_id`, `label`, `t_sec`, `source`, `in_sec`, `rate`, `transition_type`, `transition_duration_sec` | Omit `object_id` for root states. New states require `source`. For clips, `in_sec` is the nonnegative starting offset and `rate` is the playback multiplier (greater than 0 through 16). Pass `null` to restore defaults of 0 and 1 respectively. Transitions are `cut` or `crossfade`. |
 | `delete_state` | `id`, `object_id` | Omit `object_id` for root states. Keep at least one state on each object or on a single-plane stage. |
-| `upsert_look` | `id`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca` | Set reusable lighting and grade fields. A keyframe applies its named look over base settings and then applies its own overrides. |
+| `upsert_look` | `id`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `light_pool_color`, `light_pool_spread`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca` | Set reusable lighting and grade fields. A keyframe applies its named look over base settings and then applies its own overrides. |
 | `delete_look` | `id`, `force` | A referenced look returns `LookInUse`. With `force: true`, Dolly clears the keyframe references and removes the look. |
-| `upsert_keyframe` | `id`, `t_sec`, `position`, `target`, `roll_deg`, `fov_deg`, `arc`, `look`, `focus_object`, `focus_distance_m`, `focus_point_uv`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca`, `easing` | `look` names a preset in `looks[]`. `focus_object` names a world object and clears a previous fixed distance. Pass `null` to clear either reference. `arc: true` orbits the target into this key. Set it to `false` or `null` for straight travel. |
+| `upsert_keyframe` | `id`, `t_sec`, `position`, `target`, `roll_deg`, `fov_deg`, `arc`, `through`, `focus_window`, `look`, `focus_object`, `focus_distance_m`, `focus_point_uv`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `light_pool_color`, `light_pool_spread`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, `axial_ca`, `easing` | `look` names a preset in `looks[]`. `focus_object` names a world object and clears a previous fixed distance. Pass `null` to clear either reference. `arc: true` orbits the target into this key. Set it to `false` or `null` for straight travel. |
 | `delete_keyframe` | `id` | Removes a camera keyframe. At least one must remain. |
 | `upsert_cue` | `id`, `t_sec`, `kind`, `label`, `tol_ms`, `state_id`, `stem_id` | `kind` defaults to `state_cut`. The verifier checks `state_cut` and `audio_beat` against the delivered media. `stem_id` is informational. Use `marker` for unchecked triggers. `camera_hit` and `focus_lock` fail with `unsupported_visual_cue_kind`. |
 | `delete_cue` | `id` | Removes the cue with this ID. |
@@ -119,19 +123,68 @@ Pass arguments beside `action` in the tool call. Object, state, look and keyfram
 
 Camera and object keys accept `linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring` and `hold` easing. Put `hold` on the incoming key for a hard cut. It takes precedence over `arc`.
 
-### `set_param` additions in v0.6
+### Camera and look patches in schema v0.5
 
-| `param` | `value` |
-| :--- | :--- |
-| `lens.focus_object` | World object ID or `null` to clear. Focus follows the object's center unless a UV is set. |
-| `surface.light_pool_roll_deg` | −180 to 180 degrees counterclockwise. A `stage.lights` rig replaces the single pool. |
-| `film.bloom_scale_mode` | `"texel"` keeps a pixel spread. `"physical"` scales the glow with output height. |
-| `film.lut_path` | Project-relative `.cube` path or `null` to clear. |
-| `film.lut_strength` | 0–1 blend with the display LUT. |
-| `stage.cast_shadows` | Boolean. Requires world objects to cast shadows. |
-| `stage.screen_bounce` | 0–2 for light from the primary panel on the cyclorama. |
-| `stage.thickness_mm` | 0–50 mm of slab behind an unshaped panel. |
-| `stage.glass_depth_mm` | 0–15 mm between the reflecting face and the pixels of an unshaped panel. |
+Pass these fields directly beside `action` and `id`. Omit a field to keep its value or pass `null` to clear it.
+
+- **`upsert_keyframe` only.** `through: true` carries position and target velocity through an interior key. It has no effect beside an orbit, a hold or a same-time cut, or at a shot boundary. `focus_window: [start, end]` replaces the lens window for the incoming segment. Use `0 <= start < end <= 1`. For example, `[0.25, 0.75]` runs the eased focus pull in the middle half of the move. A hold still cuts at the key.
+- **`upsert_keyframe` and `upsert_look`.** `light_pool_color` takes three nonnegative linear RGB numbers. `light_pool_spread` takes two strictly positive numbers. Dolly interpolates the resolved values between keys. A `stage.lights` rig replaces the single pool.
+
+A new MCP key samples the directed position, target and roll at `t_sec` (default playhead). Playback adds seeded handheld drift once. Supply `through` explicitly for a new MCP key. Studio's [`captureKeyframe`](../src/project/edit.zig) also samples the drift-free pose and sets `through: true` only when the segment being split actually uses a pass-through curve.
+
+### `set_param` reference
+
+Use the exact dotted name and a JSON `value`. Numeric ranges are inclusive. Dolly clamps finite numbers to the listed bounds and rejects invalid enum values. The 11 rows marked **v0.5** promote older stages to schema `0.5` even when you explicitly set the default. A non-null v0.5 camera or look patch also promotes the stage, including `through: false`. Clearing fields never downgrades it. Reading an older stage leaves its file alone.
+
+The lens arrays `lens.tilt_deg` and `lens.focus_window` are stage-file settings outside this catalog. Use `upsert_keyframe` for an individual focus window.
+
+| `param` | JSON value | Behavior |
+| :--- | :--- | :--- |
+| `lens.focal_length_mm` | number 18 to 200 |  |
+| `lens.aperture_fstop` | number 0.95 to 22 |  |
+| `lens.focus_distance_m` | number 0.05 to 50 | Clears base focus UV and object. |
+| `lens.focus_object` | string or null | World object ID or `null` to clear. |
+| `lens.focus_interp` | `"meters"`, `"diopter"` | **v0.5** Linear distance in meters or reciprocal distance. |
+| `lens.handheld_amount` | number 0 to 1 | **v0.5** 0 locks the camera. Audio rides ignore drift. |
+| `lens.handheld_freq_hz` | number 0.1 to 4 | **v0.5** Base frequency in Hz, default 0.45. |
+| `lens.tilt_align_object` | number 0 to 1 | **v0.5** 1 aligns focus to the panel. |
+| `lens.bokeh_anamorphic` | number 0.5 to 2 | **v0.5** 1 is round. |
+| `lens.iris_blades` | `0`, `5`, `6`, `7`, `8`, `9` | **v0.5** 0 is circular. Other values select a polygon. |
+| `lens.iris_rotation_deg` | number -180 to 180 | **v0.5** Degrees. |
+| `lens.cats_eye` | number 0 to 1 | **v0.5** Narrows blur near the edges. |
+| `lens.max_coc_px` | number 0 to 96 |  |
+| `lens.overscan_px` | number 0 to 96 or `"auto"` | 0 or `null` clears the margin. |
+| `surface.subpixel_layout` | `"none"`, `"rgb_stripe"`, `"bgr_stripe"`, `"oled_stripe"` |  |
+| `surface.subpixel_strength` | number 0 to 1 |  |
+| `surface.subpixel_peak` | number 1.05 to 6 |  |
+| `surface.pixel_gap` | number 0 to 0.45 |  |
+| `surface.glass_reflectivity` | number 0 to 1 |  |
+| `surface.glass_roughness` | number 0.02 to 1 |  |
+| `surface.light_pool_intensity` | number 0 to 4 |  |
+| `surface.light_pool_roll_deg` | number -180 to 180 | Counterclockwise degrees. |
+| `film.bloom_intensity` | number 0 to 2 |  |
+| `film.bloom_threshold` | number 0 to 4 |  |
+| `film.bloom_scale_mode` | `"texel"`, `"physical"` | Physical spread scales with output height. |
+| `film.exposure_ev` | number -4 to 4 |  |
+| `film.highlight_shoulder` | number 0.5 to 1 |  |
+| `film.shoulder_mode` | `"channel"`, `"hue_preserving"` | **v0.5** SDR highlight compression. |
+| `film.hdr_transfer` | `"sdr"`, `"pq"`, `"hlg"` | **v0.5** Video output transfer. |
+| `film.hdr_paper_white_nits` | number 80 to 400 | **v0.5** SDR white in HDR, default 203 nits. |
+| `film.vignette` | number 0 to 1 |  |
+| `film.grain_amount` | number 0 to 0.25 |  |
+| `film.chromatic_aberration` | number 0 to 1 |  |
+| `film.axial_ca` | number 0 to 0.3 |  |
+| `film.shutter_angle_deg` | number 0 to 360 |  |
+| `film.shutter_samples` | number 1 to 16 | Rounded to a whole number. |
+| `film.lut_path` | string or null | Project-relative `.cube` path or `null` to clear. |
+| `film.lut_strength` | number 0 to 1 |  |
+| `stage.background_mode` | `"void"`, `"cyclorama"`, `"transparent"` |  |
+| `stage.bezel_mm` | number 0 to 50 |  |
+| `stage.corner_radius_px` | number 0 to 256 |  |
+| `stage.cast_shadows` | boolean | Requires world objects. |
+| `stage.screen_bounce` | number 0 to 2 | Primary panel light on the cyclorama. |
+| `stage.thickness_mm` | number 0 to 50 | Slab depth in mm. |
+| `stage.glass_depth_mm` | number 0 to 15 | Gap from glass to pixels in mm. |
 
 By default, `set_param` edits the base value. A conflicting keyframe or named look can trigger `"warning": "overridden_by_keyframes"` with a keyframe ID. Pass `apply_to_keyframes: true` to clear conflicting overrides. For a field supplied by a named look, Dolly writes the new value directly on each affected keyframe and leaves the shared `looks[]` entry intact.
 
@@ -164,4 +217,4 @@ These are real requests and work as-is against a project made with `dolly init m
 - **Calibrate camera rides from data.** The audio report (`render` with `mode: "bounce"` or `"sound"`) includes percentiles for `camera.speed`, `camera.distance_m` and the other telemetry signals. Use them to set a ride's input range instead of guessing.
 - **Look at what you render.** Telemetry tells you the focus distance and coverage, but only the PNG tells you whether the shot reads. Open the stills and sound sheets.
 
-See the [v0.4 stage schema](../schemas/stage.v0.4.schema.json) for the project format. [The domain module](../src/agent/domain.zig) defines the base tool schemas. [The MCP server](../src/mcp/server.zig) adds `manifest_path` to the registered `render` schema.
+See the [v0.5 stage schema](../schemas/stage.v0.5.schema.json) for the project format. [The domain module](../src/agent/domain.zig) defines the base tool schemas. [The MCP server](../src/mcp/server.zig) adds `manifest_path` to the registered `render` schema.

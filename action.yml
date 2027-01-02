@@ -1,0 +1,139 @@
+name: 'Dolly — Headless 3D UI Film Renderer'
+description: 'Validate, render, cut-sheet, and cue-verify deterministic 3D UI product films from a Dolly stage in headless CI.'
+branding:
+  icon: 'film'
+  color: 'orange'
+
+inputs:
+  project:
+    description: 'Path to the Dolly project directory containing stage.json.'
+    required: true
+    default: '.'
+  version:
+    description: 'Pinned Dolly release tag to download (e.g. v0.6.0 or v0.7.0). Ignored when dolly-bin is set. Floating "latest" is rejected.'
+    required: false
+    default: 'v0.6.0'
+  repository:
+    description: 'GitHub repository (owner/repo) to download Dolly releases from.'
+    required: false
+    default: '0xBreadguy/dolly'
+  dolly-bin:
+    description: 'Optional path to a pre-installed dolly binary (skips GitHub Release download).'
+    required: false
+    default: ''
+  out:
+    description: 'Output video path (defaults to <project>/out/film.mp4, or film.mov when codec is prores4444).'
+    required: false
+    default: ''
+  preset-size:
+    description: 'Output resolution: 1080p, 4k, or WxH (e.g. 1920x1080). Ignored when deliver-spec is set.'
+    required: false
+    default: '1080p'
+  taps:
+    description: 'Depth-of-field tap count (1..256). Ignored when deliver-spec is set.'
+    required: false
+    default: '64'
+  codec:
+    description: 'Video codec: h264, hevc10, or prores4444. Ignored when deliver-spec is set.'
+    required: false
+    default: 'h264'
+  frames:
+    description: 'Optional frame range to render (e.g. 0..60 or 0..=59). Ignored when deliver-spec is set.'
+    required: false
+    default: ''
+  cut-sheet:
+    description: 'Render a GPU contact cut sheet (<out_dir>/cut-sheet.png and cut-sheet.json).'
+    required: false
+    default: 'true'
+  manifest:
+    description: 'Write a deterministic render manifest (<out_dir>/manifest.json) in single-render mode.'
+    required: false
+    default: 'true'
+  verify-cues:
+    description: 'Enforce post-render cue and loudness verification (<out_dir>/verify-cues.json) in single-render mode.'
+    required: false
+    default: 'true'
+  strict-validate:
+    description: 'Promote dolly validate warnings to errors and fail before rendering.'
+    required: false
+    default: 'true'
+  deliver-spec:
+    description: 'Optional path to a deliverables.json spec; runs dolly deliver --spec ... --json instead of a single dolly render.'
+    required: false
+    default: ''
+  upload-artifact:
+    description: 'Upload rendered film, cut sheet, manifest, and reports as a workflow artifact.'
+    required: false
+    default: 'true'
+  artifact-name:
+    description: 'Name of the uploaded workflow artifact.'
+    required: false
+    default: 'dolly-film'
+  retention-days:
+    description: 'Retention period in days for the uploaded workflow artifact.'
+    required: false
+    default: '7'
+
+outputs:
+  video-path:
+    description: 'Path to the rendered video file (empty when deliver-spec is used).'
+    value: ${{ steps.render.outputs.video-path }}
+  cut-sheet-path:
+    description: 'Path to the rendered GPU cut sheet PNG (empty when cut-sheet is false).'
+    value: ${{ steps.render.outputs.cut-sheet-path }}
+  cut-sheet-report-path:
+    description: 'Path to the cut sheet JSON report (empty when cut-sheet is false).'
+    value: ${{ steps.render.outputs.cut-sheet-report-path }}
+  verify-report-path:
+    description: 'Path to verify-cues.json (empty when verify-cues is false or deliver-spec is used).'
+    value: ${{ steps.render.outputs.verify-report-path }}
+  manifest-path:
+    description: 'Path to manifest.json (empty when manifest is false or deliver-spec is used).'
+    value: ${{ steps.render.outputs.manifest-path }}
+  doctor-json-path:
+    description: 'Path to doctor.json from dolly doctor --json.'
+    value: ${{ steps.render.outputs.doctor-json-path }}
+  validate-json-path:
+    description: 'Path to validate.json from dolly validate --json.'
+    value: ${{ steps.render.outputs.validate-json-path }}
+  deliver-json-path:
+    description: 'Path to deliver.json from dolly deliver --json (empty when deliver-spec is unset).'
+    value: ${{ steps.render.outputs.deliver-json-path }}
+  dolly-version:
+    description: 'Resolved Dolly semantic version reported by dolly --version.'
+    value: ${{ steps.render.outputs.dolly-version }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: render
+      name: Validate, render, and verify Dolly film
+      shell: bash
+      env:
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_DOLLY_BIN: ${{ inputs.dolly-bin }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_PRESET_SIZE: ${{ inputs.preset-size }}
+        INPUT_TAPS: ${{ inputs.taps }}
+        INPUT_CODEC: ${{ inputs.codec }}
+        INPUT_FRAMES: ${{ inputs.frames }}
+        INPUT_CUT_SHEET: ${{ inputs.cut-sheet }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_VERIFY_CUES: ${{ inputs.verify-cues }}
+        INPUT_STRICT_VALIDATE: ${{ inputs.strict-validate }}
+        INPUT_DELIVER_SPEC: ${{ inputs.deliver-spec }}
+        INPUT_UPLOAD_ARTIFACT: ${{ inputs.upload-artifact }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
+      run: '"${GITHUB_ACTION_PATH}/packaging/scripts/run-action.sh"'
+
+    - name: Upload Dolly film and verification artifacts
+      if: ${{ always() && inputs.upload-artifact == 'true' && steps.render.outputs.artifact-paths != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.render.outputs.artifact-paths }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

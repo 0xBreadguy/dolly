@@ -505,6 +505,10 @@ pub const StageSession = struct {
         hasher.update(am.toString());
         hasher.update(&[_]u8{0});
         if (self.current.surface.mask) |m| self.hashAssetPath(io, &hasher, m);
+        if (self.current.film.lut_path) |p| {
+            hasher.update("lut");
+            self.hashAssetPath(io, &hasher, p);
+        }
 
         if (self.current.objects) |objs| {
             hasher.update(&[_]u8{1});

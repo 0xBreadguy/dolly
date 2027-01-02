@@ -16042,3 +16042,568 @@ test "Wave 3A: lighting settings validate, round-trip, stay out of older stages,
     defer allocator.free(second);
     try std.testing.expectEqualStrings(first, second);
 }
+
+// === Wave 3E: Resolution-independent bloom (#49), physical slab/glass (#50) & .cube LUT (#51) tests ===
+
+const lut_mod = @import("renderer/lut.zig");
+
+/// How far, as a share of the frame height, bloom carries past the top edge of a white panel that
+/// fills the lower half of a `w` x `h` frame: where the glow falls to 0.1 linear.
+fn w3eBloomReach(rig: *W3aRig, s: *const stage_mod.Stage, w: u32, h: u32) !f64 {
+    const allocator = std.testing.allocator;
+    try s.validate();
+    var pipeline = try pipe_mod.Pipeline.init(rig.caps, w, h);
+    defer pipeline.deinit();
+    var media = try video_source.SceneMediaSet.init(allocator, rig.proj.dir_path, s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    const px = try allocator.alloc(u8, @as(usize, w) * h * 4);
+    defer allocator.free(px);
+    pipeline.readbackRgba8(pipeline.renderScene(s, &eval, &media, .film, W3aRig.quality, false).fbo, px);
+    try std.testing.expectEqual(@as(gl_mod.c.GLenum, gl_mod.c.GL_NO_ERROR), gl_mod.c.glGetError());
+
+    var prev: f64 = 1.0;
+    for (h / 2..h) |y| {
+        const v = @as(f64, @floatFromInt(px[(y * w + w / 2) * 4])) / 255.0;
+        const lin = if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+        if (lin < 0.1) {
+            const edge: f64 = @floatFromInt(y - h / 2);
+            return (edge - 0.5 + (prev - 0.1) / (prev - lin)) / @as(f64, @floatFromInt(h));
+        }
+        prev = lin;
+    }
+    return error.BloomNeverFades;
+}
+
+test "Wave 3E: physical bloom reaches the same share of the frame at every size, texel bloom halves" {
+    // The plan alone: never a step that prints ghosts, never a runaway number of passes.
+    for ([_]f32{ 16, 180, 540, 720, 1080, 1440, 2160, 2880, 4320, 8640 }) |h| {
+        for ([_]f32{ 0.5, 1.25, 1.6 }) |r| {
+            const plan = pipe_mod.BloomPlan.init(r, h);
+            for ([_]pipe_mod.BloomPlan.Blur{ plan.tight, plan.wide }) |b| {
+                try std.testing.expect(b.step >= 0.0 and b.step <= pipe_mod.BloomPlan.MAX_STEP);
+                try std.testing.expect(b.passes <= 24);
+            }
+            if (h <= 1080) try std.testing.expectEqual(@as(u32, 0), plan.level);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), pipe_mod.BloomPlan.init(1.25, 2160).level);
+
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("white.png", @splat(255), @splat(255));
+    const states = [_]stage_mod.UiState{.{ .id = "w", .t_sec = 0.0, .source = "frames/white.png" }};
+    const objs = [_]stage_mod.StageObject{.{ .id = "w", .plane_width_m = 3.2, .pose = .{ .position = .{ 0.0, -0.9, 0.0 } }, .states = &states }};
+    var s = flatTestStage("bloom", &FLAT_TEST_CAMERA);
+    s.objects = &objs;
+    s.film.bloom_intensity = 1.0;
+    s.film.bloom_threshold = 0.1;
+
+    const texel_540 = try w3eBloomReach(&rig, &s, 960, 540);
+    const texel_1080 = try w3eBloomReach(&rig, &s, 1920, 1080);
+    s.film.bloom_scale_mode = "texel";
+    try std.testing.expectEqual(texel_540, try w3eBloomReach(&rig, &s, 960, 540));
+    s.film.bloom_scale_mode = "physical";
+    const phys_540 = try w3eBloomReach(&rig, &s, 960, 540);
+    const phys_1080 = try w3eBloomReach(&rig, &s, 1920, 1080);
+    // Texel glow covers twice the share at half the size. Physical glow covers the same share, and
+    // at 1080p it is the texel glow.
+    try std.testing.expect(texel_540 > 1.85 * texel_1080);
+    try std.testing.expectApproxEqRel(phys_1080, phys_540, 0.05);
+    try std.testing.expectApproxEqRel(texel_1080, phys_1080, 0.01);
+    // Only the height matters, so narrow frames cover 4K and 8K, which start further down the pyramid.
+    for ([_]u32{ 720, 1440, 2160, 4320 }) |h| {
+        try std.testing.expectApproxEqRel(phys_1080, try w3eBloomReach(&rig, &s, 256, h), 0.04);
+    }
+}
+
+/// A camera `deg` to the right of the panel's normal, two metres away.
+fn w3eSideCamera(deg: f32) [1]stage_mod.Keyframe {
+    const a = deg * (std.math.pi / 180.0);
+    return .{.{ .id = "side", .t_sec = 0.0, .camera = .{ .position = .{ 2.0 * @sin(a), 0.0, 2.0 * @cos(a) }, .target = .{ 0.0, 0.0, 0.0 } } }};
+}
+
+test "Wave 3E: a slab shows its metal side past the face at a raking angle, and only from the front" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    const blue = [4]u8{ 0, 0, 230, 255 };
+    try rig.png("blue.png", blue, blue);
+    const states = [_]stage_mod.UiState{.{ .id = "b", .t_sec = 0.0, .source = "frames/blue.png" }};
+    var objs = [_]stage_mod.StageObject{.{ .id = "b", .states = &states }};
+    const raking = w3eSideCamera(55.0);
+    const behind = w3eSideCamera(125.0);
+
+    for (0..4) |case| {
+        var s = flatTestStage("slab", &raking);
+        s.stage.plane_width_m = 0.6;
+        s.lens.focal_length_mm = 120.0;
+        s.stage.corner_radius_px = if (case & 1 == 0) 0.0 else 40.0;
+        if (case & 2 == 0) s.states = &states else s.objects = &objs;
+
+        var flat: W3aRig.Shot = undefined;
+        var slab: W3aRig.Shot = undefined;
+        const h_flat = try rig.shoot(&s, 0.0, &flat);
+        s.stage.thickness_mm = 14.0;
+        const h_slab = try rig.shoot(&s, 0.0, &slab);
+        try std.testing.expect(!std.mem.eql(u8, &h_flat, &h_slab));
+
+        // The face is the only blue thing, and the metal the only thing with red in it.
+        var metal: usize = 0;
+        var rows: usize = 0;
+        var interior: usize = 0;
+        for (0..W3aRig.H) |y| {
+            var face_end: usize = 0;
+            var last_metal: usize = 0;
+            for (0..W3aRig.W) |x| {
+                const i = (y * W3aRig.W + x) * 4;
+                if (flat[i + 2] > 200) {
+                    face_end = x;
+                    // The face keeps its look up to its antialiased rim.
+                    const inside = for ([_]usize{ i - 4, i + 4, i - W3aRig.W * 4, i + W3aRig.W * 4 }) |n| {
+                        if (flat[n + 2] < 228) break false;
+                    } else true;
+                    if (inside) {
+                        interior += 1;
+                        for (0..3) |c| try std.testing.expect(@abs(@as(i32, flat[i + c]) - @as(i32, slab[i + c])) <= 2);
+                    }
+                }
+                if (slab[i] > 45) {
+                    // Only the rim of a rounded corner mixes the two.
+                    try std.testing.expect(flat[i + 2] < 225);
+                    metal += 1;
+                    last_metal = x;
+                }
+            }
+            if (face_end > 0 and last_metal > face_end) rows += 1;
+        }
+        // 14 mm seen at 55 degrees is 11.5 mm wide, about 5 px, along a side about 150 px tall.
+        try std.testing.expect(metal > 500 and metal < 1100);
+        try std.testing.expect(rows > 125);
+        try std.testing.expect(interior > 15000);
+
+        // From behind the panel is flat: no metal, and the same picture.
+        s.keyframes = &behind;
+        _ = try rig.shoot(&s, 0.0, &slab);
+        s.stage.thickness_mm = null;
+        _ = try rig.shoot(&s, 0.0, &flat);
+        var light = [2]f64{ 0.0, 0.0 };
+        for (0..W3aRig.W * W3aRig.H) |i| {
+            try std.testing.expect(slab[i * 4] < 4);
+            light[0] += @floatFromInt(flat[i * 4 + 2]);
+            light[1] += @floatFromInt(slab[i * 4 + 2]);
+        }
+        try std.testing.expect(light[0] > 1e6);
+        try std.testing.expectApproxEqRel(light[0], light[1], 0.01);
+    }
+
+    // Shaped panels have no rectangular side to show.
+    var s = flatTestStage("shaped", &raking);
+    s.objects = &objs;
+    objs[0].alpha_mode = "texture_alpha";
+    var plain: W3aRig.Shot = undefined;
+    var shot: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &plain);
+    objs[0].thickness_mm = 14.0;
+    objs[0].glass_depth_mm = 6.0;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expectEqualSlices(u8, &plain, &shot);
+}
+
+test "Wave 3E: slab facets stay in front of the camera's clip volume and close around the outline" {
+    const model = cam_mod.modelMatrixFromPose(.{ 0.1, -0.2, 0.3 }, .{ 20.0, -35.0, 12.0 });
+    var buf: [pipe_mod.MAX_SLAB_FACETS]pipe_mod.SlabFacet = undefined;
+    var prng = std.Random.DefaultPrng.init(0x3E50);
+    const rnd = prng.random();
+    var drawn: usize = 0;
+    for (0..400) |_| {
+        const eye = [3]f32{ rnd.float(f32) * 3.0 - 1.5, rnd.float(f32) * 3.0 - 1.5, rnd.float(f32) * 3.0 - 1.0 };
+        const view = cam_mod.lookAtWithRoll(eye, .{ 0.3, -0.1, 0.3 }, 7.0);
+        const proj = cam_mod.perspectiveFromHalfTan(0.24, 16.0 / 9.0, pipe_mod.NEAR_PLANE_M, pipe_mod.FAR_PLANE_M);
+        const facets = pipe_mod.buildSlabFacets(&buf, &model, &view, eye, 0.9, 0.5, 0.04, 0.014, 1080.0 / 0.48);
+        // Any outline seen from outside has one visible run, so silhouette ends come in pairs.
+        var ends: usize = 0;
+        for (facets) |*f| {
+            ends += @intCast(f.aa[0] + f.aa[1]);
+            const clipped = pipe_mod.clipPlaneQuadToFrustum(f.quad[0], f.quad[1], &f.model_view, &proj);
+            for (clipped.verts[0..clipped.count]) |v| {
+                const clip = windowVertClipF32(v, f.quad[0], f.quad[1], &f.model_view, &proj, false);
+                for (clip[0..3]) |c| try std.testing.expect(@abs(c) <= clip[3]);
+                drawn += 1;
+            }
+        }
+        try std.testing.expect(ends == 0 or ends == 2);
+    }
+    try std.testing.expect(drawn > 1000);
+}
+
+test "Wave 3E: cover glass shifts the picture towards a raking camera by Snell's law" {
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("split.png", .{ 255, 0, 0, 255 }, .{ 0, 255, 0, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "s", .t_sec = 0.0, .source = "frames/split.png" }};
+    // Where red meets green on the centre row, in pixels.
+    const seam = struct {
+        fn f(px: *const W3aRig.Shot) !f64 {
+            var prev: f64 = 1.0;
+            for (60..W3aRig.W) |x| {
+                const i = (90 * W3aRig.W + x) * 4;
+                const d = @as(f64, @floatFromInt(px[i])) - @as(f64, @floatFromInt(px[i + 1]));
+                if (d < 0.0 and prev > 0.0) return @as(f64, @floatFromInt(x)) - 1.0 + prev / (prev - d);
+                prev = d;
+            }
+            return error.NoSeam;
+        }
+    }.f;
+
+    for ([_]f32{ 0.0, 55.0, -55.0 }) |deg| {
+        const camera = w3eSideCamera(deg);
+        var s = flatTestStage("glass", &camera);
+        s.states = &states;
+        s.stage.plane_width_m = 0.3;
+        s.lens.focal_length_mm = 200.0;
+        var shot: W3aRig.Shot = undefined;
+        const h_null = try rig.shoot(&s, 0.0, &shot);
+        const bare = try seam(&shot);
+        s.stage.glass_depth_mm = 0.0;
+        var zero: W3aRig.Shot = undefined;
+        const h_zero = try rig.shoot(&s, 0.0, &zero);
+        try std.testing.expectEqualSlices(u8, &shot, &zero);
+        try std.testing.expectEqualSlices(u8, &h_null, &h_zero);
+
+        // The seam lies under the glass point where the bent ray leaves towards the camera.
+        const view_angle: f64 = @as(f64, deg) * (std.math.pi / 180.0);
+        const px_per_m = 0.5 * @as(f64, W3aRig.H) / (0.06 * 2.0);
+        for ([_]f32{ 6.0, 14.0 }) |mm| {
+            s.stage.glass_depth_mm = mm;
+            const h_glass = try rig.shoot(&s, 0.0, &shot);
+            try std.testing.expect(!std.mem.eql(u8, &h_null, &h_glass));
+            const inside = std.math.asin(@sin(view_angle) / 1.5);
+            const want = @as(f64, mm) * 0.001 * @tan(inside) * @cos(view_angle) * px_per_m;
+            const got = try seam(&shot) - bare;
+            try std.testing.expectApproxEqAbs(want, got, 0.12 + 0.05 * @abs(want));
+            if (deg != 0.0 and mm == 6.0) try std.testing.expect(@abs(got) > 1.3);
+        }
+    }
+}
+
+/// `.cube` text of `n^3` entries, each computed from its grid position in `0..1`.
+fn w3eCube(a: std.mem.Allocator, n: u32, header: []const u8, comptime f: fn ([3]f32) [3]f32) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.print("# made by a test\nTITLE \"w3e\"\n{s}LUT_3D_SIZE {d}\n\n", .{ header, n });
+    for (0..n) |b| for (0..n) |g| for (0..n) |r| {
+        var p: [3]f32 = undefined;
+        for (&p, [_]usize{ r, g, b }) |*v, i| v.* = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n - 1));
+        const c = f(p);
+        try out.writer.print("{d:.6} {d:.6} {d:.6}\r\n", .{ c[0], c[1], c[2] });
+    };
+    return out.toOwnedSlice();
+}
+
+fn w3eSwap(p: [3]f32) [3]f32 {
+    return .{ p[2], p[0], p[1] };
+}
+
+fn w3eWarm(p: [3]f32) [3]f32 {
+    return .{ 0.2 + 0.8 * p[0], p[1], 0.5 * p[2] };
+}
+
+test "Wave 3E: the .cube parser reads domains and order, and rejects everything malformed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]u32{ 2, 4, 65 }) |n| {
+        const cube = try lut_mod.parse(a, try w3eCube(a, n, "DOMAIN_MIN -0.5 0 0.25\nDOMAIN_MAX 1.5 2 1e0\n", w3eSwap));
+        try std.testing.expectEqual(n, cube.size);
+        try std.testing.expectEqual([3]f32{ -0.5, 0.0, 0.25 }, cube.domain_min);
+        try std.testing.expectEqual([3]f32{ 1.5, 2.0, 1.0 }, cube.domain_max);
+        // Red varies fastest, and it was swapped into green.
+        try std.testing.expectApproxEqAbs(1.0 / @as(f32, @floatFromInt(n - 1)), cube.rgb[1][1], 1e-5);
+        try std.testing.expectEqual([3]f32{ 0.0, 0.0, 1.0 }, cube.rgb[n * (n - 1)]);
+        try std.testing.expectEqual([3]f32{ 1.0, 0.0, 0.0 }, cube.rgb[n * n * (n - 1)]);
+    }
+    const plain = try lut_mod.parse(a, try std.mem.concat(a, u8, &.{ "\xEF\xBB\xBF", try w3eCube(a, 2, "", w3eSwap) }));
+    try std.testing.expectEqual([3]f32{ 0.0, 0.0, 0.0 }, plain.domain_min);
+    try std.testing.expectEqual([3]f32{ 1.0, 1.0, 1.0 }, plain.domain_max);
+    const resolve = try lut_mod.parse(a, try w3eCube(a, 2, "LUT_3D_INPUT_RANGE 0.0 2.0\n", w3eSwap));
+    try std.testing.expectEqual([3]f32{ 2.0, 2.0, 2.0 }, resolve.domain_max);
+
+    const row = "0 0 0\n";
+    const seven = row ++ row ++ row ++ row ++ row ++ row ++ row;
+    const eight = seven ++ row;
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.MissingLutSize, "" },
+        .{ error.MissingLutSize, "TITLE \"x\"\n" },
+        .{ error.MissingLutSize, eight },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE\n" ++ eight },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE 1\n" ++ row },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE 66\n" ++ row },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE -2\n" ++ eight },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE 2 2\n" ++ eight },
+        .{ error.InvalidLutSize, "LUT_3D_SIZE 99999999999\n" },
+        .{ error.LutEntryCountMismatch, "LUT_3D_SIZE 2\n" ++ seven },
+        .{ error.LutEntryCountMismatch, "LUT_3D_SIZE 2\n" ++ eight ++ row },
+        .{ error.InvalidLutLine, "LUT_3D_SIZE 2\n" ++ seven ++ "0 0\n" },
+        .{ error.InvalidLutLine, "LUT_3D_SIZE 2\n" ++ seven ++ "0 0 0 0\n" },
+        .{ error.InvalidLutLine, "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n" ++ eight },
+        .{ error.InvalidLutLine, "LUT_3D_SIZE 2\n" ++ eight ++ "DOMAIN_MAX 2 2 2\n" },
+        .{ error.InvalidLutLine, "GAMMA 2.2\nLUT_3D_SIZE 2\n" ++ eight },
+        .{ error.InvalidLutLine, "LUT_3D_SIZE 2\nnan 0 0\n" ++ seven },
+        .{ error.InvalidLutNumber, "LUT_3D_SIZE 2\n" ++ seven ++ "0 0 0x1\n" },
+        .{ error.InvalidLutNumber, "LUT_3D_SIZE 2\n" ++ seven ++ "0 1_0 0\n" },
+        .{ error.InvalidLutNumber, "LUT_3D_SIZE 2\n" ++ seven ++ "0 0 zero\n" },
+        .{ error.NonFiniteLutValue, "LUT_3D_SIZE 2\n" ++ seven ++ "0 nan 0\n" },
+        .{ error.NonFiniteLutValue, "LUT_3D_SIZE 2\n" ++ seven ++ "0 -inf 0\n" },
+        .{ error.NonFiniteLutValue, "LUT_3D_SIZE 2\n" ++ seven ++ "0 1e999 0\n" },
+        .{ error.InvalidLutDomain, "LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\n" ++ eight },
+        .{ error.Unsupported1dLut, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n" },
+    }) |case| {
+        // `testing.allocator` also proves that a failed parse frees its table.
+        try std.testing.expectError(case[0], lut_mod.parse(std.testing.allocator, case[1]));
+    }
+
+    // Nothing outside the project is ever opened.
+    var s = stage_mod.makePreset("lut", .macro_reveal);
+    for ([_][]const u8{ "", "/etc/look.cube", "../look.cube", "luts/../../look.cube", "C:\\look.cube", "luts\\look.cube" }) |bad| {
+        s.film.lut_path = bad;
+        try std.testing.expectError(error.InvalidLutPath, s.validate());
+        try std.testing.expectError(error.InvalidLutPath, lut_mod.readProjectFile(a, ".", bad));
+    }
+    var proj = try TestProject.init(null);
+    defer proj.deinit();
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "real.cube", .data = try w3eCube(a, 2, "", w3eSwap) });
+    _ = try lut_mod.parse(a, try lut_mod.readProjectFile(a, proj.dir_path, "real.cube"));
+    try proj.tmp.dir.symLink(std.testing.io, "real.cube", "link.cube", .{});
+    try std.testing.expectError(error.SymlinkNotAllowed, lut_mod.readProjectFile(a, proj.dir_path, "link.cube"));
+    try std.testing.expectError(error.FileNotFound, lut_mod.readProjectFile(a, proj.dir_path, "missing.cube"));
+}
+
+test "Wave 3E: a film LUT grades the scene by its strength and leaves screen plates alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("scene.png", .{ 200, 100, 40, 255 }, .{ 30, 90, 220, 255 });
+    try rig.png("plate.png", .{ 240, 180, 60, 255 }, .{ 240, 180, 60, 255 });
+    const dir = rig.proj.tmp.dir;
+    try dir.writeFile(std.testing.io, .{ .sub_path = "swap.cube", .data = try w3eCube(a, 2, "", w3eSwap) });
+    try dir.writeFile(std.testing.io, .{ .sub_path = "warm.cube", .data = try w3eCube(a, 17, "", w3eWarm) });
+    // Grid positions 0..1 now stand for inputs 0..2.
+    try dir.writeFile(std.testing.io, .{ .sub_path = "wide.cube", .data = try w3eCube(a, 3, "DOMAIN_MAX 2 2 2\n", w3eSwap) });
+
+    const st_scene = [_]stage_mod.UiState{.{ .id = "s", .t_sec = 0.0, .source = "frames/scene.png" }};
+    const st_plate = [_]stage_mod.UiState{.{ .id = "p", .t_sec = 0.0, .source = "frames/plate.png" }};
+    const objs = [_]stage_mod.StageObject{
+        .{ .id = "scene", .plane_width_m = 1.4, .states = &st_scene },
+        .{ .id = "title", .space = "screen", .plane_width_m = 0.25, .pose = .{ .position = .{ 0.0, 0.5, 0.0 } }, .states = &st_plate },
+    };
+    var s = flatTestStage("lut", &FLAT_TEST_CAMERA);
+    s.objects = &objs;
+
+    var bare: W3aRig.Shot = undefined;
+    var shot: W3aRig.Shot = undefined;
+    _ = try rig.shoot(&s, 0.0, &bare);
+    s.film.lut_path = "swap.cube";
+    s.film.lut_strength = 0.0;
+    _ = try rig.shoot(&s, 0.0, &shot);
+    try std.testing.expectEqualSlices(u8, &bare, &shot);
+    try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), rig.pipeline.comp_lut_prog);
+
+    const Look = struct { path: []const u8, strength: ?f32, grade: *const fn ([3]f32) [3]f32 };
+    for ([_]Look{
+        .{ .path = "swap.cube", .strength = 1.0, .grade = w3eSwap },
+        .{ .path = "swap.cube", .strength = null, .grade = w3eSwap },
+        .{ .path = "swap.cube", .strength = 0.4, .grade = w3eSwap },
+        .{ .path = "warm.cube", .strength = 1.0, .grade = w3eWarm },
+        .{ .path = "wide.cube", .strength = 1.0, .grade = struct {
+            fn f(p: [3]f32) [3]f32 {
+                return .{ 0.5 * p[2], 0.5 * p[0], 0.5 * p[1] };
+            }
+        }.f },
+    }) |look| {
+        s.film.lut_path = look.path;
+        s.film.lut_strength = look.strength;
+        _ = try rig.shoot(&s, 0.0, &shot);
+        var graded: usize = 0;
+        for (0..W3aRig.W * W3aRig.H) |i| {
+            const x = i % W3aRig.W;
+            const y = i / W3aRig.W;
+            const before = bare[i * 4 ..][0..4];
+            const after = shot[i * 4 ..][0..4];
+            // The title covers 80 x 45 px around (160, 135).
+            if (x >= 120 and x < 200 and y >= 113 and y < 157) {
+                try std.testing.expectEqualSlices(u8, before, after);
+                continue;
+            }
+            if (x >= 119 and x <= 200 and y >= 111 and y <= 158) continue; // its antialiased rim
+            var in: [3]f32 = undefined;
+            for (&in, before[0..3]) |*v, b| v.* = @as(f32, @floatFromInt(b)) / 255.0;
+            const out = look.grade(in);
+            const k = look.strength orelse 1.0;
+            for (0..3) |c| {
+                const want = 255.0 * (in[c] + (out[c] - in[c]) * k);
+                try std.testing.expectApproxEqAbs(want, @as(f32, @floatFromInt(after[c])), 1.6);
+            }
+            graded += @intFromBool(before[0] > 20);
+        }
+        try std.testing.expect(graded > 20000);
+    }
+
+    // Only the finished-frame digest follows the LUT's content and strength: Passes 1-3 come before
+    // the grade, so held frames reuse them. At strength 0 the content doesn't matter either.
+    var media = try video_source.SceneMediaSet.init(std.testing.allocator, rig.proj.dir_path, &s, rig.caps, false);
+    defer media.deinit(true);
+    const eval = timeline_mod.evaluateWithAspects(&s, 0.0, 0, media.planeAspect(), media.object_aspects);
+    var seen: [5]pipe_mod.FrameOpticalHashes = undefined;
+    for ([_]f32{ 1.0, 0.5, 0.0, 1.0, 0.0 }, &seen, 0..) |strength, *digest, i| {
+        s.film.lut_strength = strength;
+        if (i == 3) media.lut.?.sha256[0] ^= 1;
+        digest.* = rig.pipeline.computeSceneOpticalHashes(&s, &eval, &media, .film, W3aRig.quality, false);
+        try std.testing.expectEqualSlices(u8, &seen[0].pass13, &digest.pass13);
+        for (seen[0..i], 0..) |*prev, j| {
+            try std.testing.expectEqual(i == 4 and j == 2, std.mem.eql(u8, &prev.pass4, &digest.pass4));
+        }
+    }
+}
+
+test "Wave 3E: segment cache, manifest and live reload follow the LUT file, slab and bloom mode" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    const swap = try w3eCube(a, 2, "", w3eSwap);
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "look.cube", .data = swap });
+    var loaded = try stage_mod.loadFromFile(allocator, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.film.lut_path = "look.cube";
+    const opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "film.mp4" }),
+        .manifest_path = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "render-manifest.json" }),
+        .dof_taps = 4,
+        .use_cache = true,
+    };
+    try std.testing.expectEqual(@as(u64, 0), (try render_4k.renderVideo(allocator, &s, opts)).segments_cached);
+    try std.testing.expectEqual(@as(u64, 1), (try render_4k.renderVideo(allocator, &s, opts)).segments_cached);
+
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, try wave3cRead(a, opts.manifest_path.?), .{})).object;
+    const listed = for (root.get("assets").?.array.items) |asset| {
+        if (std.mem.eql(u8, asset.object.get("rel_path").?.string, "look.cube")) break asset.object;
+    } else return error.LutMissingFromManifest;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(swap, &digest, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), listed.get("sha256").?.string);
+
+    for (0..5) |change| {
+        switch (change) {
+            0 => try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "look.cube", .data = try w3eCube(a, 2, "", w3eWarm) }),
+            1 => s.film.lut_strength = 0.5,
+            2 => s.film.bloom_scale_mode = "physical",
+            3 => s.stage.thickness_mm = 12.0,
+            else => s.stage.glass_depth_mm = 3.0,
+        }
+        try std.testing.expectEqual(@as(u64, 0), (try render_4k.renderVideo(allocator, &s, opts)).segments_cached);
+    }
+
+    // Studio and MCP reload their media when this changes.
+    try stage_mod.saveAtomic(allocator, proj.stage_path, &s);
+    var session = try watcher_mod.StageSession.init(allocator, proj.dir_path);
+    defer session.deinit();
+    const before = session.sources_hash;
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "look.cube", .data = try w3eCube(a, 3, "", w3eWarm) });
+    try std.testing.expect(session.pollExternalReload());
+    try std.testing.expect(session.sources_hash != before);
+
+    // A broken LUT fails the export and leaves the last film alone.
+    const film = try wsrSha256File(opts.out_path);
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "look.cube", .data = "LUT_3D_SIZE 2\n0 0 0\n" });
+    try std.testing.expectError(error.LutEntryCountMismatch, render_4k.renderVideo(allocator, &s, opts));
+    try std.testing.expectEqualSlices(u8, &film, &try wsrSha256File(opts.out_path));
+}
+
+test "Wave 3E: new settings validate, round-trip, and change nothing while unset or at their defaults" {
+    const allocator = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    var s = stage_mod.makePreset("w3e", .macro_reveal);
+    const old = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(old);
+    for ([_][]const u8{ "thickness_mm", "glass_depth_mm", "bloom_scale_mode", "lut_path", "lut_strength" }) |key| {
+        try std.testing.expect(std.mem.find(u8, old, key) == null);
+    }
+
+    var objs = [_]stage_mod.StageObject{.{ .id = "o", .states = s.states }};
+    s.objects = &objs;
+    for ([_]struct { f32, anyerror, anyerror }{
+        .{ -0.1, error.InvalidThickness, error.InvalidGlassDepth },
+        .{ 50.1, error.InvalidThickness, error.InvalidGlassDepth },
+        .{ nan, error.NonFiniteParameter, error.NonFiniteParameter },
+    }) |case| {
+        inline for (.{ &s.stage, &objs[0] }) |owner| {
+            owner.thickness_mm = case[0];
+            try std.testing.expectError(case[1], s.validate());
+            owner.thickness_mm = null;
+            owner.glass_depth_mm = case[0];
+            try std.testing.expectError(case[2], s.validate());
+            owner.glass_depth_mm = null;
+        }
+    }
+    s.film.bloom_scale_mode = "percent";
+    try std.testing.expectError(error.InvalidBloomScaleMode, s.validate());
+    s.film.bloom_scale_mode = "physical";
+    for ([_]f32{ -0.1, 1.1, nan }) |v| {
+        s.film.lut_strength = v;
+        try std.testing.expectError(if (std.math.isNan(v)) error.NonFiniteParameter else error.InvalidLutStrength, s.validate());
+    }
+
+    s.schema_version = stage_mod.SCHEMA_VERSION_V4;
+    s.stage.thickness_mm = 50.0;
+    s.stage.glass_depth_mm = 15.0;
+    s.film.lut_path = "luts/look.cube";
+    s.film.lut_strength = 0.5;
+    objs[0].thickness_mm = 0.0;
+    objs[0].glass_depth_mm = 2.5;
+    const first = try stage_mod.serializeAlloc(allocator, &s);
+    defer allocator.free(first);
+    var loaded = try stage_mod.loadFromSlice(allocator, first);
+    defer loaded.deinit();
+    const second = try stage_mod.serializeAlloc(allocator, loaded.stage());
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expect(std.mem.find(u8, first, "\"bloom_scale_mode\": \"physical\"") != null);
+    // An object's own 0 turns the stage default off.
+    try std.testing.expectEqual(@as(f32, 0.0), objs[0].effectiveThicknessMm(s.stage, s.surface));
+    try std.testing.expectEqual(@as(f32, 2.5), objs[0].effectiveGlassDepthMm(s.stage, s.surface));
+
+    // Spelled-out defaults draw the same bytes with the same programs as a stage without the fields.
+    var rig = try W3aRig.init();
+    defer rig.deinit();
+    try rig.png("ui.png", .{ 250, 240, 230, 255 }, .{ 20, 60, 120, 255 });
+    const states = [_]stage_mod.UiState{.{ .id = "u", .t_sec = 0.0, .source = "frames/ui.png" }};
+    objs[0] = .{ .id = "o", .states = &states };
+    for ([_]bool{ false, true }) |multi| {
+        var look = stage_mod.makePreset("default-look", .hero_tilt);
+        look.schema_version = stage_mod.SCHEMA_VERSION_V4;
+        look.states = &states;
+        look.cues = &.{};
+        if (multi) look.objects = &objs;
+        var unset: W3aRig.Shot = undefined;
+        var spelled: W3aRig.Shot = undefined;
+        const h_unset = try rig.shoot(&look, 0.5, &unset);
+        look.stage.thickness_mm = 0.0;
+        look.stage.glass_depth_mm = 0.0;
+        look.film.bloom_scale_mode = "texel";
+        look.film.lut_strength = 1.0;
+        const h_spelled = try rig.shoot(&look, 0.5, &spelled);
+        try std.testing.expectEqualSlices(u8, &unset, &spelled);
+        try std.testing.expectEqualSlices(u8, &h_unset, &h_spelled);
+    }
+    try std.testing.expect(rig.onlyPlainPrograms());
+    try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), rig.pipeline.win_slab_prog);
+    try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), rig.pipeline.comp_lut_prog);
+    try std.testing.expectEqual(@as(gl_mod.c.GLuint, 0), rig.pipeline.facet_vbo);
+    for (rig.pipeline.bloom_x_fbo) |level| try std.testing.expectEqual([2]gl_mod.c.GLuint{ 0, 0 }, level);
+}

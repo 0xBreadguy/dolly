@@ -438,8 +438,15 @@ const SceneFileHashes = struct {
     legacy_states: [][32]u8 = &.{},
     legacy_mask: ?[32]u8 = null,
     objects: []ObjectFileHashes = &.{},
+    lut: ?[32]u8 = null,
 
     fn compute(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, s: *const stage_mod.Stage) !SceneFileHashes {
+        var lut_h: ?[32]u8 = null;
+        if (s.film.lut_path) |rel| {
+            const full = try std.Io.Dir.path.join(allocator, &.{ project_dir, rel });
+            defer allocator.free(full);
+            lut_h = try hashFileSha256(io, full);
+        }
         if (s.objects) |objs| {
             var arr = try allocator.alloc(ObjectFileHashes, objs.len);
             var built: usize = 0;
@@ -464,7 +471,7 @@ const SceneFileHashes = struct {
                 arr[oi] = .{ .states = st_hashes, .mask = mask_h };
                 built += 1;
             }
-            return .{ .objects = arr };
+            return .{ .objects = arr, .lut = lut_h };
         }
 
         const st_hashes = try allocator.alloc([32]u8, s.states.len);
@@ -480,10 +487,11 @@ const SceneFileHashes = struct {
             defer allocator.free(full_m);
             mask_h = try hashFileSha256(io, full_m);
         }
-        return .{ .legacy_states = st_hashes, .legacy_mask = mask_h };
+        return .{ .legacy_states = st_hashes, .legacy_mask = mask_h, .lut = lut_h };
     }
 
     fn eql(self: *const SceneFileHashes, other: *const SceneFileHashes) bool {
+        if (!std.meta.eql(self.lut, other.lut)) return false;
         if (self.legacy_states.len != other.legacy_states.len) return false;
         for (self.legacy_states, other.legacy_states) |a, b| {
             if (!std.mem.eql(u8, &a, &b)) return false;
@@ -1627,8 +1635,12 @@ fn computeSegmentCacheKey(
     seg_end: u64,
 ) ![32]u8 {
     var h = CacheHasher.init();
-    h.putStr("dolly-seg-cache-v11"); // v11: contact shadows, multi-softbox rig, screen bounce
+    h.putStr("dolly-seg-cache-v12"); // v12: physical bloom, slab edges, cover glass, film LUT
     h.putBytes(&pipe_mod.stageLightingDigest(s));
+    h.putBytes(&pipe_mod.stageOpticsDigest(s));
+    h.putF32(s.film.effectiveLutStrength());
+    h.putBool(scene_file_hashes.lut != null);
+    if (scene_file_hashes.lut) |*lh| h.putBytes(lh);
     h.putStr(audio_loud.DETERMINISM_EPOCH);
 
     // GPU/driver environment fingerprint so a shared cache never mixes incompatible renderers/anisotropy.
@@ -2172,6 +2184,7 @@ pub fn assetReferences(a: std.mem.Allocator, s: *const stage_mod.Stage) ![]const
     var refs: std.ArrayList([]const u8) = .empty;
     for (s.states) |st| try refs.append(a, st.source);
     if (s.surface.mask) |m| try refs.append(a, m);
+    if (s.film.lut_path) |p| try refs.append(a, p);
     if (s.objects) |objects| for (objects) |obj| {
         for (obj.states) |st| try refs.append(a, st.source);
         if (obj.mask) |m| try refs.append(a, m);

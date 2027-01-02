@@ -1825,6 +1825,10 @@ fn mediaAspect(arena: Allocator, path: []const u8) ?f32 {
     return if (video_source.isVideoPath(path)) video_source.probeVideoAspect(arena, path) else timeline_mod.readPngAspect(path);
 }
 
+fn baseKeyId(id: []const u8) []const u8 {
+    return if (std.mem.find(u8, id, WAS_MARK)) |cut| id[0..cut] else id;
+}
+
 fn filesByteEqual(path_a: []const u8, path_b: []const u8) !bool {
     const io = safe_fs.defaultIo();
     const cwd = std.Io.Dir.cwd();
@@ -2054,14 +2058,16 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
             if (prior) |oi| {
                 const old_obj = s.objects.?[oi];
                 const old = old_obj.states;
+                const old_base = if (old.len == 1) std.Io.Dir.path.basename(old[0].source) else "";
                 const manifest_owns = if (prev_manifest) |pm| blk_mo: {
+                    if (!std.mem.eql(u8, pm.clip_id, m.clip_id)) break :blk_mo false;
                     for (pm.layers) |ply| {
-                        if (std.mem.eql(u8, ply.id, ly.id)) break :blk_mo true;
+                        if (std.mem.eql(u8, ply.id, ly.id) and std.mem.eql(u8, ply.file, old_base)) break :blk_mo true;
                     }
                     break :blk_mo false;
                 } else false;
                 const has_bundle_start = for (old_obj.keyframes) |okf| {
-                    if (std.mem.eql(u8, okf.id, "bundle.start")) break true;
+                    if (std.mem.eql(u8, baseKeyId(okf.id), "bundle.start")) break true;
                 } else false;
                 if (old_clip == null or (!manifest_owns and !has_bundle_start) or
                     old.len != 1 or !std.mem.eql(u8, std.Io.Dir.path.dirname(old[0].source) orelse "", "frames") or
@@ -2102,23 +2108,27 @@ fn prepareImport(arena: Allocator, opts: ImportOptions, existing: ?*const Stage,
             if (prior) |oi| objects.items[oi] = obj else try objects.append(arena, obj);
         }
         // Recompute `bundle.end` for every existing bundle-owned layer so appending a later clip
-        // hides earlier clips' layers when the page switches past them.
+        // hides earlier clips' layers when the page switches past them (even if `direct` renamed
+        // `bundle.start`/`bundle.end` with `@was:` during an earlier scripted compile).
         const page_slot = page_idx orelse 0;
         for (objects.items, 0..) |*obj, oi| {
             if (oi == page_slot) continue;
             const start_kf = for (obj.keyframes) |okf| {
-                if (std.mem.eql(u8, okf.id, "bundle.start")) break okf;
+                if (std.mem.eql(u8, baseKeyId(okf.id), "bundle.start")) break okf;
             } else continue;
             const obj_next_cut = for (states.items) |st| {
                 if (st.t_sec > start_kf.t_sec) break st.t_sec;
             } else null;
             var rebuilt: std.ArrayList(stage_mod.ObjectKeyframe) = .empty;
             for (obj.keyframes) |okf| {
-                if (std.mem.eql(u8, okf.id, "bundle.end")) continue;
+                if (std.mem.eql(u8, baseKeyId(okf.id), "bundle.end")) continue;
+                if (obj_next_cut) |cut_t| {
+                    if (std.mem.startsWith(u8, okf.id, OWNED_PREFIX) and okf.t_sec >= cut_t) continue;
+                }
                 try rebuilt.append(arena, okf);
             }
             if (obj_next_cut) |cut_t| {
-                var end_pose = start_kf.pose;
+                var end_pose = obj.pose;
                 end_pose.opacity = 0;
                 try rebuilt.append(arena, .{ .id = "bundle.end", .t_sec = cut_t, .easing = "hold", .pose = end_pose });
                 std.mem.sort(stage_mod.ObjectKeyframe, rebuilt.items, {}, struct {

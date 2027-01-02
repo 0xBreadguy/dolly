@@ -17506,4 +17506,22 @@ test "Review R2: direct bundle allows idempotent retry and hides earlier layers 
     const panel = &loaded.stage().objects.?[panel_idx];
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), timeline_mod.evaluateObject(panel, 0.5).opacity, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), timeline_mod.evaluateObject(panel, 1.0).opacity, 1e-5);
+
+    // Scripted lift starting at frame 0 (renames `bundle.start@was:...`) + append B + repeat B must hide
+    // panel at B's start and never collide with DuplicateKeyframeId.
+    const lift_script = try std.Io.Dir.path.join(a, &.{ proj.dir_path, "lift.json" });
+    defer a.free(lift_script);
+    try stage_mod.writeBytesAtomic(lift_script,
+        \\{"shots":[{"id":"s0","at":0.0,"subject":"page","objects":[{"id":"panel","z_m":0.15,"duration_frames":18}]}]}
+    );
+    var ra_s = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_a, .bundle_at_sec = 0.0, .script_path = lift_script });
+    defer ra_s.deinit();
+    var rb_s1 = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_b, .bundle_at_sec = 1.0, .script_path = lift_script });
+    defer rb_s1.deinit();
+    var rb_s2 = try direct_mod.runDirect(a, .{ .project_dir = proj.dir_path, .bundle_dir = bun_b, .bundle_at_sec = 1.5, .script_path = lift_script });
+    defer rb_s2.deinit();
+    var loaded2 = try stage_mod.loadFromFile(a, sp);
+    defer loaded2.deinit();
+    const panel2 = &loaded2.stage().objects.?[loaded2.stage().findObjectIndex("panel").?];
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), timeline_mod.evaluateObject(panel2, 1.5).opacity, 1e-5);
 }

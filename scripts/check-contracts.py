@@ -5,7 +5,7 @@ Checks enforced:
   1. build.zig.zon pins Kiln via git URL + hash (never a local `.path` override).
   2. No hardcoded personal home paths (`/home/<user>/`, `/Users/<user>/`) or tracked secrets/DBs.
   3. Required license & third-party notice files exist and match Kiln v1.2.0 packaging.
-  4. Single-source version parity across build.zig.zon, Homebrew formula, and AUR PKGBUILD/.SRCINFO.
+  4. Single-source version parity across build.zig.zon, Homebrew, AUR, and GitHub Action defaults.
   5. Every dotted set_param name documented in skills/dolly/SKILL.md exists in PARAM_SPECS.
   6. Schema-to-Zig-to-MCP enum parity for EasingKind, HitVoice, and TransitionKind.
 
@@ -151,6 +151,15 @@ def run_contracts() -> int:
 
     # 2. Version parity across checked-in packaging manifests
     if version:
+        tag = f"v{version}"
+        for filename, pattern in (
+            ("action.yml", r"""^  version:\n(?:    .*\n)*?    default: +['"]?([^'"\s]+)['"]? *$"""),
+            ("packaging/scripts/run-action.sh", r'^ *INPUT_VERSION="\$\{INPUT_VERSION:-([^}]+)\}" *$'),
+        ):
+            match = re.search(pattern, (REPO_ROOT / filename).read_text("utf-8"), re.MULTILINE)
+            if not match or match.group(1) != tag:
+                actual = match.group(1) if match else "missing"
+                errors.append(f"{filename} version default ({actual}) != build.zig.zon tag ({tag})")
         formula_path = REPO_ROOT / "packaging/homebrew/dolly.rb"
         if formula_path.exists():
             fm = re.search(r'^\s*version\s+"([^"]+)"', formula_path.read_text("utf-8"), re.MULTILINE)

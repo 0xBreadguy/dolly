@@ -49,7 +49,7 @@ validate_inputs() {
       ;;
   esac
 
-  if [[ ! "$INPUT_TAPS" =~ ^[0-9]+$ ]] || (( INPUT_TAPS < 1 || INPUT_TAPS > 256 )); then
+  if [[ ! "$INPUT_TAPS" =~ ^[1-9][0-9]*$ || ${#INPUT_TAPS} -gt 3 ]] || (( INPUT_TAPS > 256 )); then
     die "input 'taps' must be an integer between 1 and 256, got '${INPUT_TAPS}'."
   fi
 
@@ -322,11 +322,34 @@ emit_outputs() {
   write_github_output "artifact-paths" "$artifact_list"
 }
 
+check_diagnostic_path() {
+  local dest="$1"
+  if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+    die "unsafe diagnostic destination: '${dest}'."
+  fi
+  if [[ "$dest" -ef "$INPUT_PROJECT/stage.json" || ( -n "$INPUT_DELIVER_SPEC" && "$dest" -ef "$INPUT_DELIVER_SPEC" ) ]]; then
+    die "diagnostic destination collides with a project input: '${dest}'."
+  fi
+}
+
+publish_diagnostic() {
+  local dest="$1"
+  local staged="$WORK_DIR/${dest##*/}"
+  if [[ ! -s "$staged" ]]; then
+    emit_outputs
+    die "Dolly produced no diagnostic JSON for '${dest}'."
+  fi
+  check_diagnostic_path "$dest"
+  mv -f -- "$staged" "$dest"
+}
+
 collect_deliver_outputs() {
   local deliver_json="$1"
   command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect deliver.json outputs."
   python3 - "$deliver_json" <<'PY'
 import json, os, sys
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as fh:
@@ -340,21 +363,45 @@ if not targets:
     sys.exit("deliver.json reported zero targets")
 
 seen = set()
-for t in targets:
-    if not t.get("ok"):
-        sys.exit(f"deliver target {t.get('id')!r} failed: {t.get('error')}")
-    out_path = t.get("out_path")
-    if not out_path or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-        sys.exit(f"deliver target {t.get('id')!r} output missing or empty: {out_path!r}")
-    for key in ("out_path", "manifest_path", "poster_out", "report_path"):
-        val = t.get(key)
-        if not val:
+
+def collect(path):
+    if any(c in path for c in "\r\n*?[]") or path.startswith("!"):
+        sys.exit(f"unsafe artifact path: {path!r}")
+    if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        sys.exit(f"deliver artifact missing, empty or linked: {path!r}")
+    if path not in seen:
+        seen.add(path)
+        print(path)
+
+def collect_audio(sidecar):
+    with sidecar.open(encoding="utf-8") as fh:
+        timeline = json.load(fh)
+    audio_dir = sidecar.with_suffix(".audio")
+    for track in timeline["tracks"]["children"]:
+        if track["kind"] != "Audio":
             continue
-        if not os.path.isfile(val) or os.path.getsize(val) == 0:
-            sys.exit(f"deliver target {t.get('id')!r} {key} missing or empty: {val!r}")
-        if val not in seen:
-            seen.add(val)
-            print(val)
+        for clip in track["children"]:
+            url = urlsplit(clip["media_reference"]["target_url"])
+            rel = Path(unquote(url.path, errors="strict"))
+            wav = sidecar.parent / rel
+            # Only the sibling bounce belongs in the artifact. Preserve its
+            # directory layout so the timeline opens after download.
+            if (url.scheme or url.netloc or url.query or url.fragment or rel.is_absolute()
+                    or ".." in rel.parts or wav.suffix != ".wav"
+                    or wav.parent not in (audio_dir, audio_dir / "stems")
+                    or audio_dir.is_symlink() or wav.parent.is_symlink()):
+                sys.exit(f"unsafe OTIO audio reference: {rel!s}")
+            collect(str(wav))
+
+for t in targets:
+    if not t.get("ok") or not t.get("out_path"):
+        sys.exit(f"deliver target {t.get('id')!r} failed: {t.get('error')}")
+    for key in ("out_path", "manifest_path", "poster_out", "report_path", "otio_path"):
+        val = t.get(key)
+        if val:
+            collect(val)
+            if key == "otio_path":
+                collect_audio(Path(val))
 PY
 }
 
@@ -398,8 +445,8 @@ main() {
 
   validate_inputs
 
-  WORK_DIR="$(mktemp -d)"
-  trap 'rm -rf "$WORK_DIR"' EXIT
+  INSTALL_DIR="$(mktemp -d)"
+  trap 'rm -rf -- "$INSTALL_DIR"' EXIT
 
   ensure_linux_runtime_deps
 
@@ -408,7 +455,7 @@ main() {
     [[ -x "$INPUT_DOLLY_BIN" ]] || die "dolly-bin is not an executable file: '${INPUT_DOLLY_BIN}'."
     dolly_bin="$INPUT_DOLLY_BIN"
   else
-    dolly_bin="$(download_and_verify_dolly "$WORK_DIR")"
+    dolly_bin="$(download_and_verify_dolly "$INSTALL_DIR")"
   fi
 
   local version_line
@@ -440,23 +487,32 @@ main() {
 
   local out_dir
   out_dir="$(dirname "$out_path")"
-  mkdir -p "$out_dir"
+  mkdir -p -- "$out_dir"
+
+  [[ ! -L "$out_dir" ]] || die "refusing symlink output directory: '${out_dir}'."
+  check_diagnostic_path "$out_dir/doctor.json"
+  check_diagnostic_path "$out_dir/validate.json"
+  if [[ -n "$INPUT_DELIVER_SPEC" ]]; then
+    check_diagnostic_path "$out_dir/deliver.json"
+  fi
+
+  # Keep staged JSON on the destination filesystem for atomic rename.
+  WORK_DIR="$(mktemp -d "${out_dir}/.dolly-action.XXXXXXXX")"
+  trap 'rm -rf -- "$INSTALL_DIR" "$WORK_DIR"' EXIT
 
   # 1. Environment readiness check
   local doctor_json="${out_dir}/doctor.json"
   log "Running dolly doctor --json -> ${doctor_json}"
   local doctor_rc=0
-  "$dolly_bin" doctor --json > "$doctor_json" || doctor_rc=$?
-  if [[ -s "$doctor_json" ]]; then
-    OUT_DOCTOR_JSON_PATH="$doctor_json"
-    ARTIFACT_PATHS+=("$doctor_json")
-  fi
+  "$dolly_bin" doctor --json > "$WORK_DIR/doctor.json" || doctor_rc=$?
+  publish_diagnostic "$doctor_json"
+  OUT_DOCTOR_JSON_PATH="$doctor_json"
+  ARTIFACT_PATHS+=("$doctor_json")
   if [[ "$doctor_rc" -ne 0 ]]; then
     [[ -f "$doctor_json" ]] && cat "$doctor_json" >&2
     emit_outputs
     die "dolly doctor failed (exit ${doctor_rc})."
   fi
-  require_nonempty_file "doctor.json" "$doctor_json"
 
   # 2. Project validation (fail closed before rendering)
   local validate_json="${out_dir}/validate.json"
@@ -466,34 +522,30 @@ main() {
   fi
   log "Running dolly ${validate_args[*]} -> ${validate_json}"
   local validate_rc=0
-  "$dolly_bin" "${validate_args[@]}" > "$validate_json" || validate_rc=$?
-  if [[ -s "$validate_json" ]]; then
-    OUT_VALIDATE_JSON_PATH="$validate_json"
-    ARTIFACT_PATHS+=("$validate_json")
-  fi
+  "$dolly_bin" "${validate_args[@]}" > "$WORK_DIR/validate.json" || validate_rc=$?
+  publish_diagnostic "$validate_json"
+  OUT_VALIDATE_JSON_PATH="$validate_json"
+  ARTIFACT_PATHS+=("$validate_json")
   if [[ "$validate_rc" -ne 0 ]]; then
     [[ -f "$validate_json" ]] && cat "$validate_json" >&2
     emit_outputs
     die "dolly validate failed (exit ${validate_rc}); aborting before render."
   fi
-  require_nonempty_file "validate.json" "$validate_json"
 
   # 3. Render or Deliver
   if [[ -n "$INPUT_DELIVER_SPEC" ]]; then
     local deliver_json="${out_dir}/deliver.json"
     log "Running dolly deliver (spec=${INPUT_DELIVER_SPEC}) -> ${deliver_json}"
     local deliver_rc=0
-    "$dolly_bin" deliver "$INPUT_PROJECT" --spec "$INPUT_DELIVER_SPEC" --json > "$deliver_json" || deliver_rc=$?
-    if [[ -s "$deliver_json" ]]; then
-      OUT_DELIVER_JSON_PATH="$deliver_json"
-      ARTIFACT_PATHS+=("$deliver_json")
-    fi
+    "$dolly_bin" deliver "$INPUT_PROJECT" --spec "$INPUT_DELIVER_SPEC" --json > "$WORK_DIR/deliver.json" || deliver_rc=$?
+    publish_diagnostic "$deliver_json"
+    OUT_DELIVER_JSON_PATH="$deliver_json"
+    ARTIFACT_PATHS+=("$deliver_json")
     if [[ "$deliver_rc" -ne 0 ]]; then
       [[ -f "$deliver_json" ]] && cat "$deliver_json" >&2
       emit_outputs
       die "dolly deliver failed (exit ${deliver_rc})."
     fi
-    require_nonempty_file "deliver.json" "$deliver_json"
 
     local deliver_files
     deliver_files="$(collect_deliver_outputs "$deliver_json")" || {

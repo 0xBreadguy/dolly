@@ -17564,7 +17564,7 @@ test "OTIO: full timeline schemas, marker colors and frame numbers are determini
         .meta = .{ .name = "Film \"A\"", .seed = 99 },
         .cues = &.{
             .{ .id = "cut", .kind = "state_cut", .t_sec = 0, .label = "First frame" },
-            .{ .id = "kick", .kind = "audio_hit", .t_sec = 0.25 },
+            .{ .id = "kick", .kind = "audio_beat", .t_sec = 0.25 },
             .{ .id = "move", .kind = "camera_hit", .t_sec = 0.5 },
             .{ .id = "focus", .kind = "focus_lock", .t_sec = 1 },
             .{ .id = "note", .kind = "marker", .t_sec = 2 },
@@ -17614,7 +17614,7 @@ test "OTIO: full timeline schemas, marker colors and frame numbers are determini
             try otioExpectString(data, "kind", cue.kind);
             try std.testing.expectEqual(cue.t_sec, try jsonFloat(data.object.get("t_sec").?));
         }
-        try otioExpectString(markers[1], "comment", "id=kick kind=audio_hit");
+        try otioExpectString(markers[1], "comment", "id=kick kind=audio_beat");
     }
 }
 
@@ -17623,7 +17623,7 @@ test "OTIO: subrange offsets full-length audio only and clips cue times before r
     const s = stage_mod.Stage{ .cues = &.{
         .{ .id = "before", .kind = "marker", .t_sec = 0.999 },
         .{ .id = "first", .kind = "marker", .t_sec = 1 },
-        .{ .id = "pulse", .kind = "audio_hit", .t_sec = 1.51 },
+        .{ .id = "pulse", .kind = "audio_beat", .t_sec = 1.51 },
         .{ .id = "last", .kind = "camera_hit", .t_sec = 2.999 },
         .{ .id = "end", .kind = "marker", .t_sec = 3 },
     } };
@@ -17696,6 +17696,15 @@ test "OTIO: discovery chooses complete active stems or master, never both, and r
         .master_audio_path = try std.Io.Dir.path.join(scratch, &.{ out, "audio", "master.wav" }),
         .include_stems = true,
     };
+    var missing = opts;
+    missing.master_audio_path = null;
+    try std.testing.expectError(error.IncompleteStemSet, otio.exportOtio(a, proj.dir_path, &s, missing));
+    var invalid = s;
+    const bed = s.audio.?.stems.?[0];
+    invalid.audio.?.stems = &.{ bed, bed };
+    try std.testing.expectError(error.DuplicateStemId, otio.exportOtio(a, proj.dir_path, &invalid, opts));
+    invalid.audio.?.stems = &.{.{ .id = "_reverb", .source = bed.source }};
+    try std.testing.expectError(error.ReservedStemId, otio.exportOtio(a, proj.dir_path, &invalid, opts));
     const master = try otio.exportOtio(a, proj.dir_path, &s, opts);
     defer master.deinit(a);
     try std.testing.expectEqual(.master, master.audio_mode);
@@ -17720,18 +17729,19 @@ test "OTIO: discovery chooses complete active stems or master, never both, and r
     try std.testing.expectEqualStrings(sidecar, summary.out_path);
     try std.testing.expectEqualStrings("film.mp4", summary.video_url);
     try std.testing.expectEqual(.stems, summary.audio_mode);
-    try std.testing.expectEqual(2, summary.audio_tracks);
+    try std.testing.expectEqual(3, summary.audio_tracks);
     try std.testing.expectEqual(1, summary.marker_count);
     try std.testing.expectEqual(240, summary.frame_count);
     try std.testing.expectEqual(60, summary.fps);
     const bytes = try cwd.readFileAlloc(io, sidecar, scratch, .limited(65536));
     const root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
     const tracks = root.object.get("tracks").?.object.get("children").?.array.items;
-    try std.testing.expectEqual(3, tracks.len);
+    try std.testing.expectEqual(4, tracks.len);
+    try std.testing.expect(root.object.get("metadata").?.object.get("dolly").?.object.get("stems_pre_master").?.bool);
+    _ = try otioClip(tracks[3], "Audio", "A3 — Reverb Return", "audio/stems/_reverb.wav");
     _ = try otioClip(tracks[1], "Audio", "A1 — bed", "audio/stems/bed.wav");
     _ = try otioClip(tracks[2], "Audio", "A2 — hit", "audio/stems/hit.wav");
     try std.testing.expect(std.mem.find(u8, bytes, "master.wav") == null);
-    opts.include_stems = false;
     opts.stems_dir = stems;
     const repeat = try otio.exportOtio(a, proj.dir_path, &s, opts);
     defer repeat.deinit(a);
@@ -19264,6 +19274,7 @@ test "v0.7 Wave 2C: incompatible HDR and OTIO options fail before creating outpu
     try std.testing.expectError(error.HdrTransparentUnsupported, render_4k.run(a, opts));
     opts.transparent = false;
     opts.still_frame = 0;
+    opts.hdr_transfer_override = .pq;
     try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.run(a, opts));
     opts.hdr_transfer_override = .sdr;
     opts.otio_path = film;
@@ -19302,6 +19313,101 @@ fn wave2cProbe(path: []const u8, trc: []const u8, prores: bool) !void {
         const fmt = stream.object.get("pix_fmt").?.string;
         try std.testing.expect(std.mem.eql(u8, fmt, "yuv444p10le") or std.mem.eql(u8, fmt, "yuv444p12le"));
     } else try otioExpectString(stream, "pix_fmt", "yuv420p10le");
+}
+
+test "v0.7 Wave 2C: HDR defaults to SDR for stills and PQ omits unmeasured MaxCLL" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.film.hdr_transfer = "hlg";
+    s.ensureV5();
+    const path = try proj.path(&.{"still.png"});
+    defer a.free(path);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = path, .still_sec = 0, .dof_taps = 4 };
+    const summary = try render_4k.renderStill(a, &s, opts);
+    try std.testing.expectEqual(.sdr, summary.hdr_transfer);
+    const png = try wave3cRead(a, path);
+    defer a.free(png);
+    opts.still_sec = null;
+    opts.still_frame = 0;
+    opts.hdr_transfer_override = .sdr;
+    _ = try render_4k.renderStill(a, &s, opts);
+    const explicit = try wave3cRead(a, path);
+    defer a.free(explicit);
+    try std.testing.expectEqualSlices(u8, png, explicit);
+    opts.hdr_transfer_override = .hlg;
+    try std.testing.expectError(error.HdrRequiresVideoCodec, render_4k.renderStill(a, &s, opts));
+
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(a);
+    try render_4k.appendFfmpegArgs(a, &args, .{
+        .codec = .hevc10,
+        .hdr_transfer = .pq,
+        .readback_path = .rgba16_cpu,
+        .transparent = false,
+        .size_str = "160x90",
+        .fps_str = "30",
+        .out_path = "film.mp4",
+    });
+    for (args.items) |arg| {
+        try std.testing.expect(std.mem.find(u8, arg, "max-cll") == null);
+        if (std.mem.find(u8, arg, "master-display=") != null) {
+            try std.testing.expect(std.mem.find(u8, arg, "L(10000000,1)") != null);
+            break;
+        }
+    } else return error.MissingMasterDisplay;
+}
+
+test "v0.7 Wave 2C: verify-cues measures a light UI cut and crossfade in SDR, PQ and HLG" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    if (!try hasFfmpegEncoder(a, "libx265")) {
+        if (strictIntegration()) return error.MissingLibx265Encoder;
+        return error.SkipZigTest;
+    }
+    var s = flatTestStage("cues", &FLAT_TEST_CAMERA);
+    s.ensureV5();
+    s.meta.duration_sec = 2;
+    s.film.highlight_shoulder = 1;
+    s.states = &.{
+        .{ .id = "white", .t_sec = 0, .source = "white.png" },
+        .{ .id = "light", .t_sec = 0.5, .source = "light.png" },
+        .{ .id = "dark", .t_sec = 1.2, .source = "dark.png", .transition = .{ .type = "crossfade", .duration_sec = 0.4 } },
+    };
+    s.cues = &.{
+        .{ .id = "cut", .t_sec = 0.5, .kind = "state_cut", .expect = .{ .state_id = "light", .luma_delta_min = 0.03 } },
+        .{ .id = "fade", .t_sec = 1.2, .kind = "state_cut", .expect = .{ .state_id = "dark", .tol_ms = 25 } },
+    };
+    for (s.states, [_]u8{ 255, 247, 24 }) |st, value| {
+        const path = try proj.path(&.{st.source});
+        defer a.free(path);
+        try writeSolidTestPng(a, path, 160, 90, .{ value, value, value, 255 });
+    }
+    const film = try proj.path(&.{"cues.mp4"});
+    defer a.free(film);
+    for ([_]stage_mod.HdrTransfer{ .sdr, .pq, .hlg }, [_][]const u8{ "bt709", "smpte2084", "arib-std-b67" }) |transfer, tag| {
+        _ = try render_4k.renderVideo(a, &s, .{
+            .project_dir = proj.dir_path,
+            .out_path = film,
+            .width = 160,
+            .height = 90,
+            .dof_taps = 4,
+            .codec = if (transfer == .sdr) .h264 else .hevc10,
+            .hdr_transfer_override = transfer,
+            .verify_cues = false,
+        });
+        var report = try verify_cues.verifyMedia(a, &s, film);
+        defer report.deinit(a);
+        try std.testing.expectEqualStrings(tag, report.stream.color_transfer);
+        if (!report.ok) std.debug.print("{s}: {any}\n", .{ tag, report.cues });
+        try std.testing.expect(report.ok);
+        try std.testing.expectEqual(2, report.cues.len);
+        try std.testing.expect(report.cues[0].peak_signal >= 0.03);
+    }
 }
 
 test "v0.7 Wave 2C: PQ and HLG exports preserve BT.2020 tags across v13 cache hits and optics edits" {
@@ -19354,9 +19460,14 @@ test "v0.7 Wave 2C: PQ and HLG exports preserve BT.2020 tags across v13 cache hi
     s.lens.tilt_deg = .{ 0, 5 };
     const tilted = try render_4k.renderVideo(a, &s, opts);
     try std.testing.expectEqual(1, tilted.segments_rendered);
+    // Neither property can change the evaluated pose of a single held key.
     var keyframes = FLAT_TEST_CAMERA;
-    keyframes[0].overrides = .{ .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 0.4, 0.5 } };
     s.keyframes = &keyframes;
+    keyframes[0].camera.through = true;
+    keyframes[0].overrides = .{ .focus_window = .{ 0.1, 0.6 } };
+    const held = try render_4k.renderVideo(a, &s, opts);
+    try std.testing.expectEqual(1, held.segments_cached);
+    keyframes[0].overrides = .{ .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 0.4, 0.5 } };
     const lit = try render_4k.renderVideo(a, &s, opts);
     try std.testing.expectEqual(1, lit.segments_rendered);
     opts.codec = .prores4444;
@@ -19399,18 +19510,22 @@ test "v0.7 Wave 2C: OTIO follows published subrange and full stems, standalone C
         .verify_cues = false,
         .dof_taps = 4,
     };
-    opts.otio_path = try join(scratch, &.{ proj.dir_path, "out", "audio", "stems", "bed.wav" });
+    opts.manifest_path = try join(scratch, &.{ proj.dir_path, "out", "film.audio", "stems", "bed.wav" });
     try std.testing.expectError(error.OutputPathCollision, render_4k.run(a, opts));
-    opts.otio_path = sidecar;
+    opts.manifest_path = manifest;
+    var protected = s;
+    protected.audio = .{ .path = "out/film.audio/other.wav" };
+    try std.testing.expectError(error.OutputPathCollision, render_4k.renderVideo(a, &protected, opts));
     _ = try render_4k.run(a, opts);
     const bytes = try wave3cRead(scratch, sidecar);
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
     try otioExpectString(doc, "OTIO_SCHEMA", "Timeline.1");
     const tracks = doc.object.get("tracks").?.object.get("children").?.array.items;
-    try std.testing.expectEqual(2, tracks.len);
+    try std.testing.expectEqual(3, tracks.len);
+    _ = try otioClip(tracks[2], "Audio", "A2 — Reverb Return", "film.audio/stems/_reverb.wav");
     const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "film.mp4");
     try otioExpectRange(video.object.get("source_range").?, 0, 4, 30);
-    const audio = try otioClip(tracks[1], "Audio", "A1 — bed", "audio/stems/bed.wav");
+    const audio = try otioClip(tracks[1], "Audio", "A1 — bed", "film.audio/stems/bed.wav");
     try otioExpectRange(audio.object.get("source_range").?, 1, 4, 30);
     const report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, manifest), .{});
     try otioExpectString(report.object.get("output").?, "otio_path", "film.otio");
@@ -19438,18 +19553,99 @@ test "v0.7 Wave 2C: OTIO publication follows the cue verification decision" {
     defer a.free(film);
     const sidecar = try proj.path(&.{"film.otio"});
     defer a.free(sidecar);
-    try stage_mod.writeBytesAtomic(sidecar, "previous timeline");
-    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film, .otio_path = sidecar, .dof_taps = 4 };
-    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
-    try wave3cCheckFailure(&proj);
-    const previous = try wave3cRead(a, sidecar);
-    defer a.free(previous);
-    try std.testing.expectEqualStrings("previous timeline", previous);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    s.audio = .{ .path = "bed.wav" };
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    bed.samples[42] = 0.2;
+    try audio_wav.writeWavF32(a, wav, &bed);
+    var opts = render_4k.RenderOptions{ .project_dir = proj.dir_path, .out_path = film, .otio_path = sidecar, .dof_taps = 4, .verify_cues = false };
+    _ = try render_4k.renderVideo(a, &s, opts);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const previous = try wave3cRead(scratch, sidecar);
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, scratch, previous, .{});
+    const tracks = doc.object.get("tracks").?.object.get("children").?.array.items;
+    const audio = try otioClip(tracks[1], "Audio", "A1 — Master Mix", "film.audio/master.wav");
+    const master = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, audio.object.get("media_reference").?.object.get("target_url").?.string });
+    const old_movie = try wave3cRead(scratch, film);
+    const old_audio = try wave3cRead(scratch, master);
+
+    // A different score and timeline must stay private when the beat is absent.
+    bed.samples[42] = 0;
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.meta.name = "new timeline";
+    opts.verify_cues = true;
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.renderVideo(a, &s, opts));
+    try std.testing.expectEqualSlices(u8, old_movie, try wave3cRead(scratch, film));
+    try std.testing.expectEqualSlices(u8, previous, try wave3cRead(scratch, sidecar));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+    const report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try proj.tmp.dir.readFileAlloc(std.testing.io, "verify-cues.json", scratch, .limited(65536)), .{});
+    try std.testing.expect(!report.object.get("ok").?.bool);
+
+    var other = opts;
+    other.out_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "second.mp4" });
+    other.otio_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "second.otio" });
+    other.verify_cues = false;
+    _ = try render_4k.renderVideo(a, &s, other);
+    const new_audio = try proj.tmp.dir.readFileAlloc(std.testing.io, "second.audio/master.wav", scratch, .limited(1024 * 1024));
+    try std.testing.expect(!std.mem.eql(u8, old_audio, new_audio));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+
+    // Force the last rename to fail after both sidecars have swapped.
+    // The old timeline and its soundtrack must come back together.
+    const BlockMovie = struct {
+        fn onProgress(ctx: ?*anyopaque, stage: render_4k.ProgressStage, _: u64, _: u64) void {
+            if (stage != .verify) return;
+            const project: *TestProject = @ptrCast(@alignCast(ctx.?));
+            project.tmp.dir.createDir(std.testing.io, "blocked.mp4", .default_dir) catch unreachable;
+        }
+    };
     opts.publish_on_verify_fail = true;
-    try std.testing.expectError(error.CueVerificationFailed, render_4k.run(a, opts));
-    const published = try wave3cRead(a, sidecar);
-    defer a.free(published);
-    var parsed = try wsmParse(published);
-    defer parsed.deinit();
-    try otioExpectString(parsed.value, "OTIO_SCHEMA", "Timeline.1");
+    var blocked = opts;
+    blocked.out_path = try std.Io.Dir.path.join(scratch, &.{ proj.dir_path, "blocked.mp4" });
+    blocked.progress = .{ .ctx = &proj, .report = BlockMovie.onProgress };
+    try std.testing.expectError(error.IsDir, render_4k.renderVideo(a, &s, blocked));
+    try std.testing.expectEqualSlices(u8, previous, try wave3cRead(scratch, sidecar));
+    try std.testing.expectEqualSlices(u8, old_audio, try wave3cRead(scratch, master));
+
+    try std.testing.expectError(error.CueVerificationFailed, render_4k.renderVideo(a, &s, opts));
+    const published = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try wave3cRead(scratch, sidecar), .{});
+    try otioExpectString(published, "name", s.meta.name);
+    try std.testing.expectEqualSlices(u8, new_audio, try wave3cRead(scratch, master));
+}
+
+test "v0.7 Wave 2C: OTIO remux requires both the stage rate and frame count before publication" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var s = flatTestStage("remux", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .t_sec = 0, .source = "card.png" }};
+    s.audio = .{ .path = "bed.wav" };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const join = std.Io.Dir.path.join;
+    const bed = try audio_wav.StereoBuffer.initZero(scratch, 48000);
+    try audio_wav.writeWavF32(a, try join(scratch, &.{ proj.dir_path, "bed.wav" }), &bed);
+    const source = try join(scratch, &.{ proj.dir_path, "source.mp4" });
+    const opts = render_4k.RenderOptions{
+        .project_dir = proj.dir_path,
+        .out_path = try join(scratch, &.{ proj.dir_path, "film.mp4" }),
+        .otio_path = try join(scratch, &.{ proj.dir_path, "film.otio" }),
+        .verify_cues = false,
+    };
+    try stage_mod.writeBytesAtomic(opts.out_path, wave3c_previous);
+    for ([_][]const u8{ "testsrc2=s=160x90:r=30000/1001", "testsrc2=s=160x90:r=30" }, [_][]const u8{ "30", "29" }) |video, count| {
+        try r1Run(scratch, &.{ "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", video, "-frames:v", count, "-c:v", "mpeg4", source });
+        try std.testing.expectError(error.OtioRemuxTimingMismatch, render_4k.remuxAudioWithOptions(a, source, opts));
+        try std.testing.expectEqualStrings(wave3c_previous, try wave3cRead(scratch, opts.out_path));
+        try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "film.audio", .{}));
+        try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "film.otio", .{}));
+    }
 }

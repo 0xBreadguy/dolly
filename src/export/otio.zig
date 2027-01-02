@@ -25,9 +25,11 @@ pub const OtioOptions = struct {
     stems_dir: ?[]const u8 = null,
     stem_paths: []const StemPath = &.{},
     /// Discover a complete bounce in <audio_dir>/stems. Defaults to the
-    /// master WAV's directory, then <video directory>/audio.
+    /// master WAV's directory, then the sidecar's isolated bounce or legacy audio/.
     include_stems: bool = false,
     audio_dir: ?[]const u8 = null,
+    /// Discover this render's files before publication, keeping final paths in URLs.
+    staged_audio_dir: ?[]const u8 = null,
     /// Required for external audio with a nonzero start. For 'dolly render'
     /// use full_timeline even when the muxed movie is a subrange.
     audio_range_mode: ?AudioRangeMode = null,
@@ -96,7 +98,7 @@ const Marker = struct {
 
 fn markerColor(kind: []const u8) []const u8 {
     if (std.mem.eql(u8, kind, "state_cut")) return "CYAN";
-    if (std.mem.eql(u8, kind, "audio_hit")) return "RED";
+    if (std.mem.eql(u8, kind, "audio_beat")) return "RED";
     if (std.mem.eql(u8, kind, "camera_hit")) return "GREEN";
     if (std.mem.eql(u8, kind, "focus_lock")) return "BLUE";
     if (std.mem.eql(u8, kind, "marker")) return "YELLOW";
@@ -186,7 +188,8 @@ fn buildDocument(allocator: Allocator, s: *const stage.Stage, resolved: Resolved
 
     const full = (opts.audio_range_mode orelse .full_timeline) == .full_timeline;
     for (tracks[1..], 0..) |*track, i| {
-        const name = if (mode == .master) "Master Mix" else resolved.stem_urls[i].id;
+        const id = if (mode == .master) "Master Mix" else resolved.stem_urls[i].id;
+        const name = if (std.mem.eql(u8, id, "_reverb")) "Reverb Return" else id;
         const url = if (mode == .master) resolved.master_audio_url.? else resolved.stem_urls[i].url;
         track.* = .{
             .kind = .Audio,
@@ -214,6 +217,7 @@ fn buildDocument(allocator: Allocator, s: *const stage.Stage, resolved: Resolved
             .seed = s.meta.seed,
             .frame_range = range,
             .audio_mode = mode,
+            .stems_pre_master = mode == .stems,
             .has_embedded_audio_note = note,
             .embedded_audio_note = if (note) @as([]const u8, "Use the external audio tracks and mute the movie's embedded mix.") else null,
         } },
@@ -232,7 +236,36 @@ fn buildDocument(allocator: Allocator, s: *const stage.Stage, resolved: Resolved
 
 /// No filesystem access. Caller owns the returned bytes.
 pub fn renderOtioJson(allocator: Allocator, s: *const stage.Stage, resolved: ResolvedPaths, opts: OtioOptions) ![]u8 {
+    try validateStemIds(allocator, s);
+    try validateIds(allocator, resolved.stem_urls);
     return (try buildDocument(allocator, s, resolved, opts)).bytes;
+}
+
+pub fn isolatedAudioDir(a: Allocator, sidecar: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}.audio", .{sidecar[0 .. sidecar.len - paths.extension(sidecar).len]});
+}
+
+fn validateIds(a: Allocator, stems: anytype) !void {
+    var seen = std.StringHashMap(void).init(a);
+    defer seen.deinit();
+    for (stems) |stem| {
+        if (std.mem.eql(u8, stem.id, "_reverb")) return error.ReservedStemId;
+        if ((try seen.getOrPut(stem.id)).found_existing) return error.DuplicateStemId;
+    }
+}
+
+pub fn validateStemIds(a: Allocator, s: *const stage.Stage) !void {
+    const audio = s.audio orelse return;
+    try validateIds(a, audio.stems orelse return);
+}
+
+fn stemExists(path: []const u8) !bool {
+    const stat = std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (stat.kind != .file) return error.InvalidMediaPath;
+    return true;
 }
 
 const Resolver = struct {
@@ -271,7 +304,8 @@ const Resolver = struct {
     }
 
     fn stems(self: Resolver, s: *const stage.Stage, opts: OtioOptions) ![]const StemUrl {
-        const audio = s.audio orelse return &.{};
+        try validateIds(self.a, opts.stem_paths);
+        const audio = s.audio orelse stage.AudioSpec{};
         const explicit = opts.stems_dir != null or opts.stem_paths.len != 0;
         if (!explicit and !opts.include_stems) return &.{};
         var ids: std.ArrayList([]const u8) = .empty;
@@ -285,30 +319,39 @@ const Resolver = struct {
         }
         const audio_dir = opts.audio_dir orelse if (opts.master_audio_path) |wav|
             paths.dirname(wav) orelse "."
-        else
-            try paths.join(self.a, &.{ paths.dirname(opts.video_path) orelse ".", "audio" });
+        else blk: {
+            const isolated = try isolatedAudioDir(self.a, opts.out_path);
+            if (try existingPath(self.a, isolated) != null) break :blk isolated;
+            break :blk try paths.join(self.a, &.{ paths.dirname(opts.video_path) orelse ".", "audio" });
+        };
         const dir = opts.stems_dir orelse try paths.join(self.a, &.{ audio_dir, "stems" });
+        const scan_dir = if (opts.staged_audio_dir) |tmp| try paths.join(self.a, &.{ tmp, "stems" }) else dir;
         var urls: std.ArrayList(StemUrl) = .empty;
         for (ids.items) |id| {
             if (!safe_fs.isSafePathSegment(id)) return error.UnsafeStemId;
             const path = for (opts.stem_paths) |item| {
-                if (std.mem.eql(u8, item.id, id)) break item.path;
+                if (std.mem.eql(u8, item.id, id)) {
+                    if (opts.include_stems and !try stemExists(item.path)) return error.IncompleteStemSet;
+                    break item.path;
+                }
             } else blk: {
                 if (explicit and opts.stems_dir == null) return error.IncompleteStemSet;
                 const name = try std.fmt.allocPrint(self.a, "{s}.wav", .{id});
+                if (!try stemExists(try paths.join(self.a, &.{ scan_dir, name }))) continue;
                 break :blk try paths.join(self.a, &.{ dir, name });
             };
-            if (!explicit) {
-                const stat = std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{}) catch |err| switch (err) {
-                    error.FileNotFound => continue,
-                    else => return err,
-                };
-                if (stat.kind != .file) return error.InvalidMediaPath;
-            }
             try urls.append(self.a, .{ .id = id, .url = try self.mediaUrl(path) });
         }
         // A partial discovery would silently drop part of the score.
-        if (urls.items.len != 0 and urls.items.len != ids.items.len) return error.IncompleteStemSet;
+        if (urls.items.len == 0 and opts.master_audio_path != null) return &.{};
+        if (urls.items.len != ids.items.len) return error.IncompleteStemSet;
+        if (opts.include_stems and try stemExists(try paths.join(self.a, &.{ scan_dir, "_reverb.wav" }))) {
+            try urls.append(self.a, .{
+                .id = "_reverb",
+                .url = try self.mediaUrl(try paths.join(self.a, &.{ dir, "_reverb.wav" })),
+            });
+        }
+        if (urls.items.len == 0) return error.IncompleteStemSet;
         return urls.items;
     }
 };
@@ -318,10 +361,16 @@ pub fn exportOtio(allocator: Allocator, project_dir: []const u8, s: *const stage
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    try validateStemIds(a, s);
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(safe_fs.defaultIo(), ".", a);
     if (!safe_fs.isSafePathSegment(paths.basename(opts.out_path))) return error.UnsafePathSegment;
     const out = try paths.resolve(a, &.{ cwd, opts.out_path });
-    try render.checkProtectedOutputs(a, project_dir, s, opts.stage_path, &.{out});
+    if (opts.staged_audio_dir != null and opts.master_audio_path != null) {
+        const final_audio = paths.dirname(opts.master_audio_path.?) orelse ".";
+        try render.checkProtectedOutputs(a, project_dir, s, opts.stage_path, &.{ out, final_audio });
+    } else {
+        try render.checkProtectedOutputs(a, project_dir, s, opts.stage_path, &.{out});
+    }
     const resolver = Resolver{
         .a = a,
         .cwd = cwd,

@@ -55,7 +55,7 @@ fn x265Params(transfer: stage_mod.HdrTransfer) []const u8 {
     return switch (transfer) {
         .sdr => DEFAULT_X265_PARAMS,
         .pq => "log-level=error:hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:" ++
-            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,203",
+            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
         .hlg => "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:repeat-headers=1",
     };
 }
@@ -338,7 +338,7 @@ pub const RenderOptions = struct {
     progress: ?ProgressSink = null,
 
     fn transfer(self: RenderOptions, s: *const stage_mod.Stage) stage_mod.HdrTransfer {
-        return self.hdr_transfer_override orelse s.film.effectiveHdrTransfer();
+        return self.hdr_transfer_override orelse if (self.still_frame != null or self.still_sec != null) .sdr else s.film.effectiveHdrTransfer();
     }
 };
 
@@ -645,7 +645,7 @@ pub fn renderStill(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts
     return renderFrozen(allocator, s, opts, null);
 }
 
-fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions) !RenderSummary {
+fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, previous_audio_dir: ?[]const u8) !RenderSummary {
     const io = safe_fs.defaultIo();
     const width = opts.width orelse s.meta.resolution[0];
     const height = opts.height orelse s.meta.resolution[1];
@@ -732,6 +732,7 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
             opts.transparent,
         );
 
+        if (out.fbo == 0) return error.RenderShaderFailed;
         var still_ring = try kiln.headless.readback.ReadbackRing.init(allocator, @intCast(width), @intCast(height), .rgba8);
         defer still_ring.deinit();
         still_ring.setFlipY(false);
@@ -770,7 +771,7 @@ fn encode(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderO
         const out_dir = std.Io.Dir.path.dirname(opts.out_path) orelse ".";
         const audio_out_dir = if (opts.audio_out_dir) |dir| try allocator.dupe(u8, dir) else try paths.join(allocator, &.{ out_dir, "audio" });
         defer allocator.free(audio_out_dir);
-        const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
+        const prev_rep = try std.Io.Dir.path.join(allocator, &.{ previous_audio_dir orelse audio_out_dir, "report.json" });
         defer allocator.free(prev_rep);
 
         var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, plane_aspect, prev_rep);
@@ -1087,6 +1088,7 @@ fn renderFrameRangeToPipe(
         // Non-reused frame: invalidate any slice into `ring.flipped_buf` before pushing.
         held_frame_bytes = null;
         const out = pipeline.renderScene(s, &eval, media, mode, quality, transparent);
+        if (out.fbo == 0) return error.RenderShaderFailed;
         if (out.passes13_skipped) {
             held_passes_skipped.* += 1;
         }
@@ -1202,6 +1204,7 @@ fn renderPngSequence(
         }
 
         const out = pipeline.renderScene(s, &eval, media, opts.mode, quality, opts.transparent);
+        if (out.fbo == 0) return error.RenderShaderFailed;
         if (out.passes13_skipped) {
             held_passes_skipped.* += 1;
         }
@@ -1789,17 +1792,6 @@ fn computeSegmentCacheKey(
     var h = CacheHasher.init();
     h.putStr("dolly-seg-cache-v13");
     h.putBytes(&pipe_mod.stageV5OpticsDigest(s));
-    // Camera through-points and per-key focus windows otherwise only appear
-    // indirectly in the evaluated camera samples for this segment.
-    for (s.keyframes, 0..) |*kf, i| {
-        const window = s.effectiveOverrides(kf).focus_window;
-        const through = kf.camera.through orelse false;
-        if (!through and window == null) continue;
-        h.putU64(i);
-        h.putBool(through);
-        h.putBool(window != null);
-        if (window) |w| h.putVec2(w);
-    }
     h.putStr(@tagName(transfer));
     h.putBytes(&pipe_mod.stageLightingDigest(s));
     h.putBytes(&pipe_mod.stageOpticsDigest(s));
@@ -2179,14 +2171,14 @@ pub fn remuxAudioWithOptions(allocator: std.mem.Allocator, video_path: []const u
     return result.elapsed_ms;
 }
 
-fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, video_path: []const u8) !RenderSummary {
+fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, video_path: []const u8, previous_audio_dir: ?[]const u8) !RenderSummary {
     const io = safe_fs.defaultIo();
     const codec = opts.codec;
     const out_path = opts.out_path;
     const out_dir = std.Io.Dir.path.dirname(out_path) orelse ".";
     const audio_out_dir = if (opts.audio_out_dir) |dir| try allocator.dupe(u8, dir) else try paths.join(allocator, &.{ out_dir, "audio" });
     defer allocator.free(audio_out_dir);
-    const prev_rep = try std.Io.Dir.path.join(allocator, &.{ audio_out_dir, "report.json" });
+    const prev_rep = try std.Io.Dir.path.join(allocator, &.{ previous_audio_dir orelse audio_out_dir, "report.json" });
     defer allocator.free(prev_rep);
 
     var bounced = try audio_mixer.bounce(allocator, s, opts.project_dir, null, prev_rep);
@@ -2230,6 +2222,70 @@ fn remux(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOp
     };
 }
 
+// An OTIO handoff can span several directories. Keep every candidate and
+// backup beside its destination so all swaps are same-filesystem renames.
+const StagedOutput = struct {
+    final: []const u8,
+    tmp: []const u8,
+    backup: []const u8,
+    had_previous: bool = false,
+    installed: bool = false,
+
+    fn init(a: std.mem.Allocator, dest: []const u8) !StagedOutput {
+        const parent = paths.dirname(dest) orelse ".";
+        const name = try std.fmt.allocPrint(a, ".dolly-tmp-{s}", .{safe_fs.randomHex16()});
+        const tmp = try paths.join(a, &.{ parent, name });
+        return .{ .final = dest, .tmp = tmp, .backup = try std.fmt.allocPrint(a, "{s}.bak", .{tmp}) };
+    }
+};
+
+/// A directory swap owns the whole previous bounce. Refuse to discard unrelated files.
+pub fn checkBounceDirectory(io: std.Io, path: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.NotDir => return error.InvalidOutputPath,
+        else => return err,
+    };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |item| {
+        if (item.kind == .file and (std.mem.eql(u8, item.name, "master.wav") or std.mem.eql(u8, item.name, "report.json"))) continue;
+        if (item.kind != .directory or !std.mem.eql(u8, item.name, "stems")) return error.OutputPathCollision;
+        var stems = try dir.openDir(io, "stems", .{ .iterate = true, .follow_symlinks = false });
+        defer stems.close(io);
+        var files = stems.iterate();
+        while (try files.next(io)) |file| {
+            if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".wav")) return error.OutputPathCollision;
+        }
+    }
+}
+
+/// Install the movie last. A failed rename restores the previous sidecars
+/// in reverse order. Keep a backup if the filesystem also refuses rollback.
+fn publishOutputs(io: std.Io, extras: []StagedOutput, movie: []const u8, dest: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    errdefer {
+        var index = extras.len;
+        while (index > 0) {
+            index -= 1;
+            const output = extras[index];
+            if (output.installed) cwd.rename(output.final, cwd, output.tmp, io) catch continue;
+            if (output.had_previous) cwd.rename(output.backup, cwd, output.final, io) catch {};
+        }
+    }
+    for (extras) |*output| {
+        if (cwd.renamePreserve(output.final, cwd, output.backup, io)) {
+            output.had_previous = true;
+        } else |err| if (err != error.FileNotFound) return err;
+        try cwd.renamePreserve(output.tmp, cwd, output.final, io);
+        output.installed = true;
+    }
+    try cwd.rename(movie, cwd, dest, io);
+    for (extras) |output| {
+        if (output.had_previous) cwd.deleteTree(io, output.backup) catch {};
+    }
+}
+
 /// One publication boundary for direct encoding, cached concatenation and stream-copy remux.
 fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: RenderOptions, remux_source: ?[]const u8) !RenderSummary {
     const still = opts.still_frame != null or opts.still_sec != null;
@@ -2259,8 +2315,13 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
         opts.verify_report_path orelse try paths.join(a, &.{ dir, "verify-cues.json" })
     else
         null;
-    try rejectInputCollisions(a, io, s, opts, sequence, report_path, remux_source);
-    if (sequence or (still and opts.manifest_path == null)) return encode(allocator, s, opts);
+    if (opts.write_stems or opts.otio_path != null) try otio.validateStemIds(a, s);
+    const audio_dir = if (s.audio != null and opts.otio_path != null)
+        opts.audio_out_dir orelse try otio.isolatedAudioDir(a, opts.otio_path.?)
+    else
+        null;
+    try rejectInputCollisions(a, io, s, opts, sequence, report_path, remux_source, audio_dir);
+    if (sequence or (still and opts.manifest_path == null)) return encode(allocator, s, opts, null);
 
     const range = if (still) blk: {
         const frame = opts.still_frame orelse @as(u64, @intFromFloat(@round(@max(0.0, opts.still_sec.?) * @as(f64, @floatFromInt(s.meta.fps)))));
@@ -2294,7 +2355,29 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
     errdefer cwd.deleteFile(io, tmp) catch {};
     var staged = opts;
     staged.out_path = tmp;
-    var summary = if (remux_source) |source| try remux(allocator, s, staged, source) else try encode(allocator, s, staged);
+    var extras: std.ArrayList(StagedOutput) = .empty;
+    defer for (extras.items) |item| cwd.deleteTree(io, item.tmp) catch {};
+    if (audio_dir) |ad| {
+        try ensureSafeProjectOutputPath(a, io, opts.project_dir, ad);
+        try checkBounceDirectory(io, ad);
+        const bounce = try StagedOutput.init(a, ad);
+        try extras.ensureUnusedCapacity(a, 1);
+        try cwd.createDir(io, bounce.tmp, .default_dir);
+        extras.appendAssumeCapacity(bounce);
+        staged.audio_out_dir = bounce.tmp;
+    }
+    var summary = if (remux_source) |source|
+        try remux(allocator, s, staged, source, audio_dir)
+    else
+        try encode(allocator, s, staged, audio_dir);
+    const delivered = if (remux_source != null and (opts.otio_path != null or opts.manifest_path != null))
+        try probeDeliveredVideo(a, tmp)
+    else
+        null;
+    if (delivered) |video| {
+        if (opts.otio_path != null and (video.frames != range.count() or @abs(video.fps - @as(f64, @floatFromInt(s.meta.fps))) > 1e-6))
+            return error.OtioRemuxTimingMismatch;
+    }
 
     if (report_path) |rp| {
         if (opts.progress) |p| p.emit(.verify, range.count(), range.count());
@@ -2309,25 +2392,28 @@ fn renderFrozen(allocator: std.mem.Allocator, s: *const stage_mod.Stage, opts: R
         const output = try fileDigest(io, tmp);
         summary.output_sha256 = std.fmt.bytesToHex(output.digest, .lower);
         if (opts.manifest_path) |manifest| {
-            const delivered = if (remux_source != null) try probeDeliveredVideo(a, tmp) else null;
-            try writeManifest(a, manifest, s, opts, &summary, assets, range, output.bytes, report_path, delivered);
+            const candidate = try StagedOutput.init(a, manifest);
+            try extras.append(a, candidate);
+            try writeManifest(a, candidate.tmp, s, opts, &summary, assets, range, output.bytes, report_path, delivered);
         }
     }
-    try cwd.rename(tmp, cwd, opts.out_path, io);
     if (opts.otio_path) |path| {
-        const audio_dir = opts.audio_out_dir orelse try paths.join(a, &.{ dir, "audio" });
+        const candidate = try StagedOutput.init(a, path);
+        try extras.append(a, candidate);
         const timeline = try otio.exportOtio(allocator, opts.project_dir, s, .{
-            .out_path = path,
+            .out_path = candidate.tmp,
             .video_path = opts.out_path,
             .stage_path = opts.stage_path,
             .frame_range = opts.frame_range,
-            .master_audio_path = if (summary.audio_master_sha256 != null) try paths.join(a, &.{ audio_dir, "master.wav" }) else null,
+            .master_audio_path = if (audio_dir) |ad| try paths.join(a, &.{ ad, "master.wav" }) else null,
+            .staged_audio_dir = staged.audio_out_dir,
             .include_stems = summary.audio_master_sha256 != null and opts.write_stems,
             .audio_range_mode = .full_timeline,
             .use_file_urls = opts.otio_use_file_urls,
         });
         defer timeline.deinit(allocator);
     }
+    try publishOutputs(io, extras.items, tmp, opts.out_path);
     if (report_path != null and !summary.verified) return error.CueVerificationFailed;
     summary.elapsed_ms = timer.readMs();
     return summary;
@@ -2366,6 +2452,7 @@ fn rejectInputCollisions(
     sequence: bool,
     report_path: ?[]const u8,
     remux_source: ?[]const u8,
+    isolated_audio: ?[]const u8,
 ) !void {
     var inputs: std.ArrayList([]const u8) = .empty;
     try appendInput(a, io, &inputs, try paths.join(a, &.{ opts.project_dir, "stage.json" }));
@@ -2383,9 +2470,16 @@ fn rejectInputCollisions(
         }
     }
     if (remux_source) |p| try appendInput(a, io, &inputs, p);
+    if (isolated_audio) |ad| {
+        const dest = try entryPath(a, io, ad);
+        if (pathsOverlap(dest, film)) return error.OutputPathCollision;
+        for (inputs.items) |input| if (pathsOverlap(dest, input)) return error.OutputPathCollision;
+        // The entire directory is replaced. No sidecar can live below it.
+        try inputs.append(a, dest);
+    }
     const has_audio_bounce = s.audio != null and (remux_source != null or (opts.still_sec == null and opts.still_frame == null));
     const out_dir = paths.dirname(opts.out_path) orelse ".";
-    const audio_dir = if (has_audio_bounce) (opts.audio_out_dir orelse try paths.join(a, &.{ out_dir, "audio" })) else null;
+    const audio_dir = if (has_audio_bounce and isolated_audio == null) (opts.audio_out_dir orelse try paths.join(a, &.{ out_dir, "audio" })) else null;
     const audio_master = if (audio_dir) |ad| try paths.join(a, &.{ ad, "master.wav" }) else null;
     const audio_report = if (audio_dir) |ad| try paths.join(a, &.{ ad, "report.json" }) else null;
     const audio_stems = if (audio_dir != null and opts.write_stems) try paths.join(a, &.{ audio_dir.?, "stems" }) else null;

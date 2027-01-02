@@ -36,7 +36,7 @@ resolve_dolly_bin() {
   fail "no dolly binary found (build with 'zig build -Doptimize=ReleaseFast' or pass a path)."
 }
 
-DOLLY_BIN="$(resolve_dolly_bin "${1:-}")"
+DOLLY_BIN="$(resolve_dolly_bin "${1:-${DOLLY_TEST_BIN:-}}")"
 echo "==> Testing Dolly GitHub Action with dolly binary: ${DOLLY_BIN}"
 "$DOLLY_BIN" --version
 
@@ -237,6 +237,10 @@ fi
 if INPUT_PROJECT="$GUARD_STAGE" INPUT_DOLLY_BIN="$DOLLY_BIN" INPUT_CODEC="vp9" "$RUN_ACTION" 2>/dev/null; then
   fail "invalid codec 'vp9' was unexpectedly accepted"
 fi
+if INPUT_PROJECT="$GUARD_STAGE" INPUT_DOLLY_BIN="$DOLLY_BIN" INPUT_TAPS="08" "$RUN_ACTION" 2>"$WORK_DIR/taps.log"; then
+  fail "taps=08 was unexpectedly accepted"
+fi
+grep -q "input 'taps'" "$WORK_DIR/taps.log" || fail "taps=08 did not fail at input validation"
 pass "input validation and platform guards"
 
 # ---------------------------------------------------------------------------
@@ -379,14 +383,15 @@ pass "strict validation failure aborts before render and preserves validate.json
 # 7. End-to-end deliver-spec mode
 # ---------------------------------------------------------------------------
 DELIVER_STAGE="${WORK_DIR}/deliver-stage"
-"$DOLLY_BIN" init "$DELIVER_STAGE" --duration 2 --fps 24 >/dev/null
+"$DOLLY_BIN" init "$DELIVER_STAGE" --scored --duration 2 --fps 24 >/dev/null
 DELIVER_SPEC="${WORK_DIR}/deliverables.json"
 cat > "$DELIVER_SPEC" <<'JSON'
 {
   "targets": [
     {
       "id": "preview",
-      "out": "out/preview-640.mp4",
+      "out": "out/preview 640.mp4",
+      "otio": true,
       "size": "640x360",
       "codec": "h264",
       "dof_taps": 8,
@@ -397,6 +402,31 @@ cat > "$DELIVER_SPEC" <<'JSON'
   ]
 }
 JSON
+
+mkdir -p "$DELIVER_STAGE/out"
+COLLISION="$DELIVER_STAGE/out/deliver.json"
+cp "$DELIVER_SPEC" "$COLLISION"
+if INPUT_PROJECT="$DELIVER_STAGE" INPUT_DOLLY_BIN="$DOLLY_BIN" INPUT_DELIVER_SPEC="$COLLISION" "$RUN_ACTION" 2>"$WORK_DIR/spec.log"; then
+  fail "deliver-spec collision with deliver.json was unexpectedly accepted"
+fi
+cmp "$DELIVER_SPEC" "$COLLISION" || fail "deliver-spec was modified"
+grep -q "collides" "$WORK_DIR/spec.log" || fail "spec collision guard did not run"
+cp "$DELIVER_STAGE/stage.json" "$WORK_DIR/original-stage.json"
+ln -s "$DELIVER_STAGE/stage.json" "$DELIVER_STAGE/out/doctor.json"
+if INPUT_PROJECT="$DELIVER_STAGE" INPUT_DOLLY_BIN="$DOLLY_BIN" "$RUN_ACTION" 2>"$WORK_DIR/link.log"; then
+  fail "symlink destination was unexpectedly accepted"
+fi
+grep -q "unsafe diagnostic" "$WORK_DIR/link.log" || fail "symlink guard did not run"
+cmp "$WORK_DIR/original-stage.json" "$DELIVER_STAGE/stage.json" || fail "stage was modified"
+rm "$DELIVER_STAGE/out/doctor.json"
+ln "$DELIVER_STAGE/stage.json" "$DELIVER_STAGE/out/validate.json"
+if INPUT_PROJECT="$DELIVER_STAGE" INPUT_DOLLY_BIN="$DOLLY_BIN" "$RUN_ACTION" 2>"$WORK_DIR/alias.log"; then
+  fail "stage.json alias was unexpectedly accepted"
+fi
+grep -q "collides" "$WORK_DIR/alias.log" || fail "stage alias guard did not run"
+cmp "$WORK_DIR/original-stage.json" "$DELIVER_STAGE/stage.json" || fail "stage was modified"
+rm "$DELIVER_STAGE/out/validate.json"
+pass "diagnostic destinations protect the spec, stage and symlinks"
 
 GH_OUTPUT_3="${WORK_DIR}/github_output_deliver.txt"
 : > "$GH_OUTPUT_3"
@@ -450,6 +480,17 @@ artifact_lines = set(outputs.get("artifact-paths", "").splitlines())
 assert deliver_json in artifact_lines
 assert target["out_path"] in artifact_lines
 assert target["manifest_path"] in artifact_lines
+from urllib.parse import unquote
+sidecar = target["otio_path"]
+assert sidecar in artifact_lines
+with open(sidecar, encoding="utf-8") as fh:
+    timeline = json.load(fh)
+audio = [t for t in timeline["tracks"]["children"] if t["kind"] == "Audio"]
+assert len(audio) == 1
+url = audio[0]["children"][0]["media_reference"]["target_url"]
+assert url == "preview%20640.audio/master.wav", url
+wav = os.path.join(os.path.dirname(sidecar), unquote(url))
+assert wav in artifact_lines and os.path.getsize(wav) > 0, wav
 PY
 pass "end-to-end deliver-spec mode"
 

@@ -22,14 +22,17 @@ pub const StreamInfo = struct {
     audio_start_sec: f64 = 0.0,
     /// The file's own start time (what `-ss` offsets from), in container time.
     file_start_sec: f64 = 0.0,
+    color_transfer: []const u8 = "unknown",
     color_space: []const u8 = "unknown",
     codec_name: []const u8 = "unknown",
     audio_codec: []const u8 = "none",
 
     pub fn deinit(self: *StreamInfo, allocator: std.mem.Allocator) void {
+        freeIfOwned(allocator, self.color_transfer, "unknown");
         freeIfOwned(allocator, self.color_space, "unknown");
         freeIfOwned(allocator, self.codec_name, "unknown");
         freeIfOwned(allocator, self.audio_codec, "none");
+        self.color_transfer = "unknown";
         self.color_space = "unknown";
         self.codec_name = "unknown";
         self.audio_codec = "none";
@@ -109,6 +112,33 @@ const LINEAR_LUMA_LUT: [256]f64 = blk: {
         lut[i] = if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
     }
     break :blk lut;
+};
+
+/// Keep cue thresholds in multiples of paper white. The delivered stream can
+/// override the stage transfer, so use its tag for every comparison in the window.
+fn lumaLut(transfer: []const u8, paper_white: f64) [256]f64 {
+    const pq = std.mem.eql(u8, transfer, "smpte2084");
+    if (!pq and !std.mem.eql(u8, transfer, "arib-std-b67")) return LINEAR_LUMA_LUT;
+    var lut: [256]f64 = undefined;
+    for (&lut, 0..) |*entry, i| {
+        const v = @as(f64, @floatFromInt(i)) / 255.0;
+        if (pq) {
+            // ST 2084 EOTF. The black code falls below C1.
+            const p = std.math.pow(f64, v, 4096.0 / (2523.0 * 128.0));
+            const ratio = @max(p - 3424.0 / 4096.0, 0.0) / ((2413.0 - 2392.0 * p) * 32.0 / 4096.0);
+            entry.* = std.math.pow(f64, ratio, 16384.0 / 2610.0) * 10000.0 / paper_white;
+        } else {
+            // BT.2100 inverse HLG OETF and nominal 1000-nit display OOTF.
+            const scene = if (v <= 0.5) v * v / 3.0 else (@exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+            entry.* = std.math.pow(f64, @min(scene, 1.0), 1.2) * 1000.0 / paper_white;
+        }
+    }
+    return lut;
+}
+
+const LumaFrames = struct {
+    bytes: []const u8,
+    lut: *const [256]f64,
 };
 
 /// Independently probes a delivered media file (MP4/MOV) via `ffprobe` and `ffmpeg`
@@ -197,8 +227,9 @@ pub fn verifyMediaRange(
     var failed_count: usize = 0;
     var max_abs_delta: f64 = 0.0;
 
+    const lut = lumaLut(stream.color_transfer, s.film.effectiveHdrPaperWhiteNits());
     for (cue_specs.items, 0..) |cue, i| {
-        var res = try evaluateSingleCue(allocator, s, media_path, stream, fps, pts, cue, offset_sec);
+        var res = try evaluateSingleCue(allocator, s, media_path, stream, &lut, fps, pts, cue, offset_sec);
         if (stream.nonuniform_timing and isFrameTimedCue(cue.kind) and !std.mem.eql(u8, res.reason, "marker")) {
             res.passed = false;
             res.reason = "nonuniform_frame_timing";
@@ -331,6 +362,7 @@ fn evaluateSingleCue(
     s: *const stage_mod.Stage,
     media_path: []const u8,
     stream: StreamInfo,
+    lut: *const [256]f64,
     fps: f64,
     pts: []const f64,
     cue: stage_mod.Cue,
@@ -469,7 +501,7 @@ fn evaluateSingleCue(
     const kf_times = try allocator.alloc(f64, s.keyframes.len);
     defer allocator.free(kf_times);
     for (s.keyframes, kf_times) |kf, *t| t.* = kf.t_sec - time_offset_sec;
-    return verifyVisualCue(allocator, media_path, fps, clip_cue, .{
+    return verifyVisualCue(allocator, media_path, lut, fps, clip_cue, .{
         .expected_peak = expected_peak,
         .crossfade_dur = crossfade_dur,
         .own = own,
@@ -1036,12 +1068,12 @@ fn blockMeanChange(means: []const f64, a: usize, b: usize) f64 {
 }
 
 /// Mean absolute per-pixel linear-light difference between two 160x90 gray frames.
-fn pixelChange(pixels: []const u8, a: usize, b: usize) f64 {
+fn pixelChange(pixels: LumaFrames, a: usize, b: usize) f64 {
     const frame_bytes = THUMB_W * THUMB_H;
-    const fa = pixels[a * frame_bytes ..][0..frame_bytes];
-    const fb = pixels[b * frame_bytes ..][0..frame_bytes];
+    const fa = pixels.bytes[a * frame_bytes ..][0..frame_bytes];
+    const fb = pixels.bytes[b * frame_bytes ..][0..frame_bytes];
     var sum: f64 = 0.0;
-    for (fa, fb) |va, vb| sum += @abs(LINEAR_LUMA_LUT[vb] - LINEAR_LUMA_LUT[va]);
+    for (fa, fb) |va, vb| sum += @abs(pixels.lut[vb] - pixels.lut[va]);
     return sum / @as(f64, @floatFromInt(frame_bytes));
 }
 
@@ -1069,7 +1101,7 @@ const BLOCK_CHANGE_SHOWS_RATIO: f64 = 0.5;
 const CUT_NET_LOOKAHEAD_FRAMES: usize = 3;
 
 /// Whether a located crossfade failed to leave the picture changed (`NET_CHANGE_MIN_RATIO`).
-fn fadeIsFlash(pixels: []const u8, means: []const f64, m: CrossfadeMeasure) bool {
+fn fadeIsFlash(pixels: LumaFrames, means: []const f64, m: CrossfadeMeasure) bool {
     var pixel_peak: f64 = 0.0;
     var block_peak: f64 = 0.0;
     var k = m.lo + 1;
@@ -1085,7 +1117,7 @@ fn fadeIsFlash(pixels: []const u8, means: []const f64, m: CrossfadeMeasure) bool
 /// Whether a hard cut's jump of `jump` over interval `idx` (relative to `first`) has reverted
 /// `CUT_NET_LOOKAHEAD_FRAMES` on. The net change is never read past the start of another drawn
 /// transition (`spans`, absolute intervals), which changes the picture on purpose.
-fn cutIsFlash(pixels: []const u8, n_frames: usize, first: i64, idx: usize, jump: f64, spans: []const FrameSpan) bool {
+fn cutIsFlash(pixels: LumaFrames, n_frames: usize, first: i64, idx: usize, jump: f64, spans: []const FrameSpan) bool {
     var end = @min(idx + CUT_NET_LOOKAHEAD_FRAMES, n_frames - 1);
     for (spans) |sp| {
         const a = sp.first - first;
@@ -1096,20 +1128,24 @@ fn cutIsFlash(pixels: []const u8, n_frames: usize, first: i64, idx: usize, jump:
 
 /// The 16x9 linear-light block means of each 160x90 frame, `N_BLOCKS` per frame. Caller owns it.
 pub fn blockMeans(allocator: std.mem.Allocator, pixels: []const u8, n_frames: usize) ![]f64 {
+    return linearBlockMeans(allocator, .{ .bytes = pixels, .lut = &LINEAR_LUMA_LUT }, n_frames);
+}
+
+fn linearBlockMeans(allocator: std.mem.Allocator, pixels: LumaFrames, n_frames: usize) ![]f64 {
     const frame_bytes = THUMB_W * THUMB_H;
     const n_blocks = N_BLOCKS;
-    std.debug.assert(n_frames >= 1 and pixels.len >= n_frames * frame_bytes);
+    std.debug.assert(n_frames >= 1 and pixels.bytes.len >= n_frames * frame_bytes);
     const means = try allocator.alloc(f64, n_frames * n_blocks);
     errdefer allocator.free(means);
     const inv_area = 1.0 / @as(f64, @floatFromInt(BLOCK_PX * BLOCK_PX));
     for (0..n_frames) |k| {
-        const frame = pixels[k * frame_bytes ..][0..frame_bytes];
+        const frame = pixels.bytes[k * frame_bytes ..][0..frame_bytes];
         for (0..BLOCKS_Y) |by| {
             for (0..BLOCKS_X) |bx| {
                 var sum: f64 = 0.0;
                 for (0..BLOCK_PX) |yy| {
                     const row = (by * BLOCK_PX + yy) * THUMB_W + bx * BLOCK_PX;
-                    for (frame[row..][0..BLOCK_PX]) |v| sum += LINEAR_LUMA_LUT[v];
+                    for (frame[row..][0..BLOCK_PX]) |v| sum += pixels.lut[v];
                 }
                 means[k * n_blocks + by * BLOCKS_X + bx] = sum * inv_area;
             }
@@ -1239,7 +1275,7 @@ fn frameTimeSec(pts: []const f64, fps: f64, label: i64) f64 {
 const Window = struct {
     deltas: []const f64,
     block_deltas: []const f64,
-    pixels: []const u8,
+    pixels: LumaFrames,
     means: []const f64,
     first_frame: u64,
     n_frames: usize,
@@ -1283,6 +1319,7 @@ fn neighbourHappened(dr: *const Drawing, j: usize, w: Window, keyframe_times: []
 fn verifyVisualCue(
     allocator: std.mem.Allocator,
     media_path: []const u8,
+    lut: *const [256]f64,
     fps: f64,
     cue: stage_mod.Cue,
     spec: VisualCueSpec,
@@ -1353,8 +1390,8 @@ fn verifyVisualCue(
         error.StreamTooLong => return visualFail(cue, spec, "transition_too_long_to_verify"),
         else => return err,
     };
-    const pixels = maybe_pixels orelse return visualFail(cue, spec, "ffmpeg_decode_failed");
-    defer allocator.free(pixels);
+    const pixels = LumaFrames{ .bytes = maybe_pixels orelse return visualFail(cue, spec, "ffmpeg_decode_failed"), .lut = lut };
+    defer allocator.free(pixels.bytes);
     // ...unless the video stream itself starts later (a muxer offset such as `-itsoffset`): then
     // the first decoded frame is the one at the stream start. Labelling from there keeps a delayed
     // picture late instead of quietly realigning it to the window.
@@ -1364,13 +1401,13 @@ fn verifyVisualCue(
         @intCast(dec_first);
     const first_i: i64 = @intCast(first_frame);
 
-    const n_frames = pixels.len / frame_bytes;
+    const n_frames = pixels.bytes.len / frame_bytes;
     if (n_frames < 3) return visualFail(cue, spec, "insufficient_frames_in_window");
 
     var deltas = try allocator.alloc(f64, n_frames - 1);
     defer allocator.free(deltas);
     for (deltas, 0..) |*d, k| d.* = pixelChange(pixels, k, k + 1);
-    const means = try blockMeans(allocator, pixels, n_frames);
+    const means = try linearBlockMeans(allocator, pixels, n_frames);
     defer allocator.free(means);
     const block_deltas = try blockMeanDeltas(allocator, means, n_frames);
     defer allocator.free(block_deltas);
@@ -1793,6 +1830,7 @@ const FfprobeStreamJson = struct {
     avg_frame_rate: ?[]const u8 = null,
     r_frame_rate: ?[]const u8 = null,
     nb_frames: ?[]const u8 = null,
+    color_transfer: ?[]const u8 = null,
     color_space: ?[]const u8 = null,
     start_time: ?[]const u8 = null,
 };
@@ -1814,7 +1852,7 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,color_space,start_time:format=duration,start_time",
+            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,color_space,color_transfer,start_time:format=duration,start_time",
             "-of",
             "json",
             media_path,
@@ -1859,6 +1897,9 @@ fn probeStream(allocator: std.mem.Allocator, media_path: []const u8) !StreamInfo
             const avg_fps = if (st.avg_frame_rate) |af| parseFraction(af) else 0.0;
             const r_fps = if (st.r_frame_rate) |rf| parseFraction(rf) else 0.0;
             info.fps = if (avg_fps > 0.5) avg_fps else r_fps;
+            if (st.color_transfer) |trc| {
+                if (trc.len > 0 and !std.mem.eql(u8, trc, "unknown")) info.color_transfer = try allocator.dupe(u8, trc);
+            }
             if (st.color_space) |cs| {
                 if (cs.len > 0 and !std.mem.eql(u8, cs, "unknown")) {
                     info.color_space = try allocator.dupe(u8, cs);

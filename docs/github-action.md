@@ -35,10 +35,10 @@ jobs:
           persist-credentials: false
 
       - id: film
-        uses: 0xBreadguy/dolly@v0.6.0
+        uses: 0xBreadguy/dolly@v0.7.0
         with:
           project: demo
-          version: v0.6.0
+          version: v0.7.0
           preset-size: 1080p
           taps: '64'
           codec: h264
@@ -49,7 +49,7 @@ jobs:
           artifact-name: pr-review-film-${{ github.event.pull_request.number }}
 ```
 
-Replace `v0.6.0` with the release tag you want to pin (for example `v0.7.0` once published). Both the action reference (`uses: 0xBreadguy/dolly@<tag>`) and `version` should stay pinned to an explicit SemVer tag; floating `latest` is rejected.
+The composite action first ships in `v0.7.0`. The `uses` tag selects the action code. The `version` input selects the Dolly binary to download. Pin both to a release that supports the features you use. The action rejects `latest`.
 
 ## Multi-target delivery (`deliver-spec`)
 
@@ -57,10 +57,10 @@ To render multiple aspect ratios, codecs, or poster stills from one validated st
 
 ```yaml
       - id: deliver
-        uses: 0xBreadguy/dolly@v0.6.0
+        uses: 0xBreadguy/dolly@v0.7.0
         with:
           project: demo
-          version: v0.6.0
+          version: v0.7.0
           deliver-spec: demo/deliverables.json
           cut-sheet: 'true'
           strict-validate: 'true'
@@ -68,7 +68,9 @@ To render multiple aspect ratios, codecs, or poster stills from one validated st
           retention-days: '14'
 ```
 
-When `deliver-spec` is set, the action runs `dolly deliver <project> --spec <deliver-spec> --json`, writes `<out_dir>/deliver.json`, checks that every target output, poster, manifest, and verification report in `deliver.json` is non-empty, and includes all of them in the uploaded artifact. Single-render inputs (`preset-size`, `taps`, `codec`, `frames`, `manifest`, `verify-cues`) are governed by the spec file instead.
+When `deliver-spec` is set, the action runs `dolly deliver <project> --spec <deliver-spec> --json`, writes `<out_dir>/deliver.json`, checks that every target output, poster, manifest, and verification report in `deliver.json` is non-empty, and includes all of them in the uploaded artifact. With `"otio": true` on a target, the artifact also includes the `.otio` timeline and its referenced WAV files. Keep the sibling `<target>.audio/` directory beside the timeline when you unpack it.
+
+Single-render inputs (`preset-size`, `taps`, `codec`, `frames`, `manifest`, `verify-cues`) are governed by the spec file instead.
 
 ## Pre-installed or self-hosted runners (`dolly-bin`)
 
@@ -76,7 +78,7 @@ If you already built Dolly in an earlier step or run on a macOS / self-hosted ru
 
 ```yaml
       - id: film
-        uses: 0xBreadguy/dolly@v0.6.0
+        uses: 0xBreadguy/dolly@v0.7.0
         with:
           project: demo
           dolly-bin: ./zig-out/bin/dolly
@@ -97,7 +99,7 @@ Automatic release download supports `linux-x86_64` and `linux-aarch64` runners. 
 | `dolly-bin` | `""` | Path to a pre-installed `dolly` executable (skips release download). |
 | `out` | `<project>/out/film.mp4` | Output video path (`film.mov` by default when `codec` is `prores4444`). |
 | `preset-size` | `1080p` | Output resolution: `1080p`, `4k`, or `WxH`. Ignored when `deliver-spec` is set. |
-| `taps` | `64` | Depth-of-field tap count (`1..256`). Ignored when `deliver-spec` is set. |
+| `taps` | `64` | Depth-of-field tap count (`1..256`, no leading zeros). Ignored when `deliver-spec` is set. |
 | `codec` | `h264` | Video codec: `h264`, `hevc10`, or `prores4444`. Ignored when `deliver-spec` is set. |
 | `frames` | `""` | Optional frame range (`a..b`, `a..=b`, `a..`, `..b`). Ignored when `deliver-spec` is set. |
 | `cut-sheet` | `true` | Render a GPU cut sheet (`<out_dir>/cut-sheet.png` and `cut-sheet.json`). |

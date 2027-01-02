@@ -30,7 +30,7 @@ inputs:
     required: false
     default: '1080p'
   taps:
-    description: 'Depth-of-field tap count (1..256). Ignored when deliver-spec is set.'
+    description: 'Depth-of-field tap count (1..256, no leading zeros). Ignored when deliver-spec is set.'
     required: false
     default: '64'
   codec:
@@ -62,7 +62,7 @@ inputs:
     required: false
     default: ''
   upload-artifact:
-    description: 'Upload rendered film, cut sheet, manifest, and reports as a workflow artifact.'
+    description: 'Upload the film, cut sheet, manifest, reports, OTIO timelines and referenced WAVs as a workflow artifact.'
     required: false
     default: 'true'
   artifact-name:

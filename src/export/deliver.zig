@@ -2,6 +2,7 @@
 //! the same planning and collision checks without creating directories or a GPU.
 const std = @import("std");
 const render = @import("render_4k.zig");
+const otio = @import("otio.zig");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
 const paths = std.Io.Dir.path;
@@ -184,6 +185,7 @@ const Plan = struct {
         const manifest = if (target.manifest) |m| try dest.reserve(m) else null;
         const stem = out[0 .. out.len - paths.extension(out).len];
         const sidecar = if (target.otio orelse false) blk: {
+            try otio.validateStemIds(dest.arena, s);
             const path = try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.otio", .{stem}));
             if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false })) |st| {
                 if (st.kind == .sym_link) return error.SymlinkNotAllowed;
@@ -290,6 +292,12 @@ pub fn runDeliver(allocator: Allocator, opts: DeliverOptions) !DeliverSummary {
     // Check stage and media aliases before rendering any target, including in dry runs.
     try render.checkProtectedOutputs(a, root, s, null, dest.reserved.items[first_output..]);
     for (dest.reserved.items[first_output..]) |p| try safe_fs.assertNoSymlinkUnderProject(a, root, p);
+
+    for (plans.items) |plan| {
+        if (plan.opts.otio_path != null) {
+            if (plan.opts.audio_out_dir) |ad| try render.checkBounceDirectory(io, ad);
+        }
+    }
 
     const results = try a.alloc(TargetResult, plans.items.len);
     var ok = true;

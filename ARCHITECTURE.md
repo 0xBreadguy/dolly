@@ -14,23 +14,28 @@
 dolly/
 ├── build.zig / build.zig.zon      # Kiln pinned as a git dependency (url + hash)
 ├── ARCHITECTURE.md                # This spec
-├── AGENTS.md                      # Working rules for coding agents (CLAUDE.md / GEMINI.md import it)
+├── AGENTS.md                      # Working rules for coding agents
 ├── docs/mcp.md                    # Driving Dolly from an agent over MCP
+├── docs/capture-bundle.md         # Open Capture Bundle format and shot scripts
 ├── schemas/
 │   ├── stage.v0.schema.json       # stage.json v0.1
 │   ├── stage.v0.2.schema.json     # stage.json v0.2 (multi-stem audio, labelled cues)
-│   └── stage.v0.3.schema.json     # stage.json v0.3 (multi-object stages, pose keyframes, shaped objects)
+│   ├── stage.v0.3.schema.json     # stage.json v0.3 (objects, pose keyframes, masks)
+│   └── stage.v0.4.schema.json     # stage.json v0.4 (looks, layers, lighting, screen plates, sound)
 └── src/
-    ├── main.zig                   # CLI dispatcher (init, capture, open, render, bounce, audio, verify-cues, mcp, inspect)
+    ├── main.zig                   # CLI parsing and dispatch for all commands
     ├── tests.zig                  # Whole test suite (`zig build test`); GPU/ffmpeg tests skip unless DOLLY_TEST_STRICT=1
     ├── project/
-    │   ├── stage.zig              # stage.json model, v0.1/v0.2 load + upgrade, validation, presets, saveAtomic
+    │   ├── stage.zig              # stage.json v0.1–v0.4, validation, presets, saveAtomic
+    │   ├── direct.zig             # Capture Bundle import and shot compilation
+    │   ├── diagnostics.zig        # Project validation, machine checks and JSON summaries
     │   ├── timeline.zig           # Keyframe interpolation, state lookup, camera/lens telemetry at continuous t
     │   ├── watcher.zig            # Two-way stage.json sync (debounced atomic save + external edit hot-reload)
     │   └── sample_assets.zig      # Procedural @4x sample UI frames for `dolly init`
     ├── renderer/
     │   ├── pipeline.zig           # Fixed 5-pass HDR render graph (Scene -> DoF -> Bloom -> Composite -> Mode)
     │   ├── shaders.zig            # GLSL ES 3.00 (Linux) / GLSL 410 Core (macOS) sources
+    │   ├── lut.zig                # Adobe .cube parser and 3D texture upload
     │   ├── camera.zig             # Physical lens math (focal length, f-stop, CoC, click-to-focus raycast)
     │   ├── gizmos.zig             # Stage-mode director camera + 3D overlays (frustum, focus ring, light pool)
     │   ├── textures.zig           # Lossless RGBA UI textures + CPU linear-light mip pyramid (no ETC2/BCn)
@@ -58,15 +63,20 @@ dolly/
     │   └── playback.zig           # Thin SDL3 audio stream bridge (`dolly open` only)
     ├── export/
     │   ├── render_4k.zig          # Headless EGL/CGL virtual-clock loop, GPU readback -> ffmpeg, audio mux/remux
+    │   ├── cut_sheet.zig          # Film contact sheet and per-tile JSON
+    │   ├── deliver.zig            # Plan and render named delivery targets
     │   └── verify_cues.zig        # Post-export ffmpeg probe: cue sync + EBU R128 loudness verifier
     ├── capture/
     │   └── capture.zig            # Embedded Node CDP harness driving headless Chromium for `dolly capture`
+    ├── agent/
+    │   ├── domain.zig             # Dolly tool schemas, edits and telemetry
+    │   └── bridge.zig             # Kiln adapter and live Studio socket
     └── mcp/
         └── server.zig             # Stdio JSON-RPC MCP server (get_stage, snapshot, act, seek, render, verify_cues)
 ```
 
 ### Core Architectural Invariants
-1. **Single Render Graph, Two Hosts:** Interactive 60fps (`dolly open`) and headless 4K (`dolly render --4k`) execute the **exact same** `renderer/pipeline.zig` shader graph. The only differences between preview and final export are output resolution, DoF tap count (`56` interactive vs. `256` final), and virtual-clock stepping. In M4, sound follows the exact same rule: one offline deterministic 48 kHz `audio/mixer.zig` bounce serves both `dolly render` and `dolly open` playback—no divergent realtime DSP graph.
+1. **One graph for Studio and export.** `dolly open` and `dolly render` share `renderer/pipeline.zig`. Preview and export differ in resolution, DoF tap count (56 interactive, 256 by default for export) and clock stepping. Both use the same deterministic 48 kHz bounce from `audio/mixer.zig`.
 2. **Deterministic Pixels, Audio & Time:** All animation, transitions, camera motion, film grain, procedural stems, and camera-driven audio modulation are pure functions of `(stage_state, frame_index_or_sample_index, fps, meta.seed)`. Wall-clock time never enters shaders, DSP, or timeline evaluation.
 3. **Lossless UI Input Textures:** UI captures are uploaded as uncompressed 8-bit `GL_RGBA8` (explicit linear decode + linear-light mip generation) or `GL_SRGB8_ALPHA8`. Lossy 4×4 block compression (`ETC2`/`BCn`) is **prohibited** on UI planes to avoid ringing on 1px typography, hairlines, and subpixel cursors.
 4. **Two-Way Sync Without Fighting:** In `dolly open`, dragging a slider mutates in-memory `Stage` immediately at 60fps and debounces (~150ms) an atomic `.tmp` + rename write to `stage.json` tagged with an internal write-epoch. An OS file watcher reloads external edits (from a human editor or coding agent) whenever the file's content hash differs from the last written hash.
@@ -75,7 +85,7 @@ dolly/
 
 ## 2. Fixed Multi-Pass Shader Pipeline (`GLES 3.1/3.2` / `OpenGL 4.1 Core`)
 
-Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph compiler in v1). Every pass runs in linear light inside half-float `GL_RGBA16F` render targets (requiring `GL_EXT_color_buffer_float`; startup verifies capability and reports a clear error if missing).
+Studio and export share a fixed render graph. Scene lighting, depth of field and bloom use linear HDR buffers. Pass 4 converts to display space. An optional overlay draws screen plates on the finished picture before the mode router reads it.
 
 ```text
 [@4x UI PNGs (Linear RGBA)]
@@ -83,10 +93,10 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
            ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ PASS 1: Window & Stage Scene Pass  (Full Res -> RGBA16F + Depth24)      │
-│  • 3D UI plane (rounded-corner SDF + optional bezel)                    │
+│  • World panels, slab edges, cover glass and analytic shadows           │
 │  • Virtual display pixel grid + RGB/OLED subpixel stripe mask (~3.4x)   │
 │  • Anti-shimmer pullback fade: 1.0 - smoothstep(0.1, 0.3, fwidth(px))   │
-│  • Analytic Gaussian overhead light pool + Schlick Fresnel glass sheen  │
+│  • Softbox reflections, Fresnel glass sheen and cyclorama bounce        │
 │  • Output: RGB = Linear HDR radiance, A = Linear camera-space depth (m) │
 │  • Optional MRT1 (R8): coverage alpha when background == "transparent"  │
 └───────────────────────────────────┬─────────────────────────────────────┘
@@ -105,23 +115,23 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
            ┌─────────────┴─────────────┐                     │
            ▼                           ▼                     │
 ┌─────────────────────────────┐        │                     │
-│ PASS 3: Quarter-Res Bloom   │        │                     │
+│ PASS 3: Two-Tier Bloom      │        │                     │
 │  • 3a: 1/4-res Karis-avg    │        │                     │
 │        soft-knee prefilter  │        │                     │
 │  • 3b: Separable H/V        │        │                     │
 │        Gaussian ping-pong   │        │                     │
-│        (2–3 passes, RGBA16F)│        │                     │
+│        tight + wide, RGBA16F│        │                     │
 └──────────────┬──────────────┘        │                     │
                └──────────┬────────────┘                     │
                           ▼                                  │
 ┌─────────────────────────────────────────────────┐          │
 │ PASS 4: Filmic Composite & Grade (Full Res)     │          │
 │  • Additive bloom combine                       │          │
-│  • Exposure (2^EV) + highlight shoulder rolloff │          │
-│  • Radial lens vignette                         │          │
-│  • Exact linear -> sRGB transfer                │          │
+│  • Exposure (2^EV), vignette on opaque output   │          │
+│  • Highlight shoulder rolloff                   │          │
+│  • Linear -> sRGB, optional 3D LUT              │          │
 │  • Deterministic frame-seeded subtle film grain │          │
-│  • Output: RGBA8 (or RGBA16 for ProRes 4444)    │          │
+│  • Composite screen plates over graded frame    │          │
 └────────────────────────┬────────────────────────┘          │
                          ▼                                   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -134,7 +144,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 
 ### Pass-by-Pass Mathematical Spec
 
-#### Pass 1 — Window Fragment Shader (`window.frag`)
+#### Pass 1. Window Fragment Shader (`window.frag`)
 - **Inputs:**
   - `uFrameCurr` / `uFrameNext` (sampler2D, uncompressed RGBA, linear-light mips + anisotropy), `uTransitionMix` (`0..1` for crossfade cuts).
   - `uVirtualRes` (`vec2`, e.g. `1920.0, 1080.0` logical display pixels on the physical glass).
@@ -154,16 +164,16 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
   vec3 maskedLin = rawLin * mask * uSubpixelPeak;
   vec3 panelLin = mix(rawLin, maskedLin, subpixelVis * uSubpixelStrength);
   ```
-- **Gaussian Overhead Light Pool & Fresnel Glass Sheen:**
-  - World-space delta from `uLightPoolPos` projected onto the plane drives an elliptical Gaussian softbox falloff: `pool = exp(-dot(d / uLightPoolSpread, d / uLightPoolSpread))`.
-  - Schlick Fresnel (`F0 = 0.04`): `fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0)`.
-  - Radiance = `panelLin + uGlassReflectivity * fresnel * studioEnv(R, uGlassRoughness) + uLightPoolIntensity * pool * uLightPoolColor * (0.15 + 0.85 * fresnel)`.
+- **Panels.** Each world object samples its `uv_rect`. Its `exposure_ev` scales panel emission by `2^EV` before bloom, leaving reflections and bezel brightness alone. `opacity` scales coverage. A fully faded object writes no depth.
+- **Display construction.** On unshaped world panels, `thickness_mm` extends a metal edge behind the face for oblique views. The slab stays flat from behind. `glass_depth_mm` puts pixels below the reflecting face. The shader refracts the view ray using Snell's law (index 1.5), so the image shifts relative to the edge as the camera moves.
+- **Light and shadow.** The default elliptical Gaussian pool rotates by `surface.light_pool_roll_deg`. A rig of up to four softboxes in `stage.lights[]` replaces the pool, including its object and keyframe overrides. The first light drives the bezel and shadows. Without a rig, shadows follow the single pool. With `stage.cast_shadows`, the first eight world objects above 0.01 opacity cast analytic shadows on other panels and the cyclorama, even from outside the frame. The shader uses rounded outlines, ignoring masks and texture alpha. Contact shadows soften as separation grows.
+- `stage.screen_bounce` lights the cyclorama with the primary panel's current picture, including its crop, transition, opacity and exposure.
 - **Output Packing:**
   - `outScene = vec4(radianceLin, linearViewDepthMeters);` written to `GL_RGBA16F`.
   - Background pixels write studio backdrop color (`void` / `cyclorama`) in `RGB` and `depth = 1000.0` in `A`.
   - When `stage.background_mode == "transparent"`, MRT `layout(location = 1) out float outCoverage` writes anti-aliased rounded-plane SDF coverage (`0..1`) for clean ProRes 4444 export.
 
-#### Pass 2 — Golden-Angle Spiral DoF (`dof.frag`)
+#### Pass 2. Golden-Angle Spiral DoF (`dof.frag`)
 - **Physical Circle of Confusion (CoC):**
   - Thin-lens formula (with focal length $f$ in meters, f-stop $N$, focus distance $S_1$, fragment depth $S_2$, sensor height $H_s = 0.024\text{ m}$ full-frame 35mm):
     $$\text{CoC}_{\text{signed}} = \frac{f^2}{N \cdot (S_1 - f)} \cdot \frac{S_2 - S_1}{S_2} \cdot \frac{\text{viewportHeightPx}}{H_s}$$
@@ -177,22 +187,22 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
   - Weighting rejects sharp foreground leaking into out-of-focus background (`sample_coc < center_coc` weighted by `smoothstep`), while preserving soft foreground bokeh bloom over sharp midground.
   - Writes `vec4(dofRgbLin, normalizedSignedCoc)` to `RGBA16F` (preserving CoC in alpha for the **Passes** breakdown view!).
 
-#### Pass 3 — Quarter-Res Separable Bloom (`bloom_prefilter.frag` + `bloom_blur.frag`)
+#### Pass 3. Two-Tier Separable Bloom (`bloom_prefilter.frag` + `bloom_blur.frag`)
 - **3a Prefilter (`W/4 × H/4`, `RGBA16F`):**
   - 4-tap box downsample with Karis luminance weighting `1.0 / (1.0 + luma)` to suppress subpixel/1px specular flicker.
   - Soft-knee brightness threshold (`bloom_threshold`, knee `0.5`).
-- **3b Separable Blur:**
-  - 2–3 ping-pong passes (9-tap bilinear-optimized Gaussian H + V) controlled by `bloom_radius`.
+- **3b Separable blur.** The tight and wide Gaussian passes start at quarter and eighth resolution in the default `"texel"` mode. With `bloom_scale_mode: "physical"` Dolly adjusts the pyramid level, blur step and pass count to keep the 1080p spread of `film.bloom_radius` at the same fraction of frame height.
 
-#### Pass 4 — Filmic Composite & Grade (`composite.frag`)
-1. `hdr = dofRgb + bloomRgb * uBloomIntensity`
-2. `hdr *= exp2(uExposureEv)`
-3. **UI-Friendly Filmic Shoulder:** Preserves accurate UI brand colors and crisp `#FFFFFF` paper whites in the linear `[0..0.85]` range, applying a smooth analytic shoulder rolloff above the knee (`uHighlightShoulder`) so HDR specular reflections & bloom never hard-clip or hue-shift.
-4. **Vignette:** Smooth radial falloff `1.0 - uVignette * dot(ndc * aspectScale, ndc * aspectScale)`.
-5. **Linear → sRGB:** Exact IEC 61966-2-1 piecewise transfer function.
-6. **Deterministic Film Grain:** Hash of `(ivec2(gl_FragCoord.xy / uGrainSize), uFrameIndex, uSeed)` centered at zero, modulated by shadow/midtone luma curve (stronger in midtones, gentle in pure black/white).
+#### Pass 4. Filmic Composite & Grade (`composite.frag`)
+1. Sample the DoF image with optional radial chromatic aberration. Add `(0.65 × tight + 0.55 × wide) × bloom_intensity`.
+2. For transparent output, combine DoF coverage and bloom alpha, then recover straight RGB. Apply `2^exposure_ev` to both output types and a radial vignette to opaque output.
+3. Apply the highlight shoulder and convert linear RGB to sRGB.
+4. If `film.lut_path` is set, sample the `.cube` 3D texture in sRGB and blend the result with the graded color by `film.lut_strength`.
+5. Add luminance-weighted grain seeded by frame index and `meta.seed`. With grain disabled, use static dithering.
 
-#### Pass 5 — Viewport Modes (`Film` / `Stage` / `Passes`)
+**After Pass 4**, the renderer composites visible `space: "screen"` RGBA plates in ascending Z order, preserving object order for ties. Plates sample the frame time directly and bypass the camera, depth test, shutter blur, DoF, bloom, grade, LUT and grain. They appear in Film and the Final tile of Passes.
+
+#### Pass 5. Viewport Modes (`Film` / `Stage` / `Passes`)
 - **Film:** Displays Pass 4 output directly.
 - **Stage:** Renders the 3D UI plane (Pass 1 lit, no DoF) from an independent orbitable director camera + anti-aliased 3D gizmos:
   - Camera frustum wireframe + active lens cone
@@ -209,7 +219,7 @@ Dolly ships a **fixed, opinionated cinema pipeline** (no arbitrary node-graph co
 
 ---
 
-## 3. Git-Native Project Format (`stage.json` v0.1 / v0.2 / v0.3)
+## 3. Git-Native Project Format (`stage.json` v0.1 / v0.2 / v0.3 / v0.4)
 
 A Dolly project is a self-contained folder that diffs cleanly in Git:
 
@@ -225,12 +235,48 @@ my-launch-film/
 └── out/                       # gitignored renders & verify-cues.json
 ```
 
-The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.schema.json) (v0.1), [schemas/stage.v0.2.schema.json](schemas/stage.v0.2.schema.json) (v0.2), and [schemas/stage.v0.3.schema.json](schemas/stage.v0.3.schema.json) (v0.3 — multi-object stages, object pose keyframes, and shaped objects).
+Dolly v0.6.0 reads [v0.1](schemas/stage.v0.schema.json), [v0.2](schemas/stage.v0.2.schema.json), [v0.3](schemas/stage.v0.3.schema.json) and [v0.4](schemas/stage.v0.4.schema.json). `saveAtomic` validates the stage and serializes it before replacing the file. The serialized JSON must be **smaller than 8 MiB**. At or above that ceiling it returns `StageTooLarge` and leaves the previous file intact.
 
 ### Multi-Object Stages, Object Pose Keyframes & Shaped Objects (v0.3)
 - **`objects[]`:** Optional array of up to `256` 3D planes rendered in Pass 1 through one shared camera, hardware `GL_DEPTH_TEST` (three-subpass GLES 3.0 / OpenGL 4.1 Core composite: interior depth prepass → back-to-front premultiplied OVER color/coverage → majority-coverage edge depth fill), and one shared DoF + Bloom + Composite pipeline. When `objects` is omitted (`null`), untouched v0.1/v0.2 stages stay byte-identical and take the single-plane fast path.
-- **Pose & Keyframes:** Each object owns `pose: { position: [x, y, z], rotation_deg: [rx, ry, rz] }` (right-handed Euler degrees composed in `f64` as `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)`) and optional `keyframes[]` animating `position` and `rotation_deg` using the same deterministic easing curves (`linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring`, `bezier`) as camera keyframes. Precomposed `model_view` is clipped on the CPU via `clipPlaneQuadToFrustum` (including float32 near/far error bounds) before GPU rasterization.
+- **Pose & Keyframes:** Each object owns `pose: { position: [x, y, z], rotation_deg: [rx, ry, rz] }` (right-handed Euler degrees composed in `f64` as `M = T(position) * Ry(ry) * Rx(rx) * Rz(rz)`) and optional `keyframes[]` animating `position` and `rotation_deg` using the same deterministic easing curves (`linear`, `ease_in_out`, `cubic_out`, `expo_out`, `spring`, `hold`) as camera keyframes. A separate four-number `bezier` field can shape the curve. Precomposed `model_view` is clipped on the CPU via `clipPlaneQuadToFrustum` (including float32 near/far error bounds) before GPU rasterization.
 - **Shaped Objects:** Optional `alpha_mode: "opaque" | "texture_alpha"` and optional static PNG `mask` on `surface` or per object drive `edgeAlpha` and `outCoverage` from texture alpha and linear `GL_R8` mask luminance (with RGB edge dilation into `alpha == 0` texels and alpha-weighted mipmaps on `texture_alpha` uploads, and `corner_radius_px`/`bezel_mm` defaulting to `0` on shaped objects unless explicitly set). Fully transparent fragments discard before depth write so behind-objects show cleanly through cutouts. Multi-object stages bypass the single-plane analytic `uFastPath` (`uInvZ = 0`) so DoF gathers exact per-pixel depths.
+
+### Clip timing, camera and looks (v0.4)
+
+- **Clip time.** Both root and object `states[]` accept `in_sec` (nonnegative, default 0) and `rate` (greater than 0 through 16, default 1). A clip starts at `in_sec` and advances to `in_sec + max(0, t - t_sec) × rate`. Each side of a crossfade has its own clock. Stills ignore both fields.
+- **Camera motion.** Set `keyframes[].camera.arc` to `true` on the destination keyframe to orbit the interpolated target. Dolly interpolates distance, elevation and the shortest azimuth change. The default is straight travel. An incoming `hold` cuts directly to the destination.
+- **Object focus.** `lens.focus_object` and `keyframes[].overrides.focus_object` name a world object. A UV without a named target uses the first world object on an object stage. Switching targets starts at the new center unless `focus_point_uv` is supplied. The target carries forward for later UVs. An explicit `focus_distance_m` on the same keyframe wins for that key.
+- **Named looks.** Each `looks[]` entry has a unique `id` and any subset of `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, `light_pool_pos`, `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration` and `axial_ca`. For each field, Dolly starts with the base settings, applies the look named by `keyframes[].look`, then applies the keyframe's own `overrides`. It interpolates the resolved endpoints with the segment easing.
+
+### Panel and plate coordinates (v0.4)
+
+Three optional fields can appear directly on a `StageObject` or in an `ObjectPose`, either the base `pose` or an object keyframe’s `pose`. Each keyframe falls back field by field to the base pose, then the object, then the default below.
+
+| Field | Meaning |
+| :--- | :--- |
+| `uv_rect` | Source crop `[u0, v0, u1, v1]` in 0–1, origin at top left. Both intervals must increase. The default is the full texture. The panel takes the crop's aspect. Match `surface.virtual_resolution` to the logical crop size for square pixels. A separate `mask` still spans the entire panel. |
+| `opacity` | Coverage multiplier from 0 to 1, default 1. |
+| `exposure_ev` | World panel emission in stops from −8 to 8, default 0. Film and look exposure use −4 to 4. |
+
+`space` belongs to the object and defaults to `"world"`. With `"screen"`, `pose.position` is `[cx, cy, z_order]`. The center is (0, 0), right and up are positive, and one unit covers half the corresponding viewport dimension. Higher Z draws on top. `plane_width_m` becomes a fraction of viewport width (default 1), and `rotation_deg[2]` sets roll. Plates default to `texture_alpha` with no corner rounding or bezel.
+
+### Lighting, glass and film controls (v0.4)
+
+| Field | Contract |
+| :--- | :--- |
+| `stage.thickness_mm`, `stage.glass_depth_mm` | Slab depth 0–50 mm and cover glass 0–15 mm, both default 0. Same-named fields on `objects[]` override the stage for individual unshaped world panels. |
+| `stage.cast_shadows`, `stage.screen_bounce` | Object shadows require `objects[]` and default to `false`. Cyclorama bounce strength ranges from 0 to 2 and defaults to 0. |
+| `stage.lights[]` | Optional array of 1–4 softboxes. Each takes world `position`, positive `spread` [width, height] in meters, counterclockwise `roll_deg`, linear RGB `color` and nonnegative `intensity`. Omit the array to use `surface.light_pool_*`. |
+| `surface.light_pool_roll_deg` | Counterclockwise rotation of the single softbox in degrees, default 0. |
+| `film.bloom_scale_mode` | `"texel"` (default) or `"physical"`, as described in Pass 3. |
+| `film.lut_path`, `film.lut_strength` | Project-relative Adobe `.cube` file with `LUT_3D_SIZE` from 2 to 65 and sRGB display input. Omit the path to disable it. Strength runs from 0 (bypass) to 1 (full, default). |
+
+### Capture metadata (v0.4)
+
+`capture` holds the recipe for `dolly retake`. It requires `url` and can record `script`, `clip_id`, `width`, `height`, `scale`, `wait_ms`, `fps`, `cursor`, `foley`, `clock`, `clip_codec`, `use_gpu`, `color_scheme`, `locale`, `timezone` and `transparent`. Each optional `layers[]` entry has an `id`, CSS `selector`, `z_lift_m` (default 0.06) and `mode` (`crop` by default or `rgba`). Dolly omits URL queries and fragments when recording the recipe. Embedded URL credentials are invalid. Browser storage state stays outside the stage.
+
+Each `anchors[]` entry names a source region with a unique `id` and `uv_bounds` in the same coordinates as `uv_rect`. It may carry an existing `object_id`, a `selector` and a nonnegative `t_sec`. An anchor stores one box. The clip's events file can track a moving subject frame by frame.
 
 ### Minimal Example `stage.json`
 ```json
@@ -294,8 +340,7 @@ The formal JSON Schema lives at [schemas/stage.v0.schema.json](schemas/stage.v0.
 }
 ```
 
-### Animatable Look Overrides & Deterministic Shutter Motion Blur
-- **`keyframes[].overrides`:** In addition to `focus_distance_m`, `focus_point_uv`, `aperture_fstop`, `exposure_ev`, `light_pool_intensity`, and `light_pool_pos`, keyframes may optionally override `background_color`, `cyclorama_inner`, `cyclorama_outer`, `bloom_intensity`, `subpixel_strength`, `glass_reflectivity`, `chromatic_aberration`, and `axial_ca`. Omitted fields fall back to the base `stage`/`surface`/`film` values so existing stages stay byte-identical; present overrides interpolate smoothly between keyframes using the segment easing curve.
+### Shutter motion blur
 - **Deterministic Shutter Motion Blur (`film.shutter_angle_deg`, `film.shutter_samples`):** Optional `shutter_angle_deg` in `[0, 360]` (default effective `0.0`, zero extra passes) and `shutter_samples` in `[1, 16]` (default effective `8` when `shutter_angle_deg > 0`, `1` when `0`). When enabled on moving frames, the shared render graph evaluates the timeline at deterministic centered subframe timestamps `t + ((k + 0.5) / N - 0.5) * (shutter_angle_deg / 360) / fps` (clamped to `[0, duration_sec]`), accumulates linear HDR DoF radiance and straight-alpha coverage across all `N` subframes before Bloom and final Filmic Composite/Grade, and feeds the exact same path in both Studio and export. Held-Time 4K and the 1-second segment cache hash every subframe evaluation and all look overrides so moving shutter frames and animated look changes are never wrongly skipped or mis-cached.
 
 ### Right-Hand Inspector Mapping (~12 Primary Sliders)
@@ -357,89 +402,116 @@ Kiln's draft already covers `prepare`/`composite`/`describe`, `gl_generation`, `
 ## 5. CLI, Export & Agent MCP Contracts
 
 ### 5.1 CLI + MCP
-- `dolly init <dir> [--preset macro_reveal] [--scored] [--duration <sec>] [--fps 24|30|60]`
-  - Scaffolds `<dir>/stage.json` + generates crisp, high-contrast procedural `@4x` (`3840×2160`) sample UI PNGs (`frames/01-studio.png`, `02-command-palette.png`) with hairline typography, code/metrics cards, and an accent glow so first launch and first 4K render work immediately out of the box (and ships a procedural scored soundtrack preset in M4 with zero binary audio assets). `--duration` and `--fps` scale keyframes, states, cues, and procedural stem envelopes proportionally.
-- `dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>]`
-  - Reads or atomically updates `stage.json` metadata without modifying keyframes, styles, or schema version.
-- `dolly capture <url> --dir <project_dir> [--scale 3|4] [--size WxH] [--script capture.json] [--clip <id>] [--fps 24|30|60] [--cursor] [--foley] [--clock virtual|realtime] [--clip-codec png|libx264rgb] [--wait-ms N] [--gpu]`
-  - Zero-dependency Node CDP `@3x`/`@4x` capturer for live/localhost URLs (launched with `--force-color-profile=srgb --disable-lcd-text --disable-smooth-scrolling`): supports both static multi-state PNG captures and deterministic virtual-clock interactive UI clips (`hover`/`move`, `click`, `type`, `press`, `scroll`, `wait_for`, `hold`, `mark`, `eval` with WAAPI animation seeking and optional top-layer SVG cursor). Clips streamcopy directly into lossless all-intra PNG-in-MOV (`-c:v copy -video_track_timescale 60000`, decoded O(1) in-process by `video_source.zig` via `ffprobe` packet index + in-memory `libpng` + packet-hash Held-Time 4K deduplication + 128 MiB interactive LRU cache; optional `--clip-codec libx264rgb`), emitting exact frame-grid `ix.<clip>.<kind>.*` marker cues into `stage.json` and a sibling `<clip>.events.json` manifest with normalized element UVs. `--foley` scaffolds grouped tactile UI foley stems (`ui_keys`, `ui_taps`, `ui_confirm`) plus isolated `audio_beat` verification cues. Determinism boundary: capture is an authoring take; once committed under `frames/`, Dolly's rendering and audio remain pure deterministic functions of the captured artifact. When replacing starter sample states from `dolly init`, automatically removes unused starter sample PNGs only after verifying bit-exact pixel identity against the generated samples (never deleting user-authored frames).
+
+#### Project setup and diagnostics
+
+- `dolly init <dir> [--preset <name>] [--scored] [--duration <sec>] [--fps 24|30|60]` creates a stage and sample UI frames. `--scored` adds procedural sound.
+- `dolly meta <dir> [--duration <sec>] [--fps 24|30|60] [--seed <N>] [--name <str>] [--json]` reads or atomically edits metadata. It leaves timeline items in place. JSON includes `changed` and warnings for items past the end.
+- `dolly inspect <dir> [--gpu] [--json]` summarizes timing, surface settings and track counts. Text output probes the GPU. JSON skips that probe unless `--gpu` is set.
+- `dolly validate <dir> [--strict] [--json]` checks the stage, references and media without a GPU. Errors fail the command. `--strict` also fails on warnings.
+- `dolly doctor [--capture] [--json]` checks the headless graphics environment, `ffmpeg`, encoders and `ffprobe`. Add `--capture` to check Node and the browser.
+
+#### Capture and direction
+
+`dolly capture <url|file.html> --dir <dir>` runs an embedded Node script against Chromium over the DevTools Protocol. `--size WxH` and `--scale 3|4` set logical size and pixel density. `--wait-ms`, `--gpu`, `--color-scheme light|dark`, `--locale` and `--timezone` control the capture environment.
+
+- **Scripted takes.** `--script capture.json` drives screenshots and interaction clips. `--clip <id>` selects a clip and `--object <id>` targets an object. Clips support `--fps 24|30|60`, `--clock virtual|realtime`, `--cursor` and `--clip-codec png|libx264rgb`. The default PNG-in-MOV stores independently decodable frames. Dolly writes `ix.<clip>.<kind>.*` cues and a sibling `<clip>.events.json` with interaction timing and coordinates. `--foley` adds grouped UI sounds and audio cues. The recorded files are the deterministic inputs to rendering.
+- **Live Layers.** Repeat `--layer <id:selector[:z[:crop|rgba]]>` to lift elements into separate objects. On each clip frame Dolly measures visibility and bounds, then uses paused Web Animations API (WAAPI) effects to hide the selected elements for a clean plate. It cancels the effects after capture and checks focus and scroll. `crop` animates a crop of the original picture. `rgba` isolates the element against transparency and rejects unsupported backdrop filters.
+- **Background and redaction.** `--transparent` clears the browser's default background and forces PNG clips for alpha. Repeat `--mask <selector>` with an optional color (for example `--mask '#email=#222'`) to cover matching boxes before each screenshot, including isolated layers. Each CLI mask must match an element. Using one suppresses the saved capture recipe. For repeatable redaction, put `masks[]` in the script. `--storage-state <json>` supplies browser state for this run only.
+
+#### Retakes, titles and shot scripts
+
+- `dolly retake <dir> [--url <url>] [--storage-state <json>] [--clip <id>] [--object <id>] [--gpu]` reruns the saved `capture` recipe. Supply browser state again if needed. A filtered clip retake keeps the selected clip's place in the film. Missing selectors produce warnings.
+- `dolly card --text <str> --out <png>` renders text with optional `--subtitle`, `--font`, `--font-size`, `--color`, `--bg`, `--size` and `--scale`. Add `--into <dir> [--id <id>] [--at <sec>] [--duration <sec>]` to place the card on the timeline as a screen plate.
+- `dolly direct <dir> [--script shots.json | --auto] [--events <events.json>] [--bundle <dir> [--at <sec>]] [--out-stage <path>] [--dry-run]` compiles shots into camera and object keyframes. `--auto` frames interactions. `--bundle` imports an [Open Capture Bundle](docs/capture-bundle.md) with one recording, one `.events.json` and optional layers. Import alone adds media, cues and anchors without directing the camera. `--dry-run` prints the proposed stage.
+
+#### Studio and export
+
 - `dolly open <dir> [--verify-studio <out_dir>] [--record <script.json> --out <film.mp4> ...]`
   - Launches the native 60fps Kiln Studio UI: the picture (**Film / Stage / Passes** plus **The Glass Witness** live 6× optical subpixel loupe toggled via `L` / `view.loupe` and aimable via `act set_loupe`), a settings panel that shows what is selected (the film's look, a keyframe, or a sound), and one timeline (cues, screens, camera keyframes with optional curves, sound rows). Click-to-focus, keyframe add / drag / retime / duplicate / delete / easing, 4 shot presets, whole-session provenance-tagged undo, background export with progress, cancel and the cue report, and live two-way `stage.json` sync.
   - **Live Co-Director Socket (`src/agent/bridge.zig`):** Starts a resilient, project-hash-scoped per-user Unix-domain socket (`dolly-<8hex>` via `kiln-agent`'s `LiveSocketServer`, pumped with bounded outbound draining `pollDrain` and occlusion-aware `WindowLoopPolicy` that suppresses `swapBuffers()` while occluded/minimized/screen-locked so MCP calls never stall on display vsync) backed by an `AgentSession` with offscreen-FBO PNG capture, auto-scroll-into-view for scrolled-out inspector controls with atomic batch rollback, a topbar **Policy Pill** (`Agent: Co-Direct` / `Agent: Inspect` wired to `AllowFn`), active user-drag refusal (`action_refused`), coalesced `Agent:` undo batches with one-click Undo notices, a translucent spring-driven **Ghost Reticle** `CustomPass` on agent viewport focus-racks, and structured optical `meta_json` on `stage.camera_focus` and `stage.loupe`. All `kiln-agent` imports stay isolated behind `src/agent/bridge.zig`, and Dolly embeds zero LLMs.
   - **Scripted Offscreen Studio Recording (`src/studio/recorder.zig`):** `--record <script.json> --out <film.mp4>` runs real `StudioApp` + `LiveStudioHost` + an attached `McpServer` offscreen on EGL/CGL under a deterministic virtual clock, injecting scripted human input (`human_click`, `human_move`, `human_drag`, `human_key`, `human_text`, `human_wheel`) through the shared `StudioInputRouter` and streaming GPU `ReadbackRing` frames directly into `ffmpeg` (restoring `stage.json` afterward so recordings are reproducible and non-destructive).
   - Undo is a stack of whole-stage JSON snapshots held by `StageSession` (`checkpoint` once per action or drag). Edits that build new slices re-home the stage through `StageSession.rebuild()` (serialize, parse, swap) so nothing outlives a temporary buffer.
   - Export never renders in the UI process. The studio writes the current stage to `out/.export-stage.json` and runs `dolly render <dir> --4k --stage-file <snapshot> --progress --out out/<name>.rendering.mp4`, renaming the result over the previous export only on success. This keeps one render graph (rule 1) and leaves the studio editable while it runs.
-- `dolly render <dir> [--4k | --1080p] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--cache] [--cache-dir <path>] [--out out/film.mp4] [--remux <existing_video>] [--stems] [--verify-cues] [--stage-file <path>] [--progress]`
+- `dolly render <dir> [--4k | --1080p | --size WxH] [--mode film|stage|passes|sound|cut_sheet] [--taps <1..256>] [--codec h264|hevc10|prores4444|png-seq] [--transparent] [--stems] [--stage-file <path>] [--out <path>] [--progress]`
+  - `--still <sec>` or `--frame <N>` selects a PNG. `--frames <a..b>` exports the half-open range [a, b). It excludes stills, sheets, remux and segment caching.
+  - `--cut-sheet <png>` or `--mode cut_sheet --out <png>` renders a contact sheet in film order. Dolly prioritizes pairs around camera cuts and state transitions, then interaction and marker cues, then start, midpoint and end. Up to 16 tiles share one context and media set. `--size` sets tile size (default 480×270). The CLI caps taps at 64. `--cut-sheet-report <json>` adds frame numbers, selection reasons, focus, camera speed, visible object counts and center CoC.
+  - `SceneMediaSet` owns a shared `MediaPool`. Objects using the same source path and alpha treatment share still textures or a clip probe and frame index. Crops at the same clip time can share one decode and upload. Retimed states can sample different frames in the same draw.
   - Deterministic headless EGL/CGL virtual-clock render (`256` golden-angle DoF taps) using Kiln's async double-PBO `ReadbackRing` straight into native `ffmpeg`:
     - `h264`: GPU-packed BT.709 `nv12` (1.5 B/px, −81% bandwidth vs `rgba64le`) into `libx264` (`yuv420p`, `-crf 16`, `+faststart`, AAC 256k), falling back to `rgba` when dimensions aren't mod-4 or GPU pack is unavailable.
     - `hevc10`: GPU-packed 10-bit BT.709 `p010le` (3 B/px, −62.5% bandwidth vs `rgba64le`, `GL_RGBA16F` final target) into `libx265` (`yuv420p10le`, `-crf 16`, `-tag:v hvc1`, `+faststart`, AAC 256k), falling back cleanly to `rgba16_from_half_float` (`rgba64le`) when dimensions are odd or GPU `p010` init fails.
     - `prores4444`: GPU 16-bit `rgba64le` from `GL_RGBA16F` into `prores_ks -profile:v 4` (`yuva444p10le` when `--transparent`, else `yuv444p10le`, `pcm_s24le` audio).
     - `png-seq`: writes lossless `frame_%06d.png` into the output directory via Kiln's stateful `PngStreamEncoder` (16-row damage band reuse across consecutive frames). Still PNGs, `dolly init` sample frames, and `--sound-sheet` use `kiln.headless.png.encodePng`/`encodePngBottomUp` with atomic symlink-safe writes.
   - **Held-Time 4K:** In `.film` mode, `pipeline.zig` hashes every optical input to Passes 1–3 (camera pose/FOV, lens/DoF/`axial_ca`, surface/light pool, bloom threshold/radius, background/transparency, active/next state textures and video frame index). Consecutive held frames skip Passes 1–3 and reuse the HDR DoF + Bloom FBOs; Pass 4 still runs whenever `grain_amount > 0` (so `uFrameIndex`-seeded grain never freezes) or Pass 4 grade inputs change. When `grain_amount == 0` and Pass 4 inputs also match, `render_4k.zig` reuses the previous readback frame bytes directly with zero GPU work, producing bit-identical output.
-  - **1-Second Closed-GOP Segment Cache (`--cache` / `--cache-dir`):** Splits video exports into deterministic 1-second closed-GOP segments (`fps` frames each, `-g <N> -keyint_min <N> -sc_threshold 0 -bf 0`, `open-gop=0` for HEVC10, locked `-video_track_timescale`), keyed by SHA-256 of per-frame `EvaluatedFrame` values, active state media file content hashes, output settings, `meta.seed`, and `determinism_epoch`. Cache hits stitch via `ffmpeg -f concat -safe 0 -c:v copy` plus deterministic 48 kHz audio mux.
-  - `--remux <existing_video>` (M4) re-bounces audio and swaps streams via `-c:v copy` without re-rendering 4K frames.
-  - Automatically runs **post-export cue-sync & loudness verification** (enabled by default whenever `cues[]` or `audio` is present on video container exports) and writes `verify-cues.json`.
-- `dolly bounce <dir> [--stems] [--out out/audio/master.wav]` *(M4)*
+  - **Segment cache v12.** `--cache` or `--cache-dir <path>` splits video into one-second closed groups of pictures. The `dolly-seg-cache-v12` key covers the GPU and driver, output settings, seed, determinism epoch, evaluated frames and subframes, media and masks, lighting, physical bloom, slab and glass settings, LUT content and strength. Dolly concatenates cached and newly encoded segments by stream copy, then muxes the audio.
+  - `--remux <existing_video>` rebounces audio and copies the video stream. Without `--out`, the source video is also the destination.
+  - **Atomic publication.** Video renders and remuxes write a temporary sibling, verify it when enabled, then rename it over the destination. The CLI defaults to verification for stages with cues or audio. Override with `--verify-cues` or `--no-verify-cues`. A failed check writes `verify-cues.json` beside the output and preserves the previous film. `--publish-on-verify-fail` publishes that candidate anyway and still exits unsuccessfully. PNG sequences use staged frame replacement with rollback and cannot request cue verification.
+  - **Manifest.** `--manifest <path>` on a still, video or remux records the Dolly version, serialized stage and asset hashes, render settings and frame range, output size and SHA-256, optional audio master hash and verification status. Dolly rechecks asset hashes and writes the manifest before renaming the media. Each file publishes separately.
+- `dolly deliver <dir> --spec <deliverables.json> [--only <id1,id2>] [--json] [--dry-run]` plans named container exports from one stage. Each `targets[]` entry requires `id` and `out` and may set `size` (or `width` and `height`), `codec`, `dof_taps`, `transparent`, `frames`, `verify_cues`, `manifest` and a `poster_frame` / `poster_out` pair. Output paths stay inside the project. Dolly checks all targets for collisions before rendering. A dry run only plans. Each selected target reports its own result and any failure makes the command exit unsuccessfully.
+- `dolly bounce <dir> [--stems] [--sound-sheet <png>] [--out out/audio/master.wav]`
   - Pure-CPU headless audio-only bounce (no EGL/GPU or audio device required): writes 48 kHz f32 `master.wav`, optional per-stem WAVs, and `out/audio/report.json` for fast audio iteration.
-- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]` *(M4)*
+- `dolly audio import <file> --into <dir> [--stem <id>] [--prompt "..."] [--tool "..."] [--seed <N>] [--take <id> [--activate]]`
   - Converts any external audio asset once via `ffmpeg` to 48 kHz f32 WAV under `audio/stems/`, records SHA-256 + provenance metadata, and wires it into `stage.json`.
-- `dolly mcp <dir> [--attach | --headless] [--gpu]`
-  - Native stdio JSON-RPC 2.0 MCP server unified on `kiln-agent`'s `McpServer` (isolated behind `src/agent/bridge.zig`). Auto-attaches to a running `dolly open <dir>` Studio window via its project-hash-scoped Unix socket (`dolly-<8hex>`) — routing Dolly domain edits directly into Studio's authoritative `StageSession` — or falls back cleanly to headless `in_process` mode with lazy GPU init (`--attach` requires live Studio; `--headless` forces headless; `--gpu` enables GPU-backed offscreen `HeadlessDriver` Studio rendering for `kiln_snapshot` PNGs and `kiln_export_frame`). Exposes Dolly's 6 `CustomTool`s plus Kiln's 5 built-in semantic tools (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `kiln_export_frame`):
-    - `get_stage` — full current `stage.json` document plus the catalog of settable parameters with ranges and current values.
-    - `snapshot` — full semantic stage state + 3D framing, camera & Glass Witness loupe telemetry metrics (`camera.speed`, `camera.distance_m`, `lens.focus_distance_m`, `state.transition_mix`, UI plane screen coverage %, focus-plane UV intersection, CoC, active cues, plus `loupe` optical readout when enabled and playhead audio levels & ride values in M4) + optional PNG render (`film`, `stage`, `passes`, or M4 `sound` sheet).
-    - `act` — mutate sliders, apply shot presets, click-to-focus at normalized viewport `uv` or UI-plane `virtual_px`, enable/aim the Glass Witness loupe (`set_loupe`), add/update/delete keyframes/states/markers, switch viewport mode, and in M4 edit stem gain/pan/send/filter/mute/active take/rides/master targets (writes through to `stage.json`; `solo` is never persisted).
-    - `seek` — set virtual playhead to exact `t_sec` or `frame_index`.
-    - `render` — render a single still PNG (at preview or 4K quality, any mode including `sound` sheet), audio-only bounce, or full video clip via `ffmpeg`.
-    - `verify_cues` — run the independent FFmpeg post-export verifier on any rendered `.mp4`/`.mov` against `stage.json` cues and EBU R128 loudness/true-peak targets.
+#### MCP
+
+`dolly mcp <dir> [--attach | --headless] [--gpu]` serves JSON-RPC over stdio. By default it attaches to Studio's project socket when available and otherwise runs headlessly. `--attach` requires Studio, `--headless` skips attachment, and `--gpu` enables offscreen Studio UI capture. [The MCP guide](docs/mcp.md) covers `get_stage`, `snapshot`, `act`, `seek`, `render`, `verify_cues` and the five built-in Kiln tools.
 
 ### 5.2 Post-Export Cue-Sync & Loudness Verification (`verify_cues.zig`)
-Closes the exported-video-cue gap: agents can't trust internal render counters to prove that cuts and hits landed in the delivered file, so Dolly checks the file itself:
+
+`dolly verify-cues <dir> <media_path> [--frames <a..b>] [--out <json>]` prints the report and exits 1 on a failed check. For an excerpt, pass the same range used to render it. Both commands accept `a..b` (exclusive end), `a..=b` (inclusive end), `a..` and `..b`. The verifier offsets cues to the excerpt's clock and skips measured cues within half a frame of either boundary. It keeps the true-peak check while relaxing the full-film integrated loudness target. Without explicit cues, it derives state cuts from the primary state list.
+
 1. Probes the **actual delivered media file** (`ffprobe` stream PTS/fps/duration + `ffmpeg` frame/audio analysis—never trusts internal render counters alone). Visual timing numbers decoded frames on the stage's `1/fps` grid, so the video packets' timestamps must sit evenly on it, within a quarter frame. When they follow the stage's cadence the averaged frame rate is ignored, so a held last frame doesn't fail it; a variable-frame-rate file (dropped or duplicated timestamps, or an offset of more than a quarter frame) sets `stream.nonuniform_timing` and fails every visual cue with `nonuniform_frame_timing`. Measured times come from the frames' own timestamps, so a smaller sub-frame offset still counts. Times count from the file's start: a video or audio stream muxed with an offset plays late and is measured late (frames are numbered from the video stream's start, reported as `stream.video_start_sec`; audio is decoded on its own timestamps, padded with silence before it starts and across any gap of more than a millisecond, with `stream.audio_start_sec` reported).
 2. For each `state_cut` cue at `t_sec`, in a window of the transition plus 0.35 s on each side. The verifier replays `timeline.zig`'s state timeline frame by frame (a test checks it against `timeline.evaluate` on random stages): a state shows from the first frame whose time `k/fps` is at or after its own, a crossfade is a smoothstep, and a later state that switches in before a fade finishes cuts it short (a cut replaces it outright; a fade starts from it at full, so it first jumps the rest of the way). A state's change is the frames where its share of the picture rises. A frame step two states' changes share goes to the larger of the two, and since their pixel changes can cancel or add there, the expected centre becomes a range covering both. A state outweighed by a later one on every frame where it would come on screen (replaced before it shows, or showing only as the start of a bigger change) fails as `state_hidden_by_next_state`. A cue is expected on its own clock: a cue 20 ms after the state it names expects that state's change 20 ms late, and a cue on the first state or naming a state the stage doesn't have is timed as a lone change at its own time. A hard cut is the largest frame-to-frame linear-light delta, expected on the first frame that shows the state (a cut between two frames can only appear on the next one). A crossfade (any length) is located by sliding its drawn profile across the window and taking the placement with the most block-mean excess over keyframe-aware local baselines, so a late fade is measured whole and a stronger change elsewhere wins over a blip on the span; its centroid is compared with the drawn profile's, the signal must come from that transition itself, and a single-frame jump where a multi-frame fade belongs fails as `hard_cut_where_crossfade_expected`. Another state's transition is masked out (never a placement, a baseline or the hard-cut peak) when the film shows it where and how it was drawn and the picture stays changed afterwards, judged in place with every other transition set aside: a stronger neighbour can't stand in for the cue's own, and a planned neighbour that didn't happen hides nothing. Either kind must leave the picture changed, judged per pixel because two states can share block means: a flash (a frame or two of something else, then back) fails as `flash_where_transition_expected`, and so does a fade whose block means overshoot and come most of the way back. A transition too long to decode within the 64 MiB analysis limit is refused as `transition_too_long_to_verify`. Records `measured_t_sec` and `delta_ms`. Known limit: a transition whose picture change is smaller than the camera's own frame-to-frame motion (mid-move in a macro shot, or a crossfade of about a second or more through a fast move) can't be told apart from that motion, and its cue fails, usually as `timing_out_of_tolerance`. Put state changes where the camera is still or slow, or check such a film by eye and render it with `--no-verify-cues`. Pile-ups of several states within a few frames can also fail on a correct render, when a bigger neighbouring change shares a short fade's frames (the model assumes the neighbour's picture change is no larger than the cue's own). Detection limit: a broken render that still puts a change of about the right size near the right time can pass. Fuzzing with deliberately broken renders found these shapes: a cut rendered as a fade of a frame or two or over a neighbour's running fade, and a state dropped or shifted where a neighbouring transition's change fills its place (a neighbour's fade still running, or the jump to full when the next fade starts).
 3. For each `audio_beat` cue (when audio is muxed): extracts decoded PCM from the **delivered media only** (a stem WAV beside it is never evidence; `expect.stem_id` is informational), high-passes at 200 Hz to drop sub-bass ripple, and takes the strong onset nearest the cue. If none lands within tolerance, a full-band onset that starts a sustained rise and sits nearer the cue is used instead (a sub kick). Cues within 0.35 s of the start get a silent lead-in: silence is what plays before the audio, and anything synthesized there could invent an onset. Reports AAC priming/padding drift (e.g., Remotion #7099-style 21–46ms shift) against `tol_ms` (default `34 ms`, ~2 frames at 60fps).
-4. Runs `ffmpeg ebur128=peak=true` on the decoded delivered audio to verify Integrated LUFS, LRA, and True Peak (`dBTP`)—informational in M3, gated against `audio.master` targets in M4.
-5. Outputs sectioned `verify-cues.json` (`cues`, `loudness`, `audio`) mapping every failure back to its exact `cue.id` or `stem.id` in `stage.json`.
+4. Runs `ffmpeg ebur128=peak=true` on the decoded delivered audio to verify Integrated LUFS, LRA, and True Peak (`dBTP`) against the applicable `audio.master` targets.
+5. Reports `ok`, stream metadata, cue counts, maximum absolute timing error, per-cue results and loudness measurements when available.
 
 ---
 
-## 6. Deterministic Sound Engine & Camera Modulation (`Dolly Sound`, M4)
-
-Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound`) while preserving Dolly's **Zig + `stage.json` + `ffmpeg`** invariants—specifically **without** turning Dolly into a general-purpose DAW or introducing Web Audio.
+## 6. Deterministic Sound Engine & Camera Modulation (Dolly Sound)
 
 ### 6.1 Core Sound Invariants
 1. **One Audio Engine, Two Hosts (Offline Cached Bounce Only):** `src/audio/mixer.zig` renders deterministic **48 kHz 32-bit float stereo** buffers for exactly `totalFrames() * (48000 / fps)` samples (`fps ∈ {24, 30, 60}` divides `48000` cleanly into `2000`, `1600`, or `800` integer samples/frame). Both `dolly render` and `dolly open` consume this exact bounce—never a divergent realtime DSP graph.
    - `mixer.zig` caches per-stem dry buffers + the shared reverb-return buffer. In `dolly open`, Mute/Solo/Gain edits are instant buffer gain-sums through the same master limiter; DSP, source, or keyframe edits trigger a ~150 ms debounced background re-bounce (~50–250 ms for a typical 4–10 s film, < 2 s for 60 s) and crossfade cleanly.
    - **Studio playback backend (`dolly open` only):** Thin **SDL3 audio stream** (`SDL_INIT_AUDIO` + `SDL_AudioStream`) riding on Kiln's existing SDL3 desktop host (PipeWire / PulseAudio / ALSA / CoreAudio with zero new C dependencies). During playback, the audio stream sample counter is the master clock driving the playhead. `dolly render`, `dolly bounce`, and `dolly mcp` never open an audio device.
 2. **Fixed Channel Strip & Shared Room Bus:** Mirroring the fixed 5-pass shader pipeline, there are no arbitrary insert chains, plugin hosts, or user buses. Every stem passes through one fixed strip:
-   - `Source` → `High-Pass` (TPT SVF) → `Low-Pass` (TPT SVF, `cutoff_hz`, `q`) → optional static 2–3 band EQ → `gain_db` → `pan` (constant-power) → `reverb_send` (`0..1`).
+   - `Source` → `High-Pass` (TPT SVF) → `Low-Pass` (TPT SVF, `cutoff_hz`, `q`) → optional static 2–3 band EQ → `gain_db` → `pan` (constant-power) → `send` (`0..2`).
    - **TPT State-Variable Filters (Zavalishin):** Mandatory everywhere a parameter can be modulated, preventing the instability and zipper clicks of direct-form RBJ biquads under fast camera motion.
    - **Single Shared Room Reverb:** Summed post-fader sends pass through one **offline overlap-add radix-2 FFT convolution** (~150 lines of pure Zig, no partitioned realtime scheduler needed). Default impulse is seeded procedural decaying noise (`rt60_sec`, `predelay_ms`, `damping_hz`, zero binary assets); an optional custom 48 kHz WAV IR is supported.
-   - **Master Bus:** Fixed 22 Hz high-pass → optional 2-pass loudness normalize to `target_lufs` (or explicit `gain_db` when `normalize: false`) → **4× oversampled true-peak lookahead limiter** (default ceiling `-1.5 dBTP` to leave ~0.5 dB headroom for AAC overshoot so delivered MP4 stays `≤ -1.0 dBTP`) → optional `fade_out_sec`. No master glue compressor.
+   - **Master Bus:** High-pass (default 22 Hz) → optional 2-pass loudness normalize to `target_lufs` (or explicit `gain_db` when `normalize: false`) → **4× oversampled true-peak lookahead limiter** (default ceiling `-1.5 dBTP` to leave ~0.5 dB headroom for AAC overshoot so delivered MP4 stays `≤ -1.0 dBTP`) → optional `fade_out_sec`. No master glue compressor.
 3. **Closed Source Set (WAV + 3 Procedural Primitives):**
-   - `wav`: 48 kHz f32 WAV on disk (external music or AI-generated stems like ACE-Step imported via `dolly audio import`), with optional `takes[]` + `active_take` (max 8) and `provenance` metadata (`tool`, `prompt`, `seed`, `sha256`) for A/B auditioning. Dolly never executes generative models internally.
-   - `hit`: Sample-accurate one-shot transient (WAV sample or built-in deterministic voices: legacy `click`, `knock`, `tick`, plus tactile UI voices `tap`, `key`, `chime`) triggered by `cue:<id>`, `cue:<prefix>*`, `cue:*`, `state:<id>`, `state:*`, `t:<sec>`, or `every:<sec>` — guaranteed to stay locked when the film is retimed. Optional `variation: { pitch_cents, gain_db, pan, decay_pct }` applies cue-ID-seeded per-hit variation from independent parameter substreams so adding or retiming hits never alters neighboring hits.
-   - `tone`: Lightweight saw/sine/triangle oscillator + optional sub-octave + detune + AR envelope, enabling camera-ridden bass pulls and letting `dolly init` ship a scored preset with zero binary audio files.
+   - `wav`: 48 kHz f32 WAV on disk (import with `dolly audio import`), with optional `takes[]` + `active_take` (max 8) and `provenance` metadata (`tool`, `prompt`, `seed`, `sha256`) for A/B auditioning. Dolly never executes generative models internally.
+   - `hit`: Sample-accurate one-shot transient (WAV sample or built-in deterministic voices: legacy `click`, `knock`, `tick`, plus tactile UI voices `tap`, `key`, `chime`) triggered by `cue:<id>`, `cue:<prefix>*`, `cue:*`, `state:<id>`, `state:*`, `t:<sec>`, or `every:<sec>`. Cue and state triggers follow their timeline entries when retimed. Optional `variation: { pitch_cents, gain_db, pan, decay_pct }` applies cue-ID-seeded per-hit variation from independent parameter substreams so adding or retiming hits never alters neighboring hits.
+     `HitSource.sync_ms` advances playback by the specified number of milliseconds, rounded to samples and clamped at sample zero. This lets a swell peak on a trigger. Reports retain the trigger time.
+   - `tone` generates saw, sine or triangle voices with detune and an attack/release envelope. With `ToneSource.end_notes`, each voice glides from its starting note to its target over the tone's duration. Frequency changes exponentially so equal times span equal musical intervals.
    - `noise`: Seeded filtered room tone / bed.
    - Per-stem PRNG seeds derive from `meta.seed ^ hash(stem.id)` so adding/reordering stems never perturbs other stems' noise.
-4. **Camera-Driven Modulation (`f rides the camera`) & Hard Camera Cuts (`easing: "hold"`):**
+4. **Camera and object modulation**
    - Keyframes support `easing: "hold"` (right-continuous at exact cut timestamps `t == kf.t_sec`, rejecting `bezier` on `hold`) for multi-shot hard camera cuts without interpolated travel.
-   - Because `timeline.evaluate()` is already a pure function of continuous `f64` time, `modulation.zig` samples closed camera telemetry signals at **control rate (750 Hz, 1 sample per 64 audio samples)** independent of `meta.fps`:
+   - Because `timeline.evaluate()` is already a pure function of continuous `f64` time, `modulation.zig` samples camera and object telemetry at **control rate (750 Hz, 1 sample per 64 audio samples)** independent of `meta.fps`:
      - `camera.speed` (central difference of `camera_pos` with fixed `dt = 1/240 s`, in m/s; clamped strictly inside `timeline.shotBoundsAt(s, t)` so hard camera cuts never inject Dirac velocity spikes into speed-driven rides)
      - `camera.distance_m` (`|camera_pos - camera_target|`)
+     - `camera.velocity_z` is the signed rate of change of camera-to-target distance in m/s. Negative values push in and positive values pull back. Differences between adjacent control samples stay inside the shot.
+     - `object:<id>.screen_x` projects the center onto the horizontal screen axis (−1 left, +1 right), clamped to ±1.5. Screen plates already carry this coordinate.
+     - `object:<id>.distance_m` measures center depth along the camera's forward axis, floored at 0.05 m.
+     - `object:<id>.coc` gives the unsigned circle-of-confusion radius in 1080p reference pixels, capped by `lens.max_coc_px`. Screen plates return zero.
      - `lens.focus_distance_m`
      - `lens.aperture_fstop`
      - `state.transition_mix`
    - Per-segment keyframe easing (`cubic_out`, `expo_out`, etc.) produces step discontinuities in raw speed at keyframes. Every ride therefore runs a deterministic **asymmetric one-pole envelope follower** (`attack_sec`, `release_sec`, 10–90% times, e.g. `0.33 s` up / `2.0 s` down) in normalized `[0, 1]` space, **always baked from `t = 0`**, before mapping to `out: [lo, hi]` (`lin`, `exp` log-Hz, or `db`).
-   - Baked control tables are cached by hash of `(keyframes, states, lens, ride_spec)` and linearly interpolated per audio sample into SVF `g = tan(π·fc/fs)`—zero zipper noise and identical output at any seek position.
+   - Stems share one pose evaluation per referenced object per control tick. The mixer interpolates baked control values between ticks for each audio sample.
 5. **Single Canonical Duration:** `meta.duration_sec` stays the only timeline length (no hidden `tail_sec` video-padding). To let a 5.5 s reverb tail ring out over black or a held frame, extend `meta.duration_sec` (`timeline.evaluate()` already clamps past the last keyframe). The verifier flags `tail_truncated` if energy in the final 100 ms exceeds `-50 dBFS` without `fade_out_sec`.
 6. **Determinism Boundary:** Bit-exact SHA-256 parity for identical target + build mode (and identical across `meta.fps ∈ {24, 30, 60}`), using `f64` phase accumulators, no fast-math, and fixed summation order. Cross-architecture verification uses a null-test residual `≤ -100 dBFS`.
 
-### 6.2 Schema Evolution (`stage.json` v0.1 → v0.2 → v0.3)
-- **Version Policy:** Loader accepts an explicit version set (`0.1`, `0.2`, `0.3`) and upgrades legacy structures in memory; `saveAtomic` preserves `0.1`/`0.2` for untouched older projects, and audio/multi-object edits promote `schema_version` monotonically (never downgrading `0.3` back to `0.2`).
-- **v0.3 Multi-Object & Shaped Fields:** `objects` (`?[]const StageObject`), `surface.alpha_mode` (`?[]const u8`), and `surface.mask` (`?[]const u8`) are optional (`null` by default) so untouched v0.1/v0.2 files re-serialize byte-identically (`WS-C` digests).
-- **Markers Are Cues (land in M2):** Add optional `label` to `cues[]` (and allow `kind: "marker"` with no `expect`) instead of introducing a parallel `markers[]` array that drifts from `cues[]`.
-- **Session vs. Persisted State:** `mute` is persisted on each stem; **`solo` is studio-session-only and is never written to `stage.json` or exported.**
-- **v0.2 `audio` Shape (legacy `{ path, offset_sec, gain_db }` upgrades to one `wav` stem in memory):**
+### 6.2 Schema Evolution (`stage.json` v0.1 → v0.2 → v0.3 → v0.4)
+
+- **Version policy.** The loader accepts only the four versions in §3. `saveAtomic` preserves the version of an untouched project. Edits promote the version as needed and never downgrade it. v0.2 introduces stem audio and labeled cues. v0.3 adds object tracks and shaped surfaces. v0.4 extends the same stem and ride structures.
+- `audio.stems[].source.hit.sync_ms` accepts 0–1500 ms and defaults to 0.
+- `audio.stems[].source.tone.end_notes` is optional. Supply exactly one valid target per `notes` entry, for example `"notes": ["A2", "E3"], "end_notes": ["A3", "E4"]`. The glide runs from `start_sec` to `end_sec` (default film end). Omitting the array keeps pitch fixed.
+- `audio.stems[].rides[].from` also accepts `camera.velocity_z`, `object:<id>.screen_x`, `object:<id>.distance_m` and `object:<id>.coc`. Replace `<id>` with an existing object ID. All four use the 750 Hz clock in §6.1.
+- Use `kind: "marker"` and an optional `label` in `cues[]`. A marker needs no `expect`.
+- Each stem saves `mute`. `solo` belongs to the Studio session and never enters `stage.json` or the export.
+- **v0.2 audio example.** The mixer treats the legacy `{ path, offset_sec, gain_db }` shape as one WAV stem.
 ```json
 "audio": {
   "master": {
@@ -497,7 +569,7 @@ Inspired by single-platform scored-to-picture cinema tools (like `rexdr · Sound
           "path": "audio/stems/bed.wav",
           "offset_sec": 0.0,
           "takes": [
-            { "id": "t1", "path": "audio/stems/bed-t1.wav", "provenance": { "tool": "ace-step-1.5", "prompt": "...", "seed": 42, "sha256": "..." } }
+            { "id": "t1", "path": "audio/stems/bed-t1.wav", "provenance": { "tool": "recorder", "prompt": "...", "seed": 42, "sha256": "..." } }
           ],
           "active_take": "t1"
         }

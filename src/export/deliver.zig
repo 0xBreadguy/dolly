@@ -2,6 +2,7 @@
 //! the same planning and collision checks without creating directories or a GPU.
 const std = @import("std");
 const render = @import("render_4k.zig");
+const otio = @import("otio.zig");
 const stage_mod = @import("../project/stage.zig");
 const safe_fs = @import("../project/safe_fs.zig");
 const paths = std.Io.Dir.path;
@@ -33,6 +34,7 @@ pub const DeliverTarget = struct {
     manifest: ?[]const u8 = null,
     poster_frame: ?u64 = null,
     poster_out: ?[]const u8 = null,
+    otio: ?bool = null,
 };
 
 pub const TargetResult = struct {
@@ -45,6 +47,7 @@ pub const TargetResult = struct {
     manifest_path: ?[]const u8,
     poster_out: ?[]const u8,
     report_path: ?[]const u8,
+    otio_path: ?[]const u8 = null,
     verification_passed: ?bool = null,
     @"error": ?[]const u8 = null,
 };
@@ -69,6 +72,7 @@ pub const DeliverSummary = struct {
             const status: []const u8 = if (self.dry_run) "PLAN" else if (t.ok) "PASS" else "FAIL";
             try writer.print("{s} {s} {d}x{d} -> {s}", .{ status, t.id, t.width, t.height, t.out_path });
             if (t.sha256) |sha| try writer.print(" sha256={s}", .{sha});
+            if (t.otio_path) |path| try writer.print(" otio={s}", .{path});
             if (t.verification_passed) |ok| try writer.print(" cues={s}", .{if (ok) "PASS" else "FAIL"});
             if (t.@"error") |err| try writer.print(" ({s})", .{err});
             try writer.writeByte('\n');
@@ -177,6 +181,14 @@ const Plan = struct {
         const poster = if (target.poster_out) |p| try dest.reserve(p) else null;
         const manifest = if (target.manifest) |m| try dest.reserve(m) else null;
         const stem = out[0 .. out.len - paths.extension(out).len];
+        const sidecar = if (target.otio orelse false) blk: {
+            const path = try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.otio", .{stem}));
+            if (std.Io.Dir.cwd().statFile(safe_fs.defaultIo(), path, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+                if (st.kind != .file) return error.InvalidOutputPath;
+            } else |err| if (err != error.FileNotFound) return err;
+            break :blk path;
+        } else null;
         const verify = target.verify_cues orelse (s.cues.len > 0 or s.audio != null);
         const report = if (verify) try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.verify-cues.json", .{stem})) else null;
         const audio = if (s.audio != null) try dest.reserve(try std.fmt.allocPrint(dest.arena, "{s}.audio", .{stem})) else null;
@@ -208,6 +220,7 @@ const Plan = struct {
                 .manifest_path = manifest,
                 .poster_out = poster,
                 .report_path = report,
+                .otio_path = sidecar,
             },
         };
     }
@@ -216,6 +229,17 @@ const Plan = struct {
         const film = try render.renderVideo(allocator, s, self.opts);
         if (film.verified) result.verification_passed = true;
         result.sha256 = try a.dupe(u8, &film.output_sha256.?);
+        if (result.otio_path) |path| {
+            // Each target has its own full-length bounce, even for a trimmed movie.
+            const timeline = try otio.exportOtio(allocator, self.opts.project_dir, s, .{
+                .out_path = path,
+                .video_path = result.out_path,
+                .frame_range = self.opts.frame_range,
+                .master_audio_path = if (self.opts.audio_out_dir) |dir| try paths.join(a, &.{ dir, "master.wav" }) else null,
+                .audio_range_mode = .full_timeline,
+            });
+            timeline.deinit(allocator);
+        }
         if (result.poster_out) |poster| {
             _ = try render.renderStill(allocator, s, .{
                 .project_dir = self.opts.project_dir,
@@ -269,6 +293,8 @@ pub fn runDeliver(allocator: Allocator, opts: DeliverOptions) !DeliverSummary {
         if (opts.only == null or selected.remove(target.id)) try plans.append(a, plan);
     }
     if (selected.count() != 0) return error.UnknownTarget;
+    // Check stage and media aliases before rendering any target, including in dry runs.
+    try render.checkProtectedOutputs(a, root, s, null, dest.reserved.items[first_output..]);
     for (dest.reserved.items[first_output..]) |p| try safe_fs.assertNoSymlinkUnderProject(a, root, p);
 
     const results = try a.alloc(TargetResult, plans.items.len);

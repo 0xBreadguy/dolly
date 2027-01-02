@@ -74,12 +74,16 @@ pub const SCHEMA_ACT =
     "\"roll_deg\":{\"type\":\"number\"}," ++
     "\"fov_deg\":{\"type\":\"number\"}," ++
     "\"arc\":{\"type\":[\"boolean\",\"null\"],\"description\":\"upsert_keyframe: orbit around the target into this keyframe instead of moving in a straight line.\"}," ++
+    "\"through\":{\"type\":[\"boolean\",\"null\"],\"description\":\"Carry camera speed through this keyframe between moving, non-orbit segments.\"}," ++
+    "\"focus_window\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Focus pull interval [start, end] on the segment arriving at this keyframe.\"}," ++
     "\"aperture_fstop\":{\"type\":\"number\"}," ++
     "\"focus_distance_m\":{\"type\":\"number\"}," ++
     "\"focus_point_uv\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":2,\"description\":\"Optional UI-plane focus UV [u, v] in [0..1] for upsert_keyframe.\"}," ++
     "\"exposure_ev\":{\"type\":[\"number\",\"null\"],\"description\":\"Film exposure for keyframes and looks (-4..4). On upsert_object and upsert_object_keyframe, the panel's own brightness in stops (-8..8); null clears it.\"}," ++
     "\"light_pool_intensity\":{\"type\":\"number\"}," ++
     "\"light_pool_pos\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
+    "\"light_pool_color\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"number\",\"minimum\":0},\"minItems\":3,\"maxItems\":3}," ++
+    "\"light_pool_spread\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"minItems\":2,\"maxItems\":2}," ++
     "\"background_color\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"cyclorama_inner\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
     "\"cyclorama_outer\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3}," ++
@@ -140,6 +144,14 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "lens.aperture_fstop", .kind = "number", .min = 0.95, .max = 22.0 },
     .{ .name = "lens.focus_distance_m", .kind = "number", .min = 0.05, .max = 50.0 },
     .{ .name = "lens.focus_object", .kind = "string|null" },
+    .{ .name = "lens.focus_interp", .kind = "enum(meters|diopter)" },
+    .{ .name = "lens.handheld_amount", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "lens.handheld_freq_hz", .kind = "number", .min = 0.1, .max = 4.0 },
+    .{ .name = "lens.tilt_align_object", .kind = "number", .min = 0.0, .max = 1.0 },
+    .{ .name = "lens.bokeh_anamorphic", .kind = "number", .min = 0.5, .max = 2.0 },
+    .{ .name = "lens.iris_blades", .kind = "enum(0|5|6|7|8|9)" },
+    .{ .name = "lens.iris_rotation_deg", .kind = "number", .min = -180.0, .max = 180.0 },
+    .{ .name = "lens.cats_eye", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "lens.max_coc_px", .kind = "number", .min = 0.0, .max = 96.0 },
     .{ .name = "lens.overscan_px", .kind = "number|auto", .min = 0.0, .max = 96.0 },
     .{ .name = "surface.subpixel_layout", .kind = "enum(none|rgb_stripe|bgr_stripe|oled_stripe)" },
@@ -155,6 +167,9 @@ pub const PARAM_SPECS = [_]ParamSpec{
     .{ .name = "film.bloom_scale_mode", .kind = "enum(texel|physical)" },
     .{ .name = "film.exposure_ev", .kind = "number", .min = -4.0, .max = 4.0 },
     .{ .name = "film.highlight_shoulder", .kind = "number", .min = 0.5, .max = 1.0 },
+    .{ .name = "film.shoulder_mode", .kind = "enum(channel|hue_preserving)" },
+    .{ .name = "film.hdr_transfer", .kind = "enum(sdr|pq|hlg)" },
+    .{ .name = "film.hdr_paper_white_nits", .kind = "number", .min = 80.0, .max = 400.0 },
     .{ .name = "film.vignette", .kind = "number", .min = 0.0, .max = 1.0 },
     .{ .name = "film.grain_amount", .kind = "number", .min = 0.0, .max = 0.25 },
     .{ .name = "film.chromatic_aberration", .kind = "number", .min = 0.0, .max = 1.0 },
@@ -893,7 +908,6 @@ fn actUpsertKeyframe(
     else
         fallback_t;
 
-    const eval = evalAt(session, t_sec);
     const easing = getStr(args, "easing") orelse if (existing_opt) |ex| ex.easing else "ease_in_out";
     const ease_kind = try stage_mod.EasingKind.fromString(easing);
 
@@ -934,6 +948,8 @@ fn actUpsertKeyframe(
         ov.light_pool_pos = lpp;
         has_ov = true;
     }
+    try patchFields(&ov, args.?, .{ "focus_window", "light_pool_color", "light_pool_spread" });
+    if (ov.focus_window != null or ov.light_pool_color != null or ov.light_pool_spread != null) has_ov = true;
     if (getVec3(args, "background_color")) |bg| {
         ov.background_color = clampRgbNonNeg(bg);
         has_ov = true;
@@ -967,25 +983,24 @@ fn actUpsertKeyframe(
         has_ov = true;
     }
 
-    const base_cam = if (existing_opt) |ex| ex.camera else stage_mod.CameraPose{
-        .position = eval.camera_pos,
-        .target = eval.camera_target,
-        .roll_deg = eval.roll_deg,
-        .fov_deg = null,
+    var camera = if (existing_opt) |ex| ex.camera else blk: {
+        // Sample only the directed pose. Playback applies handheld drift once.
+        const eval = timeline_mod.evaluateForTelemetry(s, t_sec, session.plane_aspect, &.{});
+        break :blk stage_mod.CameraPose{ .position = eval.camera_pos, .target = eval.camera_target, .roll_deg = eval.roll_deg };
     };
+    if (getVec3(args, "position")) |p| camera.position = p;
+    if (getVec3(args, "target")) |p| camera.target = p;
+    if (getFloat(args, "roll_deg")) |r| camera.roll_deg = @floatCast(r);
+    if (getFloat(args, "fov_deg")) |fv| camera.fov_deg = std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0);
+    if (args.?.get("arc")) |v| camera.arc = try readArc(v);
+    try patchFields(&camera, args.?, .{"through"});
 
     const new_kf = stage_mod.Keyframe{
         .id = id,
         .t_sec = t_sec,
         .easing = easing,
         .bezier = if (ease_kind == .hold) null else if (existing_opt) |ex| ex.bezier else null,
-        .camera = .{
-            .position = getVec3(args, "position") orelse base_cam.position,
-            .target = getVec3(args, "target") orelse base_cam.target,
-            .roll_deg = if (getFloat(args, "roll_deg")) |r| @floatCast(r) else base_cam.roll_deg,
-            .fov_deg = if (getFloat(args, "fov_deg")) |fv| std.math.clamp(@as(f32, @floatCast(fv)), 10.0, 120.0) else base_cam.fov_deg,
-            .arc = if (args.?.get("arc")) |v| try readArc(v) else base_cam.arc,
-        },
+        .camera = camera,
         .overrides = if (has_ov) ov else null,
         .look = look,
     };
@@ -994,6 +1009,7 @@ fn actUpsertKeyframe(
     next.keyframes = try upsert(stage_mod.Keyframe, allocator, s.keyframes, new_kf);
     defer allocator.free(next.keyframes);
     if (look != null or ov.focus_object != null or new_kf.camera.arc != null) next.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+    next.ensureV5();
     try saveEdit(session, next, record_checkpoint, "edit keyframe");
 }
 
@@ -1201,6 +1217,21 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
         return;
     }
+    if (std.mem.eql(u8, param, "lens.focus_interp")) {
+        s.lens.focus_interp = (try stage_mod.FocusInterp.fromString(try readField([]const u8, val))).toString();
+        s.ensureV5();
+        return;
+    }
+    if (std.mem.eql(u8, param, "film.shoulder_mode")) {
+        s.film.shoulder_mode = (try stage_mod.ShoulderMode.fromString(try readField([]const u8, val))).toString();
+        s.ensureV5();
+        return;
+    }
+    if (std.mem.eql(u8, param, "film.hdr_transfer")) {
+        s.film.hdr_transfer = (try stage_mod.HdrTransfer.fromString(try readField([]const u8, val))).toString();
+        s.ensureV5();
+        return;
+    }
 
     const num_f64: f64 = switch (val) {
         .float => |f| f,
@@ -1220,6 +1251,21 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.lens.focus_object = null;
     } else if (std.mem.eql(u8, param, "lens.max_coc_px")) {
         s.lens.max_coc_px = std.math.clamp(num, 0.0, 96.0);
+    } else if (std.mem.eql(u8, param, "lens.handheld_amount")) {
+        s.lens.handheld_amount = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "lens.handheld_freq_hz")) {
+        s.lens.handheld_freq_hz = std.math.clamp(num, 0.1, 4.0);
+    } else if (std.mem.eql(u8, param, "lens.tilt_align_object")) {
+        s.lens.tilt_align_object = std.math.clamp(num, 0.0, 1.0);
+    } else if (std.mem.eql(u8, param, "lens.bokeh_anamorphic")) {
+        s.lens.bokeh_anamorphic = std.math.clamp(num, 0.5, 2.0);
+    } else if (std.mem.eql(u8, param, "lens.iris_blades")) {
+        if (num_f64 != 0 and (num_f64 < 5 or num_f64 > 9 or @trunc(num_f64) != num_f64)) return error.InvalidIrisBlades;
+        s.lens.iris_blades = @intFromFloat(num_f64);
+    } else if (std.mem.eql(u8, param, "lens.iris_rotation_deg")) {
+        s.lens.iris_rotation_deg = std.math.clamp(num, -180.0, 180.0);
+    } else if (std.mem.eql(u8, param, "lens.cats_eye")) {
+        s.lens.cats_eye = std.math.clamp(num, 0.0, 1.0);
     } else if (std.mem.eql(u8, param, "surface.subpixel_strength")) {
         s.surface.subpixel_strength = std.math.clamp(num, 0.0, 1.0);
     } else if (std.mem.eql(u8, param, "surface.subpixel_peak")) {
@@ -1243,6 +1289,8 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
         s.film.exposure_ev = std.math.clamp(num, -4.0, 4.0);
     } else if (std.mem.eql(u8, param, "film.highlight_shoulder")) {
         s.film.highlight_shoulder = std.math.clamp(num, 0.5, 1.0);
+    } else if (std.mem.eql(u8, param, "film.hdr_paper_white_nits")) {
+        s.film.hdr_paper_white_nits = std.math.clamp(num, 80.0, 400.0);
     } else if (std.mem.eql(u8, param, "film.vignette")) {
         s.film.vignette = std.math.clamp(num, 0.0, 1.0);
     } else if (std.mem.eql(u8, param, "film.grain_amount")) {
@@ -1274,6 +1322,7 @@ pub fn applyStageParam(s: *stage_mod.Stage, param: []const u8, val: std.json.Val
     } else {
         return error.UnknownParameter;
     }
+    s.ensureV5();
 }
 
 pub fn parseMode(s: []const u8) !pipe_mod.RenderMode {
@@ -1466,6 +1515,7 @@ fn readField(comptime T: type, value: std.json.Value) !T {
     if (T == []const u8) return if (value == .string) value.string else error.ExpectedString;
     switch (@typeInfo(T)) {
         .optional => |opt| return if (value == .null) null else try readField(opt.child, value),
+        .bool => return if (value == .bool) value.bool else error.ExpectedBool,
         .array => |arr| {
             if (value != .array or value.array.items.len != arr.len) return error.InvalidArgument;
             var result: T = undefined;
@@ -1600,6 +1650,7 @@ fn editStage(arena: std.mem.Allocator, s: *stage_mod.Stage, action: EditAction, 
             }
             s.looks = try upsert(stage_mod.NamedLook, arena, s.looks orelse &.{}, look);
             s.promoteSchemaVersion(stage_mod.SCHEMA_VERSION_V4);
+            s.ensureV5();
         },
         .delete_look => {
             const rest = try removeById(stage_mod.NamedLook, arena, s.looks orelse &.{}, id);

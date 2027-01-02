@@ -18240,3 +18240,333 @@ test "v0.7: an inserted keyframe keeps the move passing through and never record
         try std.testing.expectEqual(kfs[1].overrides.?.focus_window, session.current.keyframes[copy].overrides.?.focus_window);
     }
 }
+
+test "v0.7 Wave 2B: MCP inserts the directed camera pose and patches v0.5 keyframes losslessly" {
+    const a = std.testing.allocator;
+    var schema = try wsmParse(agent_domain.SCHEMA_ACT);
+    defer schema.deinit();
+    for ([_][]const u8{ "through", "focus_window", "light_pool_color", "light_pool_spread" }) |name| {
+        try std.testing.expect(schema.value.object.get("properties").?.object.contains(name));
+    }
+    var s = flatTestStage("keyframe", &FLAT_TEST_CAMERA);
+    s.states = &W2B_CARD_STATES;
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    const cur = &srv.session.current;
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","through":true,"focus_window":[0.25,0.75],"light_pool_color":[1,0.5,0],"light_pool_spread":[2,1]}
+    , null);
+    try std.testing.expectEqualStrings("0.5", cur.schema_version);
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","focus_window":[0.7,0.3]}
+    , "InvalidFocusWindow");
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"cam","roll_deg":5}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.handheld_amount","value":1}
+    , null);
+    const base = timeline_mod.evaluateForTelemetry(cur, 0.5, srv.session.plane_aspect, &.{});
+    const moving = agent_domain.evalAt(&srv.session, 0.5);
+    try std.testing.expect(!std.meta.eql(base.camera_pos, moving.camera_pos));
+    try wave2Act(&srv,
+        \\{"action":"upsert_keyframe","id":"sample","t_sec":0.5}
+    , null);
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const keys = loaded.stage().keyframes;
+    try std.testing.expectEqual(true, keys[0].camera.through.?);
+    try std.testing.expectEqual([2]f32{ 0.25, 0.75 }, keys[0].overrides.?.focus_window.?);
+    try std.testing.expectEqual([3]f32{ 1, 0.5, 0 }, keys[0].overrides.?.light_pool_color.?);
+    try std.testing.expectEqual([2]f32{ 2, 1 }, keys[0].overrides.?.light_pool_spread.?);
+    try std.testing.expectEqual(base.camera_pos, keys[1].camera.position);
+    try std.testing.expectEqual(base.camera_target, keys[1].camera.target);
+    try std.testing.expectEqual(base.roll_deg, keys[1].camera.roll_deg);
+}
+
+test "v0.7 Wave 2B: MCP advertises and persists every v0.5 scalar parameter" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .states = &W2B_CARD_STATES, .keyframes = &FLAT_TEST_CAMERA };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    var get = try wsmCallTool(&srv, "get_stage", "{}");
+    defer get.deinit();
+    var parsed = try wsmParse(get.text);
+    defer parsed.deinit();
+    const params = parsed.value.object.get("parameters").?.array.items;
+    for ([_][2][]const u8{
+        .{ "lens.focus_interp", "\"diopter\"" },
+        .{ "lens.handheld_amount", "0.75" },
+        .{ "lens.handheld_freq_hz", "1.5" },
+        .{ "lens.tilt_align_object", "0.25" },
+        .{ "lens.bokeh_anamorphic", "1.25" },
+        .{ "lens.iris_blades", "7" },
+        .{ "lens.iris_rotation_deg", "-90" },
+        .{ "lens.cats_eye", "0.5" },
+        .{ "film.shoulder_mode", "\"hue_preserving\"" },
+        .{ "film.hdr_transfer", "\"pq\"" },
+        .{ "film.hdr_paper_white_nits", "250" },
+    }) |pair| {
+        for (params) |p| {
+            if (std.mem.eql(u8, p.object.get("name").?.string, pair[0])) break;
+        } else return error.MissingParameter;
+        // Each control must also work as the first v0.5 edit on a legacy stage.
+        var probe = s;
+        var value = try wsmParse(pair[1]);
+        defer value.deinit();
+        try agent_domain.applyStageParam(&probe, pair[0], value.value);
+        try std.testing.expectEqualStrings("0.5", probe.schema_version);
+        var buf: [160]u8 = undefined;
+        try wave2Act(&srv, try std.fmt.bufPrint(&buf,
+            \\{{"action":"set_param","param":"{s}","value":{s}}}
+        , .{ pair[0], pair[1] }), null);
+        try std.testing.expectEqualStrings("0.5", srv.session.current.schema_version);
+    }
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.iris_blades","value":4}
+    , "InvalidIrisBlades");
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"lens.iris_blades","value":6.5}
+    , "InvalidIrisBlades");
+    try wave2Act(&srv,
+        \\{"action":"set_param","param":"film.hdr_transfer","value":"linear"}
+    , "InvalidHdrTransfer");
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    const lens = loaded.stage().lens;
+    const film = loaded.stage().film;
+    try std.testing.expectEqualStrings("0.5", loaded.stage().schema_version);
+    try std.testing.expectEqualStrings("diopter", lens.focus_interp.?);
+    try std.testing.expectEqual(0.75, lens.handheld_amount.?);
+    try std.testing.expectEqual(1.5, lens.handheld_freq_hz.?);
+    try std.testing.expectEqual(0.25, lens.tilt_align_object.?);
+    try std.testing.expectEqual(1.25, lens.bokeh_anamorphic.?);
+    try std.testing.expectEqual(7, lens.iris_blades.?);
+    try std.testing.expectEqual(-90, lens.iris_rotation_deg.?);
+    try std.testing.expectEqual(0.5, lens.cats_eye.?);
+    try std.testing.expectEqualStrings("hue_preserving", film.shoulder_mode.?);
+    try std.testing.expectEqualStrings("pq", film.hdr_transfer.?);
+    try std.testing.expectEqual(250, film.hdr_paper_white_nits.?);
+}
+
+test "v0.7 Wave 2B: MCP light pool looks independently promote the stage" {
+    const a = std.testing.allocator;
+    const s = stage_mod.Stage{ .states = &W2B_CARD_STATES, .keyframes = &FLAT_TEST_CAMERA };
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    var srv = try mcp_server.McpServer.initWithOptions(a, proj.dir_path, .{ .attach_mode = .headless });
+    defer srv.deinit();
+    try wave2Act(&srv,
+        \\{"action":"upsert_look","id":"warm","light_pool_color":[1,0.5,0.25],"light_pool_spread":[1,2]}
+    , null);
+    try wave2Act(&srv,
+        \\{"action":"upsert_look","id":"warm","light_pool_spread":[1,0]}
+    , "InvalidLightSpread");
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("0.5", loaded.stage().schema_version);
+    const look = loaded.stage().findLook("warm").?;
+    try std.testing.expectEqual([3]f32{ 1, 0.5, 0.25 }, look.light_pool_color.?);
+    try std.testing.expectEqual([2]f32{ 1, 2 }, look.light_pool_spread.?);
+}
+
+test "v0.7 Wave 2B: Direct retains authored keys and v0.5 overrides across orbit rewrites" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = direct_mod.Diagnostics{};
+    var s = w2bStage(&.{.{ .id = "page", .states = &W2B_PAGE_STATES }});
+    s.schema_version = "0.4";
+    const script = try direct_mod.parseShotScript(a,
+        \\{"looks":[{"id":"warm","light_pool_color":[1,0.5,0.25],"light_pool_spread":[1,2]}],
+        \\ "shots":[{"id":"arc","move":"orbit","subject":"page","look":"warm","duration_sec":2}]}
+    , &diag);
+    const first = (try direct_mod.compileShots(a, .{ .stage = &s }, &script, &diag)).stage;
+    try std.testing.expectEqualStrings("0.5", first.schema_version);
+    try std.testing.expectEqual([2]f32{ 1, 2 }, first.findLook("warm").?.light_pool_spread.?);
+
+    const ov = stage_mod.KeyframeOverrides{ .focus_window = .{ 0.25, 0.75 }, .light_pool_color = .{ 1, 0, 0 }, .light_pool_spread = .{ 2, 1 } };
+    var camera = v7Cam(0, 0, 3);
+    camera.through = true;
+    s.keyframes = &.{
+        .{ .id = "manual-start", .t_sec = 0, .camera = camera },
+        .{ .id = "manual", .t_sec = 1, .camera = camera, .overrides = ov },
+        .{ .id = "arc.end", .t_sec = 2, .camera = camera, .overrides = ov },
+    };
+    const out = (try direct_mod.compileShots(a, .{ .stage = &s }, &script, &diag)).stage;
+    try std.testing.expectEqual(4, out.keyframes.len);
+    try std.testing.expectEqualStrings("manual-start", out.keyframes[0].id);
+    try std.testing.expectEqual(first.keyframes[0].camera.position, timeline_mod.evaluate(&out, 0, 0, V7_ASPECT).camera_pos);
+    try std.testing.expectEqualStrings("manual", out.keyframes[2].id);
+    try std.testing.expectEqual(camera, out.keyframes[2].camera);
+    try std.testing.expectEqual(true, out.keyframes[3].camera.arc.?);
+    for (out.keyframes[2..]) |key| {
+        try std.testing.expectEqual(true, key.camera.through.?);
+        try std.testing.expectEqual(ov.focus_window, key.overrides.?.focus_window);
+        try std.testing.expectEqual(ov.light_pool_color, key.overrides.?.light_pool_color);
+        try std.testing.expectEqual(ov.light_pool_spread, key.overrides.?.light_pool_spread);
+    }
+    const again = (try direct_mod.compileShots(a, .{ .stage = &out }, &script, &diag)).stage;
+    try std.testing.expectEqualStrings(try stage_mod.serializeAlloc(a, &out), try stage_mod.serializeAlloc(a, &again));
+}
+
+test "v0.7 Wave 2B: delivery reserves OTIO paths before any render even with --only" {
+    const a = std.testing.allocator;
+    var s = flatTestStage("preflight", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .source = "out/asset.otio", .t_sec = 0 }};
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    const opts = deliver_mod.DeliverOptions{ .project_dir = proj.dir_path, .spec_path = spec, .only = "one" };
+    const prefix =
+        \\{"targets":[{"id":"one","out":"out/one.mp4","otio":true},
+    ;
+    for ([_][]const u8{
+        prefix ++
+            \\{"id":"two","out":"out/one.mov","otio":true}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/two.mp4","manifest":"out/./one.otio"}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/asset.mp4","otio":true}]}
+        ,
+        prefix ++
+            \\{"id":"two","out":"out/one.otio/nested.mp4"}]}
+        ,
+    }) |bytes| {
+        try stage_mod.writeBytesAtomic(spec, bytes);
+        try std.testing.expectError(error.OutputPathCollision, deliver_mod.runDeliver(a, opts));
+    }
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[{"id":"one","out":"out/one.mp4","otio":true}]}
+    );
+    try proj.tmp.dir.createDirPath(std.testing.io, "out/one.otio");
+    try std.testing.expectError(error.InvalidOutputPath, deliver_mod.runDeliver(a, opts));
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out/one.mp4", .{}));
+}
+
+test "v0.7 Wave 2B: delivery emits an opt-in OTIO timeline with trimmed video and full-length master" {
+    const a = std.testing.allocator;
+    var proj = try wave3cProject(false);
+    defer proj.deinit();
+    var loaded = try stage_mod.loadFromFile(a, proj.stage_path);
+    defer loaded.deinit();
+    var s = loaded.stage().*;
+    const wav = try proj.path(&.{"bed.wav"});
+    defer a.free(wav);
+    var bed = try audio_wav.StereoBuffer.initZero(a, 9600);
+    defer bed.deinit(a);
+    try audio_wav.writeWavF32(a, wav, &bed);
+    s.audio = .{ .path = "bed.wav" };
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    const spec = try proj.path(&.{"deliverables.json"});
+    defer a.free(spec);
+    try stage_mod.writeBytesAtomic(spec,
+        \\{"targets":[
+        \\{"id":"portrait","out":"out/tall.mp4","otio":true,"size":"90x160","dof_taps":4,"frames":"1..5","verify_cues":false},
+        \\{"id":"wide","out":"out/wide.mp4","otio":false,"size":"160x90","dof_taps":4,"verify_cues":false}]}
+    );
+    var opts = deliver_mod.DeliverOptions{ .project_dir = proj.dir_path, .spec_path = spec, .dry_run = true };
+    var plan = try deliver_mod.runDeliver(a, opts);
+    defer plan.deinit();
+    try std.testing.expectEqualStrings("tall.otio", std.Io.Dir.path.basename(plan.targets[0].otio_path.?));
+    try std.testing.expect(plan.targets[1].otio_path == null);
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out", .{}));
+    opts.dry_run = false;
+    var summary = try deliver_mod.runDeliver(a, opts);
+    defer summary.deinit();
+    try std.testing.expect(summary.ok);
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try summary.write(&json.writer, true);
+    var parsed = try wsmParse(json.written());
+    defer parsed.deinit();
+    const path = parsed.value.object.get("targets").?.array.items[0].object.get("otio_path").?.string;
+    try std.testing.expectEqualStrings(plan.targets[0].otio_path.?, path);
+    const bytes = try wave3cRead(a, path);
+    defer a.free(bytes);
+    var doc = try wsmParse(bytes);
+    defer doc.deinit();
+    try otioExpectString(doc.value, "OTIO_SCHEMA", "Timeline.1");
+    try otioExpectTime(doc.value.object.get("global_start_time").?, 1, 30);
+    const tracks = doc.value.object.get("tracks").?.object.get("children").?.array.items;
+    try std.testing.expectEqual(2, tracks.len);
+    const video = try otioClip(tracks[0], "Video", "V1 — Dolly Video", "tall.mp4");
+    try otioExpectRange(video.object.get("source_range").?, 0, 4, 30);
+    const markers = video.object.get("markers").?.array.items;
+    try std.testing.expectEqual(1, markers.len);
+    try otioExpectRange(markers[0].object.get("marked_range").?, 2, 0, 30);
+    const audio = try otioClip(tracks[1], "Audio", "A1 — Master Mix", "tall.audio/master.wav");
+    try otioExpectRange(audio.object.get("source_range").?, 1, 4, 30);
+    _ = try proj.tmp.dir.statFile(std.testing.io, "out/tall.audio/master.wav", .{});
+    try std.testing.expectError(error.FileNotFound, proj.tmp.dir.statFile(std.testing.io, "out/wide.otio", .{}));
+}
+
+test "v0.7 Wave 2B: inspect shows v0.5 settings and validate flags active HDR conflicts only" {
+    const a = std.testing.allocator;
+    var s = flatTestStage("HDR", &FLAT_TEST_CAMERA);
+    s.states = &.{.{ .id = "card", .source = "card.png", .t_sec = 0 }};
+    s.lens.focus_interp = "diopter";
+    s.lens.iris_blades = 7;
+    s.lens.handheld_amount = 0.5;
+    s.film.hdr_transfer = "pq";
+    s.film.hdr_paper_white_nits = 250;
+    s.film.shoulder_mode = "hue_preserving";
+    s.ensureV5();
+    var proj = try TestProject.init(&s);
+    defer proj.deinit();
+    const png = try proj.path(&.{"card.png"});
+    defer a.free(png);
+    try writeSolidTestPng(a, png, 32, 18, .{ 1, 2, 3, 255 });
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try diagnostics.writeInspectJson(&s, null, &out.writer);
+    var parsed = try wsmParse(out.written());
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("0.5", root.get("schema_version").?.string);
+    const lens = root.get("lens").?.object;
+    const film = root.get("film").?.object;
+    try std.testing.expectEqualStrings("diopter", lens.get("focus_interp").?.string);
+    try std.testing.expectEqual(7, lens.get("iris_blades").?.integer);
+    try std.testing.expectEqual(0.5, try jsonFloat(lens.get("handheld_amount").?));
+    try std.testing.expectEqualStrings("pq", film.get("hdr_transfer").?.string);
+    try std.testing.expectEqualStrings("hue_preserving", film.get("shoulder_mode").?.string);
+    try std.testing.expectEqual(250, try jsonFloat(film.get("hdr_paper_white_nits").?));
+    var clean = try W2dReport.run(proj.dir_path, true);
+    defer clean.parsed.deinit();
+    try std.testing.expect(clean.ok);
+    try clean.expect(&.{});
+
+    const cube = try w3eCube(a, 2, "", w3eWarm);
+    defer a.free(cube);
+    try proj.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "grade.cube", .data = cube });
+    s.film.lut_path = "grade.cube";
+    s.stage.background_mode = "transparent";
+    for ([_][]const u8{ "pq", "hlg", "sdr" }) |mode| {
+        s.film.hdr_transfer = mode;
+        try stage_mod.saveAtomic(a, proj.stage_path, &s);
+        var report = try W2dReport.run(proj.dir_path, true);
+        defer report.parsed.deinit();
+        const sdr = std.mem.eql(u8, mode, "sdr");
+        try std.testing.expectEqual(sdr, report.ok);
+        try report.expect(if (sdr) &.{} else &.{
+            "warning hdr_display_lut film.lut_path",
+            "warning hdr_transparent stage.background_mode",
+        });
+    }
+    s.stage.background_mode = "void";
+    s.film.hdr_transfer = "hlg";
+    s.film.lut_strength = 0;
+    try stage_mod.saveAtomic(a, proj.stage_path, &s);
+    var disabled = try W2dReport.run(proj.dir_path, true);
+    defer disabled.parsed.deinit();
+    try disabled.expect(&.{});
+}

@@ -293,6 +293,15 @@ const Validator = struct {
             if (base_mask_used) try self.checkMask(m, "surface.mask");
         }
         if (s.film.lut_path) |lp| try self.checkLut(lp);
+        const transfer = s.film.effectiveHdrTransfer();
+        if (transfer != .sdr) {
+            if (s.film.effectiveLutStrength() > 0) {
+                try self.add(.warning, "hdr_display_lut", "film.lut_path", "Dolly treats .cube files as SDR display LUTs. Check the {s} grade without the LUT by setting film.lut_strength to 0.", .{transfer.toString()});
+            }
+            if (std.mem.eql(u8, s.stage.background_mode, "transparent")) {
+                try self.add(.warning, "hdr_transparent", "stage.background_mode", "Transparent ProRes and PNG exports are SDR. Use an opaque background for {s} delivery or set film.hdr_transfer to sdr.", .{transfer.toString()});
+            }
+        }
         if (s.audio) |*aud| try self.checkAudio(aud);
         try self.checkCues(s);
         try self.checkPastEnd(s);
@@ -673,6 +682,23 @@ pub fn writeInspectJson(s: *const stage_mod.Stage, caps: ?gl_mod.GlCaps, writer:
         .duration_sec = s.meta.duration_sec,
         .frames = s.totalFrames(),
         .seed = s.meta.seed,
+        .lens = .{
+            .focus_interp = s.lens.effectiveFocusInterp(),
+            .focus_window = s.lens.focus_window,
+            .handheld_amount = s.lens.effectiveHandheldAmount(),
+            .handheld_freq_hz = s.lens.effectiveHandheldFreqHz(),
+            .tilt_deg = s.lens.effectiveTiltDeg(),
+            .tilt_align_object = s.lens.effectiveTiltAlignObject(),
+            .bokeh_anamorphic = s.lens.effectiveBokehAnamorphic(),
+            .iris_blades = s.lens.effectiveIrisBlades(),
+            .iris_rotation_deg = s.lens.effectiveIrisRotationDeg(),
+            .cats_eye = s.lens.effectiveCatsEye(),
+        },
+        .film = .{
+            .shoulder_mode = s.film.effectiveShoulderMode(),
+            .hdr_transfer = s.film.effectiveHdrTransfer(),
+            .hdr_paper_white_nits = s.film.effectiveHdrPaperWhiteNits(),
+        },
         .surface = .{
             .virtual_resolution = s.surface.virtual_resolution,
             .subpixel_layout = s.surface.subpixel_layout,
